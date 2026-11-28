@@ -127,6 +127,10 @@ class TeamsUser(Base):
         DateTime(timezone=True), default=_now, onupdate=_now, nullable=False)
     last_active_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     deactivated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # The Entra directory (tenant) the person last used the app from (chunk 253). A customer
+    # can have several directories bound, and Microsoft only finds a person through their own,
+    # so the Teams bell needs it. NULL until they use the app once.
+    tenant_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     # step 43: when an email invite was claimed at the first sign-in; NULL for users added by id
     claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
