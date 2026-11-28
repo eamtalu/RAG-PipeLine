@@ -329,3 +329,32 @@ async def test_with_one_directory_bound_it_is_used_for_someone_whose_own_is_not_
     poster = FakePoster()
     assert await bell.deliver_pending(poster, now=NOW, only=[CC]) == {"sent": 1}
     assert poster.sent[0]["tenant_id"] == TENANT
+
+
+async def test_run_now_is_not_blocked_by_the_stamp_the_command_writes_on_the_person():
+    """Found live on 28 Nov 2026: "Run now" waited 30 s and failed. The command stamped the
+    person's row and kept it locked while the routine's own run, in its own session as on the
+    server, stamped the same row."""
+    from sqlalchemy import text
+
+    task_id = await _make()
+
+    async def run_query(task):
+        # as the consumer does it: its own session, the access check, the stamp, a commit
+        async with async_session() as db:
+            await db.execute(text("SET LOCAL lock_timeout = '2s'"))
+            await users.touch_last_active(db, CC, task.owner_object_id, now=NOW + timedelta(minutes=6))
+            await db.commit()
+        return {"answer": "42 picks are open", "blocks": []}
+
+    job = QuestionJob(job_id=f"j-{uuid.uuid4()}", tenant_id=TENANT, customer_code=CC,
+                      conversation_id="c", sender_object_id="u-sam", sender_name="Sam Super",
+                      question="tasks", source="tab", site_id="BRI",
+                      command=Command(kind="task_update", by="u-sam",
+                                      payload={"task_id": str(task_id), "action": "run_now"}))
+    later = NOW + timedelta(minutes=5)  # a new moment, so the command really writes its stamp
+    out = await commands.run(job, mirror=InMemoryMirrorWriter(), now=later, run_query=run_query)
+    assert out.text == "ran · Open picks · 42 picks are open"
+    async with async_session() as db:
+        user = await users.get_user(db, CC, "u-sam")
+        assert user.tenant_id == TENANT, "the directory is still learned from the command"

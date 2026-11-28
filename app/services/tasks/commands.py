@@ -58,9 +58,13 @@ async def run(job: QuestionJob, *, session_factory=None, mirror: MirrorWriter | 
         if record is None or not record.is_active:
             raise Refused("you have no active access record")
         # the directory the person works from is learned here too, so a routine's bell knows
-        # where to ring from its first run
-        await access.touch_last_active(db, job.customer_code, job.sender_object_id, now=now,
-                                       tenant_id=job.tenant_id)
+        # where to ring from its first run. It is written and committed on its own: kept in
+        # this transaction it would lock the person's row for the whole command, and "Run now"
+        # would wait on itself, because the routine's run stamps the same row in its own session
+        async with factory() as stamp_db:
+            await access.touch_last_active(stamp_db, job.customer_code, job.sender_object_id, now=now,
+                                           tenant_id=job.tenant_id)
+            await stamp_db.commit()
         tz = ZoneInfo(await get_customer_timezone(db, job.customer_code))
         payload = dict(command.payload)
         # the people whose rows moved: the sender, and for a proposal the colleagues too
