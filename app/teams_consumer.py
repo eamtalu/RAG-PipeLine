@@ -407,7 +407,8 @@ async def _check_access(job: QuestionJob) -> str | None:
         record = await access.access_record_for(db, job.customer_code, job.sender_object_id)
         decision = access.decide(record, "ask", job.site_id)
         if decision.is_allowed:
-            await access.touch_last_active(db, job.customer_code, job.sender_object_id, now=now)
+            await access.touch_last_active(db, job.customer_code, job.sender_object_id, now=now,
+                                           tenant_id=job.tenant_id)
             await db.commit()
             return None
         # a refusal that changes nothing is still audited: it is the trail the Admin reads

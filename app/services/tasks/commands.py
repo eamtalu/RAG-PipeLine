@@ -57,6 +57,10 @@ async def run(job: QuestionJob, *, session_factory=None, mirror: MirrorWriter | 
         record = await access.access_record_for(db, job.customer_code, job.sender_object_id)
         if record is None or not record.is_active:
             raise Refused("you have no active access record")
+        # the directory the person works from is learned here too, so a routine's bell knows
+        # where to ring from its first run
+        await access.touch_last_active(db, job.customer_code, job.sender_object_id, now=now,
+                                       tenant_id=job.tenant_id)
         tz = ZoneInfo(await get_customer_timezone(db, job.customer_code))
         payload = dict(command.payload)
         # the people whose rows moved: the sender, and for a proposal the colleagues too

@@ -256,3 +256,76 @@ def test_the_edges_answer_is_read_into_what_to_do_next():
     assert bell.handed_from(503, {"detail": "the bell is not set up"}).outcome == "not_configured"
     assert bell.handed_from(502, {}).outcome == "retry"
     assert bell.handed_from(401, {"detail": "invalid secret"}).outcome == "refused"
+
+
+# ==================================================== 4. which Microsoft directory (chunk 253)
+# Found on the first live try (28 Nov 2026): a customer can have two directories bound (the
+# owner's personal one and the office one). The first was used, where Teams does not exist.
+
+OTHER_TENANT = "tenant-252-personal"
+
+
+async def _bind_second_tenant() -> None:
+    async with async_session() as s:
+        s.add(TeamsTenantBinding(tenant_id=OTHER_TENANT, customer_code=CC, enabled=True))
+        await s.commit()
+
+
+async def _tenant_of(object_id: str) -> str | None:
+    from app.services import access
+    async with async_session() as db:
+        return (await access.get_user(db, CC, object_id)).tenant_id
+
+
+async def test_a_persons_directory_is_learned_when_they_use_the_app():
+    from app.services import access
+    assert await _tenant_of("u-sam") is None
+    async with async_session() as db:
+        await access.touch_last_active(db, CC, "u-sam", now=NOW, tenant_id=TENANT)
+        # a routine's own run carries no directory, and must not wipe what is known
+        await access.touch_last_active(db, CC, "u-sam", now=NOW, tenant_id="")
+        await access.touch_last_active(db, CC, "u-sam", now=NOW)
+        await db.commit()
+    assert await _tenant_of("u-sam") == TENANT
+    # making a routine teaches it too, so the bell knows where to ring from the first run
+    async with async_session() as db:
+        user = await access.get_user(db, CC, "u-sam")
+        user.tenant_id = None
+        await db.commit()
+    await _make()
+    assert await _tenant_of("u-sam") == TENANT
+
+
+async def test_with_two_directories_bound_the_persons_own_is_used():
+    await _bind_second_tenant()
+    task_id = await _make()  # the job came from TENANT, so Sam's directory is known
+    await _fire(task_id)
+    poster = FakePoster()
+    assert await bell.deliver_pending(poster, now=NOW, only=[CC]) == {"sent": 1}
+    assert poster.sent[0]["tenant_id"] == TENANT
+
+
+async def test_with_two_directories_and_none_known_it_is_refused_with_the_reason():
+    await _bind_second_tenant()
+    task_id = await _make()
+    from app.services import access
+    async with async_session() as db:
+        (await access.get_user(db, CC, "u-sam")).tenant_id = None
+        await db.commit()
+    await _fire(task_id)
+    poster = FakePoster()
+    assert await bell.deliver_pending(poster, now=NOW, only=[CC]) == {"refused": 1}
+    assert poster.sent == []
+    assert "directory is not known yet" in (await _queued())[0].error
+
+
+async def test_with_one_directory_bound_it_is_used_for_someone_whose_own_is_not_known():
+    task_id = await _make()
+    from app.services import access
+    async with async_session() as db:
+        (await access.get_user(db, CC, "u-sam")).tenant_id = None
+        await db.commit()
+    await _fire(task_id)
+    poster = FakePoster()
+    assert await bell.deliver_pending(poster, now=NOW, only=[CC]) == {"sent": 1}
+    assert poster.sent[0]["tenant_id"] == TENANT

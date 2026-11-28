@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.persistence.models.teams_notification import KINDS, TeamsNotification
 from app.persistence.repositories.teams_repository import TeamsBindingRepository
+from app.services import access
 
 logger = logging.getLogger(__name__)
 
@@ -151,9 +152,13 @@ async def deliver_pending(poster: BellPoster, *, session_factory=None, now: date
             where.append(TeamsNotification.customer_code.in_(only))
         rows = list((await db.execute(select(TeamsNotification).where(*where).order_by(
             TeamsNotification.created_at).limit(BATCH).with_for_update(skip_locked=True))).scalars())
-        # the Entra tenant of each customer, which Microsoft needs to find the person
-        tenants = {b.customer_code: b.tenant_id
-                   for b in await TeamsBindingRepository(db).list_all() if b.enabled} if rows else {}
+        # the Entra directories bound to each customer; Microsoft finds a person only through
+        # their own, and a customer can have more than one
+        bound: dict[str, list[str]] = {}
+        if rows:
+            for binding in await TeamsBindingRepository(db).list_all():
+                if binding.enabled:
+                    bound.setdefault(binding.customer_code, []).append(binding.tenant_id)
         is_off: str | None = None
         for row in rows:
             # Step 1: What would be pointless to try is closed without a call: the bell is not
@@ -163,9 +168,9 @@ async def deliver_pending(poster: BellPoster, *, session_factory=None, now: date
             elif now - row.created_at > MAX_AGE:
                 outcome = Handed("expired", "too old to send late")
             else:
-                tenant = tenants.get(row.customer_code)
-                if tenant is None:
-                    outcome = Handed("refused", "the customer has no Teams tenant bound")
+                tenant = await _tenant_of(db, row, bound.get(row.customer_code, []))
+                if isinstance(tenant, Handed):
+                    outcome = tenant
                 else:
                     # Step 2: Hand it over; the edge's answer says what becomes of it
                     outcome = await poster.post({
@@ -179,6 +184,24 @@ async def deliver_pending(poster: BellPoster, *, session_factory=None, now: date
     if counts:
         logger.info("bell.delivered %s", " ".join(f"{k}={v}" for k, v in sorted(counts.items())))
     return counts
+
+
+async def _tenant_of(db: AsyncSession, row: TeamsNotification, bound: list[str]) -> str | Handed:
+    """The Entra directory to reach one person through, or why it cannot be told.
+
+    (Sam last used the app from "t-office") -> "t-office" ; (not known, one directory bound)
+    -> that one ; (not known, two bound) -> refused: guessing would ask the wrong directory
+    """
+    person = await access.get_user(db, row.customer_code, row.object_id)
+    own = person.tenant_id if person is not None else None
+    if own and own in bound:
+        return own
+    if len(bound) == 1:
+        return bound[0]
+    if not bound:
+        return Handed("refused", "the customer has no Teams directory bound")
+    return Handed("refused", "this person's Microsoft directory is not known yet; it is learned "
+                             "the next time they use the app")
 
 
 def _settle(row: TeamsNotification, handed: Handed, *, now: datetime, counts: dict[str, int]) -> None:

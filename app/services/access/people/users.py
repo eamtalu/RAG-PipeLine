@@ -314,11 +314,18 @@ def _with_email(change: UserChange, email: str | None) -> UserChange:
 
 
 async def touch_last_active(db: AsyncSession, customer_code: str, object_id: str, *,
-                            now: datetime) -> None:
-    """Stamp when the person last asked; no row, nothing happens."""
+                            now: datetime, tenant_id: str | None = None) -> None:
+    """Stamp when the person last used the app, and from which Entra directory when the caller
+    knows it; no row, nothing happens.
+
+    ("u-7", tenant "t-office") -> last active now, directory t-office ; (no tenant given, as
+    for a routine's own run) -> the directory already known stays
+    """
     user = await get_user(db, customer_code, object_id)
     if user is not None:
         user.last_active_at = now
+        if tenant_id:
+            user.tenant_id = tenant_id
 
 
 async def _apply_sites_and_overrides(db: AsyncSession, user: TeamsUser, change: UserChange,
