@@ -221,6 +221,176 @@ No change to the runtime, the guards or the screens.
   Example: "watch vehicle BN21 XYZ" works once Vehicle has a binding with a status, without a new watch kind in ten files.
 - This is a later phase: it means moving the watchlist's per-kind code behind the binding.
 
+## In depth 1: one request, and every place access is enforced
+
+The example runs through the whole document: Antoni is a Supervisor with the site Brighton.
+He asks in Teams: "Why was delivery 33330 late?".
+The customer has three sources enabled: the WMS history (analytics), a fleet database (sql) and contracts (documents).
+Each step says whether it runs today (LIVE) or is added by this design (NEW).
+
+1. The edge proves who is asking. LIVE.
+   - Teams gives the page a sign-in token; the edge checks it and reads the person's id and their Microsoft directory.
+   - The directory is mapped to the customer `tmp-live`. The customer never comes from the question or from the model.
+2. The backend loads his access record. LIVE.
+   - Role Supervisor, site Brighton, what the role may do (`ask`, `run_actions` and so on).
+   - "May he ask at this site" is decided here. A person with no record, or asking for London, is refused before any model call, and the refusal is audited.
+3. Admission. LIVE.
+   - His hourly limit and the customer's limit on runs at the same time. A refusal costs nothing.
+4. His data scope is built once and frozen for the run. LIVE.
+   - Brighton is resolved to the places it stands for, for example company 915 with warehouse BRI.
+   - NEW: the same scope also carries the place values of the other sources, for example depot `BN1` for fleet, taken from the customer's site table.
+   - The run cannot change its own scope, customer or deadline.
+5. Guards on the question. LIVE.
+   - A check for attempts to manipulate the agent, and a check that the question is in scope for the product.
+6. Routing: which sources does this question need. NEW, see "In depth 2".
+   - Result: Delivery 33330 (analytics), linked to a Route and a Trip (fleet). Sources chosen: analytics and fleet. Documents are not loaded.
+   - Routing can only narrow. It never grants anything: a source the person may not read is not in the list the router chooses from.
+7. Every tool call is filtered by the scope, in code the model cannot reach.
+   - LIVE for our own tables: the session adds his customer and his places to every select of a classified table; a table with no rule is refused; a table closed to him is reported in the trace.
+   - LIVE as a second lock: the agent's database user (`rag_agent`) has row policies generated from the same rules, so a forgotten filter in code still reads only his customer's rows.
+   - NEW for a copied source: its tables get a rule from their binding (place field `depot_code`), so the same session filter applies.
+   - NEW for a source read in place: the connector adds the same filter to the query it builds, using the customer's own read-only credential and the list of tables an Admin allowed. The model never writes the query and never names the customer.
+   - NEW for documents: every passage carries customer, site and category; the filter is applied before a passage is returned.
+8. Links across sources are followed by code. NEW.
+   - `related(Delivery, 33330, "carried by")` reads the route and day from the analytics row, then the fleet trip with that route and day, each read under step 7.
+   - The model receives two results, each marked with its source. It does not join anything itself.
+9. Checks on the answer. LIVE, extended.
+   - Every figure in the answer must appear in a tool result of this run; a total must come from a tool.
+   - NEW: each figure is tied to the source it came from, so the answer can say "picked 09:10 (WMS), van left 10:25 (fleet)".
+10. The record of the run. LIVE, extended.
+    - The trace stores who, role, scope, tools, tables read, tables closed, the guards' results and the cost.
+    - NEW: it also stores the route (which sources and why) and the business model version that was used.
+    - An action that changes something is confirmed by the person and written to the audit table, as today.
+
+What Antoni cannot do, and where it is stopped:
+
+- Ask about London: step 2 refuses, or the filter of step 7 returns nothing and the answer says it is outside his sites.
+- Reach a fleet table nobody mapped: it has no binding, so it is not offered (step 6) and refused if called (step 7).
+- Read a contract tagged for another site: filtered in step 7 before the search result exists.
+- Make the model widen his access with clever wording: the scope was frozen in step 4 and is applied in code in step 7.
+
+### Data governance: who owns each rule
+
+| Rule | Where it lives | Who changes it | Record kept |
+| --- | --- | --- | --- |
+| Who a person is, role, sites | Access records | An Admin in Teams | Audit event |
+| What a role may do | Capability matrix per customer | An Admin | Audit event |
+| Which places a site stands for | Site table | An Admin | Audit event |
+| Which sources a customer has | `connector_configs` (NEW) | An Admin, with a test | Audit event, health history |
+| What may be read from a source at all | The instance's allow-list (NEW) | An Admin | Version of the instance |
+| What a thing or measure means | Business model rows (NEW) | The approver of proposals | Version, approved by, date |
+| How a binding's rows map to a site | The binding (NEW) | An Admin only | Version, approved by |
+| Credentials | The secrets store | An Admin; never shown again | Rotation date |
+| What the model is sent | Tool results after the filter, with sensitive arguments redacted in traces | Code review | Trace |
+
+Two rules of governance that hold everywhere:
+
+- Meaning and access are separate. A proposal about meaning ("`trip_km` is a measure in km") can be approved by the developer; a proposal about access ("`depot_code` is the site") needs an Admin, because it decides who sees which rows.
+- Nothing is offered until it is approved, and what is approved is versioned, so an answer of last week can be explained with the model as it was last week.
+
+## In depth 2: routing among data sources
+
+Routing answers one question: which sources' tools does this run get.
+It happens in three layers, from slow-changing to per-question.
+
+Layer 1, the customer: which sources exist. Configuration.
+
+- Only instances that are enabled for the customer and passed their last health check.
+- A source that is down is left out, and the answer says so ("fleet data is not reachable right now") when the question needed it.
+
+Layer 2, the person: which of those he may use. Access.
+
+- A binding the person's scope cannot read at all is removed, for example an asset register for Admins only.
+- So the router never chooses from something the person may not see.
+
+Layer 3, the question: which of those it needs. Four steps, the cheap ones first.
+
+1. Things named in the question. No model.
+   - Words and numbers are looked up in an index of keys, labels and other names, built per binding and limited to the person's scope.
+   - "33330" matches Delivery 33330. "BRI08" matches Route BRI08. "BN21 XYZ" matches a Vehicle.
+   - Each match brings its thing type, and the thing type brings the sources bound to it and to its links.
+2. Words for kinds of things and measures. No model.
+   - "van", "trip", "km" belong to Vehicle and Trip, so fleet. "short", "picked", "fill rate" belong to WMS measures. "contract", "policy", "agreed" point to documents.
+   - Matching is by the other names stored on thing types and measures, and by closeness of meaning to each source's short description.
+3. If steps 1 and 2 agree and are confident, routing is done.
+   - "Which products were short today" gives analytics with high confidence and no model call.
+4. If not, one small model call decides.
+   - It sees the question and one short card per allowed source (what it holds, its things, three example questions), about 60 words each.
+   - It answers with a list of sources from a fixed list and one sentence why. It cannot name a source that is not on the list.
+   - "Why was delivery 33330 late" gives analytics from step 1; the word "late" and the link Delivery to Trip make the model add fleet.
+
+What the run then receives:
+
+- The generic tools (`find`, `describe`, `related`, the presentation tools).
+- The tools of the chosen sources only. The `source` argument of `data.query` lists only those.
+- The route itself is written to the trace: things found, sources, confidence, reason.
+
+When the first choice was too narrow:
+
+- The agent may ask once for another source by calling `describe` on a thing of that source. The runtime adds that source's tools if layers 1 and 2 allow it, and records a "widened" event.
+- A widened run is the main signal that routing needs to improve; see "In depth 3".
+
+Follow-up questions:
+
+- "And which driver was it?" has no thing in it. The route of the previous turn in the same conversation is the starting point.
+
+When two sources hold the same fact:
+
+- The measure says which source is its record. "Units picked" is the WMS; "km driven" is fleet. The agent is not left to choose.
+
+Automation does not route at run time:
+
+- A routine stores its route when it is made, so its 08:00 run uses the same sources every day and a change in routing cannot silently change a report.
+- A watch points at one thing through its binding; there is nothing to route.
+
+Three questions, traced:
+
+| Question | Steps 1 and 2 find | Model call | Tools loaded |
+| --- | --- | --- | --- |
+| Which products were short today? | measure "short" (WMS) | no | generic, analytics |
+| Why was delivery 33330 late? | Delivery 33330 (WMS), link to Trip (fleet) | yes, confirms fleet | generic, analytics, fleet |
+| What does the Hove Deli contract say about late deliveries? | Customer "Hove Deli", word "contract" | no | generic, documents |
+
+## In depth 3: how the agent layer improves itself
+
+"Self-evolving" here means: the system notices from real use where it is weak, proposes a specific change, proves the change on recorded questions, and only then applies it.
+It does not mean that the agent rewrites its own rules while running.
+
+The loop has four parts.
+
+1. Signals, collected on every run.
+   - LIVE: rounds, time, tokens, repeated tool calls, a redraft, figures withheld, a timeout, tables closed to the asker.
+   - NEW: the route and whether the run had to widen it; a thumbs up or down linked to the run; the same person asking nearly the same question again within a few minutes, which usually means the first answer was not good.
+2. Findings, once a night.
+   - LIVE as a tool for the developer: `scripts/trace_review.py` ranks what went wrong over a period.
+   - NEW: it runs by itself and groups runs that failed for the same reason.
+3. Proposals, each a small typed change with its evidence.
+   - Another name: "14 questions said 'van' and none reached Vehicle: add 'van' as another name of Vehicle".
+   - A routing example: "questions about 'late' deliveries needed fleet in 9 of 11 runs: add an example to the fleet card".
+   - A tool description: "the table tool was called 9 times in one run: add the limit to its description".
+   - A measure: "people asked for 'logins per user per day' 16 times and it took 6 rounds: register it as a measure so one call answers it".
+   - A golden question: "this answer got a thumbs up: keep the question and its figures as a test".
+   - A link: "delivery number appears in fleet `jobs.ref` in 97% of rows: propose a link Delivery to Job".
+4. The gate, before anything changes.
+   - The proposal is applied to a copy of the configuration and the recorded questions are replayed: the golden questions and the runs that caused the proposal.
+   - It passes only when the failing runs improve and no golden question gets worse.
+   - A person approves it. The change gets a version, as prompts already do (`profile_version` in every trace).
+   - After it goes live the same signals are watched; if withheld answers or widened routes go up for that version, it is rolled back to the previous version.
+
+What may change in which way:
+
+| Kind of change | Can it affect who sees what | Who approves |
+| --- | --- | --- |
+| Other names, routing examples, golden questions | No. Routing only narrows, and every read is still filtered | The developer; a candidate for automatic approval later |
+| Tool descriptions, instructions, new measures, links | No, but it changes answers | The developer, after the replay |
+| Bindings' place fields, allow-lists, access rules, site mappings | Yes | An Admin only, never proposed for automatic approval |
+
+Limits that keep it safe:
+
+- What is learned stays with its customer. Only changes that contain no customer data, such as a better tool description, apply to everyone.
+- A person's own memory stays as decided on 9 Nov 2026: explicit, personal, off by default per customer.
+- The master plan of 25 Nov 2026 says that nothing changes the agent without a person's decision. This design keeps that; automatic approval of the first row of the table is a later option the owner would have to choose.
+
 ## Related work looked at: NVIDIA Auto Ontology (read 29 Nov 2026)
 
 The owner asked whether NVIDIA's open-source Auto Ontology (`github.com/NVIDIA/auto-ontology`, first released 1 Nov 2026, v1.3.0 of 24 Nov, Apache-2.0) can help.
