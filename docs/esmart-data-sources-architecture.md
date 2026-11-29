@@ -369,9 +369,15 @@ A source of another business area is governed by the same three questions as the
    - A table with no site, such as a list of vehicle types, is marked "all sites only" or "shared reference", as tables are today.
 2. Which kind of data is it? Its category.
    - The scope already carries data categories (`DataScope.categories`, today only `operations`); the code says other categories arrive with their capabilities.
-   - Proposed categories: `operations` (deliveries, trips, stock), `people` (driver names, hours, positions of a person), `finance` (asset purchase price, lease cost), `documents` by their own tags.
-   - A category is opened by a capability of the role, set by an Admin in "What each role can do".
-   - Example: a Supervisor at Brighton sees Brighton trips (operations) but not what a van cost (finance) and not a named driver's position history (people).
+   - Recommended design (the owner asked on 29 Nov 2026 for the best approach for accuracy, manageability and scale; not yet confirmed):
+     - A short fixed list, the same for every customer: `operations`, `people`, `finance`. A free list per customer would be impossible to test and to explain.
+     - The category is set per field, not per table, when the source is registered. A trips table is `operations`; its `driver_name` field is `people`; an asset's `purchase_price` is `finance`.
+     - A field nobody classified is treated as closed. Safe by default: forgetting to classify hides data, it never shows it.
+     - A category is opened for a role by a capability in "What each role can do" (`view_people_data`, `view_finance_data`), next to the capabilities that exist. `operations` stays open to everyone who may ask.
+     - The site rule and the category apply together: Brighton trips, without the fields of a closed category.
+   - Accuracy rule: a closed category hides fields, never rows. Counts and totals are the same for everyone who may see the site, so two people never get different numbers for the same question; one of them just does not see the driver's name.
+     Example: "how many trips did Brighton run yesterday" is 42 for the Supervisor and for the Ops manager; "who drove BRI08" answers the Ops manager with the name and tells the Supervisor that driver names are not open to his role.
+   - The answer says when something was left out for this reason, so a missing name is never mistaken for missing data.
 3. May this source be used at all by this customer and role? The instance and its allow-list.
    - Only tables and columns an Admin ticked when the source was tested can be read. A column can be left out or masked, for example a driver's phone number.
 
