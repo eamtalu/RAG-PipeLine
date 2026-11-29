@@ -35,6 +35,10 @@ class ToolSpec:
     #: keeps redrawing the same data is stopped, while one that reads again may draw again
     #: (chunk 256).
     max_calls_per_run: int | None = None
+    #: Whether the tool is refused at once after a data result that says its picture is already
+    #: drawn (ALREADY_DRAWN_MARKER in the result): a table or chart of a grid the page draws as a
+    #: heat map by itself (chunk 259).
+    refused_when_already_drawn: bool = False
 
     @classmethod
     def from_dict(cls, namespace: str, raw: Mapping[str, Any]) -> ToolSpec:

@@ -29,6 +29,10 @@ from app.services.log_agent import tools as log_tools
 
 #: How often one drawing tool may be called while one answer is drafted.
 DRAWING_CALLS_PER_ANSWER = 2
+#: The drawing tools that redraw a data result as a picture, refused when the page already draws
+#: one (chunk 259); key figures, findings and follow-ups are not pictures of the grid.
+REDRAWS_A_PICTURE = frozenset({presentation_tools.SHOW_TABLE, presentation_tools.SHOW_CHART,
+                               presentation_tools.CHART_FROM_DATA})
 
 #: The schemas and recipes as text, exactly as the analytics agent has always been given them:
 #: a figure that appears here was given to the model, not invented. The log tools are not in it.
@@ -135,8 +139,10 @@ def presentation_namespace(enabled: bool) -> Namespace:
 
     # a drawing tool is useful twice per answer at most (a first try and one correction); past
     # that the executor stops a model that keeps redrawing (chunk 256)
+    # a table or a chart of a grid the page draws as a heat map gets no try at all (chunk 259)
     specs = (
-        tuple(replace(ToolSpec.from_dict("presentation", s), max_calls_per_run=DRAWING_CALLS_PER_ANSWER)
+        tuple(replace(ToolSpec.from_dict("presentation", s), max_calls_per_run=DRAWING_CALLS_PER_ANSWER,
+                      refused_when_already_drawn=s["name"] in REDRAWS_A_PICTURE)
               for s in presentation_tools.PRESENTATION_TOOLS)
         if enabled
         else ()

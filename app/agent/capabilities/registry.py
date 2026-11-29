@@ -25,6 +25,26 @@ class ToolLoopStopped(Exception):
         self.tool = tool
 
 
+#: The key a data result carries when the page draws its picture by itself, such as the heat map
+#: of an activity grid (`wms_activity`'s drawn_for_you, chunk 257). A tool spec marked
+#: refused_when_already_drawn is not run after such a result (chunk 259).
+ALREADY_DRAWN_MARKER = '"drawn_for_you"'
+#: Where the executor remembers, among the call counts, that the last data result was drawn.
+_DRAWN = "__already_drawn__"
+
+
+def already_drawn_reply(name: str) -> str:
+    """What a table or chart call is answered with after a result whose picture the page draws:
+    a refusal in the words a refused drawing call uses, with no figure.
+
+    >>> "already drawn" in already_drawn_reply("show_table")
+    True
+    """
+    return json.dumps({"problems": [
+        f"{name} is not run: the picture of this data is already drawn for you"],
+        "next": "write your answer now in words and call no more drawing tools for this data"})
+
+
 def over_limit_reply(name: str, limit: int) -> str:
     """What a drawing call past its limit is answered with: a refusal in the words a refused
     drawing call already uses, so nothing is drawn from it.
@@ -152,12 +172,16 @@ class ToolRegistry:
                 counts.clear()
             if spec.max_calls_per_run is not None and counts is not None:
                 counts[name] = counts.get(name, 0) + 1
-                if counts[name] > spec.max_calls_per_run + 1:
+                # after a result whose picture the page draws itself, a table or chart of it gets
+                # no try at all (chunk 259: one run in three still spent 40 s on refused tables)
+                is_drawn = spec.refused_when_already_drawn and counts.get(_DRAWN)
+                allowed = 0 if is_drawn else spec.max_calls_per_run
+                if counts[name] > allowed + 1:
                     raise ToolLoopStopped(name)
-                if counts[name] > spec.max_calls_per_run:
+                if counts[name] > allowed:
                     if trace is not None:
-                        trace.record_event("drawing_limit", name)
-                    return over_limit_reply(name, spec.max_calls_per_run)
+                        trace.record_event("already_drawn" if is_drawn else "drawing_limit", name)
+                    return already_drawn_reply(name) if is_drawn else over_limit_reply(name, allowed)
             # The runner may leave notes beside its call (the tables it read); they are collected
             # per call here, so two calls of one run never share them.
             with collecting_call_notes() as notes:
@@ -183,6 +207,11 @@ class ToolRegistry:
                     else:
                         result = await call
                     ok = not result.lstrip().startswith('{"error"')
+                    # a data result whose picture the page draws itself is remembered, so a table
+                    # or chart of it is refused at once; the next data read forgets it
+                    if (spec.max_calls_per_run is None and counts is not None and ok
+                            and ALREADY_DRAWN_MARKER in result):
+                        counts[_DRAWN] = 1
                     return result
                 except Exception as exc:  # noqa: BLE001 - recorded, then left to the loop
                     result = json.dumps({"error": f"{type(exc).__name__}: {exc}"})
