@@ -184,6 +184,20 @@ class FabricationGuard:
         return Problem("fabricated", fallback=fallback) if fallback else None
 
 
+def grounding_results(trace: Sequence[dict], given: Sequence[str]) -> list[str]:
+    """What a draft's figures are checked against: the results of its data calls that did not
+    fail, or the instructions when no tool returned anything (a description of what is available).
+
+    (one data call that answered) -> [its result] ; (no data call) -> the given texts
+    """
+    results = [
+        t["result"]
+        for t in answer_blocks.data_trace(list(trace))
+        if not t["result"].lstrip().startswith('{"error"')
+    ]
+    return results or list(given)
+
+
 class UngroundedGuard:
     """Every figure in the draft, written or drawn, must be in a data tool result, or in the
     instructions when no tool returned anything (a description of what is available)."""
@@ -191,13 +205,8 @@ class UngroundedGuard:
     name = "ungrounded"
 
     def inspect(self, draft: Draft) -> Problem | None:
-        results = [
-            t["result"]
-            for t in answer_blocks.data_trace(list(draft.trace))
-            if not t["result"].lstrip().startswith('{"error"')
-        ]
         figures = evidence.ungrounded(
-            _checked_text(draft), results or list(draft.given), draft.question
+            _checked_text(draft), grounding_results(draft.trace, draft.given), draft.question
         )
         return Problem("ungrounded", figures=tuple(figures)) if figures else None
 

@@ -51,7 +51,10 @@ from app.agent.runtime.trace import RunTrace
 from app.agent.router.providers import adapter_for
 from app.agent.router.router import ModelRouter
 from app.agent.presentation import evidence
-from app.agent.presentation.blocks import DRAWING_TOOL_NAMES, drop_followup_lead, strip_followup_lines
+from app.agent.presentation.blocks import (DRAWING_TOOL_NAMES, drop_followup_lead,
+                                            presentation_figures, strip_followup_lines,
+                                            verified_trace)
+from app.agent.runtime.pipeline import grounding_results
 from app.agent.presentation.written_calls import lift_written_calls, strip_placeholders
 from app.agent.capabilities.registry import ToolLoopStopped
 from app.services.analytics_agent.presentation_tools import PRESENTATION_TOOL_NAMES, SUGGEST_FOLLOWUPS
@@ -213,6 +216,8 @@ class GroundedAgent:
     #: the answer when the run reaches its deadline; the slot is freed and the person can retry
     TIMED_OUT = ("That took too long to answer, so I stopped. Ask again more narrowly, for example "
                  "a shorter time window or one delivery, picker or item.")
+    #: the line under an answer whose unverified sentences were removed
+    LEFT_OUT = "Left out, because it could not be verified against the data: {figures}."
     #: the answer when the model kept redrawing and had written nothing; it carries no figure
     #: and promises nothing, because what can be drawn from the data itself is added after it
     STOPPED_DRAWING = ("I read the data but could not lay it out the way I tried to. Ask for "
@@ -400,11 +405,21 @@ class GroundedAgent:
             answer, stop_reason = draft["fallback"], "withheld"
         elif draft["problem"] == "ungrounded":
             withheld_figures = draft["ungrounded"]
-            logger.warning("agent answer withheld for %s: figures not in any tool result %s: %s",
-                           self.customer_code, withheld_figures, answer[:200])
-            answer = ("I could not verify these figures against the data, so I am not giving them: "
-                      + ", ".join(withheld_figures) + ". Ask again more narrowly, or ask me to show the rows.")
-            stop_reason = "withheld"
+            verified = self._verified_rest(answer, calls, question, tools)
+            if verified is not None:
+                # Something of the second draft is verified: it is shown, and what was left out
+                # is named. Nothing below states a figure the check did not find in the data.
+                logger.warning("agent answer partly withheld for %s: left out %s", self.customer_code,
+                               withheld_figures)
+                trace.record_event("partly_withheld", ", ".join(withheld_figures))
+                answer, calls = verified
+                answer += "\n\n" + self.LEFT_OUT.format(figures=", ".join(withheld_figures))
+            else:
+                logger.warning("agent answer withheld for %s: figures not in any tool result %s: %s",
+                               self.customer_code, withheld_figures, answer[:200])
+                answer = ("I could not verify these figures against the data, so I am not giving them: "
+                          + ", ".join(withheld_figures) + ". Ask again more narrowly, or ask me to show the rows.")
+                stop_reason = "withheld"
         blocks: list[dict] = []
         if draft["problem"] != "fabricated":
             # the follow-ups the chips carry are not written twice (step 23)
@@ -435,6 +450,33 @@ class GroundedAgent:
             profile_version=self.profile.version, code_version=code_version())
         # Step 3: Finish the trace from the result, so the stored record and the answer agree.
         return replace(result, trace=trace.finish(context, request, result))
+
+    def _verified_rest(self, answer: str, calls: list[dict], question: str,
+                       tools: ToolSet) -> tuple[str, list[dict]] | None:
+        """What of a draft with unverified figures can still be shown: its sentences and its
+        drawing calls in which every figure is in a tool result; None when nothing verified is
+        left to say.
+
+        ("10 were short. In all 2,000.", a table of real cells) -> ("10 were short.", the calls
+        with the table) ; ("In all 2,000 were short.") -> None
+        """
+        # Step 1: Check each piece against the same evidence the guard used, so "verified" here
+        # means exactly what it means there
+        results = grounding_results(calls, (self.profile.system_prompt, tools.tool_text))
+        kept_calls = verified_trace(calls, results, question)
+        kept_text = evidence.verified_part(answer, results, question)
+        # Step 2: Refuse unless the whole of what would be shown passes the guard's own check,
+        # otherwise a piece that only looked verified on its own could slip through
+        shown = kept_text + "\n" + presentation_figures(kept_calls)
+        if evidence.ungrounded(shown, results, question):
+            return None
+        # Step 3: Words alone without any figure, and nothing drawn, are not an answer to a
+        # question about numbers; then the plain "could not verify" is the honest reply
+        drew = any(c["tool"] in PRESENTATION_TOOL_NAMES and c["tool"] != SUGGEST_FOLLOWUPS
+                   for c in kept_calls)
+        if not kept_text or not (evidence.figures(kept_text) or drew):
+            return None
+        return kept_text, kept_calls
 
     def _declined(self, context: ExecutionContext, request: AgentRequest, model_name: str,
                   why: str, answer: str, trace: RunTrace) -> AgentResult:

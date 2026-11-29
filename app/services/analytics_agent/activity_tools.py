@@ -57,6 +57,15 @@ RECIPES: list[dict[str, Any]] = [
      "read": "user_day; name the people with the most logins from its totals per row"},
 ]
 
+#: Added to a result that carries a grid the page draws as a heat map by itself (chunk 257): on
+#: 27 and 29 Nov 2026 the model kept trying a 30-column table the table tool refuses, 10 to 25 s a
+#: try, while the heat map of the same grid was drawn anyway. It holds no figure, so it can never
+#: become evidence for a number. It is in the result only, never in the tool's description: the
+#: description goes with every question, and there the model read "do not draw" as a rule for
+#: other answers too (a forecast lost its key figures on 29 Nov 2026).
+DRAWN_FOR_YOU = ("The heat map of this grid is drawn for you from this result. Do not draw it again "
+                 "with show_table or a chart; say in words what it shows, quoting counts from it.")
+
 ACTIVITY_TOOLS: list[dict[str, Any]] = [
     {
         "name": WMS_ACTIVITY,
@@ -334,6 +343,10 @@ async def activity_rows(db: AsyncSession, customer_code: str, args: Mapping[str,
              "first_at": _local_iso(r.first_at, tz), "last_at": _local_iso(r.last_at, tz)}
             for r in (await db.execute(pq)).all()
         ]
+    # Step 5: Say that a grid is drawn by the page, so the model does not spend rounds redrawing
+    # it as a table the table tool would refuse
+    if "user_day" in out or "matrix" in out:
+        out["drawn_for_you"] = DRAWN_FOR_YOU
     if notes:
         out["notes"] = notes
     return out

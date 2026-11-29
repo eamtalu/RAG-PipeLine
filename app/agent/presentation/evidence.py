@@ -113,6 +113,66 @@ def ungrounded(answer: str, results: list[str], question: str = "") -> list[str]
     return seen
 
 
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(])")
+
+
+def _is_table_line(line: str) -> bool:
+    return line.lstrip().startswith("|")
+
+
+def verified_part(text: str, results: list[str], question: str = "") -> str:
+    """The sentences, bullets and tables of `text` in which every figure is in a tool result;
+    the rest is dropped whole, so what remains never states an unverified figure (chunk 257).
+
+    A sentence or a bullet is kept or dropped as one piece. A table is kept or dropped as a whole,
+    so a row never loses its neighbours.
+
+    >>> verified_part("Ten were short. In all 99 were late.", ['{"short": 10}'])
+    'Ten were short.'
+    >>> verified_part("- A had 10\\n- B had 99", ['{"n": 10}'])
+    '- A had 10'
+    """
+    def is_verified(piece: str) -> bool:
+        return not ungrounded(piece, results, question)
+
+    lines = text.splitlines()
+    kept: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        # Step 1: A table is judged as one block, because a table with a row missing would say
+        # something the data did not
+        if _is_table_line(line):
+            j = i
+            while j < len(lines) and _is_table_line(lines[j]):
+                j += 1
+            block = lines[i:j]
+            if is_verified("\n".join(block)):
+                kept.extend(block)
+            i = j
+            continue
+        # Step 2: A bullet or a heading is one piece; a paragraph line is judged sentence by
+        # sentence, so one unverified sentence does not take its neighbours with it
+        stripped = line.strip()
+        if not stripped:
+            kept.append("")
+        elif stripped[0] in "-*#" or stripped[:2].rstrip(".").isdigit():
+            if is_verified(line):
+                kept.append(line)
+        else:
+            sentences = [s for s in _SENTENCE_END.split(stripped) if is_verified(s)]
+            if sentences:
+                kept.append(" ".join(sentences))
+        i += 1
+    # Step 3: Tidy the blank lines the dropped pieces left behind
+    out: list[str] = []
+    for line in kept:
+        if line == "" and (not out or out[-1] == ""):
+            continue
+        out.append(line)
+    return "\n".join(out).strip()
+
+
 _SHARE = re.compile(r"(?<![\w.])\d[\d,]*(?:\.\d+)?%(?![\w])")
 
 
