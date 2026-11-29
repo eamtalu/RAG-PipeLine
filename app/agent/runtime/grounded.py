@@ -51,7 +51,7 @@ from app.agent.runtime.trace import RunTrace
 from app.agent.router.providers import adapter_for
 from app.agent.router.router import ModelRouter
 from app.agent.presentation import evidence
-from app.agent.presentation.blocks import (DRAWING_TOOL_NAMES, drop_followup_lead,
+from app.agent.presentation.blocks import (DRAWING_TOOL_NAMES, data_trace, drop_followup_lead,
                                             presentation_figures, strip_followup_lines,
                                             verified_trace)
 from app.agent.runtime.pipeline import grounding_results
@@ -121,6 +121,22 @@ def tool_trace(messages: list[BaseMessage]) -> list[dict]:
                 trace.append({"tool": call["name"], "input": call.get("args") or {},
                               "result_preview": text[:200], "result": text})
     return trace
+
+
+def has_own_data(calls: Sequence[dict], schema_tools: frozenset[str]) -> bool:
+    """Whether a draft made at least one data call that answered without an error; a schema
+    description or a drawing call does not count, because neither says anything about the subject.
+
+    >>> has_own_data([{"tool": "aggregate_releases", "result": '{"rows": []}'}], frozenset())
+    True
+    >>> has_own_data([{"tool": "describe_releases", "result": "{}"}, {"tool": "show_table", "result": "{}"}],
+    ...              frozenset({"describe_releases"}))
+    False
+    >>> has_own_data([{"tool": "aggregate_releases", "result": '{"error": "x"}'}], frozenset())
+    False
+    """
+    return any(c["tool"] not in schema_tools and not str(c.get("result", "")).lstrip().startswith('{"error"')
+               for c in data_trace(list(calls)))
 
 
 def without_unanswered_calls(messages: list[BaseMessage]) -> list[BaseMessage]:
@@ -461,6 +477,11 @@ class GroundedAgent:
         ("10 were short. In all 2,000.", a table of real cells) -> ("10 were short.", the calls
         with the table) ; ("In all 2,000 were short.") -> None
         """
+        # Step 0: Only a draft that read data itself has a verified rest; with no successful data
+        # call of its own, its sentences could only be checked against the instructions, where
+        # dates, times and small counts pass unchecked (chunk 260)
+        if not has_own_data(calls, self.profile.schema_tools):
+            return None
         # Step 1: Check each piece against the same evidence the guard used, so "verified" here
         # means exactly what it means there
         results = grounding_results(calls, (self.profile.system_prompt, tools.tool_text))
@@ -537,7 +558,9 @@ class GroundedAgent:
         if stop_reason == "max_iterations":
             answer = ("I could not settle on an answer within the allowed number of tool calls. "
                       "Ask a narrower question, or name the field or window you want.")
-        calls = tool_trace(seen)
+        # only this turn's own calls are evidence: a call replayed from an earlier turn in the
+        # history must never vouch for this answer's figures (chunk 260)
+        calls = tool_trace(seen[len(messages):])
         # The model's own words before each tool call go on the trace (chunk 221), so that why it
         # chose a tool can be read afterwards; the final answer is already the record's answer
         for message in seen[len(messages):]:
