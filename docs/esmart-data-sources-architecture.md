@@ -293,6 +293,15 @@ Two rules of governance that hold everywhere:
 Routing answers one question: which sources' tools does this run get.
 It happens in three layers, from slow-changing to per-question.
 
+### Who does the routing: code, not the answering agent
+
+- The router is a piece of the runtime, ordinary code, that runs before the answering agent is started.
+- The answering agent (the model that calls tools and writes the answer) never chooses its own tool list. It is started with the list the router made.
+- A model is used in routing only as a helper for an unclear question, and only to pick names from a fixed list that the first two layers already cut down. Its answer is checked against that list by code.
+- Why not let the agent choose from everything, as today: every call would carry every source's tools (cost), a wrong pick would be invisible (no record of why), and the same question could take a different path each day.
+- Why not one agent per source with a manager agent on top: it multiplies model calls and makes the figure check and the trace harder. It becomes worth it only when a source needs long work of its own, and the router can then start such an agent as one of its targets without changing the layers above.
+- Decided by the owner on 29 Nov 2026: every improvement, including new names and routing examples, is approved by a person.
+
 Layer 1, the customer: which sources exist. Configuration.
 
 - Only instances that are enabled for the customer and passed their last health check.
@@ -350,6 +359,29 @@ Three questions, traced:
 | Which products were short today? | measure "short" (WMS) | no | generic, analytics |
 | Why was delivery 33330 late? | Delivery 33330 (WMS), link to Trip (fleet) | yes, confirms fleet | generic, analytics, fleet |
 | What does the Hove Deli contract say about late deliveries? | Customer "Hove Deli", word "contract" | no | generic, documents |
+
+## In depth 4: governing a new business source (fleet, assets)
+
+A source of another business area is governed by the same three questions as the WMS data, answered when it is registered and enforced on every read.
+
+1. Which site does a row belong to? The binding's place fields.
+   - Fleet: `depot_code` BN1 is Brighton. Assets: `home_site` BRI is Brighton.
+   - A table with no site, such as a list of vehicle types, is marked "all sites only" or "shared reference", as tables are today.
+2. Which kind of data is it? Its category.
+   - The scope already carries data categories (`DataScope.categories`, today only `operations`); the code says other categories arrive with their capabilities.
+   - Proposed categories: `operations` (deliveries, trips, stock), `people` (driver names, hours, positions of a person), `finance` (asset purchase price, lease cost), `documents` by their own tags.
+   - A category is opened by a capability of the role, set by an Admin in "What each role can do".
+   - Example: a Supervisor at Brighton sees Brighton trips (operations) but not what a van cost (finance) and not a named driver's position history (people).
+3. May this source be used at all by this customer and role? The instance and its allow-list.
+   - Only tables and columns an Admin ticked when the source was tested can be read. A column can be left out or masked, for example a driver's phone number.
+
+What else the registration records, per source:
+
+- An owner on the customer's side who answers for the data.
+- How fresh it is supposed to be, checked by the connector's health check; a stale source is said to be stale in the answer.
+- How long copied rows are kept.
+- What changed: a column that disappears or changes type switches its bindings off and raises a finding, instead of giving wrong answers.
+- Every read is in the trace with the source, the tables and the scope, so "who saw what" can be answered for fleet and assets as for the WMS.
 
 ## In depth 3: how the agent layer improves itself
 
