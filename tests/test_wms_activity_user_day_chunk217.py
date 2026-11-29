@@ -197,4 +197,6 @@ async def test_a_result_with_a_grid_says_the_heat_map_is_drawn_and_one_without_s
     assert "drawn_for_you" not in await _rows(by="none")
     # the sentence carries no figure, so it can never become evidence for a number
     assert not any(ch.isdigit() for ch in at.DRAWN_FOR_YOU)
-    assert "drawn for you" in at.ACTIVITY_TOOLS[0]["description"]
+    # only in a result with a grid: the description goes with every question, and there the model
+    # took "do not draw" as a rule for other answers too (a forecast lost its key figures)
+    assert "show_table" not in at.ACTIVITY_TOOLS[0]["description"]

@@ -60,7 +60,9 @@ RECIPES: list[dict[str, Any]] = [
 #: Added to a result that carries a grid the page draws as a heat map by itself (chunk 257): on
 #: 27 and 29 Nov 2026 the model kept trying a 30-column table the table tool refuses, 10 to 25 s a
 #: try, while the heat map of the same grid was drawn anyway. It holds no figure, so it can never
-#: become evidence for a number.
+#: become evidence for a number. It is in the result only, never in the tool's description: the
+#: description goes with every question, and there the model read "do not draw" as a rule for
+#: other answers too (a forecast lost its key figures on 29 Nov 2026).
 DRAWN_FOR_YOU = ("The heat map of this grid is drawn for you from this result. Do not draw it again "
                  "with show_table or a chart; say in words what it shows, quoting counts from it.")
 
@@ -80,9 +82,7 @@ ACTIVITY_TOOLS: list[dict[str, Any]] = [
             "grain 'hour' over several days also returns the day-by-hour matrix the heat map is drawn "
             "from. grain 'day' with by 'user' also returns user_day, a grid of people down and days "
             "across with logins and transactions per cell, for 'logins per user per day' or 'who "
-            "logged in each day' (up to 48 days). The heat map of user_day and of the matrix is drawn "
-            "for you from the result: do not draw them again with show_table or a chart, say in "
-            "words what they show. company narrows to one company. "
+            "logged in each day' (up to 48 days). company narrows to one company. "
             "Answer only with the counts it returns."
         ),
         "input_schema": {
