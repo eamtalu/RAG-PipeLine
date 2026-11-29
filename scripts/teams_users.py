@@ -40,7 +40,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.config.database import async_session, engine  # noqa: E402
 from app.services import access  # noqa: E402
-from app.services.access.people import users, welcome  # noqa: E402
 from app.services.teams.mirror import build_mirror_writer_from_settings  # noqa: E402
 
 
@@ -105,12 +104,12 @@ async def invite(customer_code: str, email: str, name: str, *, role: str, all_si
 async def resend_welcome(customer_code: str, person: str, *, actor: str) -> object:
     """Send one person's refused or failed welcome again, found by object id or email."""
     async with async_session() as db:
-        user = (await users.get_user_by_email(db, customer_code, person) if "@" in person
+        user = (await access.get_user_by_email(db, customer_code, person) if "@" in person
                 else await access.get_user(db, customer_code, person))
         if user is None:
             raise SystemExit(f"refused: no user {person!r} for {customer_code}")
         try:
-            await welcome.resend(db, user, actor=access.Actor.system(actor),
+            await access.resend_welcome(db, user, actor=access.Actor.system(actor),
                                  now=datetime.now(timezone.utc))
             await db.commit()
         except ValueError as exc:
@@ -126,7 +125,7 @@ async def wait_for_welcome(customer_code: str, user_id) -> None:
     print("waiting for the welcome bell (the consumer delivers within a minute) ...")
     while True:
         async with async_session() as db:
-            shown = (await welcome.latest_by_user(db, customer_code)).get(user_id)
+            shown = (await access.latest_welcomes(db, customer_code)).get(user_id)
         if shown is None:
             print("no welcome was queued")
             return
