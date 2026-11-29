@@ -51,7 +51,10 @@ from app.agent.runtime.trace import RunTrace
 from app.agent.router.providers import adapter_for
 from app.agent.router.router import ModelRouter
 from app.agent.presentation import evidence
-from app.agent.presentation.blocks import DRAWING_TOOL_NAMES, drop_followup_lead, strip_followup_lines
+from app.agent.presentation.blocks import (DRAWING_TOOL_NAMES, data_trace, drop_followup_lead,
+                                            presentation_figures, strip_followup_lines,
+                                            verified_trace)
+from app.agent.runtime.pipeline import grounding_results
 from app.agent.presentation.written_calls import lift_written_calls, strip_placeholders
 from app.agent.capabilities.registry import ToolLoopStopped
 from app.services.analytics_agent.presentation_tools import PRESENTATION_TOOL_NAMES, SUGGEST_FOLLOWUPS
@@ -213,6 +216,12 @@ class GroundedAgent:
     #: the answer when the run reaches its deadline; the slot is freed and the person can retry
     TIMED_OUT = ("That took too long to answer, so I stopped. Ask again more narrowly, for example "
                  "a shorter time window or one delivery, picker or item.")
+    #: added to the nudge when the conversation continues after an unverified figure
+    REWRITE_FROM_RESULTS = ("The tool results above are still valid: rewrite your answer from "
+                            "them, and call a data tool only if a number you need is missing. "
+                            "Draw again what you want shown.)")
+    #: the line under an answer whose unverified sentences were removed
+    LEFT_OUT = "Left out, because it could not be verified against the data: {figures}."
     #: the answer when the model kept redrawing and had written nothing; it carries no figure
     #: and promises nothing, because what can be drawn from the data itself is added after it
     STOPPED_DRAWING = ("I read the data but could not lay it out the way I tried to. Ask for "
@@ -384,12 +393,25 @@ class GroundedAgent:
         if draft["problem"]:
             retries = 1
             trace.record_event("retry", draft["problem"])
-            nudge = (self.profile.ungrounded_nudge.format(figures=", ".join(draft["ungrounded"]))
-                     if draft["problem"] == "ungrounded" else self.profile.retry_nudge)
-            # the nudge follows the question after a blank line, as the old constants carried it
-            draft = await self._draft(graph, prior + [HumanMessage(content=asked + "\n\n" + nudge)],
-                                      question, max_iterations=max_iterations, tools=tools,
-                                      trace=trace, pipeline=pipeline)
+            if draft["problem"] == "ungrounded" and draft["stop_reason"] == "end_turn":
+                # The data is already read and it is good: only the wording had a figure no tool
+                # returned. The conversation continues, so the model rewrites from the results
+                # it has, and no data tool runs again unless the model asks (chunk 257: on
+                # 28 Nov 2026 the restart made a 15 s answer take 97 s). What the first draft
+                # drew is discarded with it; its data results stay as evidence.
+                nudge = (self.profile.ungrounded_nudge.format(figures=", ".join(draft["ungrounded"]))
+                         + " " + self.REWRITE_FROM_RESULTS)
+                draft = await self._draft(graph, draft["seen"] + [HumanMessage(content=nudge)],
+                                          question, max_iterations=max_iterations, tools=tools,
+                                          trace=trace, pipeline=pipeline,
+                                          carried=data_trace(draft["trace"]))
+            else:
+                nudge = (self.profile.ungrounded_nudge.format(figures=", ".join(draft["ungrounded"]))
+                         if draft["problem"] == "ungrounded" else self.profile.retry_nudge)
+                # the nudge follows the question after a blank line, as the old constants carried it
+                draft = await self._draft(graph, prior + [HumanMessage(content=asked + "\n\n" + nudge)],
+                                          question, max_iterations=max_iterations, tools=tools,
+                                          trace=trace, pipeline=pipeline)
         answer, stop_reason, calls = draft["answer"], draft["stop_reason"], draft["trace"]
         withheld_figures: list[str] = []
         table: str | None = None
@@ -400,11 +422,21 @@ class GroundedAgent:
             answer, stop_reason = draft["fallback"], "withheld"
         elif draft["problem"] == "ungrounded":
             withheld_figures = draft["ungrounded"]
-            logger.warning("agent answer withheld for %s: figures not in any tool result %s: %s",
-                           self.customer_code, withheld_figures, answer[:200])
-            answer = ("I could not verify these figures against the data, so I am not giving them: "
-                      + ", ".join(withheld_figures) + ". Ask again more narrowly, or ask me to show the rows.")
-            stop_reason = "withheld"
+            verified = self._verified_rest(answer, calls, question, tools)
+            if verified is not None:
+                # Something of the second draft is verified: it is shown, and what was left out
+                # is named. Nothing below states a figure the check did not find in the data.
+                logger.warning("agent answer partly withheld for %s: left out %s", self.customer_code,
+                               withheld_figures)
+                trace.record_event("partly_withheld", ", ".join(withheld_figures))
+                answer, calls = verified
+                answer += "\n\n" + self.LEFT_OUT.format(figures=", ".join(withheld_figures))
+            else:
+                logger.warning("agent answer withheld for %s: figures not in any tool result %s: %s",
+                               self.customer_code, withheld_figures, answer[:200])
+                answer = ("I could not verify these figures against the data, so I am not giving them: "
+                          + ", ".join(withheld_figures) + ". Ask again more narrowly, or ask me to show the rows.")
+                stop_reason = "withheld"
         blocks: list[dict] = []
         if draft["problem"] != "fabricated":
             # the follow-ups the chips carry are not written twice (step 23)
@@ -436,6 +468,33 @@ class GroundedAgent:
         # Step 3: Finish the trace from the result, so the stored record and the answer agree.
         return replace(result, trace=trace.finish(context, request, result))
 
+    def _verified_rest(self, answer: str, calls: list[dict], question: str,
+                       tools: ToolSet) -> tuple[str, list[dict]] | None:
+        """What of a draft with unverified figures can still be shown: its sentences and its
+        drawing calls in which every figure is in a tool result; None when nothing verified is
+        left to say.
+
+        ("10 were short. In all 2,000.", a table of real cells) -> ("10 were short.", the calls
+        with the table) ; ("In all 2,000 were short.") -> None
+        """
+        # Step 1: Check each piece against the same evidence the guard used, so "verified" here
+        # means exactly what it means there
+        results = grounding_results(calls, (self.profile.system_prompt, tools.tool_text))
+        kept_calls = verified_trace(calls, results, question)
+        kept_text = evidence.verified_part(answer, results, question)
+        # Step 2: Refuse unless the whole of what would be shown passes the guard's own check,
+        # otherwise a piece that only looked verified on its own could slip through
+        shown = kept_text + "\n" + presentation_figures(kept_calls)
+        if evidence.ungrounded(shown, results, question):
+            return None
+        # Step 3: Words alone without any figure, and nothing drawn, are not an answer to a
+        # question about numbers; then the plain "could not verify" is the honest reply
+        drew = any(c["tool"] in PRESENTATION_TOOL_NAMES and c["tool"] != SUGGEST_FOLLOWUPS
+                   for c in kept_calls)
+        if not kept_text or not (evidence.figures(kept_text) or drew):
+            return None
+        return kept_text, kept_calls
+
     def _declined(self, context: ExecutionContext, request: AgentRequest, model_name: str,
                   why: str, answer: str, trace: RunTrace) -> AgentResult:
         result = AgentResult(answer=answer, stop_reason="declined", model=model_name, declined=why,
@@ -452,10 +511,13 @@ class GroundedAgent:
         return replace(result, trace=trace.finish(context, request, result))
 
     async def _draft(self, graph, messages: list[BaseMessage], question: str, *,
-                     max_iterations: int, tools: ToolSet, trace: RunTrace, pipeline) -> dict:
-        """One run of the tool loop, checked: the answer, its trace, and what is wrong with it
-        ("fabricated" = figures with no successful data call, "ungrounded" = a figure no tool
-        returned, None = fine)."""
+                     max_iterations: int, tools: ToolSet, trace: RunTrace, pipeline,
+                     carried: Sequence[dict] = ()) -> dict:
+        """One run of the tool loop, checked: the answer, its trace, the messages it ended with,
+        and what is wrong with it ("fabricated" = figures with no successful data call,
+        "ungrounded" = a figure no tool returned, None = fine). `carried` are the data calls of
+        an earlier draft this one continues: they count as evidence, and nothing is drawn from
+        what that draft drew."""
         # recursion_limit counts graph steps; a tool round is two (model, tools), plus the final
         # answer, plus the one step LangGraph spends on the input: without it a run of exactly
         # `max_iterations` rounds that then answered was cut off and its answer lost (step 24)
@@ -494,7 +556,9 @@ class GroundedAgent:
         if stop_reason == "max_iterations":
             answer = ("I could not settle on an answer within the allowed number of tool calls. "
                       "Ask a narrower question, or name the field or window you want.")
-        calls = tool_trace(seen)
+        # only this draft's own calls, plus the data calls it was handed: `messages` may hold an
+        # earlier draft whose drawing calls were discarded with it (chunk 257)
+        calls = list(carried) + tool_trace(seen[len(messages):])
         # The model's own words before each tool call go on the trace (chunk 221), so that why it
         # chose a tool can be read afterwards; the final answer is already the record's answer
         for message in seen[len(messages):]:
@@ -516,7 +580,7 @@ class GroundedAgent:
                   given=(self.profile.system_prompt, tools.tool_text),
                   schema_tools=self.profile.schema_tools),
             trace)
-        return {"answer": answer, "stop_reason": stop_reason, "trace": calls,
+        return {"answer": answer, "stop_reason": stop_reason, "trace": calls, "seen": seen,
                 "problem": problem.kind if problem else None,
                 "fallback": problem.fallback if problem else None,
                 "ungrounded": list(problem.figures) if problem else []}
