@@ -94,18 +94,39 @@ def frame_question(profile: Profile, question: str, *, today: date,
                                          question=question)
 
 
-def history_as_messages(history: list[dict] | None) -> list[BaseMessage]:
+#: What stands in for an earlier call's result when the call is replayed (chunk 261): the call
+#: says which person, measure and period the earlier answer was about; its figures are stale.
+EARLIER_RESULT_NOTE = ("Result of an earlier turn, not shown: its figures are stale. Call a data "
+                       "tool again for the current question.")
+
+
+def history_as_messages(history: list[dict] | None, *, offered: frozenset[str] | None = None) -> list[BaseMessage]:
     """Prior turns as messages. An assistant turn is replayed without its table, ranked list or
     "From the data" line: those figures are stale, and a model handed them answers the next question
-    from them instead of calling a tool (the first Bedrock run did exactly that)."""
+    from them instead of calling a tool (the first Bedrock run did exactly that).
+
+    An answer that carries data_calls is replayed behind them (chunk 261): the calls the earlier
+    run made, a stale note in place of each result, then the answer, so a follow-up such as "and
+    yesterday?" keeps the earlier person and measure. Only calls to tools in `offered` are
+    replayed; with no `offered`, none. They are never evidence for a new answer (chunk 260)."""
     out: list[BaseMessage] = []
-    for turn in history or []:
+    for i, turn in enumerate(history or []):
         content = str(turn.get("content") or "").strip()
         if turn.get("role") == "assistant":
             content = evidence.strip_tables(_DATA_LINE.sub("", content)).strip()
         if not content:
             continue
-        out.append(AIMessage(content=content) if turn.get("role") == "assistant" else HumanMessage(content=content))
+        if turn.get("role") == "assistant":
+            calls = [c for c in turn.get("data_calls") or [] if offered and c.get("name") in offered]
+            if calls:
+                ids = [f"earlier-{i}-{j}" for j in range(len(calls))]
+                out.append(AIMessage(content="", tool_calls=[
+                    {"id": call_id, "name": c["name"], "args": dict(c.get("args") or {})}
+                    for call_id, c in zip(ids, calls)]))
+                out.extend(ToolMessage(content=EARLIER_RESULT_NOTE, tool_call_id=call_id) for call_id in ids)
+            out.append(AIMessage(content=content))
+        else:
+            out.append(HumanMessage(content=content))
     return out
 
 
@@ -395,7 +416,7 @@ class GroundedAgent:
         # Step 2: Bind the tools after the pre-guards, recording every call on the trace.
         tools: ToolSet = self.registry.bind(context, request, self.profile.namespaces, trace=trace)
         graph = create_agent(model, list(tools.tools), system_prompt=self.profile.system_prompt)
-        prior = history_as_messages(history)
+        prior = history_as_messages(history, offered=frozenset(t.name for t in tools.tools))
         asked = frame_question(self.profile, question, today=context.today,
                                scope_description=tools.scope_description)
         max_iterations = context.budgets.max_iterations

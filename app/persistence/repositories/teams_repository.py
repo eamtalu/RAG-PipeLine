@@ -103,13 +103,13 @@ class TeamsConversationRepository:
     async def recent_turns(self, conversation_id: str, customer_code: str, *, limit: int) -> list[dict]:
         if limit <= 0:
             return []
-        stmt = (select(TeamsConversationTurn.role, TeamsConversationTurn.content)
+        stmt = (select(TeamsConversationTurn.role, TeamsConversationTurn.content, TeamsConversationTurn.job_id)
                 .where(TeamsConversationTurn.conversation_id == conversation_id,
                        TeamsConversationTurn.customer_code == customer_code)
                 .order_by(TeamsConversationTurn.created_at.desc(), TeamsConversationTurn.position.desc())
                 .limit(limit))
         rows = (await self.db.execute(stmt)).all()
-        return [{"role": role, "content": content} for role, content in reversed(rows)]
+        return [{"role": role, "content": content, "job_id": job_id} for role, content, job_id in reversed(rows)]
 
     async def append_exchange(self, conversation_id: str, customer_code: str, *,
                               question: str, answer: str, job_id: str | None,
