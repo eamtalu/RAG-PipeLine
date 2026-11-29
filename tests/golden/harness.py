@@ -168,3 +168,32 @@ def mismatches(case: Case, result: AgentResult, *, scripted: bool) -> list[str]:
         if failed:
             out.append(f"tool calls failed: {failed}")
     return out
+
+
+#: The ways a run ends because it ran out of something, not because it finished.
+LIMIT_STOPS = ("max_iterations", "timeout")
+
+
+def cost_summary(rows: list[dict]) -> dict:
+    """What a set of runs used and how they ended, so the same questions can be compared before
+    and after a change to the agent.
+
+    >>> cost_summary([{"stop_reason": "end_turn", "seconds": 4.0, "retries": 0,
+    ...                "usage": {"input_tokens": 10, "output_tokens": 2, "model_calls": 1}}])["input_tokens_per_run"]
+    10
+    """
+    def total(key: str) -> int:
+        return sum(int((row.get("usage") or {}).get(key) or 0) for row in rows)
+
+    runs = len(rows)
+    seconds = round(sum(float(row.get("seconds") or 0) for row in rows), 1)
+    return {
+        "runs": runs, "input_tokens": total("input_tokens"), "output_tokens": total("output_tokens"),
+        "cached_tokens": total("cached_tokens"), "model_calls": total("model_calls"),
+        "seconds": seconds,
+        "redrafted": sum(1 for row in rows if row.get("retries")),
+        "withheld": sum(1 for row in rows if row.get("stop_reason") == "withheld"),
+        "hit_a_limit": sum(1 for row in rows if row.get("stop_reason") in LIMIT_STOPS),
+        "input_tokens_per_run": total("input_tokens") // runs if runs else 0,
+        "seconds_per_run": round(seconds / runs, 1) if runs else 0.0,
+    }

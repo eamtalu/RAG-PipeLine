@@ -120,3 +120,24 @@ def test_scripted_replies_become_tool_calls_and_texts():
     replies = scripted_replies(case)
     assert [type(m) for m in replies] == [AIMessage] * 4
     assert replies[0].tool_calls[0]["name"] == "trace" and replies[1].content.startswith("Delivery")
+
+
+# ------------------------------------------------- what a run cost (agent phase A, 29 Nov 2026)
+
+def test_the_cost_summary_adds_up_what_the_runs_used_and_counts_how_they_ended():
+    """Phase A is judged on the same questions before and after, so the golden run says what
+    its answers cost: tokens, seconds, model calls, and how many were withheld or hit a limit."""
+    from tests.golden.harness import cost_summary
+
+    rows = [
+        {"stop_reason": "end_turn", "seconds": 10.0, "retries": 0,
+         "usage": {"input_tokens": 80_000, "output_tokens": 900, "cached_tokens": 0, "model_calls": 5}},
+        {"stop_reason": "withheld", "seconds": 30.0, "retries": 1,
+         "usage": {"input_tokens": 160_000, "output_tokens": 1_500, "cached_tokens": 20_000, "model_calls": 9}},
+        {"stop_reason": "max_iterations", "seconds": 20.0, "retries": 0, "usage": None},
+    ]
+    assert cost_summary(rows) == {
+        "runs": 3, "input_tokens": 240_000, "output_tokens": 2_400, "cached_tokens": 20_000,
+        "model_calls": 14, "seconds": 60.0, "redrafted": 1, "withheld": 1, "hit_a_limit": 1,
+        "input_tokens_per_run": 80_000, "seconds_per_run": 20.0}
+    assert cost_summary([])["runs"] == 0 and cost_summary([])["input_tokens_per_run"] == 0

@@ -16,6 +16,27 @@ from app.agent.runtime.trace import RunTrace, collecting_call_notes
 logger = logging.getLogger(__name__)
 
 
+class ToolLoopStopped(Exception):
+    """A drawing tool was called again after it had already been told to stop; the run loop
+    catches this and ends the draft with what was drawn (chunk 256)."""
+
+    def __init__(self, tool: str):
+        super().__init__(f"{tool} was called again after its limit")
+        self.tool = tool
+
+
+def over_limit_reply(name: str, limit: int) -> str:
+    """What a drawing call past its limit is answered with: a refusal in the words a refused
+    drawing call already uses, so nothing is drawn from it.
+
+    >>> over_limit_reply("show_table", 2)[:14]
+    '{"problems": ['
+    """
+    return json.dumps({"problems": [
+        f"{name} was already called {limit} times in this answer and is not run again"],
+        "next": "write your answer now as plain text and call no more tools"})
+
+
 class ToolRegistry:
     """Holds every namespace; a profile reaches only the tools of the namespaces it lists."""
 
@@ -95,15 +116,18 @@ class ToolRegistry:
             if namespace.describe is not None:
                 description = namespace.describe(context, request)
                 break
+        counts: dict[str, int] = {}
         tools = tuple(
             wrap_tool(
                 spec.as_dict(),
-                self._executor(self._namespaces[spec.namespace], spec, context, request, trace),
+                self._executor(self._namespaces[spec.namespace], spec, context, request, trace,
+                               counts),
             )
             for spec in specs
         )
         return ToolSet(
-            tools=tools, tool_text=self.tool_text(selected), scope_description=description
+            tools=tools, tool_text=self.tool_text(selected), scope_description=description,
+            call_counts=counts,
         )
 
     @staticmethod
@@ -113,11 +137,27 @@ class ToolRegistry:
         context: ExecutionContext,
         request: AgentRequest,
         trace: RunTrace | None,
+        counts: dict[str, int] | None = None,
     ):
         """The runner `wrap_tool` calls: tenant from the context, the spec's cap, one log line,
         one entry on the run's trace."""
 
         async def run(name: str, args: Mapping[str, Any]) -> str:
+            # Step 0: A tool with a limit is not run past it. The first call too many is told
+            # to stop, so a model that miscounted can still finish; one more ends the loop,
+            # because on 27 Nov 2026 a model redrew one table nine times until the run timed out.
+            if spec.max_calls_per_run is None and counts is not None:
+                # a tool without a limit (a data read, an action) is new work, and what it
+                # brought may be drawn: the model was not just redrawing the same thing
+                counts.clear()
+            if spec.max_calls_per_run is not None and counts is not None:
+                counts[name] = counts.get(name, 0) + 1
+                if counts[name] > spec.max_calls_per_run + 1:
+                    raise ToolLoopStopped(name)
+                if counts[name] > spec.max_calls_per_run:
+                    if trace is not None:
+                        trace.record_event("drawing_limit", name)
+                    return over_limit_reply(name, spec.max_calls_per_run)
             # The runner may leave notes beside its call (the tables it read); they are collected
             # per call here, so two calls of one run never share them.
             with collecting_call_notes() as notes:

@@ -6,7 +6,8 @@
 Runs every case of tests/golden/<profile>.yaml through the gateway with the configured model
 (ANALYTICS_AGENT_MODEL, with the topic gate), on the named tenant's data, and checks only the
 expectations the model's exact wording cannot change: how the run stopped, why it declined, which
-tools it must have called, and what the answer must not contain. `--plant` first plants the test
+tools it must have called, and what the answer must not contain. The last line says what the
+answers cost (tokens, seconds, model calls, how many were redrafted, withheld or hit a limit). `--plant` first plants the test
 dataset for the tenant (tests/golden/plant.py), which is what the nightly CI job does on its empty
 database. Exit code 1 when any case misses an expectation; one line per case either way.
 """
@@ -16,6 +17,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
+import time
 import uuid
 
 from app.agent.capabilities.registry import ToolRegistry
@@ -31,7 +33,7 @@ from app.services.analytics_agent.namespaces import (
 )
 from app.services.logspace_agent.namespaces import logspace_namespace
 from tests.golden import plant
-from tests.golden.harness import Case, load_cases, mismatches
+from tests.golden.harness import Case, cost_summary, load_cases, mismatches
 
 
 def _request(case: Case, tenant: str) -> AgentRequest:
@@ -74,7 +76,9 @@ async def main(profile: str, tenant: str, do_plant: bool) -> int:
     )
     runtime = GroundedAgent(tenant, profile=load_profile(profile), registry=registry)
     failed = 0
+    costs: list[dict] = []
     for case in load_cases(profile):
+        started = time.monotonic()
         try:
             result = await run_request(
                 _request(case, tenant), runtime=runtime, prior_turns=case.history
@@ -83,6 +87,8 @@ async def main(profile: str, tenant: str, do_plant: bool) -> int:
             failed += 1
             print(f"FAIL {profile}:{case.name} crashed: {type(exc).__name__}: {str(exc)[:200]}")
             continue
+        costs.append({"stop_reason": result.stop_reason, "retries": result.retries,
+                      "seconds": time.monotonic() - started, "usage": result.usage})
         missed = mismatches(case, result, scripted=False)
         called = [t.tool for t in result.tool_calls]
         kinds = [b["type"] for b in result.blocks]
@@ -96,6 +102,9 @@ async def main(profile: str, tenant: str, do_plant: bool) -> int:
     total = len(load_cases(profile))
     print(f"{profile}: {failed} of {total} cases missed an expectation")
     print(f"{profile}: {total - failed} of {total} cases pass")
+    # Step 3: What the answers cost, so the same run can be compared before and after a change
+    # to the agent (phase A, 29 Nov 2026)
+    print(f"{profile}: cost " + " ".join(f"{k}={v}" for k, v in cost_summary(costs).items()))
     return 1 if failed else 0
 
 
