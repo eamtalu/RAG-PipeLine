@@ -107,3 +107,31 @@ def strip_placeholders(answer: str) -> str:
         return answer
     return re.sub(r"\n{3,}", "\n\n", _PLACEHOLDER.sub("", answer)).strip()
 
+
+
+def _instruction_texts() -> tuple[str, ...]:
+    """The sentences tools hand the model as instructions, which must never reach the person."""
+    from app.services.analytics_agent.activity_tools import DRAWN_FOR_YOU
+
+    return (DRAWN_FOR_YOU,)
+
+
+def strip_instruction_echoes(answer: str) -> str:
+    """The answer without any instruction a tool result gave the model, whole or sentence by
+    sentence, because a model sometimes copies it into its reply (chunk 258: live on 29 Nov 2026
+    the heat map instruction ended an answer word for word).
+
+    >>> strip_instruction_echoes("No logins on Sunday.")
+    'No logins on Sunday.'
+    """
+    cleaned = answer
+    for text in _instruction_texts():
+        # Step 1: the whole instruction first, then each of its sentences, so a partial copy
+        # goes too and a sentence of the person's answer that only mentions a heat map stays
+        pieces = [text] + [p if p.endswith(".") else p + "." for p in text.split(". ")]
+        for piece in pieces:
+            cleaned = cleaned.replace(piece, "")
+    if cleaned == answer:
+        return answer
+    lines = [line.rstrip() for line in cleaned.splitlines()]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()

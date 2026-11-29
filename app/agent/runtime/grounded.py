@@ -55,7 +55,8 @@ from app.agent.presentation.blocks import (DRAWING_TOOL_NAMES, drop_followup_lea
                                             presentation_figures, strip_followup_lines,
                                             verified_trace)
 from app.agent.runtime.pipeline import grounding_results
-from app.agent.presentation.written_calls import lift_written_calls, strip_placeholders
+from app.agent.presentation.written_calls import (lift_written_calls, strip_instruction_echoes,
+                                                  strip_placeholders)
 from app.agent.capabilities.registry import ToolLoopStopped
 from app.services.analytics_agent.presentation_tools import PRESENTATION_TOOL_NAMES, SUGGEST_FOLLOWUPS
 from app.services.notifications.redact import redact_secrets
@@ -546,6 +547,8 @@ class GroundedAgent:
         # the trace, so it is validated, guarded and drawn as if it had been called
         answer, written = lift_written_calls(answer)
         answer = strip_placeholders(answer)
+        # an instruction a tool result gave the model is not part of the answer (chunk 258)
+        answer = strip_instruction_echoes(answer)
         if written:
             logger.info("agent written_calls lifted=%s", [c["tool"] for c in written])
             calls = calls + written
