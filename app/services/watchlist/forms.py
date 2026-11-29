@@ -46,8 +46,9 @@ def add_watch_form(resolved: Resolved, *, rule: str | None = None, level: float 
                   value=shown_level or (f"{registry.DEFAULT_LEVEL * 100:g}" if resolved.kind == "measure" else None),
                   placeholder="for a measure"),
         FormField(name="until", label="Keep watching until", kind="select", options=UNTIL, value=UNTIL[0]),
+        # the form block ticks a box whose value is "true" and sends back true or false
         FormField(name=BELL_FIELD, label="Ring my Teams bell when it tells me", kind="checkbox",
-                  required=False, value="yes"),
+                  required=False, value="true"),
     ]
     note = f"Right now: {live_text}. " if live_text else ""
     return FormBlock(form_id=FORM_ID, title="Add to watchlist", fields=fields, submit_label="Add to watchlist",
@@ -59,8 +60,10 @@ def bell_from_form(values: Mapping[str, Any]) -> bool:
     """Whether the form asks for the Teams bell; a form without the tick means yes, because a
     new watch is ticked unless the person unticks it.
 
-    >>> bell_from_form({}), bell_from_form({"ring_bell": "yes"}), bell_from_form({"ring_bell": ""})
+    >>> bell_from_form({}), bell_from_form({"ring_bell": True}), bell_from_form({"ring_bell": False})
     (True, True, False)
+    >>> bell_from_form({"ring_bell": "yes"}), bell_from_form({"ring_bell": ""})
+    (True, False)
     """
     if BELL_FIELD not in values:
         return True

@@ -161,7 +161,7 @@ async def test_watch_now_adds_a_plain_watch_asks_one_question_or_hands_back_the_
         assert out["shown"] == "form" and out["block"]["form_id"] == "add_watch"
         values = {f["name"]: f["value"] for f in out["block"]["fields"]}
         assert values == {"what": "Fill rate · Brighton", "kind": "Measure", "tell_me_when": "Drops below this level",
-                          "level": "95", "until": "I stop it", "ring_bell": "yes"}  # chunk 255: the bell's tick, on
+                          "level": "95", "until": "I stop it", "ring_bell": "true"}  # chunk 255: the bell's tick, on
         assert out["block"]["note"].startswith("Right now: 96.4% today so far.")
         assert len((await s.execute(select(Watch).where(Watch.customer_code == CC, Watch.status == "active"))).scalars().all()) == 1
 
