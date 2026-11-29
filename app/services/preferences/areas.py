@@ -58,6 +58,29 @@ class Routines(_Area):
     max_active: int | None = Field(default=None, ge=1, le=MAX_ACTIVE_ROUTINES)
 
 
+#: A time of day as the dialog sends it: "07:00", "18:30".
+ClockTime = Annotated[str, StringConstraints(pattern=r"^([01]\d|2[0-3]):[0-5]\d$")]
+
+
+class Notify(_Area):
+    """When a person's Teams bell stays silent: a daily range in the customer's time zone.
+
+    What happens inside it is held and arrives when it ends. Both times or neither; a range
+    across midnight (18:00 to 07:00) is the usual one.
+    """
+
+    quiet_from: ClockTime | None = None
+    quiet_to: ClockTime | None = None
+
+    @model_validator(mode="after")
+    def _is_a_real_range(self) -> "Notify":
+        if (self.quiet_from is None) != (self.quiet_to is None):
+            raise ValueError("quiet hours need both a start and an end, or neither")
+        if self.quiet_from is not None and self.quiet_from == self.quiet_to:
+            raise ValueError("quiet hours cannot start and end at the same time")
+        return self
+
+
 #: An advisory kind or agent as the backend names it: "count_gap", "delivery_at_risk".
 Kind = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]{0,31}$")]
 #: A saved view's id, made by the page; short and plain so it can sit in a key or a link.
@@ -125,6 +148,7 @@ PAGES: dict[str, type[_Area]] = {"advisories": AdvisoriesPage}
 
 #: What a person's values are resolved for: the app, Ask, and each page's views.
 AREAS: dict[str, type[_Area]] = {"app": App, "ask": Ask, "routines": Routines,
+                                 "notify": Notify,
                                  **{page: PageViews[shape] for page, shape in PAGES.items()}}
 
 _DEFAULT_SUFFIX = "_default"
@@ -162,14 +186,14 @@ def holders(area: str) -> tuple[str, ...]:
 
     >>> holders("ask"), holders("app"), holders("advisories"), holders("advisories_default")
     (('customer', 'role', 'user'), ('role', 'user'), ('user',), ('role',))
-    >>> holders("routines")
-    ('customer',)
+    >>> holders("routines"), holders("notify")
+    (('customer',), ('user',))
     """
     _shape(area)
     if area in ROLE_DEFAULT_AREAS:
         return (ROLE,)
-    if area in PAGES:
-        return (USER,)
+    if area in PAGES or area == "notify":
+        return (USER,)  # quiet hours are about one person's evening, nobody sets them for them
     if area == "routines":
         return (CUSTOMER,)  # one number for everyone: a limit a person set for themselves is none
     return (CUSTOMER, ROLE, USER) if area == "ask" else (ROLE, USER)

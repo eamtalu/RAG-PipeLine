@@ -130,13 +130,15 @@ async def _add(db: AsyncSession, job: QuestionJob, record: access.AccessRecord, 
             raise ValueError(f"nothing called {values.get('what')!r} to watch")
         payload = {**payload, "kind": found[0].kind, "entity_id": found[0].entity_id,
                    "alert": forms.alert_from_form(found[0].kind, values), "until": forms.until_from_form(values),
-                   "via": payload.get("via") or "ask"}
+                   "notify_bell": forms.bell_from_form(values), "via": payload.get("via") or "ask"}
     kind = str(payload.get("kind") or "").strip().lower()
     entity_id = str(payload.get("entity_id") or "").strip()
     resolved = await search.resolve(db, job.customer_code, record, kind, entity_id, tz=tz)
     alert = registry.clean_alert(resolved.kind, payload.get("alert"))
     until = _until(payload.get("until"), now, tz)
     via = str(payload.get("via") or "tab")[:16]
+    # ticked unless the person unticked it: the bell should work without finding a setting
+    notify_bell = bool(payload.get("notify_bell", True))
     # Step 1: A swap ends the named watch first, in the same transaction, so a crash between the
     # two leaves nothing half done
     swapped: Watch | None = None
@@ -149,7 +151,8 @@ async def _add(db: AsyncSession, job: QuestionJob, record: access.AccessRecord, 
     try:
         watch, is_new = await store.add(db, job.customer_code, owner_object_id=actor.object_id, owner_name=actor.name,
                                         kind=resolved.kind, entity_id=resolved.entity_id, entity_ref=resolved.entity_ref,
-                                        label=resolved.label, site_id=resolved.site_id, alert=alert, until=until, via=via, now=now)
+                                        label=resolved.label, site_id=resolved.site_id, alert=alert, until=until, via=via, now=now,
+                                        notify_bell=notify_bell)
     except store.Full as full:
         wanted = {"kind": resolved.kind, "entity_id": resolved.entity_id, "alert": alert,
                   **({"until": payload.get("until")} if payload.get("until") else {})}
@@ -192,13 +195,18 @@ async def _update(db: AsyncSession, job: QuestionJob, record: access.AccessRecor
         raise ValueError("action must be set_alert or resume")
     if watch.status != "active":
         raise ValueError("that watch has ended")
-    old_alert, old_until = dict(watch.alert or {}), watch.until
+    old_alert, old_until, old_bell = dict(watch.alert or {}), watch.until, bool(watch.notify_bell)
     alert = registry.clean_alert(watch.kind, payload.get("alert"))
     until = _until(payload.get("until"), now, tz) if "until" in payload else watch.until
     store.set_alert(watch, alert, until=until, now=now)
-    text = f"Alert changed · {watch.label} · {registry.alert_text(watch.kind, alert)}"
+    # the bell's tick travels with the alert; a change that does not carry it leaves it alone
+    bell_words = ""
+    if "notify_bell" in payload and bool(payload["notify_bell"]) != old_bell:
+        watch.notify_bell = bool(payload["notify_bell"])
+        bell_words = " · Teams bell on" if watch.notify_bell else " · Teams bell off"
+    text = f"Alert changed · {watch.label} · {registry.alert_text(watch.kind, alert)}{bell_words}"
     undo = {"watch_id": str(watch.id), "action": "set_alert", "alert": old_alert,
-            "until": old_until.isoformat() if old_until else None, "via": "undo"}
+            "until": old_until.isoformat() if old_until else None, "notify_bell": old_bell, "via": "undo"}
     return text, [receipt(text, reference=str(watch.id), now=now, undo=undo)], str(watch.id), {"action": action, "alert": alert}
 
 

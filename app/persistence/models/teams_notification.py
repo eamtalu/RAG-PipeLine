@@ -1,7 +1,7 @@
 # teams_notification.py - what a person is told under the Teams bell (program step 3, slice 4)
 #
 #   One row per thing worth telling one person, written in the same transaction as what it is
-#   about (a routine's run), so it is queued exactly once. The consumer hands queued rows to the
+#   about (a routine's run, a watch's event), so it is queued exactly once. The consumer hands queued rows to the
 #   edge, which speaks to Microsoft; the row then says what became of it. Kept as a ledger: it
 #   is what makes "sent once" true across restarts, and what answers "was I told?".
 #
@@ -16,12 +16,14 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.config.database import Base
 
-#: routine_ran: the person's own routine has run; routine_paused: it paused itself.
-KINDS = ("routine_ran", "routine_paused")
+#: routine_ran: the person's own routine has run; routine_paused: it paused itself;
+#: watch_alert: one of their own watches alerted.
+KINDS = ("routine_ran", "routine_paused", "watch_alert")
 #: queued: waiting to be handed to the edge; sent: Microsoft took it; refused: it said no (not
 #: tried again); failed: three passing failures; not_configured: the edge has no Microsoft
-#: secret; expired: too old to send late.
-STATUSES = ("queued", "sent", "refused", "failed", "not_configured", "expired")
+#: secret; expired: too old to send late; skipped: more than the limit were held through the
+#: person's quiet hours and this was one of the oldest.
+STATUSES = ("queued", "sent", "refused", "failed", "not_configured", "expired", "skipped")
 
 
 def _now() -> datetime:
@@ -41,7 +43,7 @@ class TeamsNotification(Base):
     #: The Entra object id of the person told.
     object_id: Mapped[str] = mapped_column(String(128), nullable=False)
     kind: Mapped[str] = mapped_column(String(32), nullable=False)
-    #: What it is about (a routine run's id); with `kind` it is told once.
+    #: What it is about (a routine run's id, a watch event's id); with `kind` it is told once.
     subject_id: Mapped[str] = mapped_column(String(128), nullable=False)
     title: Mapped[str] = mapped_column(String(200), nullable=False)
     #: The preview line; Teams shows the first 150 characters.
@@ -53,3 +55,6 @@ class TeamsNotification(Base):
     error: Mapped[str | None] = mapped_column(String(300), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    #: The end of the person's quiet hours when it was queued inside them; not handed to the
+    #: edge before then. None when it may go at once.
+    hold_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

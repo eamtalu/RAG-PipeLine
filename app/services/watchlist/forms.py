@@ -13,6 +13,8 @@ from app.services.watchlist import registry
 from app.services.watchlist.search import Resolved
 
 FORM_ID = "add_watch"
+#: The tick "Ring my Teams bell when it tells me"; the routine dialog uses the same name.
+BELL_FIELD = "ring_bell"
 KIND_LABELS = {"delivery": "Delivery", "route": "Route", "location": "Location", "zone": "Zone",
                "product": "Product", "measure": "Measure"}
 TELL = ["Goes above this level", "Drops below this level", "Changes at all", "Don't tell me, just show it"]
@@ -44,11 +46,25 @@ def add_watch_form(resolved: Resolved, *, rule: str | None = None, level: float 
                   value=shown_level or (f"{registry.DEFAULT_LEVEL * 100:g}" if resolved.kind == "measure" else None),
                   placeholder="for a measure"),
         FormField(name="until", label="Keep watching until", kind="select", options=UNTIL, value=UNTIL[0]),
+        FormField(name=BELL_FIELD, label="Ring my Teams bell when it tells me", kind="checkbox",
+                  required=False, value="yes"),
     ]
     note = f"Right now: {live_text}. " if live_text else ""
     return FormBlock(form_id=FORM_ID, title="Add to watchlist", fields=fields, submit_label="Add to watchlist",
                      note=(note + "It tells you here in the app, every time it changes status; you can change the alert "
                            "afterwards on the Watchlist tab.")[:300])
+
+
+def bell_from_form(values: Mapping[str, Any]) -> bool:
+    """Whether the form asks for the Teams bell; a form without the tick means yes, because a
+    new watch is ticked unless the person unticks it.
+
+    >>> bell_from_form({}), bell_from_form({"ring_bell": "yes"}), bell_from_form({"ring_bell": ""})
+    (True, True, False)
+    """
+    if BELL_FIELD not in values:
+        return True
+    return str(values.get(BELL_FIELD) or "").strip().lower() in ("yes", "true", "on", "1")
 
 
 def kind_from_form(values: Mapping[str, Any]) -> str | None:

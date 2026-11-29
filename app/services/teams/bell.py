@@ -2,11 +2,12 @@
 bell.
 
 The backend decides what to tell whom and writes it as a `teams_notifications` row in the same
-transaction as what it is about. `deliver_pending` hands the queued rows to the edge, which
+transaction as what it is about. A row queued inside the person's quiet hours waits for their end (`quiet_hours.py`).
+`deliver_pending` hands the queued rows to the edge, which
 speaks to Microsoft and holds the Microsoft secret; this server never does. The edge's answer
 decides what becomes of a row: sent, refused (never tried again), tried again later, or the
-whole bell switched off because the edge is not set up. Used by the tasks runner (queueing) and
-the consumer's tasks loop (delivering).
+whole bell switched off because the edge is not set up. Used by the tasks runner and the
+watchlist runner (queueing) and the consumer's tasks loop (delivering).
 """
 
 from __future__ import annotations
@@ -18,13 +19,14 @@ from datetime import datetime, timedelta, timezone
 from typing import Protocol
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.persistence.models.teams_notification import KINDS, TeamsNotification
 from app.persistence.repositories.teams_repository import TeamsBindingRepository
 from app.services import access
+from app.services.teams import quiet_hours
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +36,9 @@ MAX_ATTEMPTS = 3
 #: A notification older than this is not sent late: a Monday restart must not ring Friday's runs.
 MAX_AGE = timedelta(hours=12)
 BATCH = 20
+#: The most notifications one person gets at the end of their quiet hours; of more, the
+#: newest are sent, because ten entries at once is already a lot to read.
+MAX_AFTER_QUIET = 10
 
 
 @dataclass(frozen=True)
@@ -67,16 +72,19 @@ async def queue(db: AsyncSession, customer_code: str, *, object_id: str, kind: s
                 subject_id: str, title: str, text: str, tab: str = "home",
                 now: datetime | None = None) -> None:
     """Write one notification for one person, once per kind and subject; nothing commits here.
+    Inside the person's quiet hours it is marked to wait for their end.
 
     ("u-sam", "routine_ran", run 9, "Open picks", "42 picks are open") -> one queued row ;
-    (the same run again) -> nothing more
+    (the same run again) -> nothing more ; (22:30, Sam is quiet until 07:00) -> held until 07:00
     """
     if kind not in KINDS:
         raise ValueError(f"unknown notification kind {kind!r}")
+    now = now or datetime.now(timezone.utc)
+    hold_until = await quiet_hours.hold_until_for(db, customer_code, object_id, now=now)
     await db.execute(pg_insert(TeamsNotification).values(
         id=uuid.uuid4(), customer_code=customer_code, object_id=object_id, kind=kind,
         subject_id=subject_id, title=title[:200], text=first_line(text), tab=tab, status="queued",
-        attempts=0, created_at=now or datetime.now(timezone.utc),
+        attempts=0, created_at=now, hold_until=hold_until,
     ).on_conflict_do_nothing(constraint="uq_teams_notifications_subject"))
 
 
@@ -147,9 +155,15 @@ async def deliver_pending(poster: BellPoster, *, session_factory=None, now: date
     now = now or datetime.now(timezone.utc)
     counts: dict[str, int] = {}
     async with factory() as db:
-        where = [TeamsNotification.status == "queued"]
+        # what still waits for the end of somebody's quiet hours is left alone
+        where = [TeamsNotification.status == "queued",
+                 (TeamsNotification.hold_until.is_(None)) | (TeamsNotification.hold_until <= now)]
         if only is not None:
             where.append(TeamsNotification.customer_code.in_(only))
+        # Step 0: A person whose quiet hours just ended gets the newest few, not a flood
+        skipped = await _skip_oldest_held(db, now=now, only=only)
+        if skipped:
+            counts["skipped"] = skipped
         rows = list((await db.execute(select(TeamsNotification).where(*where).order_by(
             TeamsNotification.created_at).limit(BATCH).with_for_update(skip_locked=True))).scalars())
         # the Entra directories bound to each customer; Microsoft finds a person only through
@@ -165,7 +179,7 @@ async def deliver_pending(poster: BellPoster, *, session_factory=None, now: date
             # set up (said once this pass), the moment has passed, or the customer has no tenant
             if is_off is not None:
                 outcome = Handed("not_configured", is_off)
-            elif now - row.created_at > MAX_AGE:
+            elif now - (row.hold_until or row.created_at) > MAX_AGE:
                 outcome = Handed("expired", "too old to send late")
             else:
                 tenant = await _tenant_of(db, row, bound.get(row.customer_code, []))
@@ -184,6 +198,28 @@ async def deliver_pending(poster: BellPoster, *, session_factory=None, now: date
     if counts:
         logger.info("bell.delivered %s", " ".join(f"{k}={v}" for k, v in sorted(counts.items())))
     return counts
+
+
+async def _skip_oldest_held(db: AsyncSession, *, now: datetime, only: list[str] | None) -> int:
+    """Close the oldest of what was held through a person's quiet hours when more than
+    MAX_AFTER_QUIET are due for them; how many were closed.
+
+    (12 held for Sam, quiet hours over) -> 2, the two oldest are "skipped" ; (10 or fewer) -> 0
+    """
+    due = [TeamsNotification.status == "queued", TeamsNotification.hold_until.is_not(None),
+           TeamsNotification.hold_until <= now]
+    if only is not None:
+        due.append(TeamsNotification.customer_code.in_(only))
+    newest_first = func.row_number().over(
+        partition_by=(TeamsNotification.customer_code, TeamsNotification.object_id),
+        order_by=TeamsNotification.created_at.desc())
+    ranked = select(TeamsNotification.id, newest_first.label("place")).where(*due).subquery()
+    too_many = select(ranked.c.id).where(ranked.c.place > MAX_AFTER_QUIET)
+    closed = await db.execute(update(TeamsNotification).where(TeamsNotification.id.in_(too_many)).values(
+        status="skipped",
+        error=f"more than {MAX_AFTER_QUIET} were held through quiet hours; the newest "
+              f"{MAX_AFTER_QUIET} were sent"))
+    return int(closed.rowcount or 0)
 
 
 async def _tenant_of(db: AsyncSession, row: TeamsNotification, bound: list[str]) -> str | Handed:

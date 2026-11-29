@@ -20,6 +20,7 @@ from app.persistence.repositories.customer_repository import get_customer_timezo
 from app.services import access
 from app.services.watchlist import readers, registry, store
 from app.services.watchlist import mirror as watch_mirror
+from app.services.teams import bell
 from app.services.teams.mirror import ChangeTracker, MirrorWriter
 from app.settings import settings
 
@@ -185,8 +186,14 @@ async def apply(db: AsyncSession, watch: Watch, found: Assessment, *, now: datet
             watch.last_status = new
         else:
             is_alert = registry.is_alert(watch.kind, watch.alert or {}, old, new, found.value)
-            await store.record_event(db, watch, old=old, new=new, summary=found.summary, value=found.value,
-                                     is_alert=is_alert, now=now)
+            event = await store.record_event(db, watch, old=old, new=new, summary=found.summary,
+                                             value=found.value, is_alert=is_alert, now=now)
+            # the owner's Teams bell, for what they asked to be told about; written with the
+            # event, so one event rings once
+            if is_alert and watch.notify_bell:
+                await bell.queue(db, watch.customer_code, object_id=watch.owner_object_id, kind="watch_alert",
+                                 subject_id=str(event.id), title=watch.label, text=found.summary,
+                                 tab="watchlist", now=now)
             wrote = True
     elif watch.pending_status is not None:
         watch.pending_status = watch.pending_since = None
