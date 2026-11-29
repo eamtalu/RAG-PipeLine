@@ -20,7 +20,7 @@ from app.services.access import audit
 from app.services.access.authorization import matrix as matrix_file
 from app.services.access.authorization import records
 from app.services.access.authorization import roles
-from app.services.access.people import approvals, users
+from app.services.access.people import approvals, users, welcome
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, envelope, write_if_changed
 from app.services.teams.mirror_rows import invite_key
 from app.settings import settings
@@ -94,7 +94,10 @@ async def mirror_customer(db: AsyncSession, mirror: MirrorWriter, customer_code:
         written += int(await write_if_changed(mirror, tracker, env, now=stamp))
     # Step 2: The customer-wide rows the Admin tab lists
     names = await roles.role_names(db, customer_code)
-    listing = {"users": [users.user_payload(u, sorted(sites_by_user.get(u.id, [])), names)
+    # what became of each person's welcome bell, for People (chunk 262)
+    welcomes = await welcome.latest_by_user(db, customer_code)
+    listing = {"users": [users.user_payload(u, sorted(sites_by_user.get(u.id, [])), names,
+                                            welcome=welcomes.get(u.id))
                          for u in people]}
     queue = {"pending": [approvals.approval_payload(a) for a in await approvals.pending(db, customer_code)],
              "recent": [approvals.approval_payload(a)

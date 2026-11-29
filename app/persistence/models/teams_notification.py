@@ -10,7 +10,15 @@
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, UniqueConstraint
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    UniqueConstraint,
+)
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -19,7 +27,12 @@ from app.config.database import Base
 #: routine_ran: the person's own routine has run; routine_paused: it paused itself;
 #: reminder_due: a reminder of theirs is due (it did not "run", so it is worded differently);
 #: watch_alert: one of their own watches alerted.
-KINDS = ("routine_ran", "routine_paused", "reminder_due", "watch_alert")
+#: user_welcome: the person was invited, created or activated; the edge installs the app for
+#: them first (chunk 262). access_restored: a deactivated or dormant person is active again.
+KINDS = ("routine_ran", "routine_paused", "reminder_due", "watch_alert", "user_welcome",
+         "access_restored")
+#: The kinds that install eSmart Eye for the person before the bell rings.
+WELCOME_KINDS = ("user_welcome", "access_restored")
 #: queued: waiting to be handed to the edge; sent: Microsoft took it; refused: it said no (not
 #: tried again); failed: three passing failures; not_configured: the edge has no Microsoft
 #: secret; expired: too old to send late; skipped: more than the limit were held through the
@@ -36,13 +49,23 @@ class TeamsNotification(Base):
     __table_args__ = (
         UniqueConstraint("kind", "subject_id", name="uq_teams_notifications_subject"),
         Index("ix_teams_notifications_queue", "status", "created_at"),
+        Index("ix_teams_notifications_user", "user_id"),
+        CheckConstraint("object_id IS NOT NULL OR email IS NOT NULL",
+                        name="ck_teams_notifications_person"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     customer_code: Mapped[str] = mapped_column(
         String(64), ForeignKey("customers.customer_code", ondelete="CASCADE"), nullable=False)
-    #: The Entra object id of the person told.
-    object_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    #: The Entra object id of the person told; NULL only for a welcome to an invited person,
+    #: who has none until their first sign-in and is reached by `email` instead.
+    object_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    #: The invited person's sign-in email, for a welcome sent before they have an object id.
+    email: Mapped[str | None] = mapped_column(String(320), nullable=True)
+    #: The user a welcome is about (chunk 262), so People can show what became of it; NULL for
+    #: the other kinds. Removed with the user.
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("teams_users.id", ondelete="CASCADE"), nullable=True)
     kind: Mapped[str] = mapped_column(String(32), nullable=False)
     #: What it is about (a routine run's id, a watch event's id); with `kind` it is told once.
     subject_id: Mapped[str] = mapped_column(String(128), nullable=False)

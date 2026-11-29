@@ -69,7 +69,8 @@ async def _customer():
         s.add(TenantSite(customer_code=CC, site_id="BRI", name="Brighton", sort_order=1))
         s.add(TeamsTenantBinding(tenant_id=TENANT, customer_code=CC, enabled=True))
         await s.commit()
-        await users.create_user(s, CC, "u-sam", actor=SUPER, now=NOW, change=users.UserChange(
+        # no welcome bell (chunk 262): these tests count the bells of routines and watches alone
+        await users.create_user(s, CC, "u-sam", actor=SUPER, now=NOW, send_welcome=False, change=users.UserChange(
             display_name="Sam Super", role_code="supervisor", site_ids=("BRI",)))
         await s.commit()
     yield

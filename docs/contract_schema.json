@@ -1645,6 +1645,7 @@
                 "access_request",
                 "access_undo",
                 "access_claim",
+                "access_resend_welcome",
                 "advisory_act",
                 "demo_act",
                 "task_create",
@@ -1831,5 +1832,5 @@
       "type": "object"
     }
   },
-  "revision": "3.33"
+  "revision": "3.34"
 }

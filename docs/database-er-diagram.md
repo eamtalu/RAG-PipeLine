@@ -1396,6 +1396,8 @@ Since chunk 252 (28 Nov 2026, migration `a9d4e2f6b8c3`, program step 3) `teams_n
 A row is written with the routine run it is about, when the routine's owner ticked `teams_tasks.notify_bell`, and the consumer hands queued rows to the edge, which speaks to Microsoft.
 Since chunk 255 a row is also written with a watch's event when it is an alert and the watch's owner ticked `watches.notify_bell`.
 A person's quiet hours live in `preferences` (area `notify`, the person's own); a row queued inside them carries `hold_until` and is not handed over before then.
+Since chunk 262 (29 Nov 2026, migration `d3a7c5e9f1b2`) a row is also the welcome bell: written with the `teams_users` change that invites, creates, activates or restores a person, with `user_id` pointing at that user so People shows what became of it.
+The edge installs the app for the person before ringing, and an invited person, who has no object id yet, is reached by `email` instead; one of `object_id` and `email` is always set.
 Routing is one lookup at dispatch; a finding no group takes goes nowhere, so a new channel receives nothing until a group takes it.
 The cap (stage D, step 13) bounds how many: a group sends at most `notification_groups.max_per_hour` advisory cards per clock hour, and `advisory_announcements` is its ledger, one line per advisory sent or held in an hour (`window_start`) plus the hour's `notice` line (the card that says the group went quiet) and `summary` line (the card that lists what was held once the hour is over).
 Held is recorded, not dropped, so which findings a summary covered stays answerable; the summary line is written before the card is sent, so a restart never repeats it.
@@ -1736,8 +1738,10 @@ erDiagram
     teams_notifications {
         uuid id PK
         string customer_code FK "customers"
-        string object_id "the person told"
-        string kind "routine_ran | routine_paused | watch_alert; unique with subject_id"
+        string object_id "the person told; NULL only for a welcome to an invited person (chunk 262)"
+        string email "the invited person's email, when object_id is NULL"
+        uuid user_id FK "teams_users, for a welcome: whose it is (CASCADE)"
+        string kind "routine_ran | routine_paused | reminder_due | watch_alert | user_welcome | access_restored; unique with subject_id"
         string subject_id "what it is about: a routine run's id, a watch event's id"
         string title
         string text "the preview line, at most 150 characters"
@@ -1906,6 +1910,7 @@ erDiagram
     teams_tasks ||--o{ teams_task_runs : "fired as"
     customers ||--o{ teams_task_proposals : "proposals of"
     customers ||--o{ teams_notifications : "bell ledger of"
+    teams_users |o--o{ teams_notifications : "welcomed by (CASCADE)"
     teams_task_runs ||..o| teams_notifications : "told about (subject_id)"
     teams_tasks ||--o| teams_task_proposals : "made from (SET NULL)"
     teams_tasks ||..o{ audit_events : "changed (subject_kind task)"
@@ -2043,6 +2048,7 @@ No table or column changed.
 | `teams_tasks.id` | `teams_task_proposals.task_id` | SET NULL |
 | `customers.customer_code` | `teams_task_proposals.customer_code` | CASCADE |
 | `customers.customer_code` | `teams_notifications.customer_code` | CASCADE |
+| `teams_users.id` | `teams_notifications.user_id` | CASCADE |
 | `customers.customer_code` | `notification_groups.customer_code` | CASCADE |
 | `notification_groups.id` | `notification_group_channels.group_id` | CASCADE |
 | `customer_notification_channels.id` | `notification_group_channels.channel_id` | CASCADE |

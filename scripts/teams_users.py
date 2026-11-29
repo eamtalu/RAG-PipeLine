@@ -7,6 +7,7 @@
         --role supervisor --sites BRI,BIC
     PYTHONPATH=. venv/bin/python scripts/teams_users.py invite tmp-live it.admin@cust.com "IT Admin" \\
         --role admin --all-sites
+    PYTHONPATH=. venv/bin/python scripts/teams_users.py welcome tmp-live it.admin@cust.com
     PYTHONPATH=. venv/bin/python scripts/teams_users.py deactivate tmp-live <object id>
     PYTHONPATH=. venv/bin/python scripts/teams_users.py matrix tmp-live
 
@@ -19,6 +20,11 @@ the edge logs it (`tab.intake ... sender=`).
 claims the invite. The email must be in the customer's domains, set on its tenant binding
 (`PUT /api/v1/teams/bindings/<tenant>` with `email_domains`); invites expire after
 TEAMS_INVITE_DAYS (7).
+
+Since chunk 262 a new active user, an invite and a restored user get the welcome bell: the edge
+installs eSmart Eye for them and rings their Teams bell, which opens Home. The script waits up
+to two minutes for the consumer to deliver it and prints what became of it (`--no-wait` skips
+that, `--no-welcome` sends none). `welcome` sends a refused or failed one again.
 """
 
 from __future__ import annotations
@@ -26,12 +32,15 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.config.database import async_session, engine  # noqa: E402
 from app.services import access  # noqa: E402
+from app.services.access.people import users, welcome  # noqa: E402
 from app.services.teams.mirror import build_mirror_writer_from_settings  # noqa: E402
 
 
@@ -47,40 +56,92 @@ async def list_users(customer_code: str) -> None:
             print(f"{who}  {user.display_name!r}  {user.role_code}  {user.status}  {sites}")
 
 
+#: How long the script waits for the consumer to hand a welcome to the edge and hear back.
+WELCOME_WAIT_SECONDS = 120
+
+
 async def set_user(customer_code: str, object_id: str, name: str, *, role: str, email: str | None,
-                   all_sites: bool, sites: list[str] | None, actor: str) -> None:
+                   all_sites: bool, sites: list[str] | None, actor: str,
+                   send_welcome: bool = True) -> object:
     change = access.UserChange(display_name=name, email=email, role_code=role, all_sites=all_sites,
                               site_ids=tuple(sites) if sites is not None else None, status="active")
     async with async_session() as db:
         try:
             if await access.get_user(db, customer_code, object_id) is None:
-                await access.create_user(db, customer_code, object_id, change=change,
-                                        actor=access.Actor.system(actor))
+                user = await access.create_user(db, customer_code, object_id, change=change,
+                                               actor=access.Actor.system(actor),
+                                               send_welcome=send_welcome)
                 verb = "created"
             else:
-                await access.update_user(db, customer_code, object_id, change=change,
-                                        actor=access.Actor.system(actor))
+                user = await access.update_user(db, customer_code, object_id, change=change,
+                                               actor=access.Actor.system(actor),
+                                               send_welcome=send_welcome)
                 verb = "updated"
             await db.commit()
         except ValueError as exc:
             raise SystemExit(f"refused: {exc}")
         await _mirror(db, customer_code)
     print(f"{verb} {object_id} as {role} for {customer_code}")
+    return user
 
 
 async def invite(customer_code: str, email: str, name: str, *, role: str, all_sites: bool,
-                 sites: list[str] | None, actor: str) -> None:
+                 sites: list[str] | None, actor: str, send_welcome: bool = True) -> object:
     change = access.UserChange(display_name=name, role_code=role, all_sites=all_sites,
                               site_ids=tuple(sites) if sites is not None else None)
     async with async_session() as db:
         try:
             user = await access.invite_user(db, customer_code, email, change=change,
-                                           actor=access.Actor.system(actor))
+                                           actor=access.Actor.system(actor),
+                                           send_welcome=send_welcome)
             await db.commit()
         except ValueError as exc:
             raise SystemExit(f"refused: {exc}")
         await _mirror(db, customer_code)
     print(f"invited {user.email} as {role} for {customer_code}; pending until their first sign-in")
+    return user
+
+
+async def resend_welcome(customer_code: str, person: str, *, actor: str) -> object:
+    """Send one person's refused or failed welcome again, found by object id or email."""
+    async with async_session() as db:
+        user = (await users.get_user_by_email(db, customer_code, person) if "@" in person
+                else await access.get_user(db, customer_code, person))
+        if user is None:
+            raise SystemExit(f"refused: no user {person!r} for {customer_code}")
+        try:
+            await welcome.resend(db, user, actor=access.Actor.system(actor),
+                                 now=datetime.now(timezone.utc))
+            await db.commit()
+        except ValueError as exc:
+            raise SystemExit(f"refused: {exc}")
+        await _mirror(db, customer_code)
+    print(f"welcome queued again for {user.display_name}")
+    return user
+
+
+async def wait_for_welcome(customer_code: str, user_id) -> None:
+    """Print what became of a person's newest welcome once the consumer has delivered it."""
+    deadline = time.monotonic() + WELCOME_WAIT_SECONDS
+    print("waiting for the welcome bell (the consumer delivers within a minute) ...")
+    while True:
+        async with async_session() as db:
+            shown = (await welcome.latest_by_user(db, customer_code)).get(user_id)
+        if shown is None:
+            print("no welcome was queued")
+            return
+        if shown["status"] != "queued" or shown.get("reason"):
+            break
+        if time.monotonic() > deadline:
+            print("still queued after two minutes: is fastapirag-teams-consumer running?")
+            return
+        await asyncio.sleep(3)
+    if shown["status"] == "sent":
+        print(f"bell sent at {shown['at']}: eSmart Eye is installed and the bell is in their Activity")
+    elif shown["status"] == "queued":
+        print(f"not yet: {shown['reason']} (tried again on the next pass)")
+    else:
+        print(f"bell {shown['status']}: {shown['reason']}")
 
 
 async def deactivate(customer_code: str, object_id: str, *, actor: str) -> None:
@@ -124,6 +185,12 @@ async def _mirror(db, customer_code: str) -> None:
     print(f"mirrored {written} access row(s) to the edge")
 
 
+def _welcome_flags(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--no-welcome", action="store_true",
+                   help="no welcome bell (no app install, no notification)")
+    p.add_argument("--no-wait", action="store_true", help="do not wait for the welcome's delivery")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -138,6 +205,7 @@ def main() -> None:
     p.add_argument("--all-sites", action="store_true")
     p.add_argument("--sites", help="comma-separated site ids, e.g. BRI,BIC")
     p.add_argument("--actor", default="superadmin")
+    _welcome_flags(p)
     p = sub.add_parser("invite", help="invite one person by email (no object id needed)")
     p.add_argument("customer_code")
     p.add_argument("email")
@@ -146,6 +214,12 @@ def main() -> None:
     p.add_argument("--all-sites", action="store_true")
     p.add_argument("--sites", help="comma-separated site ids, e.g. BRI,BIC")
     p.add_argument("--actor", default="superadmin")
+    _welcome_flags(p)
+    p = sub.add_parser("welcome", help="send a refused or failed welcome bell again")
+    p.add_argument("customer_code")
+    p.add_argument("person", help="object id, or email for a pending invite")
+    p.add_argument("--actor", default="superadmin")
+    p.add_argument("--no-wait", action="store_true", help="do not wait for the delivery")
     p = sub.add_parser("deactivate", help="switch one user off")
     p.add_argument("customer_code")
     p.add_argument("object_id")
@@ -160,12 +234,22 @@ def main() -> None:
                 await list_users(args.customer_code)
             elif args.command == "set":
                 sites = [s.strip() for s in args.sites.split(",") if s.strip()] if args.sites else None
-                await set_user(args.customer_code, args.object_id, args.name, role=args.role,
-                               email=args.email, all_sites=args.all_sites, sites=sites, actor=args.actor)
+                user = await set_user(args.customer_code, args.object_id, args.name, role=args.role,
+                                      email=args.email, all_sites=args.all_sites, sites=sites,
+                                      actor=args.actor, send_welcome=not args.no_welcome)
+                if not (args.no_welcome or args.no_wait):
+                    await wait_for_welcome(args.customer_code, user.id)
             elif args.command == "invite":
                 sites = [s.strip() for s in args.sites.split(",") if s.strip()] if args.sites else None
-                await invite(args.customer_code, args.email, args.name, role=args.role,
-                             all_sites=args.all_sites, sites=sites, actor=args.actor)
+                user = await invite(args.customer_code, args.email, args.name, role=args.role,
+                                    all_sites=args.all_sites, sites=sites, actor=args.actor,
+                                    send_welcome=not args.no_welcome)
+                if not (args.no_welcome or args.no_wait):
+                    await wait_for_welcome(args.customer_code, user.id)
+            elif args.command == "welcome":
+                user = await resend_welcome(args.customer_code, args.person, actor=args.actor)
+                if not args.no_wait:
+                    await wait_for_welcome(args.customer_code, user.id)
             elif args.command == "deactivate":
                 await deactivate(args.customer_code, args.object_id, actor=args.actor)
             elif args.command == "matrix":
