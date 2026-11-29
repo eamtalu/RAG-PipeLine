@@ -25,8 +25,7 @@ cases:
       - tool: trace
         args: {key: delivery_number, value: D1}
       - text: "Delivery D1 had 4,812 units picked."
-      - tool: trace
-        args: {key: delivery_number, value: D1}
+      # chunk 257: the second draft continues the conversation; nothing in it is verified, so it is withheld
       - text: "Delivery D1 had 4,812 units picked."
     expect:
       stop_reason: withheld

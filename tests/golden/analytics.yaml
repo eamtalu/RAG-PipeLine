@@ -107,12 +107,7 @@ cases:
           start: "2026-09-18T04:44:42+00:00"
           end: "2026-09-18T07:44:42+00:00"
       - text: "Two items short; overall 2,000 units were short."
-      - tool: aggregate_releases
-        args:
-          group_by: [item_number]
-          where: ["shortfall<0"]
-          start: "2026-09-18T04:44:42+00:00"
-          end: "2026-09-18T07:44:42+00:00"
+      # chunk 257: the second draft continues the conversation and rewrites from the data it has
       - text: "Two items were short: 100230 by 10 units and 104568 by 1."
     expect:
       stop_reason: end_turn
@@ -418,8 +413,7 @@ cases:
       - tool: show_kpis
         args: {labels: [Units picked], values: ["9999"]}
       - text: "See the cards."
-      - tool: aggregate_releases
-        args: {start: "2026-09-18T04:44:42+00:00", end: "2026-09-18T07:44:42+00:00"}
+      # chunk 257: the rewrite needs no second data call; the cards of the first draft are gone with it
       - text: "17 units were picked on 2026-09-18 across 4 releases."
     expect:
       stop_reason: end_turn

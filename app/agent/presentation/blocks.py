@@ -190,6 +190,20 @@ def presentation_figures(trace: list[dict]) -> str:
     return " ".join(numbers) + ("\n" + "\n".join(lines) if lines else "")
 
 
+def verified_trace(trace: list[dict], results: list[str], question: str = "") -> list[dict]:
+    """The trace without the drawing calls that carry a figure no tool result contains, so the
+    blocks drawn from it show only verified numbers (chunk 257). Data calls are all kept.
+
+    (data call; show_table with real cells; state_findings with an invented total) ->
+    (data call; show_table)
+    """
+    from app.agent.presentation import evidence
+
+    return [call for call in trace
+            if not is_presentation_call(call)
+            or not evidence.ungrounded(presentation_figures([call]), results, question)]
+
+
 def grounded_blocks_from_trace(trace: list[dict]) -> list[dict]:
     """The blocks a withheld answer may still carry: those drawn from the data itself.
 
