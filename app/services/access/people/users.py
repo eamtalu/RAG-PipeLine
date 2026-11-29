@@ -21,6 +21,7 @@ from app.persistence.models.access import (
 )
 from app.persistence.models.tenant_site import TenantSite
 from app.services.access import audit
+from app.services.access.people import welcome
 from app.services.access.authorization import matrix as matrix_file
 from app.services.access.authorization import roles
 from app.services.access.authorization.matrix import STATES
@@ -101,10 +102,12 @@ async def list_users(db: AsyncSession, customer_code: str) -> list[TeamsUser]:
 
 
 async def create_user(db: AsyncSession, customer_code: str, object_id: str, *, change: UserChange,
-                      actor: Actor, now: datetime | None = None) -> TeamsUser:
-    """Create one user with a role and sites; audited. Raises on an unknown role, site or state.
+                      actor: Actor, now: datetime | None = None,
+                      send_welcome: bool = True) -> TeamsUser:
+    """Create one user with a role and sites; audited; an active one is welcomed (chunk 262).
 
-    ("acme", "u-9", role supervisor, sites (BRI,)) -> the row ; (object id exists) -> ValueError
+    ("acme", "u-9", role supervisor, sites (BRI,)) -> the row and a queued welcome ;
+    (status pending) -> no welcome until activated ; (object id exists) -> ValueError
     """
     now = now or datetime.now(timezone.utc)
     # Step 1: Refuse a second row for the same person, so one object id has exactly one record
@@ -131,11 +134,15 @@ async def create_user(db: AsyncSession, customer_code: str, object_id: str, *, c
         decision="allowed", subject_kind="user", subject_id=object_id,
         text=f"{actor.name or actor.object_id} created {user.display_name} as "
              f"{await _name_of(db, customer_code, user.role_code)}" + _sites_text(change), at=now)
+    # Step 3: Welcome an active person with the app and a bell; one awaiting approval waits
+    if send_welcome and user.status == "active":
+        await welcome.queue(db, user, "user_welcome", now=now)
     return user
 
 
 async def update_user(db: AsyncSession, customer_code: str, object_id: str, *, change: UserChange,
-                      actor: Actor, now: datetime | None = None) -> TeamsUser:
+                      actor: Actor, now: datetime | None = None,
+                      send_welcome: bool = True) -> TeamsUser:
     """Change a user's fields, sites or overrides; audited with what changed.
 
     ("u-9", role ops_manager) -> the row, role changed ; (unknown user) -> ValueError
@@ -144,14 +151,16 @@ async def update_user(db: AsyncSession, customer_code: str, object_id: str, *, c
     user = await get_user(db, customer_code, object_id)
     if user is None:
         raise ValueError(f"no user {object_id!r} for {customer_code}")
-    return await update_user_row(db, user, change=change, actor=actor, now=now)
+    return await update_user_row(db, user, change=change, actor=actor, now=now,
+                                 send_welcome=send_welcome)
 
 
 async def update_user_row(db: AsyncSession, user: TeamsUser, *, change: UserChange, actor: Actor,
-                          now: datetime | None = None) -> TeamsUser:
+                          now: datetime | None = None, send_welcome: bool = True) -> TeamsUser:
     """Change one user row, found by object id or, for a pending invite, by email; audited.
 
-    (row, role ops_manager) -> the row, role changed ; (row, status deactivated) -> deactivated_at set
+    (row, role ops_manager) -> the row, role changed ; (row, status deactivated) -> deactivated_at
+    set ; (deactivated -> active) -> an "access restored" bell queued (chunk 262)
     """
     now = now or datetime.now(timezone.utc)
     customer_code = user.customer_code
@@ -162,6 +171,7 @@ async def update_user_row(db: AsyncSession, user: TeamsUser, *, change: UserChan
     if user.object_id is None and change.status == "active":
         raise ValueError(f"{user.display_name} has not signed in yet; the invite turns active on "
                          "their first sign-in")
+    previous_status = user.status
     changed: dict[str, object] = {}
     for field_name in ("display_name", "email", "role_code", "all_sites", "status", "starts_on", "note"):
         value = getattr(change, field_name)
@@ -185,6 +195,10 @@ async def update_user_row(db: AsyncSession, user: TeamsUser, *, change: UserChan
         subject_kind="user", subject_id=user.object_id or user.email, detail=changed,
         text=f"{actor.name or actor.object_id} changed {user.display_name}: "
              + (", ".join(f"{k} {v}" for k, v in changed.items()) or "nothing"), at=now)
+    # only becoming active earns a bell (welcome or "restored"), so an edit never rings
+    kind = welcome.kind_for_activation(previous_status, user.status)
+    if send_welcome and kind is not None:
+        await welcome.queue(db, user, kind, now=now)
     return user
 
 
@@ -214,10 +228,12 @@ def is_invite_expired(user: TeamsUser, now: datetime) -> bool:
 
 
 async def invite_user(db: AsyncSession, customer_code: str, email: str, *, change: UserChange,
-                      actor: Actor, now: datetime | None = None) -> TeamsUser:
-    """Invite one person by email: a pending user with a role and sites, no object id yet; audited.
+                      actor: Actor, now: datetime | None = None,
+                      send_welcome: bool = True) -> TeamsUser:
+    """Invite one person by email: a pending user with a role and sites, no object id yet; audited;
+    the welcome installs the app for them and rings their bell (chunk 262).
 
-    ("acme", "Jo@Cust.com", supervisor BRI) -> pending row, email "jo@cust.com" ;
+    ("acme", "Jo@Cust.com", supervisor BRI) -> pending row, email "jo@cust.com", a queued welcome ;
     (email taken, or outside the customer's domains) -> ValueError
     """
     now = now or datetime.now(timezone.utc)
@@ -248,6 +264,9 @@ async def invite_user(db: AsyncSession, customer_code: str, email: str, *, chang
         decision="allowed", subject_kind="user", subject_id=email,
         text=f"{actor.name or actor.object_id} invited {user.display_name} ({email}) as "
              f"{await _name_of(db, customer_code, user.role_code)}" + _sites_text(change), at=now)
+    # Step 3: The welcome reaches the person by email, because they have no object id yet
+    if send_welcome:
+        await welcome.queue(db, user, "user_welcome", now=now)
     return user
 
 
@@ -366,8 +385,9 @@ def _sites_text(change: UserChange) -> str:
 
 
 def user_payload(user: TeamsUser, site_ids: list[str],
-                 role_names: dict[str, str] | None = None) -> dict:
-    """One user as the Admin tab lists them (no secrets); `role_names` are the customer's own."""
+                 role_names: dict[str, str] | None = None, *, welcome: dict | None = None) -> dict:
+    """One user as the Admin tab lists them (no secrets); `role_names` are the customer's own;
+    `welcome` is what became of their newest welcome bell (chunk 262), None when there is none."""
     return {
         "object_id": user.object_id, "display_name": user.display_name, "email": user.email,
         "role": user.role_code, "role_name": _role_name(user.role_code, role_names),
@@ -380,4 +400,5 @@ def user_payload(user: TeamsUser, site_ids: list[str],
         "invite_expires_at": (
             (user.created_at + timedelta(days=settings.teams_invite_days)).isoformat()
             if user.status == "pending" and user.object_id is None and user.created_at else None),
+        "welcome": welcome,
     }

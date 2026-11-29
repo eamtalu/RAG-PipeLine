@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, model_validator
 #: Logged by both sides at start-up, so an operator can see which revision each runs. The
 #: schema_version fields below stay: every addition since v2 is optional, so an older side
 #: ignores what it does not know and a newer side fills in defaults.
-CONTRACT_REVISION = "3.33"
+CONTRACT_REVISION = "3.34"
 
 
 def _now() -> datetime:
@@ -39,6 +39,8 @@ def _now() -> datetime:
 #: access_decide {reference, approve: bool, changes?, note?};
 #: access_request {capability} or {site_ids} (the person asking for more, for themselves);
 #: access_undo {reference} or {object_id} (a receipt's undo, within its window; step 8);
+#: access_resend_welcome {object_id} or, for a pending invite, {email} (3.34, chunk 262: an Admin
+#:   sends a refused or failed welcome bell again; a sent or queued one is refused);
 #: advisory_act {advisory_id | advisory_ids: [..50], action: acknowledge | assign | snooze | dismiss |
 #:   resolve, assignee?, minutes? | until?} (the Advisories tab's buttons; step 9; step 17 acts on a
 #:   selection or a group at once, each advisory checked and audited on its own).
@@ -103,6 +105,7 @@ ACCESS_COMMAND_KINDS = (
     "access_request",
     "access_undo",
     "access_claim",
+    "access_resend_welcome",
     "advisory_act",
     "demo_act",
     "task_create",
@@ -149,6 +152,7 @@ class Command(BaseModel):
         "access_request",
         "access_undo",
         "access_claim",
+        "access_resend_welcome",
         "advisory_act",
         "demo_act",
         "task_create",

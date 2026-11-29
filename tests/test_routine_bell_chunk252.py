@@ -63,7 +63,8 @@ async def _customer():
         s.add(TenantSite(customer_code=CC, site_id="BRI", name="Brighton", sort_order=1))
         s.add(TeamsTenantBinding(tenant_id=TENANT, customer_code=CC, enabled=True))
         await s.commit()
-        await users.create_user(s, CC, "u-sam", actor=SUPER, now=NOW, change=users.UserChange(
+        # no welcome bell (chunk 262): these tests count the bells of routines and watches alone
+        await users.create_user(s, CC, "u-sam", actor=SUPER, now=NOW, send_welcome=False, change=users.UserChange(
             display_name="Sam Super", role_code="supervisor", site_ids=("BRI",)))
         await s.commit()
     yield
@@ -201,7 +202,8 @@ async def test_queued_ones_are_posted_with_the_tenant_and_the_person_and_marked_
     assert poster.sent == [{
         "notification_id": str((await _queued())[0].id), "tenant_id": TENANT,
         "user_object_id": "u-sam", "kind": "routine_ran", "title": "Open picks",
-        "text": "42 picks are open", "tab": "routines"}]
+        "text": "42 picks are open", "tab": "routines",
+        "install_first": False}]
     row = (await _queued())[0]
     assert (row.status, row.sent_at) == ("sent", NOW)
     # nothing is posted twice

@@ -19,7 +19,7 @@ from app.services.access import edge_mirror as access_mirror
 from app.services.access.authorization import matrix as matrix_file
 from app.services.access.authorization import records
 from app.services.access.authorization import roles
-from app.services.access.people import approvals, users
+from app.services.access.people import approvals, users, welcome
 from app.services.teams.command_outcome import CommandOutcome, Refused, receipt
 from app.services.teams.contracts import ACCESS_COMMAND_KINDS, QuestionJob
 from app.services.teams.mirror import MirrorWriter, build_mirror_writer_from_settings
@@ -147,6 +147,30 @@ async def _deactivate_user(db: AsyncSession, job: QuestionJob, record: records.A
     user = await users.update_user(db, job.customer_code, object_id,
                                    change=users.UserChange(status="deactivated"), actor=actor, now=now)
     return f"deactivated {user.display_name}"
+
+
+async def _resend_welcome(db: AsyncSession, job: QuestionJob, record: records.AccessRecord,
+                          actor: users.Actor, payload: dict, now: datetime) -> str:
+    """Send a person's refused or failed welcome bell again (chunk 262), from People.
+
+    (admin, {email: jo@cust.com} refused) -> "welcome sent again to Jo Bloggs" ; (sent or
+    queued) -> Refused, so nobody gets two ; (no manage_users) -> Refused
+    """
+    # Step 1: The same right as inviting, because sending again acts on the same person
+    decision = records.decide(record, "manage_users")
+    if not decision.is_allowed:
+        raise Refused(decision.reason)
+    object_id = str(payload.get("object_id") or "").strip()
+    user = (await users.get_user(db, job.customer_code, object_id) if object_id
+            else await users.get_user_by_email(db, job.customer_code, str(payload.get("email") or "")))
+    if user is None:
+        raise Refused("no such person")
+    # Step 2: Queue it again; the service refuses a sent or queued one with its reason
+    try:
+        await welcome.resend(db, user, actor=actor, now=now)
+    except ValueError as exc:
+        raise Refused(str(exc)) from None
+    return f"welcome sent again to {user.display_name}"
 
 
 async def _invite(db: AsyncSession, job: QuestionJob, record: records.AccessRecord,
@@ -352,6 +376,7 @@ _HANDLERS = {
     "access_decide": _decide,
     "access_request": _request,
     "access_undo": _undo,
+    "access_resend_welcome": _resend_welcome,
 }
 
 
