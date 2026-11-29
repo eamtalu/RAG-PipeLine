@@ -221,6 +221,40 @@ No change to the runtime, the guards or the screens.
   Example: "watch vehicle BN21 XYZ" works once Vehicle has a binding with a status, without a new watch kind in ten files.
 - This is a later phase: it means moving the watchlist's per-kind code behind the binding.
 
+## Related work looked at: NVIDIA Auto Ontology (read 29 Nov 2026)
+
+The owner asked whether NVIDIA's open-source Auto Ontology (`github.com/NVIDIA/auto-ontology`, first released 1 Nov 2026, v1.3.0 of 24 Nov, Apache-2.0) can help.
+Read: its README and its architecture, authentication and MCP documents. Not tried yet.
+
+What it is:
+
+- A server, not a library to import: FastAPI and LangChain, a Next.js web app, Postgres 17 with pgvector.
+- Stage one, generate: it reads a database's catalogue (tables, columns, keys, views, query history where available) and has a model write terms with descriptions and other names, column mappings, join links confirmed against the data, and metrics as SQL under a term.
+- Stage two, answer: a model writes SQL in a tool loop; the SQL is checked against the catalogue for table and column names and run read-only with a timeout.
+- People can certify entries, but certification is a label: its documents say it does not change what the agent retrieves, so drafts are used before review.
+- Eleven SQL engines (PostgreSQL, MySQL, Snowflake, BigQuery, Databricks, Trino and others). SQL Server, documents and APIs are not listed.
+- Any OpenAI-compatible model endpoint can be set; NVIDIA's own are the default.
+- Access is by role (Viewer, Admin) and by owner of an entry. Row-level access, customers kept apart and site rules are not described.
+
+What matches this design:
+
+- Its objects are the same four ideas under other names: Concept (thing type), Mapping (binding), Relationship (link), Metric (measure), plus Certification (approved by).
+- Its first stage is what this document calls proposals at registration, already written and tested on eleven engines.
+- It stores in Postgres with pgvector, as we do, and can export and import its model as YAML.
+
+What does not fit:
+
+- The model writes the SQL. Decision 3 of the approved architecture forbids that, and our figure check depends on typed tool results.
+- An entry is used before a person approves it. Here nothing is offered until approved.
+- No site-level access and no separation of customers, which program step 1 exists to guarantee.
+- It needs its own web app and a newer Postgres than the server runs; it is four weeks old with over a hundred open issues.
+
+Conclusion:
+
+- Do not put it between the agent and the data.
+- Consider it for one job in phase C: run it beside the product against a new source to produce the draft terms, mappings and links, export them, and feed them into the review step of this design. That could replace writing our own profiling job.
+- Before relying on it, a trial on a copy of the WMS tables should answer: how good are its drafts on our data, can it run with the model we use, and what it sends to the model (catalogue only, or sample values too).
+
 ## Phases
 
 Each phase ships on its own and has a test that says it is done.
