@@ -1,22 +1,21 @@
-"""Chunk 257 (agent phase A, slice 2): a failed number check costs one more model call, not a
-whole second run, and what was verified is shown.
+"""Chunk 257 (agent phase A, slice 2): when one figure cannot be verified, the verified rest
+of the answer is shown instead of nothing.
 
-Found live: on 28 Nov 2026 an answer was ready after 15 s, one figure could not be verified, the
-draft was thrown away and every data tool ran again: 97 s. On 23 Nov a routine lost its whole
-table because one figure, "34", could not be verified after the second try.
+Found live on 23 Nov 2026: a routine lost its whole table because one figure, "34", could not
+be verified after the second try. The owner's rule (29 Nov 2026): accuracy may only stay the
+same or improve, so nothing here shows a figure the check does not verify.
 
-The owner's rule (29 Nov 2026): accuracy may only stay the same or improve. So nothing here
-shows a figure the check does not verify; it shows more of what is verified.
+The second try itself is unchanged: it starts again from the question, as before. A first
+version of this slice continued the conversation instead; on 29 Nov 2026 that took 112.7 s in
+the one live redraft, no better than the restart, so it was dropped on the owner's decision.
 
 Pinned here
 -----------
-    continues      after an unverified figure the model rewrites from the data it already has;
-                   no data tool runs again unless the model asks for one
-    discarded      what the first draft drew is not drawn; its data results stay as evidence
+    retry          a first draft with an unverified figure is retried from the question, as before
     verified rest  a second draft that still has an unverified figure keeps its verified
                    sentences and blocks, and names what was left out
     nothing left   when nothing verified remains the answer is withheld, as before
-    invented       a draft with figures and no data call at all still starts again from nothing
+    the pieces     a sentence, a bullet or a table is kept or dropped whole
 """
 import pytest
 from langchain_core.messages import AIMessage
@@ -45,23 +44,20 @@ def _data_call() -> AIMessage:
     return AIMessage(content="", tool_calls=[{**SHORT, "args": {**SHORT["args"], **plant.window()}}])
 
 
-async def test_after_an_unverified_figure_the_model_rewrites_from_the_data_it_already_has():
-    model = base._scripted(_data_call(), AIMessage(content=f"{GOOD} {INVENTED}"), AIMessage(content=GOOD))
+async def test_a_first_draft_with_an_unverified_figure_is_retried_from_the_question_as_before():
+    model = base._scripted(_data_call(), AIMessage(content=f"{GOOD} {INVENTED}"),
+                           _data_call(), AIMessage(content=GOOD))
     result = await ask(analytics_runtime(CC, model=model), "which products were short?")
     assert result["stop_reason"] == "end_turn" and result["retries"] == 1
     assert result["answer"].startswith(GOOD) and "2,000" not in result["answer"]
-    # one data read in the whole run, and the rewrite saw its result
-    assert [t["tool"] for t in result["tool_calls"]] == ["aggregate_releases"]
-    assert not model.script
-    assert "ToolMessage" in model.seen[-1], "the second draft continued the same conversation"
-    assert not result["withheld_figures"]
+    assert not model.script and not result["withheld_figures"]
 
 
-async def test_what_the_first_draft_drew_is_not_drawn_when_the_rewrite_draws_nothing():
+async def test_what_the_first_draft_drew_is_not_drawn_when_the_retry_draws_nothing():
     bad_findings = AIMessage(content="", tool_calls=[{"id": "f1", "name": "state_findings", "args": {
         "findings": ["2,000 units were short overall"]}}])
     model = base._scripted(_data_call(), bad_findings, AIMessage(content=f"{GOOD} {INVENTED}"),
-                           AIMessage(content=GOOD))
+                           _data_call(), AIMessage(content=GOOD))
     result = await ask(analytics_runtime(CC, model=model), "which products were short?")
     assert result["stop_reason"] == "end_turn" and "2,000" not in result["answer"]
     assert all(b["type"] != "findings" for b in result["blocks"])
@@ -73,7 +69,7 @@ async def test_a_second_draft_keeps_its_verified_sentences_and_names_what_was_le
     def again() -> AIMessage:
         return AIMessage(content=f"{GOOD}\n\n{INVENTED}")
 
-    model = base._scripted(_data_call(), again(), again())
+    model = base._scripted(_data_call(), again(), _data_call(), again())
     result = await ask(analytics_runtime(CC, model=model), "which products were short?")
     assert result["stop_reason"] == "end_turn" and result["retries"] == 1
     assert result["answer"].startswith(GOOD)
@@ -90,7 +86,7 @@ async def test_a_second_draft_keeps_a_verified_table_and_drops_a_block_with_an_u
     def text() -> AIMessage:
         return AIMessage(content=f"{GOOD}\n\n{INVENTED}")
 
-    model = base._scripted(_data_call(), text(), table, findings, text())
+    model = base._scripted(_data_call(), text(), _data_call(), table, findings, text())
     result = await ask(analytics_runtime(CC, model=model), "which products were short?")
     kinds = [b["type"] for b in result["blocks"]]
     assert "table" in kinds and "findings" not in kinds
@@ -98,7 +94,7 @@ async def test_a_second_draft_keeps_a_verified_table_and_drops_a_block_with_an_u
 
 
 async def test_when_nothing_verified_remains_the_answer_is_withheld_as_before():
-    model = base._scripted(_data_call(), AIMessage(content=INVENTED), AIMessage(content=INVENTED))
+    model = base._scripted(_data_call(), AIMessage(content=INVENTED), _data_call(), AIMessage(content=INVENTED))
     result = await ask(analytics_runtime(CC, model=model), "which products were short?")
     assert result["stop_reason"] == "withheld" and result["withheld_figures"] == ["2,000"]
     assert result["answer"].startswith("I could not verify these figures")

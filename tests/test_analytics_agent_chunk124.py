@@ -342,13 +342,11 @@ async def test_a_plain_sentence_without_figures_is_never_withheld():
 
 async def test_a_figure_no_tool_returned_is_withheld_by_name():
     await _plant()
-    def invented() -> AIMessage:
-        return AIMessage(content="Two items were short, 100230 by 10 units and 104568 by 1; overall 2,000 units were short.")
-
-    # chunk 126: one retry, same invented total again; chunk 257: the second draft continues the conversation, so it does not read the data again
-    model = _scripted(
+    padded = [
         AIMessage(content="", tool_calls=[{"id": "c1", "name": "aggregate_releases", "args": {"group_by": ["item_number"], "where": ["shortfall<0"], **_window()}}]),
-        invented(), invented())
+        AIMessage(content="Two items were short, 100230 by 10 units and 104568 by 1; overall 2,000 units were short."),
+    ]
+    model = _scripted(*padded, *padded)  # chunk 126: one retry, same invented total again
     result = await ask(analytics_runtime(CC, model=model), "which products were short?")
     assert result["stop_reason"] == "withheld" and result["withheld_figures"] == ["2,000"] and result["retries"] == 1
     assert result["answer"].startswith("I could not verify these figures") and "2,000" in result["answer"]

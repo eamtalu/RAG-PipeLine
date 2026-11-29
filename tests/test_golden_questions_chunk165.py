@@ -118,8 +118,7 @@ def test_the_real_model_checks_ignore_the_models_exact_words():
 def test_scripted_replies_become_tool_calls_and_texts():
     [case] = [c for c in load_cases("logspace") if c.name == "an_invented_figure_is_withheld"]
     replies = scripted_replies(case)
-    # three since chunk 257: the second draft continues and does not read the data again
-    assert [type(m) for m in replies] == [AIMessage] * 3
+    assert [type(m) for m in replies] == [AIMessage] * 4
     assert replies[0].tool_calls[0]["name"] == "trace" and replies[1].content.startswith("Delivery")
 
 

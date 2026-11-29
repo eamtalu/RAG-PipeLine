@@ -180,3 +180,21 @@ def test_the_tool_offers_the_company_and_a_recipe_for_logins_per_user_per_day():
 def test_a_month_fits_the_grid():
     assert grid.MAX_DAYS >= 32 and grid.MAX_DAYS <= 48 and grid.MAX_USERS <= 62
     assert timedelta(days=grid.MAX_DAYS) >= timedelta(days=31)
+
+
+# ==================================================== chunk 257: the heat map needs no table
+
+async def test_a_result_with_a_grid_says_the_heat_map_is_drawn_and_one_without_says_nothing():
+    """Found live on 27 and 29 Nov 2026: for "logins per user per day for the last month" the model
+    kept trying show_table with 30 day columns (the tool holds 12), 10 to 25 s per try, while the
+    heat map of the same grid is drawn by code anyway. A result that carries a grid now says so."""
+    assert "show_table" in (await _rows())["drawn_for_you"]
+    async with async_session() as db:
+        hourly = await at.activity_rows(db, CC, {"grain": "hour", "start": "2026-11-17", "end": "2026-11-19"}, now=NOW)
+    assert "show_table" in hourly["drawn_for_you"]
+    # "who was active today" keeps its people table, so nothing tells the model not to draw one
+    assert "drawn_for_you" not in await _rows(grain="")
+    assert "drawn_for_you" not in await _rows(by="none")
+    # the sentence carries no figure, so it can never become evidence for a number
+    assert not any(ch.isdigit() for ch in at.DRAWN_FOR_YOU)
+    assert "drawn for you" in at.ACTIVITY_TOOLS[0]["description"]

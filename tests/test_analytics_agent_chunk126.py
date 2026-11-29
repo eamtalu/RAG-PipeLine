@@ -87,13 +87,11 @@ async def test_an_ungrounded_draft_is_retried_with_the_figures_named_and_a_groun
     await _plant()
     call = AIMessage(content="", tool_calls=[{"id": "c1", "name": "aggregate_releases",
                                               "args": {"group_by": ["item_number"], "where": ["shortfall<0"], **_window()}}])
-    # chunk 257: the second draft continues the conversation, so it does not read the data again
     model = _scripted(call, AIMessage(content="Two items short; overall 2,000 units were short."),
-                      AIMessage(content="Two items were short: 100230 by 10 units and 104568 by 1."))
+                      call, AIMessage(content="Two items were short: 100230 by 10 units and 104568 by 1."))
     result = await ask(analytics_runtime(CC, model=model), "which products were short?")
     assert result["stop_reason"] == "end_turn" and result["retries"] == 1 and result["withheld_figures"] == []
     assert result["answer"].startswith("Two items were short: 100230")
-    assert [t["tool"] for t in result["tool_calls"]] == ["aggregate_releases"], "one data read in the run"
     assert "2,000" in load_profile("analytics").ungrounded_nudge.format(figures="2,000")
 
 

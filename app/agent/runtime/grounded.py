@@ -51,7 +51,7 @@ from app.agent.runtime.trace import RunTrace
 from app.agent.router.providers import adapter_for
 from app.agent.router.router import ModelRouter
 from app.agent.presentation import evidence
-from app.agent.presentation.blocks import (DRAWING_TOOL_NAMES, data_trace, drop_followup_lead,
+from app.agent.presentation.blocks import (DRAWING_TOOL_NAMES, drop_followup_lead,
                                             presentation_figures, strip_followup_lines,
                                             verified_trace)
 from app.agent.runtime.pipeline import grounding_results
@@ -216,10 +216,6 @@ class GroundedAgent:
     #: the answer when the run reaches its deadline; the slot is freed and the person can retry
     TIMED_OUT = ("That took too long to answer, so I stopped. Ask again more narrowly, for example "
                  "a shorter time window or one delivery, picker or item.")
-    #: added to the nudge when the conversation continues after an unverified figure
-    REWRITE_FROM_RESULTS = ("The tool results above are still valid: rewrite your answer from "
-                            "them, and call a data tool only if a number you need is missing. "
-                            "Draw again what you want shown.)")
     #: the line under an answer whose unverified sentences were removed
     LEFT_OUT = "Left out, because it could not be verified against the data: {figures}."
     #: the answer when the model kept redrawing and had written nothing; it carries no figure
@@ -393,25 +389,12 @@ class GroundedAgent:
         if draft["problem"]:
             retries = 1
             trace.record_event("retry", draft["problem"])
-            if draft["problem"] == "ungrounded" and draft["stop_reason"] == "end_turn":
-                # The data is already read and it is good: only the wording had a figure no tool
-                # returned. The conversation continues, so the model rewrites from the results
-                # it has, and no data tool runs again unless the model asks (chunk 257: on
-                # 28 Nov 2026 the restart made a 15 s answer take 97 s). What the first draft
-                # drew is discarded with it; its data results stay as evidence.
-                nudge = (self.profile.ungrounded_nudge.format(figures=", ".join(draft["ungrounded"]))
-                         + " " + self.REWRITE_FROM_RESULTS)
-                draft = await self._draft(graph, draft["seen"] + [HumanMessage(content=nudge)],
-                                          question, max_iterations=max_iterations, tools=tools,
-                                          trace=trace, pipeline=pipeline,
-                                          carried=data_trace(draft["trace"]))
-            else:
-                nudge = (self.profile.ungrounded_nudge.format(figures=", ".join(draft["ungrounded"]))
-                         if draft["problem"] == "ungrounded" else self.profile.retry_nudge)
-                # the nudge follows the question after a blank line, as the old constants carried it
-                draft = await self._draft(graph, prior + [HumanMessage(content=asked + "\n\n" + nudge)],
-                                          question, max_iterations=max_iterations, tools=tools,
-                                          trace=trace, pipeline=pipeline)
+            nudge = (self.profile.ungrounded_nudge.format(figures=", ".join(draft["ungrounded"]))
+                     if draft["problem"] == "ungrounded" else self.profile.retry_nudge)
+            # the nudge follows the question after a blank line, as the old constants carried it
+            draft = await self._draft(graph, prior + [HumanMessage(content=asked + "\n\n" + nudge)],
+                                      question, max_iterations=max_iterations, tools=tools,
+                                      trace=trace, pipeline=pipeline)
         answer, stop_reason, calls = draft["answer"], draft["stop_reason"], draft["trace"]
         withheld_figures: list[str] = []
         table: str | None = None
@@ -511,13 +494,10 @@ class GroundedAgent:
         return replace(result, trace=trace.finish(context, request, result))
 
     async def _draft(self, graph, messages: list[BaseMessage], question: str, *,
-                     max_iterations: int, tools: ToolSet, trace: RunTrace, pipeline,
-                     carried: Sequence[dict] = ()) -> dict:
-        """One run of the tool loop, checked: the answer, its trace, the messages it ended with,
-        and what is wrong with it ("fabricated" = figures with no successful data call,
-        "ungrounded" = a figure no tool returned, None = fine). `carried` are the data calls of
-        an earlier draft this one continues: they count as evidence, and nothing is drawn from
-        what that draft drew."""
+                     max_iterations: int, tools: ToolSet, trace: RunTrace, pipeline) -> dict:
+        """One run of the tool loop, checked: the answer, its trace, and what is wrong with it
+        ("fabricated" = figures with no successful data call, "ungrounded" = a figure no tool
+        returned, None = fine)."""
         # recursion_limit counts graph steps; a tool round is two (model, tools), plus the final
         # answer, plus the one step LangGraph spends on the input: without it a run of exactly
         # `max_iterations` rounds that then answered was cut off and its answer lost (step 24)
@@ -556,9 +536,7 @@ class GroundedAgent:
         if stop_reason == "max_iterations":
             answer = ("I could not settle on an answer within the allowed number of tool calls. "
                       "Ask a narrower question, or name the field or window you want.")
-        # only this draft's own calls, plus the data calls it was handed: `messages` may hold an
-        # earlier draft whose drawing calls were discarded with it (chunk 257)
-        calls = list(carried) + tool_trace(seen[len(messages):])
+        calls = tool_trace(seen)
         # The model's own words before each tool call go on the trace (chunk 221), so that why it
         # chose a tool can be read afterwards; the final answer is already the record's answer
         for message in seen[len(messages):]:
@@ -580,7 +558,7 @@ class GroundedAgent:
                   given=(self.profile.system_prompt, tools.tool_text),
                   schema_tools=self.profile.schema_tools),
             trace)
-        return {"answer": answer, "stop_reason": stop_reason, "trace": calls, "seen": seen,
+        return {"answer": answer, "stop_reason": stop_reason, "trace": calls,
                 "problem": problem.kind if problem else None,
                 "fallback": problem.fallback if problem else None,
                 "ungrounded": list(problem.figures) if problem else []}
