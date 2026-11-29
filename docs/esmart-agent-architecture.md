@@ -104,6 +104,9 @@ A regression harness keeps the agent honest as it evolves: a golden-question fil
 
 ## 5. Capabilities and data sources
 
+A draft of 29 Nov 2026 extends this section: [`esmart-data-sources-architecture.md`](esmart-data-sources-architecture.md) adds a business model shared by all sources, the choice of sources per question, and the steps to register a source.
+It is not approved yet; until it is, this section stands as written.
+
 The model never touches data.
 It calls typed tools; connectors do the reading under the tenant's credentials; code turns the results into the answer.
 
