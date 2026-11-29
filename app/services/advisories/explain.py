@@ -67,13 +67,14 @@ async def picks_at(db: AsyncSession, customer_code: str, location: str, since: d
 
 
 async def zero_picks_by_item(db: AsyncSession, customer_code: str, location: str, since: datetime) -> list[dict]:
-    """How many times each item was picked empty from one location since the moment, most first."""
+    """How many times each item was picked empty from one location since the moment, most first;
+    items with the same number come in item order, so the same question gets the same answer."""
     f = AnalyticsFact
     rows = (await db.execute(
         select(f.item_number, func.count()).where(
             f.customer_code == customer_code, f.method == PICK_METHOD, f.event_time >= since,
             f.quantity_classification == "attempt", f.attributes["FromLocation"].astext == location)
-        .group_by(f.item_number).order_by(func.count().desc()).limit(FACT_LIMIT))).all()
+        .group_by(f.item_number).order_by(func.count().desc(), f.item_number).limit(FACT_LIMIT))).all()
     return [{"item": r[0], "zero_picks": int(r[1])} for r in rows]
 
 

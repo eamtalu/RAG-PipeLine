@@ -1394,6 +1394,8 @@ Accepting makes a `teams_tasks` row the colleague owns, marked with `proposed_by
 A person has at most as many active routines as the customer allows (`preferences` area `routines`, 20 until an Admin sets another), and a routine pauses itself after three failed runs in a row or when its owner no longer has access (`teams_tasks.pause_reason`).
 Since chunk 252 (28 Nov 2026, migration `a9d4e2f6b8c3`, program step 3) `teams_notifications` is the ledger of what a person is told under their Teams bell.
 A row is written with the routine run it is about, when the routine's owner ticked `teams_tasks.notify_bell`, and the consumer hands queued rows to the edge, which speaks to Microsoft.
+Since chunk 255 a row is also written with a watch's event when it is an alert and the watch's owner ticked `watches.notify_bell`.
+A person's quiet hours live in `preferences` (area `notify`, the person's own); a row queued inside them carries `hold_until` and is not handed over before then.
 Routing is one lookup at dispatch; a finding no group takes goes nowhere, so a new channel receives nothing until a group takes it.
 The cap (stage D, step 13) bounds how many: a group sends at most `notification_groups.max_per_hour` advisory cards per clock hour, and `advisory_announcements` is its ledger, one line per advisory sent or held in an hour (`window_start`) plus the hour's `notice` line (the card that says the group went quiet) and `summary` line (the card that lists what was held once the hour is over).
 Held is recorded, not dropped, so which findings a summary covered stays answerable; the summary line is written before the card is sent, so a restart never repeats it.
@@ -1639,7 +1641,7 @@ erDiagram
         string proposed_by_name
         int failed_in_a_row "failed runs since the last good one; pauses itself at the limit"
         string pause_reason "why eSmart Eye paused it; null for a person's own pause"
-        boolean notify_bell "its owner is told under the Teams bell when it has run (chunk 252)"
+        boolean notify_bell "its owner is told under the Teams bell when it has run (chunk 252); on for a new routine (chunk 255)"
         datetime created_at
         datetime updated_at
         datetime done_at
@@ -1689,7 +1691,7 @@ erDiagram
         string label
         string site_id
         jsonb alert "tier_from | below | above | status_change | show_only"
-        boolean also_teams
+        boolean notify_bell "its owner is told under the Teams bell when it alerts; on for a new watch (chunk 255)"
         string status "active | ended"
         datetime until
         jsonb last_value
@@ -1735,16 +1737,17 @@ erDiagram
         uuid id PK
         string customer_code FK "customers"
         string object_id "the person told"
-        string kind "routine_ran | routine_paused; unique with subject_id"
-        string subject_id "what it is about: a routine run's id"
+        string kind "routine_ran | routine_paused | watch_alert; unique with subject_id"
+        string subject_id "what it is about: a routine run's id, a watch event's id"
         string title
         string text "the preview line, at most 150 characters"
         string tab "the page of the app it opens"
-        string status "queued | sent | refused | failed | not_configured | expired"
+        string status "queued | sent | refused | failed | not_configured | expired | skipped"
         int attempts
         string error
         datetime created_at
         datetime sent_at
+        datetime hold_until "the end of the person's quiet hours when queued inside them (chunk 255)"
     }
 
     teams_task_proposals {

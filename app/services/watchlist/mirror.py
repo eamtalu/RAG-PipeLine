@@ -58,7 +58,7 @@ def card(watch: Watch, tz: ZoneInfo) -> dict:
         "alert": dict(watch.alert or {}), "alert_text": registry.alert_text(watch.kind, watch.alert or {}),
         "watching_since": _iso(watch.created_at), "checked_at": _iso(watch.last_checked_at),
         "changed_at": _iso(watch.last_changed_at), "until": _iso(watch.until), "ends_text": ends_text(watch, tz),
-        "created_via": watch.created_via,
+        "created_via": watch.created_via, "notify_bell": bool(watch.notify_bell),
     }
 
 

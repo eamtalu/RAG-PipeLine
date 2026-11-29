@@ -29,7 +29,7 @@ async def create(db: AsyncSession, customer_code: str, *, owner_object_id: str, 
                  note: str | None = None, site_id: str | None = None, query_text: str | None = None,
                  skip_if: dict | None = None, target: str = "me", show_as: str = "table",
                  until: datetime | None = None, created_via: str = "tab", source: dict | None = None,
-                 target_group_id=None, notify_bell: bool = False) -> TeamsTask:
+                 target_group_id=None, notify_bell: bool = True) -> TeamsTask:
     """A new task with its first firing booked; ValueError for a spec or field that is wrong.
 
     (reminder "Check the 9 short lines", once 17:45) -> TeamsTask(next_fire_at 17:45 UTC)

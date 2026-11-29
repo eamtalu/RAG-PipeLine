@@ -77,7 +77,8 @@ async def quietest_first(db: AsyncSession, customer_code: str, owner_object_id: 
 
 async def add(db: AsyncSession, customer_code: str, *, owner_object_id: str, owner_name: str | None, kind: str,
               entity_id: str, entity_ref: dict[str, Any], label: str, site_id: str | None, alert: dict[str, Any],
-              until: datetime | None, via: str, now: datetime) -> tuple[Watch, bool]:
+              until: datetime | None, via: str, now: datetime,
+              notify_bell: bool = True) -> tuple[Watch, bool]:
     """Add a watch for a person, or find the active one they already have for the same thing;
     (watch, whether it is new). Full when the person is at the limit.
 
@@ -98,7 +99,7 @@ async def add(db: AsyncSession, customer_code: str, *, owner_object_id: str, own
     # thing at the same moment ends with one row, which both then read back
     values = dict(id=uuid.uuid4(), customer_code=customer_code, owner_object_id=owner_object_id, owner_name=owner_name,
                   kind=kind, entity_id=entity_id, entity_ref=dict(entity_ref or {}), label=label[:200], site_id=site_id,
-                  alert=dict(alert), also_teams=False, status="active", until=until, next_check_at=now, change_count=0,
+                  alert=dict(alert), notify_bell=bool(notify_bell), status="active", until=until, next_check_at=now, change_count=0,
                   created_via=via, created_at=now, updated_at=now)
     stmt = insert(Watch).values(**values).on_conflict_do_nothing(
         index_elements=["customer_code", "owner_object_id", "kind", "entity_id"], index_where=text("status = 'active'"))

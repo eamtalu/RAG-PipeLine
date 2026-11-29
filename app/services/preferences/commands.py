@@ -174,6 +174,11 @@ def _saved_text(area: str, subject: _Subject, stored: dict) -> str:
         return f"Each person can now have up to {stored.get('max_active')} active routines"
     if area in areas.ROLE_DEFAULT_AREAS:
         return f"Default view of {areas.page_of(area)} set for {subject.name}"
+    if area == "notify":
+        if stored.get("quiet_from") and stored.get("quiet_to"):
+            return (f"Your Teams bell stays quiet from {stored['quiet_from']} to "
+                    f"{stored['quiet_to']}; what happens in between arrives at the end")
+        return "No quiet hours: your Teams bell rings at any time"
     return f"Saved · {_title(area)}"
 
 
@@ -187,6 +192,8 @@ def _reset_text(area: str, subject: _Subject) -> str:
     if area in areas.ROLE_DEFAULT_AREAS:
         return (f"Default view of {areas.page_of(area)} for {subject.name} "
                 "is the built-in one again")
+    if area == "notify" and subject.is_own:
+        return "No quiet hours: your Teams bell rings at any time"
     if subject.kind == areas.USER and not subject.is_own:
         return f"{subject.name}'s {_title(area)} views were reset"
     return f"{_title(area)} back to the default"

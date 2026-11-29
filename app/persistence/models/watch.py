@@ -52,7 +52,9 @@ class Watch(Base):
     #: The alert rule: {"rule": "tier_from", "tier": "at_risk"} | {"rule": "below"|"above", "level": 0.97}
     #: | {"rule": "status_change"} | {"rule": "show_only"}
     alert: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict, server_default="{}")
-    also_teams: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    #: Whether its owner is told under the Teams bell when it alerts (program step 3, slice 4b).
+    #: On for a new watch; the watches made before chunk 255 kept "off".
+    notify_bell: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="active", server_default="active")
     until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_value: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
