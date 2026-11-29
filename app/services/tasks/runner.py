@@ -137,8 +137,8 @@ async def _ring(db: AsyncSession, task: TeamsTask, run: TeamsTaskRun, *, has_jus
                 now: datetime) -> None:
     """Queue the bell for a routine's owner, when the routine is theirs to be told about.
 
-    (ticked, it ran) -> "Open picks" with the answer's first line ; (it paused itself) -> the
-    reason ; (not ticked) -> nothing
+    (ticked, it ran) -> "Open picks" with the answer's first line ; (a reminder is due) -> its
+    title and note as "reminder_due" ; (it paused itself) -> the reason ; (not ticked) -> nothing
 
     The bell is the owner's own choice and independent of where the result goes: a routine
     can post its result to a group's channel and ring its owner's bell as well.
@@ -150,7 +150,10 @@ async def _ring(db: AsyncSession, task: TeamsTask, run: TeamsTaskRun, *, has_jus
                          subject_id=str(run.id), title=task.title, text=task.pause_reason or "",
                          tab="routines", now=now)
     elif run.outcome == "sent":
-        await bell.queue(db, task.customer_code, object_id=task.owner_object_id, kind="routine_ran",
+        # a plain reminder did not run anything, so the bell says it is due, not that it ran
+        is_plain_reminder = task.kind == "reminder" and not task.query_text
+        await bell.queue(db, task.customer_code, object_id=task.owner_object_id,
+                         kind="reminder_due" if is_plain_reminder else "routine_ran",
                          subject_id=str(run.id), title=task.title, text=run.text or "", tab="routines",
                          now=now)
 

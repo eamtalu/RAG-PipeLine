@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, model_validator
 #: Logged by both sides at start-up, so an operator can see which revision each runs. The
 #: schema_version fields below stay: every addition since v2 is optional, so an older side
 #: ignores what it does not know and a newer side fills in defaults.
-CONTRACT_REVISION = "3.32"
+CONTRACT_REVISION = "3.33"
 
 
 def _now() -> datetime:
@@ -72,6 +72,9 @@ def _now() -> datetime:
 #: watch_add {kind: delivery | route | location | zone | product | measure, entity_id, alert?, until?:
 #:   end_of_day | 7_days | iso, swap_watch_id?, via?} (step 14; a full list answers with a choice block
 #:   whose options carry the swap) ; watch_update {watch_id, action: set_alert | resume, alert?, until?}
+#:   3.33, program step 3 slice 4b: watch_add and watch_update (set_alert) take notify_bell?, the
+#:   tick "ring my Teams bell when it tells me"; a watch_add without it is ticked, a watch_update
+#:   without it leaves it alone. task_create without notify_bell is ticked too.
 #: watch_stop {watch_id, via?} ; watch_seen {event_ids?} ; watch_not_now {kind, entity_id}
 #: preference_set {area, settings, role?} ; preference_reset {area, role?} (3.26, program step 2:
 #:   the sender's own preferences, or a role's defaults when `role` is named and the sender may
@@ -80,6 +83,9 @@ def _now() -> datetime:
 #:   `<page>_default` sets what "Default" shows on that page for the role (one whole page);
 #:   `customer: true` with area `ask` sets {line_search_days: 1..14} for everyone; `user` with a
 #:   page area, on preference_reset only, forgets that person's saved views of the page.
+#:   3.33: area `notify` holds a person's own quiet hours for the Teams bell,
+#:   {quiet_from: "HH:MM" | null, quiet_to: "HH:MM" | null} in the customer's time zone, both or
+#:   neither; never set for a role or the customer.
 #: site_set {site_id, name?, active?, sort_order?} ; site_places_set {site_id, places: [{company?,
 #:   warehouse}]} (3.27, program step 4: an Admin adds, renames or retires a site and says which
 #:   WMS company and warehouse pairs it stands for; needs manage_users)

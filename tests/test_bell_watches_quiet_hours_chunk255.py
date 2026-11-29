@@ -11,6 +11,7 @@ Pinned here
     a watch rings      only for an event that is an alert, once, for its owner, when ticked
     never              a change that is not an alert, a "just show it" watch, an unticked one
     ticked             a new watch and a new routine, unless the person unticks
+    a reminder         rings as "is due", not as "has run"
     quiet hours        the person's own; equal times and half a range are refused
     held               queued inside quiet hours: hold_until is their end, in the customer's
                        time zone, also across midnight and across a clock change
@@ -175,6 +176,22 @@ async def test_a_new_routine_is_ticked_unless_the_person_unticks():
     async with async_session() as db:
         ticked = {t.title: t.notify_bell for t in await task_store.list_for_owner(db, CC, "u-sam")}
     assert ticked == {"Open picks": True, "Quiet one": False}
+
+
+async def test_a_reminder_that_is_due_says_so_and_does_not_claim_it_ran():
+    from app.services.tasks import runner as task_runner
+
+    due = NOW + timedelta(hours=1)
+    reminder = {"kind": "reminder", "title": "Check Route 14", "note": "ask Dan about the van",
+                "when": {"kind": "once", "at": due.isoformat()}}
+    await task_commands.run(_job("task_create", reminder), mirror=InMemoryMirrorWriter(), now=NOW)
+    async with async_session() as db:
+        task = (await task_store.list_for_owner(db, CC, "u-sam"))[0]
+        await task_runner.fire(db, task, now=due, tz=TZ, run_query=None, enqueue=None,
+                               catch_up=timedelta(hours=6))
+        await db.commit()
+    assert [(r.kind, r.title, r.text) for r in await _ledger()] == [
+        ("reminder_due", "Check Route 14", "ask Dan about the van")]
 
 
 # ================================================================ 3. quiet hours are the person's own

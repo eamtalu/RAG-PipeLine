@@ -17,8 +17,9 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.config.database import Base
 
 #: routine_ran: the person's own routine has run; routine_paused: it paused itself;
+#: reminder_due: a reminder of theirs is due (it did not "run", so it is worded differently);
 #: watch_alert: one of their own watches alerted.
-KINDS = ("routine_ran", "routine_paused", "watch_alert")
+KINDS = ("routine_ran", "routine_paused", "reminder_due", "watch_alert")
 #: queued: waiting to be handed to the edge; sent: Microsoft took it; refused: it said no (not
 #: tried again); failed: three passing failures; not_configured: the edge has no Microsoft
 #: secret; expired: too old to send late; skipped: more than the limit were held through the

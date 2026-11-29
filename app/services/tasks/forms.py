@@ -114,6 +114,15 @@ def schedule_form(args: Mapping[str, Any], *, now: datetime, tz: ZoneInfo, last_
                      note=f"It runs with your access and only ever shows what you are allowed to see{where}; change or pause it any time in Tasks.")
 
 
+def is_ticked(value: Any) -> bool:
+    """Whether a form's tick box is on, in the words a page sends for it.
+
+    >>> is_ticked("yes"), is_ticked("on"), is_ticked(""), is_ticked(None)
+    (True, True, False, False)
+    """
+    return str(value or "").strip().lower() in ("yes", "true", "on", "1")
+
+
 def reminder_from_form(values: Mapping[str, Any], *, tz: ZoneInfo) -> dict[str, Any]:
     """A confirmed New reminder form as the task_create payload's fields.
 
@@ -132,9 +141,13 @@ def reminder_from_form(values: Mapping[str, Any], *, tz: ZoneInfo) -> dict[str, 
         when = {"kind": "recurring", "weekdays": [0, 1, 2, 3, 4], "time": at.strftime("%H:%M")}
     else:
         when = {"kind": "once", "at": datetime.combine(day, at, tzinfo=tz).isoformat()}
-    return {"kind": "reminder", "title": title, "when": when,
-            "query_text": str(values.get("attach_question") or "").strip() or None,
-            "note": str(values.get("note") or "").strip() or None}
+    fields = {"kind": "reminder", "title": title, "when": when,
+              "query_text": str(values.get("attach_question") or "").strip() or None,
+              "note": str(values.get("note") or "").strip() or None}
+    # the dialog's "ring my Teams bell" tick; a form that does not carry it changes nothing
+    if "ring_bell" in values:
+        fields["notify_bell"] = is_ticked(values.get("ring_bell"))
+    return fields
 
 
 def schedule_from_form(values: Mapping[str, Any], *, tz: ZoneInfo, groups: list[tuple[str, str]] = ()) -> dict[str, Any]:
@@ -185,5 +198,5 @@ def schedule_from_form(values: Mapping[str, Any], *, tz: ZoneInfo, groups: list[
               "show_as": SHOW_AS_CODES.get(str(values.get("show_as")), "table"), "until": until}
     # the dialog's "ring my Teams bell" tick; a form that does not carry it changes nothing
     if "ring_bell" in values:
-        fields["notify_bell"] = str(values.get("ring_bell") or "").strip().lower() in ("yes", "true", "on", "1")
+        fields["notify_bell"] = is_ticked(values.get("ring_bell"))
     return fields
