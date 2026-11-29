@@ -30,6 +30,11 @@ class ToolSpec:
     cost_class: Literal["read", "compute", "write"] = "read"
     timeout_seconds: float | None = None
     sensitive_args: bool = False
+    #: How often in a row the tool can be useful, counted since the last call of a tool without
+    #: a limit; None for a data tool. A drawing tool carries a small number, so a model that
+    #: keeps redrawing the same data is stopped, while one that reads again may draw again
+    #: (chunk 256).
+    max_calls_per_run: int | None = None
 
     @classmethod
     def from_dict(cls, namespace: str, raw: Mapping[str, Any]) -> ToolSpec:
@@ -87,3 +92,10 @@ class ToolSet:
         str  # schemas and recipes as text: numbers in them were given to the model, not invented
     )
     scope_description: str | None = None
+    #: How often each limited tool was called since the last unlimited one; the executor counts
+    #: here (chunk 256). The dict is this run's own.
+    call_counts: dict[str, int] = field(default_factory=dict, hash=False, compare=False)
+
+    def start_draft(self) -> None:
+        """Forget the counts, because a new draft of the answer may draw again."""
+        self.call_counts.clear()

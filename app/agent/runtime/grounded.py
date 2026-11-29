@@ -53,6 +53,7 @@ from app.agent.router.router import ModelRouter
 from app.agent.presentation import evidence
 from app.agent.presentation.blocks import DRAWING_TOOL_NAMES, drop_followup_lead, strip_followup_lines
 from app.agent.presentation.written_calls import lift_written_calls, strip_placeholders
+from app.agent.capabilities.registry import ToolLoopStopped
 from app.services.analytics_agent.presentation_tools import PRESENTATION_TOOL_NAMES, SUGGEST_FOLLOWUPS
 from app.services.notifications.redact import redact_secrets
 
@@ -118,6 +119,20 @@ def tool_trace(messages: list[BaseMessage]) -> list[dict]:
     return trace
 
 
+def without_unanswered_calls(messages: list[BaseMessage]) -> list[BaseMessage]:
+    """The messages up to the last tool call that was answered: a closing model message whose
+    calls never ran is cut off, because a draft is judged and drawn from calls that happened.
+
+    (…, AI(call t1), Tool(t1), AI(call t2)) -> (…, AI(call t1), Tool(t1))
+    """
+    answered = {m.tool_call_id for m in messages if isinstance(m, ToolMessage)}
+    kept = list(messages)
+    while kept and isinstance(kept[-1], AIMessage) and kept[-1].tool_calls and not all(
+            call.get("id") in answered for call in kept[-1].tool_calls):
+        kept.pop()
+    return kept
+
+
 def text_of(message: AIMessage) -> str:
     content = message.content
     if isinstance(content, str):
@@ -155,6 +170,19 @@ def answer_from_draft(new: Sequence[BaseMessage]) -> str:
     return max(beside, key=len) if beside else closing
 
 
+def words_beside_drawing(new: Sequence[BaseMessage]) -> str:
+    """The longest text the model wrote beside a drawing call after its last data call, figure
+    or not; what a draft that was stopped while drawing had to say.
+
+    (data call; "Two items were short." beside show_table; show_table again…) -> the sentence ;
+    (only narration beside data calls) -> ""
+    """
+    ai = [m for m in new if isinstance(m, AIMessage)]
+    last_data = max((i for i, m in enumerate(ai)
+                     if any(c["name"] not in DRAWING_TOOL_NAMES for c in m.tool_calls)), default=-1)
+    return max((text_of(m) for m in ai[last_data + 1:] if m.tool_calls), key=len, default="")
+
+
 def is_settled_loop(new: Sequence[BaseMessage]) -> bool:
     """Whether a draft that ran out of tool calls had in fact finished: it offered follow-ups and
     after that only repeated presentation calls, reading no data and proposing no action.
@@ -185,6 +213,10 @@ class GroundedAgent:
     #: the answer when the run reaches its deadline; the slot is freed and the person can retry
     TIMED_OUT = ("That took too long to answer, so I stopped. Ask again more narrowly, for example "
                  "a shorter time window or one delivery, picker or item.")
+    #: the answer when the model kept redrawing and had written nothing; it carries no figure
+    #: and promises nothing, because what can be drawn from the data itself is added after it
+    STOPPED_DRAWING = ("I read the data but could not lay it out the way I tried to. Ask for "
+                       "fewer columns or a shorter period and I will show it as a table.")
 
     def __init__(self, customer_code: str, *, profile: Profile, registry: ToolRegistry,
                  model: BaseChatModel | None = None, gate: TopicGate | None = None,
@@ -429,6 +461,8 @@ class GroundedAgent:
         # `max_iterations` rounds that then answered was cut off and its answer lost (step 24)
         seen: list[BaseMessage] = list(messages)
         stop_reason = "end_turn"
+        was_stopped_drawing = False
+        tools.start_draft()
         try:
             # Stream by graph step so a run that hits the limit still yields every message before it.
             async for step in graph.astream({"messages": messages}, stream_mode="values",
@@ -436,7 +470,19 @@ class GroundedAgent:
                 seen = step["messages"]
         except GraphRecursionError:
             stop_reason = "max_iterations"
+        except ToolLoopStopped as stopped:
+            # A drawing tool was called again after it was told to stop (chunk 256). The draft
+            # ends here with what was read and drawn; the call that was never run is dropped,
+            # so nothing is drawn from it.
+            logger.info("agent drawing_loop_stopped tool=%s", stopped.tool)
+            trace.record_event("drawing_loop_stopped", stopped.tool)
+            seen = without_unanswered_calls(seen)
+            was_stopped_drawing = True
         answer = answer_from_draft(seen[len(messages):])
+        # A model that was stopped before it wrote anything still read the data: say plainly
+        # what happened, with no figure of our own; whatever the data itself draws is added later
+        if was_stopped_drawing and not answer.strip():
+            answer = words_beside_drawing(seen[len(messages):]) or self.STOPPED_DRAWING
         # A run that only repeated its drawing calls after offering follow-ups had finished: its
         # answer is kept (step 24; live on 16 November it repeated findings and follow-ups)
         if stop_reason == "max_iterations" and answer and is_settled_loop(seen[len(messages):]):

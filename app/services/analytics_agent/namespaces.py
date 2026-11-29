@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from typing import Any, AsyncIterator, Mapping
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,6 +26,9 @@ from app.services.analytics_agent import (
 from app.services import scoped_data
 from app.services.analytics_agent.tools import RECIPES, RELEASE_TOOLS, run_release_tool
 from app.services.log_agent import tools as log_tools
+
+#: How often one drawing tool may be called while one answer is drafted.
+DRAWING_CALLS_PER_ANSWER = 2
 
 #: The schemas and recipes as text, exactly as the analytics agent has always been given them:
 #: a figure that appears here was given to the model, not invented. The log tools are not in it.
@@ -129,8 +133,11 @@ def presentation_namespace(enabled: bool) -> Namespace:
     ) -> str:
         return await presentation_tools.run_presentation_tool(name, args)
 
+    # a drawing tool is useful twice per answer at most (a first try and one correction); past
+    # that the executor stops a model that keeps redrawing (chunk 256)
     specs = (
-        tuple(ToolSpec.from_dict("presentation", s) for s in presentation_tools.PRESENTATION_TOOLS)
+        tuple(replace(ToolSpec.from_dict("presentation", s), max_calls_per_run=DRAWING_CALLS_PER_ANSWER)
+              for s in presentation_tools.PRESENTATION_TOOLS)
         if enabled
         else ()
     )
