@@ -369,7 +369,7 @@ A source of another business area is governed by the same three questions as the
    - A table with no site, such as a list of vehicle types, is marked "all sites only" or "shared reference", as tables are today.
 2. Which kind of data is it? Its category.
    - The scope already carries data categories (`DataScope.categories`, today only `operations`); the code says other categories arrive with their capabilities.
-   - Recommended design (the owner asked on 29 Nov 2026 for the best approach for accuracy, manageability and scale; not yet confirmed):
+   - Decided by the owner on 29 Nov 2026, with the condition that it may only make answers more accurate, never less:
      - A short fixed list, the same for every customer: `operations`, `people`, `finance`. A free list per customer would be impossible to test and to explain.
      - The category is set per field, not per table, when the source is registered. A trips table is `operations`; its `driver_name` field is `people`; an asset's `purchase_price` is `finance`.
      - A field nobody classified is treated as closed. Safe by default: forgetting to classify hides data, it never shows it.
