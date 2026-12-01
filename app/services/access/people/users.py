@@ -237,12 +237,11 @@ def is_invite_expired(user: TeamsUser, now: datetime) -> bool:
 
 
 async def invite_user(db: AsyncSession, customer_code: str, email: str, *, change: UserChange,
-                      actor: Actor, now: datetime | None = None,
-                      send_welcome: bool = True) -> TeamsUser:
-    """Invite one person by email: a pending user with a role and sites, no object id yet; audited;
-    the welcome installs the app for them and rings their bell (chunk 262).
+                      actor: Actor, now: datetime | None = None) -> TeamsUser:
+    """Invite one person by email: a pending user with a role and sites, no object id yet; audited.
+    No bell: they have no app yet and are sent the install link instead (chunk 268).
 
-    ("acme", "Jo@Cust.com", supervisor BRI) -> pending row, email "jo@cust.com", a queued welcome ;
+    ("acme", "Jo@Cust.com", supervisor BRI) -> pending row, email "jo@cust.com" ;
     (email taken, or outside the customer's domains) -> ValueError
     """
     now = now or datetime.now(timezone.utc)
@@ -273,9 +272,6 @@ async def invite_user(db: AsyncSession, customer_code: str, email: str, *, chang
         decision="allowed", subject_kind="user", subject_id=email,
         text=f"{actor.name or actor.object_id} invited {user.display_name} ({email}) as "
              f"{await _name_of(db, customer_code, user.role_code)}" + _sites_text(change), at=now)
-    # Step 3: The welcome reaches the person by email, because they have no object id yet
-    if send_welcome:
-        await welcome.queue(db, user, "user_welcome", now=now)
     return user
 
 

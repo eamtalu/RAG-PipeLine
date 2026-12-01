@@ -1,13 +1,14 @@
-"""The welcome bell (chunk 262): a person who is invited, created or given their access back gets
-eSmart Eye installed for them and one bell that opens Home.
+"""The welcome bell (chunks 262 to 268): telling a person who has eSmart Eye that they were
+created, approved, activated or restored, and the record that an install link was sent.
 
-The row is written in the same transaction as the user change, so a welcome is queued exactly
-once; the consumer's bell delivery hands it to the edge with `install_first`, and the edge
-installs the app before ringing. An invited person has no object id yet and is reached by email.
-People shows the newest welcome of each person, and an Admin can send a failed one again.
-Used by `users.py` (queueing), the access mirror (People) and the admin commands (send again).
+A bell reaches only a person who has the app, and since chunk 268 nobody installs it for anyone
+(owner, 1 Dec 2026): people add it themselves from an install link (`invite_link.py`). So an invite
+rings no bell; recording that a link was sent remembers the moment on a signed-in person, and the
+page shows them the pin screen again after it. A welcome row is written in the same transaction as
+the user change, so it is queued exactly once. People shows the newest welcome of each person and
+"App removed" for someone Microsoft says no longer has the app; an Admin can send a refused
+welcome again. Used by `users.py`, the access mirror (People) and the admin commands.
 """
-
 from __future__ import annotations
 
 import re
@@ -35,8 +36,6 @@ WORDS = {
 }
 #: The bell for an approved access request (chunk 265): the welcome kind, in its own words.
 APPROVED_WORDS = ("Your eSmart Eye access is approved", OPEN_FROM_APPS)
-#: The re-add bell (chunk 263): the same kind as a welcome, so it installs first, in its own words.
-READD_WORDS = ("eSmart Eye is back in your Teams", OPEN_FROM_APPS)
 #: How Microsoft refuses a bell to a person without the app: "Failed to find Teams application
 #: '...' within the recipient's installed applications" (seen 28 Nov 2026), or, because the bell
 #: permission exists for a person only while the app is installed for them, "Missing role
@@ -113,6 +112,10 @@ async def resend(db: AsyncSession, user: TeamsUser, *, actor: "Actor", now: date
         .order_by(TeamsNotification.created_at.desc()).limit(1))).scalar_one_or_none()
     if user.status not in ("active", "pending"):
         raise ValueError(f"{user.display_name} is {user.status}; restore them first")
+    # a pending invite has no app yet, so no bell can reach them (chunk 268)
+    if user.object_id is None:
+        raise ValueError(f"{user.display_name} has not added eSmart Eye yet; send them the install "
+                         "link instead")
     if row is not None and row.status == "sent":
         raise ValueError(f"{user.display_name}'s welcome was already delivered")
     if row is not None and row.status == "queued":
@@ -125,9 +128,6 @@ async def resend(db: AsyncSession, user: TeamsUser, *, actor: "Actor", now: date
         row.status, row.attempts, row.error, row.sent_at = "queued", 0, None, None
         # delivery drops what is older than 12 hours; sending again starts the clock again
         row.created_at, row.hold_until = now, None
-        # an invite claimed since the first try is now reached by object id
-        if user.object_id and row.object_id is None:
-            row.object_id, row.email = user.object_id, None
     await audit.record_event(
         db, user.customer_code, actor_object_id=actor.object_id, actor_name=actor.name,
         actor_kind=actor.kind, action="access.welcome_resent", capability_code="manage_users",
@@ -168,30 +168,19 @@ async def app_removed_by_object_id(db: AsyncSession, customer_code: str) -> dict
     return {oid: at.isoformat() for oid, (status, _e, at) in newest.items() if status == "refused"}
 
 
-async def readd_app(db: AsyncSession, user: TeamsUser, *, actor: "Actor", now: datetime) -> TeamsNotification:
-    """Install eSmart Eye again for someone who removed it, with one bell; audited (chunk 263).
+async def record_install_link_sent(db: AsyncSession, user: TeamsUser, *, actor: "Actor",
+                                   now: datetime) -> None:
+    """Record that an Admin sent a person the install link; audited, and no bell (chunk 268).
 
-    (Sam, active, app removed) -> a queued welcome-kind row "eSmart Eye is back in your Teams" ;
-    (one already on its way) -> ValueError ; (an invite not signed in yet) -> ValueError
+    (Sam, signed in, removed the app) -> app_readded_at now, so his next open shows the pin
+    screen again ; (Jo, pending invite) -> audited only, her first open shows it anyway
     """
-    # Step 1: Only a signed-in, active person can have removed the app; an invite uses Send again
-    if user.object_id is None:
-        raise ValueError(f"{user.display_name} has not signed in yet; use Send again for the invite")
-    if user.status != "active":
-        raise ValueError(f"{user.display_name} is {user.status}; restore them first")
-    queued = (await db.execute(
-        select(TeamsNotification.id)
-        .where(TeamsNotification.user_id == user.id, TeamsNotification.kind.in_(WELCOME_KINDS),
-               TeamsNotification.status == "queued").limit(1))).first()
-    if queued is not None:
-        raise ValueError(f"a bell for {user.display_name} is already on its way")
-    # Step 2: The same kind as a welcome, so the edge installs the app before it rings; the
-    # moment is kept on the user so their next open shows the pin screen again (chunk 266)
-    row = await queue(db, user, "user_welcome", now=now, words=READD_WORDS)
-    user.app_readded_at = now
+    # Step 1: Remember the moment on a signed-in person, because the page compares it with when
+    # they last confirmed the pin screen (chunk 266); an invite has never seen it
+    if user.object_id is not None:
+        user.app_readded_at = now
     await audit.record_event(
         db, user.customer_code, actor_object_id=actor.object_id, actor_name=actor.name,
-        actor_kind=actor.kind, action="access.app_readded", capability_code="manage_users",
-        decision="allowed", subject_kind="user", subject_id=user.object_id,
-        text=f"{actor.name or actor.object_id} re-added eSmart Eye for {user.display_name}", at=now)
-    return row
+        actor_kind=actor.kind, action="access.install_link_sent", capability_code="manage_users",
+        decision="allowed", subject_kind="user", subject_id=user.object_id or user.email,
+        text=f"{actor.name or actor.object_id} sent {user.display_name} the install link", at=now)

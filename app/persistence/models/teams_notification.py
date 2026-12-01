@@ -27,11 +27,11 @@ from app.config.database import Base
 #: routine_ran: the person's own routine has run; routine_paused: it paused itself;
 #: reminder_due: a reminder of theirs is due (it did not "run", so it is worded differently);
 #: watch_alert: one of their own watches alerted.
-#: user_welcome: the person was invited, created or activated; the edge installs the app for
-#: them first (chunk 262). access_restored: a deactivated or dormant person is active again.
+#: user_welcome: the person was created, approved or activated and has the app (chunks 262,
+#: 268). access_restored: a deactivated or dormant person is active again.
 KINDS = ("routine_ran", "routine_paused", "reminder_due", "watch_alert", "user_welcome",
          "access_restored")
-#: The kinds that install eSmart Eye for the person before the bell rings.
+#: The kinds People shows as a person's welcome.
 WELCOME_KINDS = ("user_welcome", "access_restored")
 #: queued: waiting to be handed to the edge; sent: Microsoft took it; refused: it said no (not
 #: tried again); failed: three passing failures; not_configured: the edge has no Microsoft
