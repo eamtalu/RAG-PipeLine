@@ -173,7 +173,7 @@ async def _apply(db: AsyncSession, row: AccessApproval, actor: users.Actor, now:
                                     email=payload.get("email"), role_code=payload.get("role"),
                                     all_sites=payload.get("all_sites"),
                                     site_ids=tuple(payload.get("site_ids") or ()), status="active"))
-        await welcome.queue(db, user, "user_welcome", now=now, words=welcome.APPROVED_WORDS)
+        await welcome.queue(db, user, "approved", now=now)
     # run_action and export: the step that runs actions (step 8) applies them; approved here only
     await db.flush()
 

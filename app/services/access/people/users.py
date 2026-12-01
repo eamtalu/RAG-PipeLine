@@ -145,7 +145,7 @@ async def create_user(db: AsyncSession, customer_code: str, object_id: str, *, c
              f"{await _name_of(db, customer_code, user.role_code)}" + _sites_text(change), at=now)
     # Step 3: Welcome an active person with the app and a bell; one awaiting approval waits
     if send_welcome and user.status == "active":
-        await welcome.queue(db, user, "user_welcome", now=now)
+        await welcome.queue(db, user, "created", now=now)
     return user
 
 
@@ -205,9 +205,9 @@ async def update_user_row(db: AsyncSession, user: TeamsUser, *, change: UserChan
         text=f"{actor.name or actor.object_id} changed {user.display_name}: "
              + (", ".join(f"{k} {v}" for k, v in changed.items()) or "nothing"), at=now)
     # only becoming active earns a bell (welcome or "restored"), so an edit never rings
-    kind = welcome.kind_for_activation(previous_status, user.status)
-    if send_welcome and kind is not None:
-        await welcome.queue(db, user, kind, now=now)
+    occasion = welcome.occasion_for_activation(previous_status, user.status)
+    if send_welcome and occasion is not None:
+        await welcome.queue(db, user, occasion, now=now)
     return user
 
 

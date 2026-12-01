@@ -26,16 +26,12 @@ from app.services.access import audit
 if TYPE_CHECKING:
     from app.services.access.people.users import Actor
 
-#: Under every welcome-kind bell (chunk 267): a bell opens the app inside Activity, where Teams
-#: shows no icon to pin, so it says where to open it from instead (owner, 1 Dec 2026).
-OPEN_FROM_APPS = "Open it from Apps (+) in your Teams bar, then pin it"
-#: What each kind of welcome says: the bell's line and the preview under it.
-WORDS = {
-    "user_welcome": ("You're invited to eSmart Eye", OPEN_FROM_APPS),
-    "access_restored": ("Your eSmart Eye access has been restored", OPEN_FROM_APPS),
-}
-#: The bell for an approved access request (chunk 265): the welcome kind, in its own words.
-APPROVED_WORDS = ("Your eSmart Eye access is approved", OPEN_FROM_APPS)
+#: Why a person is welcomed (chunk 269): the backend says the occasion, the edge words it in Teams'
+#: terms ("You're invited to eSmart Eye", where to open the app), so the backend holds no Teams
+#: wording. For a welcome-kind row the title is its occasion.
+OCCASIONS = ("created", "approved", "restored")
+#: The kind of bell each occasion rings.
+OCCASION_KIND = {"created": "user_welcome", "approved": "user_welcome", "restored": "access_restored"}
 #: How Microsoft refuses a bell to a person without the app: "Failed to find Teams application
 #: '...' within the recipient's installed applications" (seen 28 Nov 2026), or, because the bell
 #: permission exists for a person only while the app is installed for them, "Missing role
@@ -46,35 +42,34 @@ NOT_INSTALLED = re.compile(
 RESENDABLE = ("refused", "failed", "expired", "not_configured", "skipped")
 
 
-def kind_for_activation(previous_status: str | None, new_status: str | None) -> str | None:
-    """Which welcome a status change earns, if any.
+def occasion_for_activation(previous_status: str | None, new_status: str | None) -> str | None:
+    """Which welcome occasion a status change is, if any.
 
-    >>> kind_for_activation("pending", "active"), kind_for_activation("deactivated", "active")
-    ('user_welcome', 'access_restored')
-    >>> kind_for_activation("active", "active"), kind_for_activation("active", "deactivated")
+    >>> occasion_for_activation("pending", "active"), occasion_for_activation("deactivated", "active")
+    ('created', 'restored')
+    >>> occasion_for_activation("active", "active"), occasion_for_activation("active", "deactivated")
     (None, None)
     """
     if new_status != "active" or previous_status == "active":
         return None
-    return "user_welcome" if previous_status in (None, "pending") else "access_restored"
+    return "created" if previous_status in (None, "pending") else "restored"
 
 
-async def queue(db: AsyncSession, user: TeamsUser, kind: str, *, now: datetime,
-                words: tuple[str, str] | None = None) -> TeamsNotification:
-    """Write one welcome for one user, by object id or, for an invite, by email; nothing commits.
+async def queue(db: AsyncSession, user: TeamsUser, occasion: str, *, now: datetime) -> TeamsNotification:
+    """Write one welcome for one person, for one occasion; nothing commits here.
 
-    (invited jo@cust.com) -> queued user_welcome to the email ; (u-sam restored) -> queued
-    access_restored to u-sam
+    (u-sam created) -> queued user_welcome titled "created" ; (u-sam restored) -> queued
+    access_restored titled "restored" ; (an unknown occasion) -> ValueError
     """
-    if kind not in WELCOME_KINDS:
-        raise ValueError(f"not a welcome kind: {kind!r}")
-    title, text = words or WORDS[kind]
+    if occasion not in OCCASIONS:
+        raise ValueError(f"not a welcome occasion: {occasion!r}")
     row = TeamsNotification(
         id=uuid.uuid4(), customer_code=user.customer_code, object_id=user.object_id,
-        email=None if user.object_id else user.email, user_id=user.id, kind=kind,
-        # the moment makes it unique, so a person invited again after being removed is welcomed
-        # again, while the same change is never queued twice
-        subject_id=f"{kind}:{user.id}:{now.isoformat()}", title=title, text=text, tab="home",
+        email=None if user.object_id else user.email, user_id=user.id,
+        kind=OCCASION_KIND[occasion],
+        # the moment makes it unique, so a person welcomed again later gets a new row, while the
+        # same change is never queued twice
+        subject_id=f"{occasion}:{user.id}:{now.isoformat()}", title=occasion, text="", tab="home",
         status="queued", attempts=0, created_at=now)
     db.add(row)
     await db.flush()
@@ -123,7 +118,7 @@ async def resend(db: AsyncSession, user: TeamsUser, *, actor: "Actor", now: date
     # Step 2: Queue it again as the same row, so the ledger keeps one welcome per change and a
     # later success can never be followed by an older failure ringing again
     if row is None:
-        row = await queue(db, user, "user_welcome", now=now)
+        row = await queue(db, user, "created", now=now)
     else:
         row.status, row.attempts, row.error, row.sent_at = "queued", 0, None, None
         # delivery drops what is older than 12 hours; sending again starts the clock again

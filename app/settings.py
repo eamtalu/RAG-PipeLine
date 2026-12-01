@@ -542,9 +542,6 @@ class Settings(BaseSettings):
     teams_invite_days: int = 7
     # chunk 265: a person's own access request waits this many days for a decision
     teams_access_request_days: int = 7
-    # chunk 268: the org catalogue's App ID of the Teams app ("App ID" in the Teams admin centre),
-    # for the install link people are invited with; empty and the script cannot print a link
-    teams_catalog_app_id: str = ""
     # The advisories loop (step 9) ticks this often; each agent runs on its own cadence (the
     # advisory_agents table, seeded from the registry: delivery 5 min, stock 15, location 30).
     teams_advisories_tick_seconds: float = 30.0
