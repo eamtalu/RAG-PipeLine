@@ -32,7 +32,7 @@ class AgentRun(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     # The channel's own id for the request: the edge's job id for Teams. One run per request.
-    request_id: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    request_id: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)  # chunk 264
     customer_code: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
     channel: Mapped[str] = mapped_column(String(16), nullable=False)  # "teams"
     status: Mapped[str] = mapped_column(String(16), nullable=False)  # running | done

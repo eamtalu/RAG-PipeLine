@@ -1805,7 +1805,7 @@ erDiagram
         string role "user | assistant"
         smallint position "0 question, 1 answer; orders within one instant"
         text content
-        string job_id "edge job that produced it"
+        string job_id "edge job that produced it, up to 128 characters (chunk 264)"
         datetime created_at
         string sender_object_id "Entra object id of who asked (step 6, nullable)"
         string site_id "the site the page looked at (nullable)"
@@ -1818,7 +1818,7 @@ erDiagram
 
     agent_runs {
         uuid id PK
-        string request_id UK "the edge job id; one run per request"
+        string request_id UK "the edge job id, up to 128 characters (chunk 264); one run per request"
         string customer_code "soft tenant key; indexed with claimed_at"
         string channel "teams"
         string status "running | done"
