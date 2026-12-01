@@ -49,6 +49,7 @@ from app.services.access.people.users import (
     user_payload,
 )
 from app.services.access.people.welcome import latest_by_user as latest_welcomes
+from app.services.access.people.welcome import readd_app
 from app.services.access.people.welcome import resend as resend_welcome
 from app.services.access.tenancy.binding_mirror import BindingMirror, InMemoryMirror as InMemoryBindingMirror
 from app.services.access.tenancy.binding_mirror import build_mirror_from_settings as build_binding_mirror
@@ -67,7 +68,7 @@ __all__ = [
     # people: who has access and how they get it
     "Actor", "UserChange", "create_user", "update_user", "invite_user", "get_user", "list_users",
     "user_payload", "touch_last_active", "expire_invites_once", "role_names",
-    "get_user_by_email", "resend_welcome", "latest_welcomes",
+    "get_user_by_email", "resend_welcome", "latest_welcomes", "readd_app",
     "pending_approvals", "request_approval", "expire_approvals",
     # audit
     "record_audit_event", "purge_audit_events",

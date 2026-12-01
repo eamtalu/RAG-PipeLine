@@ -10,6 +10,7 @@ Used by `users.py` (queueing), the access mirror (People) and the admin commands
 
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING
@@ -29,6 +30,11 @@ WORDS = {
     "user_welcome": ("You're invited to eSmart Eye", "Open eSmart Eye to start"),
     "access_restored": ("Your eSmart Eye access has been restored", "Open eSmart Eye to carry on"),
 }
+#: The re-add bell (chunk 263): the same kind as a welcome, so it installs first, in its own words.
+READD_WORDS = ("eSmart Eye is back in your Teams", "Open eSmart Eye to carry on")
+#: How Microsoft refuses a bell to a person without the app ("Failed to find Teams application
+#: '...' within the recipient's installed applications"; seen 28 Nov 2026).
+NOT_INSTALLED = re.compile(r"installed application|not installed", re.I)
 #: The outcomes an Admin may send again; a sent or queued welcome never is, so nobody gets two.
 RESENDABLE = ("refused", "failed", "expired", "not_configured", "skipped")
 
@@ -46,7 +52,8 @@ def kind_for_activation(previous_status: str | None, new_status: str | None) -> 
     return "user_welcome" if previous_status in (None, "pending") else "access_restored"
 
 
-async def queue(db: AsyncSession, user: TeamsUser, kind: str, *, now: datetime) -> TeamsNotification:
+async def queue(db: AsyncSession, user: TeamsUser, kind: str, *, now: datetime,
+                words: tuple[str, str] | None = None) -> TeamsNotification:
     """Write one welcome for one user, by object id or, for an invite, by email; nothing commits.
 
     (invited jo@cust.com) -> queued user_welcome to the email ; (u-sam restored) -> queued
@@ -54,7 +61,7 @@ async def queue(db: AsyncSession, user: TeamsUser, kind: str, *, now: datetime) 
     """
     if kind not in WELCOME_KINDS:
         raise ValueError(f"not a welcome kind: {kind!r}")
-    title, text = WORDS[kind]
+    title, text = words or WORDS[kind]
     row = TeamsNotification(
         id=uuid.uuid4(), customer_code=user.customer_code, object_id=user.object_id,
         email=None if user.object_id else user.email, user_id=user.id, kind=kind,
@@ -118,4 +125,63 @@ async def resend(db: AsyncSession, user: TeamsUser, *, actor: "Actor", now: date
         actor_kind=actor.kind, action="access.welcome_resent", capability_code="manage_users",
         decision="allowed", subject_kind="user", subject_id=user.object_id or user.email,
         text=f"{actor.name or actor.object_id} sent {user.display_name}'s welcome again", at=now)
+    return row
+
+
+def is_not_installed(error: str | None) -> bool:
+    """Whether Microsoft refused a bell because the person does not have the app.
+
+    >>> is_not_installed("NotFound: ... within the recipient's installed applications")
+    True
+    >>> is_not_installed("install: Forbidden: blocked by policy"), is_not_installed(None)
+    (False, False)
+    """
+    return bool(error) and not error.startswith("install:") and bool(NOT_INSTALLED.search(error))
+
+
+async def app_removed_by_object_id(db: AsyncSession, customer_code: str) -> dict[str, str]:
+    """The people whose newest answered bell was refused as "not installed", and when (chunk 263).
+
+    (Sam: sent 09:00, refused not installed 10:00) -> {"u-sam": "...10:00..."} ; (sent again at
+    11:00) -> {} ; (refused for another reason) -> {}
+    """
+    rows = (await db.execute(
+        select(TeamsNotification.object_id, TeamsNotification.status, TeamsNotification.error,
+               TeamsNotification.created_at)
+        .where(TeamsNotification.customer_code == customer_code,
+               TeamsNotification.object_id.is_not(None),
+               TeamsNotification.status.in_(("sent", "refused")))
+        .order_by(TeamsNotification.created_at))).all()
+    newest: dict[str, tuple[str, str | None, datetime]] = {}
+    for object_id, status, error, created_at in rows:
+        # only an answer about the app itself counts; a refusal for another reason says nothing
+        if status == "sent" or is_not_installed(error):
+            newest[object_id] = (status, error, created_at)
+    return {oid: at.isoformat() for oid, (status, _e, at) in newest.items() if status == "refused"}
+
+
+async def readd_app(db: AsyncSession, user: TeamsUser, *, actor: "Actor", now: datetime) -> TeamsNotification:
+    """Install eSmart Eye again for someone who removed it, with one bell; audited (chunk 263).
+
+    (Sam, active, app removed) -> a queued welcome-kind row "eSmart Eye is back in your Teams" ;
+    (one already on its way) -> ValueError ; (an invite not signed in yet) -> ValueError
+    """
+    # Step 1: Only a signed-in, active person can have removed the app; an invite uses Send again
+    if user.object_id is None:
+        raise ValueError(f"{user.display_name} has not signed in yet; use Send again for the invite")
+    if user.status != "active":
+        raise ValueError(f"{user.display_name} is {user.status}; restore them first")
+    queued = (await db.execute(
+        select(TeamsNotification.id)
+        .where(TeamsNotification.user_id == user.id, TeamsNotification.kind.in_(WELCOME_KINDS),
+               TeamsNotification.status == "queued").limit(1))).first()
+    if queued is not None:
+        raise ValueError(f"a bell for {user.display_name} is already on its way")
+    # Step 2: The same kind as a welcome, so the edge installs the app before it rings
+    row = await queue(db, user, "user_welcome", now=now, words=READD_WORDS)
+    await audit.record_event(
+        db, user.customer_code, actor_object_id=actor.object_id, actor_name=actor.name,
+        actor_kind=actor.kind, action="access.app_readded", capability_code="manage_users",
+        decision="allowed", subject_kind="user", subject_id=user.object_id,
+        text=f"{actor.name or actor.object_id} re-added eSmart Eye for {user.display_name}", at=now)
     return row

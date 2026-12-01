@@ -173,6 +173,28 @@ async def _resend_welcome(db: AsyncSession, job: QuestionJob, record: records.Ac
     return f"welcome sent again to {user.display_name}"
 
 
+async def _readd_app(db: AsyncSession, job: QuestionJob, record: records.AccessRecord,
+                     actor: users.Actor, payload: dict, now: datetime) -> str:
+    """Install eSmart Eye again for someone who removed it, with one bell (chunk 263).
+
+    (admin, {object_id: u-sam}) -> "eSmart Eye re-added for Sam Super; ..." ; (no manage_users,
+    unknown person, or one already on its way) -> Refused
+    """
+    # Step 1: The same right as inviting, because it puts the app in a colleague's Teams
+    decision = records.decide(record, "manage_users")
+    if not decision.is_allowed:
+        raise Refused(decision.reason)
+    user = await users.get_user(db, job.customer_code, str(payload.get("object_id") or "").strip())
+    if user is None:
+        raise Refused("no such person")
+    # Step 2: Queue the install and the bell; the service refuses with its reason
+    try:
+        await welcome.readd_app(db, user, actor=actor, now=now)
+    except ValueError as exc:
+        raise Refused(str(exc)) from None
+    return f"eSmart Eye re-added for {user.display_name}; they get a bell when it is in"
+
+
 async def _invite(db: AsyncSession, job: QuestionJob, record: records.AccessRecord,
                   actor: users.Actor, payload: dict, email: str, now: datetime) -> CommandOutcome:
     """Invite a person by email from the Admin tab (step 43), or queue it where it needs approval.
@@ -377,6 +399,7 @@ _HANDLERS = {
     "access_request": _request,
     "access_undo": _undo,
     "access_resend_welcome": _resend_welcome,
+    "access_readd_app": _readd_app,
 }
 
 
