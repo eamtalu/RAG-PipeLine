@@ -20,7 +20,7 @@ from app.services.access import audit
 from app.services.access.authorization import matrix as matrix_file
 from app.services.access.authorization import records
 from app.services.access.authorization import roles
-from app.services.access.people import approvals, users, welcome
+from app.services.access.people import access_requests, approvals, users, welcome
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, envelope, write_if_changed
 from app.services.teams.mirror_rows import invite_key
 from app.settings import settings
@@ -110,6 +110,15 @@ async def mirror_customer(db: AsyncSession, mirror: MirrorWriter, customer_code:
     for row_type, payload in (("roles", await roles_payload(db, customer_code)), ("users", listing),
                               ("approvals", queue), ("audit", log)):
         env = envelope(row_type, customer_code, payload=payload, as_of=as_of, now=stamp)
+        written += int(await write_if_changed(mirror, tracker, env, now=stamp))
+    # Step 3: Each person's newest own access request (chunk 265), for them to read before they
+    # have a record; the row expires on its own 14 days after it last changed
+    requested = await access_requests.newest_per_requester(
+        db, customer_code, since=now - access_requests.EDGE_ROW_WINDOW)
+    for object_id, row in requested.items():
+        env = envelope("access_request", customer_code,
+                       payload=access_requests.request_payload(row, names),
+                       as_of=as_of, now=stamp, user_id=object_id)
         written += int(await write_if_changed(mirror, tracker, env, now=stamp))
     return written
 

@@ -24,6 +24,9 @@ Row types so far:
 - users (step 7): the customer's users as the Admin tab lists them (no secrets).
 - approvals (step 7): the pending and recent approvals, for the queue and the badge.
 - audit (step 7): the latest audit events, for the Admin tab's list.
+- access_request (chunk 265): one person's newest access request and its state (pending,
+  approved, declined, withdrawn, expired), keyed by their object id, for the person to read
+  before they have a record; never the email.
 - invite_access (step 43): one pending invite, keyed by the hash of the invited email (never the
   email itself), so the edge can tell a first sign-in that it has been invited. Removed when the
   invite is claimed, withdrawn or expires.
@@ -111,6 +114,11 @@ KEY_LAYOUT: dict[str, KeySpec] = {
     #: step 43: a pending invite; user_id carries invite_key(email), not an object id
     "invite_access": KeySpec(
         pk=f"{KEY_PREFIX}#{{customer_code}}", sk="INVITE#{user_id}", ttl_seconds=None
+    ),
+    #: chunk 265: one person's newest access request, keyed by their object id (they have no
+    #: record yet); gone 14 days after it last changed
+    "access_request": KeySpec(
+        pk=f"{KEY_PREFIX}#{{customer_code}}", sk="REQUEST#{user_id}", ttl_seconds=14 * 86400
     ),
     "exec_home": KeySpec(pk=f"{KEY_PREFIX}#{{customer_code}}", sk="EXEC#HOME", ttl_seconds=7200),
     "advisories": KeySpec(pk=f"{KEY_PREFIX}#{{customer_code}}", sk="ADVISORIES", ttl_seconds=None),

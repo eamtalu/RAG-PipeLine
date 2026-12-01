@@ -14,13 +14,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.persistence.models.access import AccessApproval, TeamsUserCapability
 from app.services.access import audit
 from app.services.access.authorization.matrix import ALLOWED
-from app.services.access.people import users
+from app.services.access.people import users, welcome
 
 logger = logging.getLogger(__name__)
 
 #: The reference prefix per kind, as screen 07 shows them (USR-2041, ACC-311).
 PREFIXES = {"create_user": "USR", "change_role": "USR", "grant_capability": "ACC",
-            "add_sites": "ACC", "run_action": "ACT", "export": "EXP"}
+            "add_sites": "ACC", "run_action": "ACT", "export": "EXP",
+            # chunk 265: a person without access asking for it themselves
+            "access_request": "USR"}
 KINDS = tuple(PREFIXES)
 
 
@@ -162,6 +164,16 @@ async def _apply(db: AsyncSession, row: AccessApproval, actor: users.Actor, now:
         else:
             await users.update_user(db, row.customer_code, payload["object_id"], change=change,
                                     actor=actor, now=now)
+    elif row.kind == "access_request":
+        # chunk 265: the person asked for themselves and has signed in, so they become an active
+        # user at once, with the approver's changes, and are told in their own words
+        user = await users.create_user(
+            db, row.customer_code, payload["object_id"], actor=actor, now=now, send_welcome=False,
+            change=users.UserChange(display_name=payload.get("display_name"),
+                                    email=payload.get("email"), role_code=payload.get("role"),
+                                    all_sites=payload.get("all_sites"),
+                                    site_ids=tuple(payload.get("site_ids") or ()), status="active"))
+        await welcome.queue(db, user, "user_welcome", now=now, words=welcome.APPROVED_WORDS)
     # run_action and export: the step that runs actions (step 8) applies them; approved here only
     await db.flush()
 
@@ -177,6 +189,13 @@ def _date(value):
     from datetime import date
 
     return date.fromisoformat(value) if value else None
+
+
+async def get(db: AsyncSession, customer_code: str, reference: str) -> AccessApproval | None:
+    """One request of a customer by its reference; None when there is none."""
+    return (await db.execute(
+        select(AccessApproval).where(AccessApproval.customer_code == customer_code,
+                                     AccessApproval.reference == reference))).scalar_one_or_none()
 
 
 async def withdraw(db: AsyncSession, customer_code: str, reference: str, *, by: str, by_name: str | None,

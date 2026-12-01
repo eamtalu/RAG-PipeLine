@@ -30,6 +30,8 @@ WORDS = {
     "user_welcome": ("You're invited to eSmart Eye", "Open eSmart Eye to start"),
     "access_restored": ("Your eSmart Eye access has been restored", "Open eSmart Eye to carry on"),
 }
+#: The bell for an approved access request (chunk 265): the welcome kind, in its own words.
+APPROVED_WORDS = ("Your eSmart Eye access is approved", "Open eSmart Eye to start")
 #: The re-add bell (chunk 263): the same kind as a welcome, so it installs first, in its own words.
 READD_WORDS = ("eSmart Eye is back in your Teams", "Open eSmart Eye to carry on")
 #: How Microsoft refuses a bell to a person without the app: "Failed to find Teams application

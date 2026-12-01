@@ -1526,7 +1526,7 @@ erDiagram
         uuid id PK
         string customer_code FK "customers"
         string reference "USR-2041, ACC-311, ACT-17; unique per customer"
-        string kind "create_user | change_role | grant_capability | add_sites | run_action | export"
+        string kind "create_user | change_role | grant_capability | add_sites | run_action | export | access_request (chunk 265: a person asking for themselves)"
         string requested_by "object id"
         string requested_by_name
         string requested_via "ask | admin | advisory"
