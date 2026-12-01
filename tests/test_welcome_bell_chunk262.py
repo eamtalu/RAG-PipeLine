@@ -254,3 +254,21 @@ async def test_an_admin_sends_a_refused_welcome_again_and_a_supervisor_may_not()
     assert next(u for u in listing if u["email"] == JO)["welcome"]["status"] == "queued"
     with pytest.raises(Refused, match="on its way"):
         await admin_commands.run(_job("u-ada", {"email": JO}), mirror=mirror, now=NOW)
+
+
+# ==================================================== 5. which directory an invite is reached in
+# Found live on 1 Dec 2026: tmp-live is bound to two directories, and the owner's own invite was
+# refused with "this person's Microsoft directory is not known yet", because an invited person
+# has never signed in. Their email domain names the directory: inviting already requires it.
+
+
+async def test_an_invite_is_reached_in_the_directory_its_email_domain_belongs_to():
+    async with async_session() as s:
+        s.add(TeamsTenantBinding(tenant_id="tenant-262-other", customer_code=CC, enabled=True,
+                                 email_domains=[]))
+        await s.commit()
+        await users.invite_user(s, CC, JO, change=_change(), actor=SUPER, now=NOW)
+        await s.commit()
+    poster = _Poster()
+    assert await _deliver(poster) == {"sent": 1}
+    assert poster.payloads[0]["tenant_id"] == TENANT

@@ -171,10 +171,14 @@ async def deliver_pending(poster: BellPoster, *, session_factory=None, now: date
         # the Entra directories bound to each customer; Microsoft finds a person only through
         # their own, and a customer can have more than one
         bound: dict[str, list[str]] = {}
+        # an invited person has never signed in; their email domain names their directory
+        domains: dict[str, dict[str, set[str]]] = {}
         if rows:
             for binding in await TeamsBindingRepository(db).list_all():
                 if binding.enabled:
                     bound.setdefault(binding.customer_code, []).append(binding.tenant_id)
+                    domains.setdefault(binding.customer_code, {})[binding.tenant_id] = {
+                        d.lower() for d in (binding.email_domains or [])}
         is_off: str | None = None
         for row in rows:
             # Step 1: What would be pointless to try is closed without a call: the bell is not
@@ -184,7 +188,8 @@ async def deliver_pending(poster: BellPoster, *, session_factory=None, now: date
             elif now - (row.hold_until or row.created_at) > MAX_AGE:
                 outcome = Handed("expired", "too old to send late")
             else:
-                tenant = await _tenant_of(db, row, bound.get(row.customer_code, []))
+                tenant = await _tenant_of(db, row, bound.get(row.customer_code, []),
+                                          domains.get(row.customer_code, {}))
                 if isinstance(tenant, Handed):
                     outcome = tenant
                 else:
@@ -226,18 +231,27 @@ async def _skip_oldest_held(db: AsyncSession, *, now: datetime, only: list[str] 
     return int(closed.rowcount or 0)
 
 
-async def _tenant_of(db: AsyncSession, row: TeamsNotification, bound: list[str]) -> str | Handed:
+async def _tenant_of(db: AsyncSession, row: TeamsNotification, bound: list[str],
+                     domains: dict[str, set[str]] | None = None) -> str | Handed:
     """The Entra directory to reach one person through, or why it cannot be told.
 
     (Sam last used the app from "t-office") -> "t-office" ; (not known, one directory bound)
-    -> that one ; (not known, two bound) -> refused: guessing would ask the wrong directory
+    -> that one ; (invite jo@becsi.co.uk, two bound, one owns becsi.co.uk) -> that one ;
+    (not known, two bound) -> refused: guessing would ask the wrong directory
     """
+    # Step 1: The directory the person last used the app from, when it is still bound
     person = await access.get_user(db, row.customer_code, row.object_id) if row.object_id else None
     own = person.tenant_id if person is not None else None
     if own and own in bound:
         return own
     if len(bound) == 1:
         return bound[0]
+    # Step 2: An invite by email is reached in the one directory that owns its domain, because
+    # inviting already required the domain to be one of the customer's (found live, 1 Dec 2026)
+    domain = row.email.rsplit("@", 1)[-1].lower() if row.email and "@" in row.email else None
+    owners = [t for t in bound if domain and domain in (domains or {}).get(t, set())]
+    if len(owners) == 1:
+        return owners[0]
     if not bound:
         return Handed("refused", "the customer has no Teams directory bound")
     return Handed("refused", "this person's Microsoft directory is not known yet; it is learned "
