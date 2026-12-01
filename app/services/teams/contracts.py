@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, model_validator
 #: Logged by both sides at start-up, so an operator can see which revision each runs. The
 #: schema_version fields below stay: every addition since v2 is optional, so an older side
 #: ignores what it does not know and a newer side fills in defaults.
-CONTRACT_REVISION = "3.35"
+CONTRACT_REVISION = "3.36"
 
 
 def _now() -> datetime:
@@ -43,6 +43,10 @@ def _now() -> datetime:
 #:   sends a refused or failed welcome bell again; a sent or queued one is refused);
 #: access_readd_app {object_id} (3.35, chunk 263: an Admin installs eSmart Eye again for someone
 #:   who removed it, with one bell; refused while one is on its way);
+#: access_self_request {email, role, site_ids?, all_sites?, reason?} and access_request_withdraw {}
+#:   (3.36, chunk 265: a person with no record asks for access themselves, or takes it back; the
+#:   edge sends them with the email from the verified token, never from the page; access_decide
+#:   on such a request needs Create & edit users allowed);
 #: advisory_act {advisory_id | advisory_ids: [..50], action: acknowledge | assign | snooze | dismiss |
 #:   resolve, assignee?, minutes? | until?} (the Advisories tab's buttons; step 9; step 17 acts on a
 #:   selection or a group at once, each advisory checked and audited on its own).
@@ -109,6 +113,8 @@ ACCESS_COMMAND_KINDS = (
     "access_claim",
     "access_resend_welcome",
     "access_readd_app",
+    "access_self_request",
+    "access_request_withdraw",
     "advisory_act",
     "demo_act",
     "task_create",
@@ -157,6 +163,10 @@ class Command(BaseModel):
         "access_claim",
         "access_resend_welcome",
         "access_readd_app",
+        "access_self_request",
+        "access_request_withdraw",
+        "access_self_request",
+        "access_request_withdraw",
         "advisory_act",
         "demo_act",
         "task_create",

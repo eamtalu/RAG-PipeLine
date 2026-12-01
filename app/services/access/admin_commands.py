@@ -19,7 +19,7 @@ from app.services.access import edge_mirror as access_mirror
 from app.services.access.authorization import matrix as matrix_file
 from app.services.access.authorization import records
 from app.services.access.authorization import roles
-from app.services.access.people import approvals, users, welcome
+from app.services.access.people import access_requests, approvals, users, welcome
 from app.services.teams.command_outcome import CommandOutcome, Refused, receipt
 from app.services.teams.contracts import ACCESS_COMMAND_KINDS, QuestionJob
 from app.services.teams.mirror import MirrorWriter, build_mirror_writer_from_settings
@@ -53,6 +53,10 @@ async def run(job: QuestionJob, *, session_factory=None, mirror: MirrorWriter | 
             # Step 1a: A claim comes from a person with no record yet, so it cannot be decided by
             # one; claim_invite checks the invite, the domain and the object id instead
             outcome = await _claim(db, job, actor, payload, now)
+        elif command.kind in _SELF_REQUEST_HANDLERS:
+            # Step 1b: A person's own access request (chunk 265) comes from someone with no record
+            # either; the service checks their domain and that they have no user yet
+            outcome = await _SELF_REQUEST_HANDLERS[command.kind](db, job, payload, now)
         else:
             # Step 1: The actor's own record decides, so a forged job cannot act beyond its sender
             record = await records.access_record_for(db, job.customer_code, job.sender_object_id)
@@ -171,6 +175,40 @@ async def _resend_welcome(db: AsyncSession, job: QuestionJob, record: records.Ac
     except ValueError as exc:
         raise Refused(str(exc)) from None
     return f"welcome sent again to {user.display_name}"
+
+
+def _requester(job: QuestionJob, payload: dict) -> access_requests.Requester:
+    # the object id is the job's sender and the email the edge read from the verified token
+    return access_requests.Requester(object_id=job.sender_object_id,
+                                     email=str(payload.get("email") or "") or None,
+                                     name=job.sender_name)
+
+
+async def _self_request(db: AsyncSession, job: QuestionJob, payload: dict, now: datetime) -> str:
+    """A person with no record asks for access themselves (chunk 265).
+
+    (jo@cust.com, supervisor, [BRI]) -> "request sent · USR-14" ; (already a user, outside
+    the domains, unknown role) -> Refused with the reason
+    """
+    choice = access_requests.Choice(
+        role=str(payload.get("role") or ""), site_ids=tuple(payload.get("site_ids") or ()),
+        all_sites=bool(payload.get("all_sites")), reason=payload.get("reason") or None)
+    try:
+        row = await access_requests.submit(db, job.customer_code, _requester(job, payload), choice,
+                                           now=now)
+    except ValueError as exc:
+        raise Refused(str(exc)) from None
+    return f"request sent · {row.reference}"
+
+
+async def _withdraw_self_request(db: AsyncSession, job: QuestionJob, payload: dict,
+                                 now: datetime) -> str:
+    """A person takes their own pending access request back (chunk 265)."""
+    try:
+        row = await access_requests.withdraw(db, job.customer_code, _requester(job, payload), now=now)
+    except ValueError as exc:
+        raise Refused(str(exc)) from None
+    return f"request withdrawn · {row.reference}"
 
 
 async def _readd_app(db: AsyncSession, job: QuestionJob, record: records.AccessRecord,
@@ -319,6 +357,17 @@ async def _retire_role(db: AsyncSession, job: QuestionJob, record: records.Acces
 
 async def _decide(db: AsyncSession, job: QuestionJob, record: records.AccessRecord,
                   actor: users.Actor, payload: dict, now: datetime) -> str:
+    # chunk 265: a person's own access request is decided by the right to create users
+    found = await approvals.get(db, job.customer_code, str(payload.get("reference") or ""))
+    if found is not None and found.kind == access_requests.KIND:
+        try:
+            row = await access_requests.decide(
+                db, job.customer_code, found.reference, record=record,
+                approve=bool(payload.get("approve")), changes=payload.get("changes") or None,
+                note=payload.get("note"), now=now)
+        except ValueError as exc:
+            raise Refused(str(exc)) from None
+        return f"{row.status} {row.reference} · {row.title}"
     decision = records.decide(record, "approve")
     if not decision.is_allowed:
         raise Refused(decision.reason)
@@ -388,6 +437,12 @@ async def _undo(db: AsyncSession, job: QuestionJob, record: records.AccessRecord
         return f"undone · invite for {user.display_name} withdrawn"
     raise ValueError("an undo names a reference, an object_id or an email")
 
+
+#: chunk 265: commands from a person with no record, decided by the service, not by a record
+_SELF_REQUEST_HANDLERS = {
+    "access_self_request": _self_request,
+    "access_request_withdraw": _withdraw_self_request,
+}
 
 _HANDLERS = {
     "access_set_user": _set_user,

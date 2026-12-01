@@ -80,6 +80,15 @@ def _check(change: UserChange, customer_sites: set[str],
             raise ValueError(f"unknown state {state!r} for {code}")
 
 
+async def validate_change(db: AsyncSession, customer_code: str, change: UserChange) -> None:
+    """Refuse a change naming a role, site, state or capability the customer does not have.
+
+    (role "supervisor", sites (BRI,)) -> None ; (role "pilot") -> ValueError "unknown role"
+    """
+    _check(change, await _customer_sites(db, customer_code),
+           await roles.customer_roles(db, customer_code))
+
+
 async def _customer_sites(db: AsyncSession, customer_code: str) -> set[str]:
     rows = (await db.execute(
         select(TenantSite.site_id).where(TenantSite.customer_code == customer_code))).scalars()

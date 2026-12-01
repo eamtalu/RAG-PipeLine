@@ -1,5 +1,10 @@
 {
   "key_layout": {
+    "access_request": {
+      "pk": "EYE#{customer_code}",
+      "sk": "REQUEST#{user_id}",
+      "ttl_seconds": 1209600
+    },
     "advisories": {
       "pk": "EYE#{customer_code}",
       "sk": "ADVISORIES",
@@ -1647,6 +1652,8 @@
                 "access_claim",
                 "access_resend_welcome",
                 "access_readd_app",
+                "access_self_request",
+                "access_request_withdraw",
                 "advisory_act",
                 "demo_act",
                 "task_create",
@@ -1833,5 +1840,5 @@
       "type": "object"
     }
   },
-  "revision": "3.35"
+  "revision": "3.36"
 }

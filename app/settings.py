@@ -540,6 +540,8 @@ class Settings(BaseSettings):
     teams_undo_minutes: int = 10
     # step 43: an email invite not claimed within this many days expires
     teams_invite_days: int = 7
+    # chunk 265: a person's own access request waits this many days for a decision
+    teams_access_request_days: int = 7
     # The advisories loop (step 9) ticks this often; each agent runs on its own cadence (the
     # advisory_agents table, seeded from the registry: delivery 5 min, stock 15, location 30).
     teams_advisories_tick_seconds: float = 30.0
