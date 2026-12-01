@@ -270,3 +270,47 @@ async def test_deciding_an_access_request_by_command_needs_create_and_edit_users
     done = await admin_commands.run(_job("u-oli", "access_decide", approve),
                                     mirror=InMemoryMirrorWriter(), now=NOW)
     assert done.text.startswith(f"approved {row.reference}")
+
+
+# ==================================================== 6. asking for another role (chunk 270)
+# Owner's decision of 1 Dec 2026: someone who already has access can ask for more sites (the existing
+# add_sites request) or another role. A role request is decided like an access request: only by
+# Create & edit users allowed, so nobody asks their way to Admin past someone who cannot manage users.
+
+
+async def _role_request(object_id="u-sue", role="ops_manager", now=NOW):
+    async with async_session() as s:
+        row = await access_requests.submit_role_request(s, CC, object_id, role, reason="covering", now=now)
+        await s.commit()
+        return row
+
+
+async def test_a_person_asks_for_another_role_and_one_pending_request_is_kept():
+    row = await _role_request()
+    assert row.kind == "role_request" and row.reference.startswith("USR-")
+    assert row.payload == {"object_id": "u-sue", "role": "ops_manager"}
+    assert row.title == "Role: Sue Super → Ops manager" and row.detail == "covering"
+    assert (await _role_request(role="admin")).reference == row.reference
+
+
+@pytest.mark.parametrize("object_id, role, words", [
+    ("u-sue", "supervisor", "already"), ("u-sue", "pilot", "unknown role"), ("u-nobody", "admin", "no active"),
+])
+async def test_what_a_role_request_refuses(object_id, role, words):
+    with pytest.raises(ValueError, match=words):
+        await _role_request(object_id, role)
+
+
+async def test_a_role_request_is_decided_by_create_and_edit_users_and_changes_the_role():
+    row = await _role_request()
+    with pytest.raises(ValueError, match="Create & edit users"):
+        await _decide(row.reference, by="u-sue", approve=True)
+    await _decide(row.reference, by="u-ada", approve=True)
+    async with async_session() as s:
+        assert (await users.get_user(s, CC, "u-sue")).role_code == "ops_manager"
+
+
+async def test_asking_for_a_role_by_command():
+    done = await admin_commands.run(_job("u-sue", "access_request", {"role": "ops_manager"}),
+                                    mirror=InMemoryMirrorWriter(), now=NOW)
+    assert done.text.startswith("requested · USR-")
