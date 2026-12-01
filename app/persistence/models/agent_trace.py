@@ -29,7 +29,7 @@ class AgentTrace(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     trace_id: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
-    request_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    request_id: Mapped[str] = mapped_column(String(128), nullable=False)  # chunk 264: claim job ids
     customer_code: Mapped[str] = mapped_column(String(64), nullable=False)
     principal_id: Mapped[str] = mapped_column(String(128), nullable=False)
     principal_kind: Mapped[str] = mapped_column(String(16), nullable=False)  # user | service

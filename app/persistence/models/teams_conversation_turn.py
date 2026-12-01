@@ -45,7 +45,7 @@ class TeamsConversationTurn(Base):
     # timestamp alone cannot order them. 0 = the question, 1 = the answer.
     position: Mapped[int] = mapped_column(SmallInteger, nullable=False, default=0, server_default="0")
     content: Mapped[str] = mapped_column(Text, nullable=False)
-    job_id: Mapped[str | None] = mapped_column(String(64), nullable=True)  # edge job that produced it
+    job_id: Mapped[str | None] = mapped_column(String(128), nullable=True)  # edge job that produced it
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
     # --- the Ask history (step 6); on both rows of an exchange where it names the exchange, on the

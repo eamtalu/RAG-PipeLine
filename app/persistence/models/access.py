@@ -213,7 +213,7 @@ class AuditEvent(Base):
     subject_kind: Mapped[str | None] = mapped_column(String(32), nullable=True)
     subject_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     site_id: Mapped[str | None] = mapped_column(String(16), nullable=True)
-    request_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    request_id: Mapped[str | None] = mapped_column(String(128), nullable=True)  # chunk 264
     trace_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     text: Mapped[str] = mapped_column(Text, nullable=False)  # the sentence the audit list shows
     detail: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
