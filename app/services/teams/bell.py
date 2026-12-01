@@ -236,7 +236,8 @@ async def _tenant_of(db: AsyncSession, row: TeamsNotification, bound: list[str],
     """The Entra directory to reach one person through, or why it cannot be told.
 
     (Sam last used the app from "t-office") -> "t-office" ; (not known, one directory bound)
-    -> that one ; (invite jo@becsi.co.uk, two bound, one owns becsi.co.uk) -> that one ;
+    -> that one ; (invite jo@becsi.co.uk, or Jo signed in but not learned, two bound, one owns
+    becsi.co.uk) -> that one ;
     (not known, two bound) -> refused: guessing would ask the wrong directory
     """
     # Step 1: The directory the person last used the app from, when it is still bound
@@ -246,9 +247,11 @@ async def _tenant_of(db: AsyncSession, row: TeamsNotification, bound: list[str],
         return own
     if len(bound) == 1:
         return bound[0]
-    # Step 2: An invite by email is reached in the one directory that owns its domain, because
-    # inviting already required the domain to be one of the customer's (found live, 1 Dec 2026)
-    domain = row.email.rsplit("@", 1)[-1].lower() if row.email and "@" in row.email else None
+    # Step 2: Otherwise the one directory that owns the person's email domain: the invite's
+    # address, or the signed-in person's own email when their directory is not learned yet
+    # (both found live, 1 Dec 2026)
+    email = row.email or (person.email if person is not None else None)
+    domain = email.rsplit("@", 1)[-1].lower() if email and "@" in email else None
     owners = [t for t in bound if domain and domain in (domains or {}).get(t, set())]
     if len(owners) == 1:
         return owners[0]

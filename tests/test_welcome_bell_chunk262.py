@@ -371,3 +371,18 @@ async def test_an_admin_re_adds_the_app_by_command():
     listing = json.loads(mirror.items[(f"EYE#{CC}", "USERS")].payload_json)["users"]
     sam = next(u for u in listing if u["object_id"] == "u-sam")
     assert sam["app_removed_at"] == NOW.isoformat() and sam["welcome"]["status"] == "queued"
+
+
+async def test_a_signed_in_person_whose_directory_is_unknown_is_reached_through_their_email_domain():
+    # found live on 1 Dec 2026: after the owner's claim their directory was not known yet, and a
+    # routine bell (addressed by object id) was refused with two directories bound
+    async with async_session() as s:
+        s.add(TeamsTenantBinding(tenant_id="tenant-262-other", customer_code=CC, enabled=True,
+                                 email_domains=[]))
+        await users.create_user(s, CC, "u-sam", change=_change(display_name="Sam", email="sam@cust262.example"),
+                                actor=SUPER, now=NOW, send_welcome=False)
+        await s.commit()
+    await _routine_bell("u-sam", "queued", None, NOW)
+    poster = _Poster()
+    assert await _deliver(poster) == {"sent": 1}
+    assert poster.payloads[0]["tenant_id"] == TENANT
