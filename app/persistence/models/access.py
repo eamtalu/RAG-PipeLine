@@ -133,6 +133,9 @@ class TeamsUser(Base):
     tenant_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     # step 43: when an email invite was claimed at the first sign-in; NULL for users added by id
     claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # chunk 266: when an Admin last re-added eSmart Eye for the person ("Re-add app and notify"),
+    # so the page shows the pin screen again if they confirmed it before then; NULL when never
+    app_readded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class TeamsUserSite(Base):

@@ -182,8 +182,10 @@ async def readd_app(db: AsyncSession, user: TeamsUser, *, actor: "Actor", now: d
                TeamsNotification.status == "queued").limit(1))).first()
     if queued is not None:
         raise ValueError(f"a bell for {user.display_name} is already on its way")
-    # Step 2: The same kind as a welcome, so the edge installs the app before it rings
+    # Step 2: The same kind as a welcome, so the edge installs the app before it rings; the
+    # moment is kept on the user so their next open shows the pin screen again (chunk 266)
     row = await queue(db, user, "user_welcome", now=now, words=READD_WORDS)
+    user.app_readded_at = now
     await audit.record_event(
         db, user.customer_code, actor_object_id=actor.object_id, actor_name=actor.name,
         actor_kind=actor.kind, action="access.app_readded", capability_code="manage_users",

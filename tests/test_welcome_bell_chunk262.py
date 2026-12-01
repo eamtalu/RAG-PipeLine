@@ -155,7 +155,8 @@ async def test_people_lists_the_newest_welcome_of_each_person():
     async with async_session() as s:
         await users.invite_user(s, CC, JO, change=_change(), actor=SUPER, now=NOW)
         await s.commit()
-    await _deliver(_Poster(bell.Handed("refused", "install: Forbidden: App is blocked by app permission policy")))
+    blocked = "install: Forbidden: App is blocked by app permission policy"
+    await _deliver(_Poster(bell.Handed("refused", blocked)))
     async with async_session() as s:
         shown = await welcome.latest_by_user(s, CC)
         [jo] = await users.list_users(s, CC)
@@ -391,10 +392,40 @@ async def test_a_signed_in_person_whose_directory_is_unknown_is_reached_through_
     async with async_session() as s:
         s.add(TeamsTenantBinding(tenant_id="tenant-262-other", customer_code=CC, enabled=True,
                                  email_domains=[]))
-        await users.create_user(s, CC, "u-sam", change=_change(display_name="Sam", email="sam@cust262.example"),
-                                actor=SUPER, now=NOW, send_welcome=False)
+        await users.create_user(s, CC, "u-sam", actor=SUPER, now=NOW, send_welcome=False,
+                                change=_change(display_name="Sam", email="sam@cust262.example"))
         await s.commit()
     await _routine_bell("u-sam", "queued", None, NOW)
     poster = _Poster()
     assert await _deliver(poster) == {"sent": 1}
     assert poster.payloads[0]["tenant_id"] == TENANT
+
+
+# ==================================================== 7. the pin screen again after a re-add (chunk 266)
+# Owner's decision of 1 Dec 2026: after an Admin re-adds the app, the person sees "Pin eSmart Eye"
+# once more. The access record says when the app was last re-added; the page compares it with
+# when the person last pressed OK (preference app.pin_tip_seen_at).
+
+
+async def test_a_re_add_is_remembered_on_the_user_and_travels_in_their_access_record():
+    from app.services.access.authorization import records as access_records
+
+    await _sam()
+    later = NOW + timedelta(hours=3)
+    async with async_session() as s:
+        [sam] = await users.list_users(s, CC)
+        assert (await access_records.record_for_user(s, sam)).as_payload()["app_readded_at"] is None
+        await welcome.readd_app(s, sam, actor=SUPER, now=later)
+        await s.commit()
+        [sam] = await users.list_users(s, CC)
+        payload = (await access_records.record_for_user(s, sam)).as_payload()
+    assert sam.app_readded_at == later
+    assert payload["app_readded_at"] == later.isoformat()
+
+
+def test_the_app_remembers_when_the_pin_tip_was_last_confirmed():
+    from app.services.preferences import areas
+
+    stamp = "2026-12-01T15:20:00+00:00"
+    assert areas.validate("app", {"pin_tip_seen_at": stamp}) == {"pin_tip_seen_at": stamp}
+    assert areas.defaults("app")["pin_tip_seen_at"] is None

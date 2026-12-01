@@ -33,8 +33,11 @@ class App(_Area):
     default_site: str | None = None
     #: Open until the person hides it, as the app has always started.
     is_history_open: bool = True
-    #: chunk 265: the person pressed OK on the "pin eSmart Eye" screen, which shows only once
+    #: chunk 265: the person pressed OK on the "pin eSmart Eye" screen at least once
     has_seen_pin_tip: bool = False
+    #: chunk 266: when they last pressed it (ISO time); the screen shows again when an Admin
+    #: re-added the app after this moment. None for an OK given before chunk 266.
+    pin_tip_seen_at: Annotated[str, StringConstraints(max_length=40)] | None = None
 
 
 #: The most days an Admin may set for a line search. A week of lines limited to a site took

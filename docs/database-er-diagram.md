@@ -1505,6 +1505,7 @@ erDiagram
         string tenant_id "the Entra directory the person last used the app from (chunk 253); the bell needs it"
         datetime deactivated_at
         datetime claimed_at "when an email invite was claimed at the first sign-in"
+        datetime app_readded_at "when an Admin last re-added the app (chunk 266)"
     }
 
     teams_user_sites {
