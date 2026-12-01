@@ -102,6 +102,10 @@ async def decide(db: AsyncSession, customer_code: str, reference: str, *, approv
     )).scalar_one_or_none()
     if row is None or row.status != "pending":
         raise ValueError(f"approval {reference!r} is not pending")
+    # Step 0: Nobody decides their own request (chunk 271), checked here because every decision
+    # of every kind passes through, so no caller can skip it
+    if row.requested_by == decided_by:
+        raise ValueError("You cannot decide your own request; another person who may approve it decides it.")
     # Step 1: Record the decision first, so a failure in applying it leaves a declined-looking
     # row rather than a silently re-runnable one
     row.status = "approved" if approve else "declined"

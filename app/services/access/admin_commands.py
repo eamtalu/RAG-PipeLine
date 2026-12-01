@@ -63,7 +63,14 @@ async def run(job: QuestionJob, *, session_factory=None, mirror: MirrorWriter | 
             if record is None or not record.is_active:
                 raise Refused("you have no active access record")
             handler = _HANDLERS[command.kind]
+            # Step 1c: Count who may manage people before and after, and undo a change that leaves
+            # nobody (chunk 271), because then only a developer could repair the customer
+            managers_before = await users.count_user_managers(db, job.customer_code)
             outcome = await handler(db, job, record, actor, payload, now)
+            await db.flush()
+            if managers_before > 0 and await users.count_user_managers(db, job.customer_code) == 0:
+                await db.rollback()
+                raise Refused(LAST_MANAGER_REFUSAL)
         if isinstance(outcome, str):
             outcome = CommandOutcome(outcome)
         await db.commit()
@@ -372,10 +379,13 @@ async def _decide(db: AsyncSession, job: QuestionJob, record: records.AccessReco
         raise Refused(decision.reason)
     reference = str(payload.get("reference") or "")
     approve = bool(payload.get("approve"))
-    row = await approvals.decide(db, job.customer_code, reference, approve=approve,
-                                 decided_by=actor.object_id, decided_by_name=actor.name,
-                                 changes=payload.get("changes") or None, note=payload.get("note"),
-                                 now=now)
+    try:
+        row = await approvals.decide(db, job.customer_code, reference, approve=approve,
+                                     decided_by=actor.object_id, decided_by_name=actor.name,
+                                     changes=payload.get("changes") or None, note=payload.get("note"),
+                                     now=now)
+    except ValueError as exc:
+        raise Refused(str(exc)) from None
     return f"{row.status} {row.reference} · {row.title}"
 
 
@@ -446,6 +456,10 @@ async def _undo(db: AsyncSession, job: QuestionJob, record: records.AccessRecord
         return f"undone · invite for {user.display_name} withdrawn"
     raise ValueError("an undo names a reference, an object_id or an email")
 
+
+#: chunk 271: the line a change gets when it would leave nobody able to manage people
+LAST_MANAGER_REFUSAL = ("This would leave nobody who can create and edit users. "
+                        "Give that right to another person first.")
 
 #: chunk 265: commands from a person with no record, decided by the service, not by a record
 _SELF_REQUEST_HANDLERS = {

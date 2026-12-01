@@ -23,7 +23,7 @@ from app.persistence.models.tenant_site import TenantSite
 from app.services.access import audit
 from app.services.access.people import welcome
 from app.services.access.authorization import matrix as matrix_file
-from app.services.access.authorization import roles
+from app.services.access.authorization import records, roles
 from app.services.access.authorization.matrix import STATES
 from app.services.access.tenancy.bindings import customer_email_domains
 from app.services.teams.mirror_rows import email_domain, normalize_email
@@ -100,6 +100,28 @@ async def get_user(db: AsyncSession, customer_code: str, object_id: str) -> Team
         select(TeamsUser).where(TeamsUser.customer_code == customer_code,
                                 TeamsUser.object_id == object_id)
     )).scalar_one_or_none()
+
+
+async def count_user_managers(db: AsyncSession, customer_code: str) -> int:
+    """How many people may create and edit users right now, outright (chunk 271).
+
+    (Ada admin, Sue supervisor "with approval") -> 1 ; (plus an admin invite not yet claimed) -> 1 ;
+    (Ada deactivated) -> 0
+    """
+    # Step 1: Only signed-in, active people can act, so an invite or a deactivated person never
+    # counts as someone who could still manage people
+    people = (await db.execute(
+        select(TeamsUser).where(TeamsUser.customer_code == customer_code,
+                                TeamsUser.object_id.is_not(None), TeamsUser.status == "active")
+    )).scalars()
+    # Step 2: Each person's record decides, because a role, an override or the matrix can each
+    # take the right away; "with approval" does not count, it needs someone else to say yes
+    count = 0
+    for user in people:
+        record = await records.record_for_user(db, user)
+        if record.is_active and record.state("manage_users") == records.ALLOWED:
+            count += 1
+    return count
 
 
 async def list_users(db: AsyncSession, customer_code: str) -> list[TeamsUser]:
