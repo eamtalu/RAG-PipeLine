@@ -202,7 +202,8 @@ async def test_queued_ones_are_posted_with_the_tenant_and_the_person_and_marked_
     assert poster.sent == [{
         "notification_id": str((await _queued())[0].id), "tenant_id": TENANT,
         "user_object_id": "u-sam", "kind": "routine_ran", "title": "Open picks",
-        "text": "42 picks are open", "tab": "routines"}]
+        "text": "42 picks are open", "tab": "routines",
+        "occasion": None}]
     row = (await _queued())[0]
     assert (row.status, row.sent_at) == ("sent", NOW)
     # nothing is posted twice

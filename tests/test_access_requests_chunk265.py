@@ -196,8 +196,8 @@ async def test_approval_with_changes_creates_the_user_as_changed_and_rings_their
                                                                      "jo@cust265.example", "Jo Bloggs")
     assert sites == ["BRI", "LON"]
     [bell] = bells
-    assert (bell.kind, bell.object_id, bell.title) == ("user_welcome", "u-jo",
-                                                       "Your eSmart Eye access is approved")
+    # the occasion; the edge words it ("Your eSmart Eye access is approved", chunk 269)
+    assert (bell.kind, bell.object_id, bell.title) == ("user_welcome", "u-jo", "approved")
     state = await _state(now=later)
     assert state["status"] == "approved" and state["role"] == "shift_lead"
     assert state["site_ids"] == ["BRI", "LON"]

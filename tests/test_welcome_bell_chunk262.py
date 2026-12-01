@@ -2,10 +2,11 @@
 
 A bell reaches only a person who has eSmart Eye ("The Teams app must be installed for the
 recipient"). Since chunk 268 (owner's decision of 1 Dec 2026) nobody installs the app for anyone:
-people add it themselves from an install link, sent by the developer (first admin, by email) or by
-an admin (Teams chat, or a copied message). So an invite rings no bell; a person who already has
-the app is told by bell when they are created, approved, activated or restored. People shows what
-became of each bell, and "App removed" for someone Microsoft says no longer has the app.
+people add it themselves from an install link, which the edge builds (the backend knows nothing of
+Teams' links or App IDs, chunk 269). So an invite rings no bell; a person who already has the app
+is told by bell when they are created, approved, activated or restored: the backend says which
+occasion, the edge words it. People shows what became of each bell, and "App removed" for someone
+Microsoft says no longer has the app.
 
 Pinned here
 -----------
@@ -15,8 +16,9 @@ Pinned here
                    as a plain bell, never an install; no quiet hours wait
     shown          People lists the newest welcome of each person, and "App removed"
     sent again     a refused or failed welcome, as the same row; never to a pending invite
-    install link   the link and the invite text; recording that it was sent remembers the moment
-                   on a signed-in person, so their next open shows the pin screen again
+    occasion       created, approved or restored, sent with the bell; the edge words it
+    install link   recording that it was sent remembers the moment on a signed-in person, so their
+                   next open shows the pin screen again
     directory      a person whose directory is not learned yet is reached through their email
 """
 from __future__ import annotations
@@ -35,7 +37,7 @@ from app.persistence.models.teams_notification import TeamsNotification
 from app.persistence.models.tenant_site import TenantSite
 from app.services.access import admin_commands, audit
 from app.services.access.authorization import records as access_records
-from app.services.access.people import invite_link, users, welcome
+from app.services.access.people import users, welcome
 from app.services.preferences import areas
 from app.services.teams import bell
 from app.services.teams.command_outcome import Refused
@@ -147,9 +149,10 @@ async def test_a_new_active_user_gets_a_plain_bell_and_one_pending_approval_none
     assert (row.kind, row.object_id, row.hold_until) == ("user_welcome", "u-sam", None)
     poster = _Poster()
     assert await _deliver(poster) == {"sent": 1}
-    # chunk 268: a bell is only ever a bell; nothing is installed for anyone
+    # chunk 268: a bell is only ever a bell; chunk 269: the edge words the occasion
     assert "install_first" not in poster.payloads[0]
     assert poster.payloads[0]["user_object_id"] == "u-sam"
+    assert poster.payloads[0]["occasion"] == "created"
 
 
 async def test_activation_welcomes_and_a_restore_says_the_access_is_back_but_edits_say_nothing():
@@ -164,8 +167,7 @@ async def test_activation_welcomes_and_a_restore_says_the_access_is_back_but_edi
                                     now=NOW + timedelta(minutes=minutes))
         await s.commit()
     assert [(r.kind, r.title) for r in await _welcomes()] == [
-        ("user_welcome", "You're invited to eSmart Eye"),
-        ("access_restored", "Your eSmart Eye access has been restored")]
+        ("user_welcome", "created"), ("access_restored", "restored")]
 
 
 async def test_no_bell_when_the_developer_asks_for_none():
@@ -173,11 +175,10 @@ async def test_no_bell_when_the_developer_asks_for_none():
     assert await _welcomes() == []
 
 
-def test_every_welcome_kind_bell_points_to_apps_in_the_teams_bar():
-    for _title, text in (welcome.WORDS["user_welcome"], welcome.WORDS["access_restored"],
-                         welcome.APPROVED_WORDS):
-        assert text == "Open it from Apps (+) in your Teams bar, then pin it"
-        assert len(text) <= bell.PREVIEW_CHARS
+def test_the_backend_holds_no_teams_wording_only_the_occasion():
+    # chunk 269: how a bell reads in Teams is the edge's; the backend only says why
+    assert set(welcome.OCCASIONS) == {"created", "approved", "restored"}
+    assert not hasattr(welcome, "WORDS") and not hasattr(welcome, "OPEN_FROM_APPS")
 
 
 # ==================================================== 2. People: the newest welcome, and App removed
@@ -291,28 +292,7 @@ async def test_an_admin_sends_a_refused_welcome_again_and_a_supervisor_may_not()
     assert next(u for u in listing if u["object_id"] == "u-sam")["welcome"]["status"] == "queued"
 
 
-# ==================================================== 4. the install link (chunk 268)
-
-
-def test_the_install_link_opens_the_install_dialog_for_the_catalogue_app_in_the_persons_tenant():
-    link = invite_link.install_link("0e53e5bd-6837-4922-8777-17ae1e57d04e", "91829ad9-eac7")
-    assert link == ("https://teams.microsoft.com/l/app/0e53e5bd-6837-4922-8777-17ae1e57d04e"
-                    "?tenantId=91829ad9-eac7")
-
-
-def test_the_invite_text_says_where_to_add_it_and_to_pin_it():
-    assert invite_link.invite_text("https://teams.microsoft.com/l/app/x?tenantId=t") == (
-        "You're invited to eSmart Eye. Add it in Teams: https://teams.microsoft.com/l/app/x"
-        "?tenantId=t . When it opens, follow the two steps to pin it.")
-
-
-async def test_the_link_for_a_person_uses_the_directory_of_their_email_domain():
-    async with async_session() as s:
-        s.add(TeamsTenantBinding(tenant_id="tenant-262-other", customer_code=CC, enabled=True,
-                                 email_domains=[]))
-        await s.commit()
-        link = await invite_link.link_for(s, CC, JO, app_id="app-1")
-    assert link == "https://teams.microsoft.com/l/app/app-1?tenantId=tenant-262"
+# ==================================================== 4. recording a sent install link (chunk 268)
 
 
 async def test_recording_a_sent_link_remembers_it_on_a_signed_in_person_and_rings_nothing():

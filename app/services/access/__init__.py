@@ -49,7 +49,6 @@ from app.services.access.people.users import (
     user_payload,
 )
 from app.services.access.people.welcome import latest_by_user as latest_welcomes
-from app.services.access.people.invite_link import invite_text, link_for as install_link_for
 from app.services.access.people.welcome import record_install_link_sent
 from app.services.access.people.welcome import resend as resend_welcome
 from app.services.access.tenancy.binding_mirror import BindingMirror, InMemoryMirror as InMemoryBindingMirror
@@ -70,7 +69,7 @@ __all__ = [
     "Actor", "UserChange", "create_user", "update_user", "invite_user", "get_user", "list_users",
     "user_payload", "touch_last_active", "expire_invites_once", "role_names",
     "get_user_by_email", "resend_welcome", "latest_welcomes",
-    "record_install_link_sent", "install_link_for", "invite_text",
+    "record_install_link_sent",
     "pending_approvals", "request_approval", "expire_approvals",
     # audit
     "record_audit_event", "purge_audit_events",
