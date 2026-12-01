@@ -41,6 +41,9 @@ class AccessRecord:
     site_ids: tuple[str, ...]
     capabilities: dict[str, str] = field(default_factory=dict)  # code -> allowed|with_approval|no
     last_active_at: datetime | None = None
+    #: chunk 266: when an Admin last re-added the app for the person; the page shows the pin
+    #: screen again when the person confirmed it before then
+    app_readded_at: datetime | None = None
 
     @property
     def is_active(self) -> bool:
@@ -81,6 +84,7 @@ class AccessRecord:
             "site_ids": list(self.site_ids),
             "capabilities": dict(self.capabilities),
             "last_active_at": self.last_active_at.isoformat() if self.last_active_at else None,
+            "app_readded_at": self.app_readded_at.isoformat() if self.app_readded_at else None,
         }
 
 
@@ -197,6 +201,7 @@ async def record_for_user(db: AsyncSession, user: TeamsUser) -> AccessRecord:
         display_name=user.display_name, role_code=user.role_code, role_name=role_name,
         status=user.status, all_sites=user.all_sites, site_ids=sites,
         capabilities=capabilities, last_active_at=user.last_active_at,
+        app_readded_at=user.app_readded_at,
     )
 
 
