@@ -8,6 +8,7 @@
     PYTHONPATH=. venv/bin/python scripts/teams_users.py invite tmp-live it.admin@cust.com "IT Admin" \\
         --role admin --all-sites
     PYTHONPATH=. venv/bin/python scripts/teams_users.py welcome tmp-live it.admin@cust.com
+    PYTHONPATH=. venv/bin/python scripts/teams_users.py readd tmp-live <object id>
     PYTHONPATH=. venv/bin/python scripts/teams_users.py deactivate tmp-live <object id>
     PYTHONPATH=. venv/bin/python scripts/teams_users.py matrix tmp-live
 
@@ -119,6 +120,23 @@ async def resend_welcome(customer_code: str, person: str, *, actor: str) -> obje
     return user
 
 
+async def readd(customer_code: str, object_id: str, *, actor: str) -> object:
+    """Install eSmart Eye again for someone who removed it, with one bell (chunk 263)."""
+    async with async_session() as db:
+        user = await access.get_user(db, customer_code, object_id)
+        if user is None:
+            raise SystemExit(f"refused: no user {object_id!r} for {customer_code}")
+        try:
+            await access.readd_app(db, user, actor=access.Actor.system(actor),
+                                   now=datetime.now(timezone.utc))
+            await db.commit()
+        except ValueError as exc:
+            raise SystemExit(f"refused: {exc}")
+        await _mirror(db, customer_code)
+    print(f"app re-add queued for {user.display_name}")
+    return user
+
+
 async def wait_for_welcome(customer_code: str, user_id) -> None:
     """Print what became of a person's newest welcome once the consumer has delivered it."""
     deadline = time.monotonic() + WELCOME_WAIT_SECONDS
@@ -219,6 +237,11 @@ def main() -> None:
     p.add_argument("person", help="object id, or email for a pending invite")
     p.add_argument("--actor", default="superadmin")
     p.add_argument("--no-wait", action="store_true", help="do not wait for the delivery")
+    p = sub.add_parser("readd", help="install the app again for someone who removed it, with a bell")
+    p.add_argument("customer_code")
+    p.add_argument("object_id")
+    p.add_argument("--actor", default="superadmin")
+    p.add_argument("--no-wait", action="store_true", help="do not wait for the delivery")
     p = sub.add_parser("deactivate", help="switch one user off")
     p.add_argument("customer_code")
     p.add_argument("object_id")
@@ -247,6 +270,10 @@ def main() -> None:
                     await wait_for_welcome(args.customer_code, user.id)
             elif args.command == "welcome":
                 user = await resend_welcome(args.customer_code, args.person, actor=args.actor)
+                if not args.no_wait:
+                    await wait_for_welcome(args.customer_code, user.id)
+            elif args.command == "readd":
+                user = await readd(args.customer_code, args.object_id, actor=args.actor)
                 if not args.no_wait:
                     await wait_for_welcome(args.customer_code, user.id)
             elif args.command == "deactivate":

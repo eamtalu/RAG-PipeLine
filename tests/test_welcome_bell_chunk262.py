@@ -218,13 +218,13 @@ async def test_a_person_without_a_welcome_gets_a_fresh_one_on_send_again():
 # ==================================================== 4. Send again from People
 
 
-def _job(sender: str, payload: dict):
+def _job(sender: str, payload: dict, kind: str = "access_resend_welcome"):
     import uuid as _uuid
 
     from app.services.teams.contracts import Command, QuestionJob
     return QuestionJob(job_id=f"j-{_uuid.uuid4()}", tenant_id=TENANT, customer_code=CC, conversation_id="c",
                        sender_object_id=sender, sender_name="Ada Admin", question="admin: resend",
-                       source="tab", command=Command(kind="access_resend_welcome", by="Ada", payload=payload))
+                       source="tab", command=Command(kind=kind, by="Ada", payload=payload))
 
 
 async def test_an_admin_sends_a_refused_welcome_again_and_a_supervisor_may_not():
@@ -272,3 +272,102 @@ async def test_an_invite_is_reached_in_the_directory_its_email_domain_belongs_to
     poster = _Poster()
     assert await _deliver(poster) == {"sent": 1}
     assert poster.payloads[0]["tenant_id"] == TENANT
+
+
+# ==================================================== 6. app removed, and re-add (chunk 263)
+# Owner's decision of 1 Dec 2026 (Q1 b): when Microsoft refuses a person's bell because the app
+# is not installed, People says "App removed" and an Admin can re-add the app and notify them.
+
+NOT_INSTALLED = ("NotFound: Failed to find Teams application 'app-1' within the recipient's "
+                 "installed applications")
+
+
+async def _routine_bell(object_id: str, status: str, error: str | None, at) -> None:
+    import uuid as _uuid
+    async with async_session() as s:
+        s.add(TeamsNotification(id=_uuid.uuid4(), customer_code=CC, object_id=object_id,
+                                kind="routine_ran", subject_id=str(_uuid.uuid4()), title="Open picks",
+                                text="", tab="routines", status=status, error=error, attempts=0,
+                                created_at=at))
+        await s.commit()
+
+
+async def _sam() -> None:
+    async with async_session() as s:
+        await users.create_user(s, CC, "u-sam", change=_change(display_name="Sam Super"), actor=SUPER,
+                                now=NOW, send_welcome=False)
+        await s.commit()
+
+
+async def test_a_bell_refused_as_not_installed_marks_the_app_removed_until_a_bell_gets_through():
+    await _sam()
+    await _routine_bell("u-sam", "sent", None, NOW)
+    await _routine_bell("u-sam", "refused", NOT_INSTALLED, NOW + timedelta(hours=1))
+    async with async_session() as s:
+        assert await welcome.app_removed_by_object_id(s, CC) == {
+            "u-sam": (NOW + timedelta(hours=1)).isoformat()}
+        [sam] = await users.list_users(s, CC)
+        payload = users.user_payload(sam, ["BRI"], app_removed_at=(NOW + timedelta(hours=1)).isoformat())
+    assert payload["app_removed_at"] == (NOW + timedelta(hours=1)).isoformat()
+    # a later bell that reaches them means the app is back
+    await _routine_bell("u-sam", "sent", None, NOW + timedelta(hours=2))
+    async with async_session() as s:
+        assert await welcome.app_removed_by_object_id(s, CC) == {}
+
+
+async def test_other_refusals_do_not_say_the_app_was_removed():
+    await _sam()
+    await _routine_bell("u-sam", "refused", "Forbidden: the quiet hours", NOW)
+    await _routine_bell("u-sam", "refused", "install: Forbidden: App is blocked by app permission policy",
+                        NOW + timedelta(minutes=1))
+    async with async_session() as s:
+        assert await welcome.app_removed_by_object_id(s, CC) == {}
+
+
+async def test_re_adding_the_app_queues_one_welcome_that_installs_and_says_it_is_back():
+    await _sam()
+    await _routine_bell("u-sam", "refused", NOT_INSTALLED, NOW)
+    later = NOW + timedelta(hours=3)
+    async with async_session() as s:
+        [sam] = await users.list_users(s, CC)
+        await welcome.readd_app(s, sam, actor=SUPER, now=later)
+        await s.commit()
+        with pytest.raises(ValueError, match="on its way"):
+            await welcome.readd_app(s, sam, actor=SUPER, now=later)
+        events = await audit.recent_events(s, CC, limit=5)
+    [row] = [r for r in await _welcomes() if r.kind == "user_welcome"]
+    assert (row.object_id, row.title, row.status) == ("u-sam", "eSmart Eye is back in your Teams", "queued")
+    assert any(e.action == "access.app_readded" for e in events)
+    poster = _Poster()
+    await _deliver(poster, now=later)
+    assert poster.payloads[0]["install_first"] is True and poster.payloads[0]["user_object_id"] == "u-sam"
+
+
+async def test_re_adding_needs_a_signed_in_active_person():
+    async with async_session() as s:
+        await users.invite_user(s, CC, JO, change=_change(), actor=SUPER, now=NOW, send_welcome=False)
+        await s.commit()
+        [jo] = await users.list_users(s, CC)
+        with pytest.raises(ValueError, match="not signed in"):
+            await welcome.readd_app(s, jo, actor=SUPER, now=NOW)
+
+
+async def test_an_admin_re_adds_the_app_by_command():
+    from app.services.access import admin_commands
+    from app.services.teams.mirror import InMemoryMirrorWriter
+
+    async with async_session() as s:
+        await users.create_user(s, CC, "u-ada", actor=SUPER, now=NOW, send_welcome=False,
+                                change=users.UserChange(display_name="Ada Admin", role_code="admin",
+                                                        all_sites=True))
+        await s.commit()
+    await _sam()
+    await _routine_bell("u-sam", "refused", NOT_INSTALLED, NOW)
+    mirror = InMemoryMirrorWriter()
+    job = _job("u-ada", {"object_id": "u-sam"}, kind="access_readd_app")
+    outcome = await admin_commands.run(job, mirror=mirror, now=NOW + timedelta(minutes=5))
+    assert outcome.text == "eSmart Eye re-added for Sam Super; they get a bell when it is in"
+    import json
+    listing = json.loads(mirror.items[(f"EYE#{CC}", "USERS")].payload_json)["users"]
+    sam = next(u for u in listing if u["object_id"] == "u-sam")
+    assert sam["app_removed_at"] == NOW.isoformat() and sam["welcome"]["status"] == "queued"

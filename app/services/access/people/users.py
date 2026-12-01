@@ -385,7 +385,8 @@ def _sites_text(change: UserChange) -> str:
 
 
 def user_payload(user: TeamsUser, site_ids: list[str],
-                 role_names: dict[str, str] | None = None, *, welcome: dict | None = None) -> dict:
+                 role_names: dict[str, str] | None = None, *, welcome: dict | None = None,
+                 app_removed_at: str | None = None) -> dict:
     """One user as the Admin tab lists them (no secrets); `role_names` are the customer's own;
     `welcome` is what became of their newest welcome bell (chunk 262), None when there is none."""
     return {
@@ -401,4 +402,6 @@ def user_payload(user: TeamsUser, site_ids: list[str],
             (user.created_at + timedelta(days=settings.teams_invite_days)).isoformat()
             if user.status == "pending" and user.object_id is None and user.created_at else None),
         "welcome": welcome,
+        # chunk 263: when Microsoft last refused their bell as "not installed"; None when not
+        "app_removed_at": app_removed_at,
     }
