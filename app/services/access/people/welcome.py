@@ -32,9 +32,12 @@ WORDS = {
 }
 #: The re-add bell (chunk 263): the same kind as a welcome, so it installs first, in its own words.
 READD_WORDS = ("eSmart Eye is back in your Teams", "Open eSmart Eye to carry on")
-#: How Microsoft refuses a bell to a person without the app ("Failed to find Teams application
-#: '...' within the recipient's installed applications"; seen 28 Nov 2026).
-NOT_INSTALLED = re.compile(r"installed application|not installed", re.I)
+#: How Microsoft refuses a bell to a person without the app: "Failed to find Teams application
+#: '...' within the recipient's installed applications" (seen 28 Nov 2026), or, because the bell
+#: permission exists for a person only while the app is installed for them, "Missing role
+#: permissions on the request. API requires one of 'TeamsActivity.Send, ..." (seen 1 Dec 2026).
+NOT_INSTALLED = re.compile(
+    r"installed application|not installed|API requires one of 'TeamsActivity\.Send", re.I)
 #: The outcomes an Admin may send again; a sent or queued welcome never is, so nobody gets two.
 RESENDABLE = ("refused", "failed", "expired", "not_configured", "skipped")
 
