@@ -22,7 +22,9 @@ logger = logging.getLogger(__name__)
 PREFIXES = {"create_user": "USR", "change_role": "USR", "grant_capability": "ACC",
             "add_sites": "ACC", "run_action": "ACT", "export": "EXP",
             # chunk 265: a person without access asking for it themselves
-            "access_request": "USR"}
+            "access_request": "USR",
+            # chunk 270: someone with access asking for another role
+            "role_request": "USR"}
 KINDS = tuple(PREFIXES)
 
 
@@ -174,6 +176,10 @@ async def _apply(db: AsyncSession, row: AccessApproval, actor: users.Actor, now:
                                     all_sites=payload.get("all_sites"),
                                     site_ids=tuple(payload.get("site_ids") or ()), status="active"))
         await welcome.queue(db, user, "approved", now=now)
+    elif row.kind == "role_request":
+        # chunk 270: the requester gets the role the approver settled on
+        await users.update_user(db, row.customer_code, payload["object_id"], actor=actor, now=now,
+                                change=users.UserChange(role_code=payload.get("role")))
     # run_action and export: the step that runs actions (step 8) applies them; approved here only
     await db.flush()
 

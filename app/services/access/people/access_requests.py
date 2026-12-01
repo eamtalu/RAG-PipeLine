@@ -24,6 +24,10 @@ from app.services.teams.mirror_rows import email_domain, normalize_email
 from app.settings import settings
 
 KIND = "access_request"
+#: chunk 270: someone who already has access asks for another role; decided like an access request
+ROLE_KIND = "role_request"
+#: The request kinds decided by the right to create users, not by the right to approve.
+DECIDED_BY_USER_MANAGERS = (KIND, ROLE_KIND)
 #: Who may decide: the right to create users, allowed outright (not "with approval").
 DECIDING_CAPABILITY = "manage_users"
 #: How far back the edge is told about each person's newest request.
@@ -101,7 +105,8 @@ async def withdraw(db: AsyncSession, customer_code: str, requester: Requester, *
 async def decide(db: AsyncSession, customer_code: str, reference: str, *,
                  record: records.AccessRecord | None, approve: bool, changes: dict | None = None,
                  note: str | None = None, now: datetime) -> AccessApproval:
-    """Approve (possibly changed) or decline one access request, as someone who may create users.
+    """Approve (possibly changed) or decline one access or role request, as someone who may create
+    users.
 
     (Ada, admin, approve with role shift_lead) -> approved, the user created as a shift lead ;
     (Sue, supervisor: "with approval") -> ValueError ; (not an access request) -> ValueError
@@ -110,12 +115,41 @@ async def decide(db: AsyncSession, customer_code: str, reference: str, *,
     if record is None or not record.is_active or record.state(DECIDING_CAPABILITY) != ALLOWED:
         raise ValueError("deciding an access request needs Create & edit users")
     row = await approvals.get(db, customer_code, reference)
-    if row is None or row.kind != KIND:
-        raise ValueError(f"{reference!r} is not an access request")
+    if row is None or row.kind not in DECIDED_BY_USER_MANAGERS:
+        raise ValueError(f"{reference!r} is not an access or role request")
     # Step 2: The approvals queue records the decision and, on approval, creates the user
     return await approvals.decide(db, customer_code, reference, approve=approve,
                                   decided_by=record.object_id, decided_by_name=record.display_name,
                                   changes=changes, note=note, now=now)
+
+
+async def submit_role_request(db: AsyncSession, customer_code: str, object_id: str, role: str, *,
+                              reason: str | None, now: datetime) -> AccessApproval:
+    """Queue a person's request for another role (the queue audits it); their pending one when
+    they have it (chunk 270).
+
+    (Sue, supervisor, asks ops_manager) -> pending USR-n "Role: Sue Super → Ops manager" ;
+    (her own role, an unknown role, no active user) -> ValueError
+    """
+    # Step 1: Only an active person may ask, and only for a role they do not have yet
+    user = await users.get_user(db, customer_code, object_id)
+    if user is None or user.status != "active":
+        raise ValueError("you have no active eSmart Eye user")
+    if role == user.role_code:
+        raise ValueError("you already have that role")
+    await users.validate_change(db, customer_code, users.UserChange(role_code=role))
+    pending = (await db.execute(select(AccessApproval).where(
+        AccessApproval.customer_code == customer_code, AccessApproval.kind == ROLE_KIND,
+        AccessApproval.requested_by == object_id, AccessApproval.status == "pending"))).scalar_one_or_none()
+    if pending is not None:
+        return pending
+    # Step 2: Queue it in the approvals queue, named in the customer's own role names
+    names = await roles.role_names(db, customer_code)
+    return await approvals.request(
+        db, customer_code, kind=ROLE_KIND, requested_by=object_id,
+        requested_by_name=user.display_name, requested_via="self",
+        title=f"Role: {user.display_name} → {names.get(role, role)}"[:200], detail=reason or None,
+        payload={"object_id": object_id, "role": role}, now=now)
 
 
 async def state_for(db: AsyncSession, customer_code: str, object_id: str, *,

@@ -356,9 +356,9 @@ async def _retire_role(db: AsyncSession, job: QuestionJob, record: records.Acces
 
 async def _decide(db: AsyncSession, job: QuestionJob, record: records.AccessRecord,
                   actor: users.Actor, payload: dict, now: datetime) -> str:
-    # chunk 265: a person's own access request is decided by the right to create users
+    # chunk 265/270: a person's own access or role request is decided by the right to create users
     found = await approvals.get(db, job.customer_code, str(payload.get("reference") or ""))
-    if found is not None and found.kind == access_requests.KIND:
+    if found is not None and found.kind in access_requests.DECIDED_BY_USER_MANAGERS:
         try:
             row = await access_requests.decide(
                 db, job.customer_code, found.reference, record=record,
@@ -400,9 +400,19 @@ async def _request(db: AsyncSession, job: QuestionJob, record: records.AccessRec
             requested_by_name=actor.name, requested_via="admin",
             title=f"More sites ({', '.join(site_ids)}): {record.display_name or actor.object_id}",
             detail=payload.get("reason"), payload={"site_ids": list(site_ids)}, now=now)
+    elif payload.get("role"):
+        # chunk 270: another role, decided by people who may create users
+        try:
+            row = await access_requests.submit_role_request(
+                db, job.customer_code, actor.object_id, str(payload["role"]),
+                reason=payload.get("reason"), now=now)
+        except ValueError as exc:
+            raise Refused(str(exc)) from None
     else:
-        raise ValueError("a request names a capability or site_ids")
-    return f"requested · {row.reference} · waiting for an Ops manager"
+        raise ValueError("a request names a capability, site_ids or a role")
+    # a role request waits for someone who may create users; the others for an approver
+    who = "an admin" if row.kind == access_requests.ROLE_KIND else "an Ops manager"
+    return f"requested · {row.reference} · waiting for {who}"
 
 
 async def _undo(db: AsyncSession, job: QuestionJob, record: records.AccessRecord,
