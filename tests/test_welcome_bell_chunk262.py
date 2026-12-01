@@ -315,6 +315,18 @@ async def test_a_bell_refused_as_not_installed_marks_the_app_removed_until_a_bel
         assert await welcome.app_removed_by_object_id(s, CC) == {}
 
 
+async def test_the_missing_bell_permission_of_a_person_without_the_app_says_the_app_was_removed():
+    # Microsoft's answer seen live on 1 Dec 2026 after the owner uninstalled: the bell permission
+    # exists for a person only while the app is installed for them
+    await _sam()
+    await _routine_bell("u-sam", "refused",
+                        "Forbidden: Missing role permissions on the request. API requires one of "
+                        "'TeamsActivity.Send, TeamsActivity.Send.User'. Roles on the request "
+                        "'TeamsAppInstallation.ReadWriteSelfForUser.All'.", NOW)
+    async with async_session() as s:
+        assert await welcome.app_removed_by_object_id(s, CC) == {"u-sam": NOW.isoformat()}
+
+
 async def test_other_refusals_do_not_say_the_app_was_removed():
     await _sam()
     await _routine_bell("u-sam", "refused", "Forbidden: the quiet hours", NOW)
