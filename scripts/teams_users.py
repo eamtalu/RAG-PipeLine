@@ -136,7 +136,7 @@ async def wait_for_welcome(customer_code: str, user_id) -> None:
             return
         await asyncio.sleep(3)
     if shown["status"] == "sent":
-        print(f"bell sent at {shown['at']}: eSmart Eye is installed and the bell is in their Activity")
+        print(f"bell accepted by Microsoft at {shown['at']}; the edge log says whether the app was added")
     elif shown["status"] == "queued":
         print(f"not yet: {shown['reason']} (tried again on the next pass)")
     else:
