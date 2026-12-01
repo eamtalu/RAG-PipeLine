@@ -429,3 +429,17 @@ def test_the_app_remembers_when_the_pin_tip_was_last_confirmed():
     stamp = "2026-12-01T15:20:00+00:00"
     assert areas.validate("app", {"pin_tip_seen_at": stamp}) == {"pin_tip_seen_at": stamp}
     assert areas.defaults("app")["pin_tip_seen_at"] is None
+
+
+# ==================================================== 8. the bell says where to open the app (chunk 267)
+# Owner's decision of 1 Dec 2026: a bell opens eSmart Eye inside Activity, where Teams shows no icon
+# to pin, so every welcome-kind bell tells the person to open it from Apps (+), where it then shows
+# in the bar, ready to pin.
+
+
+def test_every_welcome_kind_bell_points_to_apps_in_the_teams_bar():
+    lines = [welcome.WORDS["user_welcome"], welcome.WORDS["access_restored"], welcome.APPROVED_WORDS,
+             welcome.READD_WORDS]
+    for _title, text in lines:
+        assert text == "Open it from Apps (+) in your Teams bar, then pin it"
+        assert len(text) <= bell.PREVIEW_CHARS

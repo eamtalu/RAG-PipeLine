@@ -25,15 +25,18 @@ from app.services.access import audit
 if TYPE_CHECKING:
     from app.services.access.people.users import Actor
 
+#: Under every welcome-kind bell (chunk 267): a bell opens the app inside Activity, where Teams
+#: shows no icon to pin, so it says where to open it from instead (owner, 1 Dec 2026).
+OPEN_FROM_APPS = "Open it from Apps (+) in your Teams bar, then pin it"
 #: What each kind of welcome says: the bell's line and the preview under it.
 WORDS = {
-    "user_welcome": ("You're invited to eSmart Eye", "Open eSmart Eye to start"),
-    "access_restored": ("Your eSmart Eye access has been restored", "Open eSmart Eye to carry on"),
+    "user_welcome": ("You're invited to eSmart Eye", OPEN_FROM_APPS),
+    "access_restored": ("Your eSmart Eye access has been restored", OPEN_FROM_APPS),
 }
 #: The bell for an approved access request (chunk 265): the welcome kind, in its own words.
-APPROVED_WORDS = ("Your eSmart Eye access is approved", "Open eSmart Eye to start")
+APPROVED_WORDS = ("Your eSmart Eye access is approved", OPEN_FROM_APPS)
 #: The re-add bell (chunk 263): the same kind as a welcome, so it installs first, in its own words.
-READD_WORDS = ("eSmart Eye is back in your Teams", "Open eSmart Eye to carry on")
+READD_WORDS = ("eSmart Eye is back in your Teams", OPEN_FROM_APPS)
 #: How Microsoft refuses a bell to a person without the app: "Failed to find Teams application
 #: '...' within the recipient's installed applications" (seen 28 Nov 2026), or, because the bell
 #: permission exists for a person only while the app is installed for them, "Missing role
