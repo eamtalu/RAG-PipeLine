@@ -98,7 +98,8 @@ def test_an_area_checks_its_values_and_names_the_field():
 
 def test_every_area_has_complete_built_in_defaults():
     # the app shows past conversations until the person hides them
-    assert areas.defaults("app") == {"default_site": None, "is_history_open": True}
+    assert areas.defaults("app") == {"default_site": None, "is_history_open": True,
+                                     "has_seen_pin_tip": False}
     # a page starts on its default with no saved view (chunk 242)
     assert areas.defaults("advisories") == {"use": "default", "views": []}
 
@@ -115,9 +116,11 @@ async def test_values_resolve_from_default_then_role_then_person_field_by_field(
                                by="u-two", now=NOW)
         await db.commit()
     # the person's site, the role's panel setting
-    assert (await _resolved("u-two"))["app"] == {"default_site": "LON", "is_history_open": False}
+    assert (await _resolved("u-two"))["app"] == {"default_site": "LON", "is_history_open": False,
+                                                 "has_seen_pin_tip": False}
     # another supervisor gets the role's values, an Admin the built-in ones
-    assert (await _resolved("u-sup"))["app"] == {"default_site": "BRI", "is_history_open": False}
+    assert (await _resolved("u-sup"))["app"] == {"default_site": "BRI", "is_history_open": False,
+                                                 "has_seen_pin_tip": False}
     assert (await _resolved("u-adm"))["app"] == areas.defaults("app")
 
 
@@ -165,7 +168,8 @@ async def test_the_command_reaches_the_service_through_the_dispatcher():
     out = await run_command(_job("u-two", "preference_set", {
         "area": "app", "settings": {"default_site": "LON", "is_history_open": True}}))
     assert "saved" in out.text.lower()
-    assert (await _resolved("u-two"))["app"] == {"default_site": "LON", "is_history_open": True}
+    assert (await _resolved("u-two"))["app"] == {"default_site": "LON", "is_history_open": True,
+                                                 "has_seen_pin_tip": False}
 
 
 @pytest.mark.parametrize("payload, words", [
@@ -230,7 +234,7 @@ async def test_the_persons_row_holds_the_resolved_values_and_follows_a_change():
     await preferences.run(_job("u-sup", "preference_set", {
         "area": "app", "settings": {"is_history_open": False}}), mirror=mirror)
     row = json.loads(mirror.items[(f"EYE#{CC}", "USER#u-sup#PREFS")].payload_json)
-    assert row["areas"]["app"] == {"default_site": None, "is_history_open": False}
+    assert row["areas"]["app"] == {"default_site": None, "is_history_open": False, "has_seen_pin_tip": False}
     assert row["own"] == {"app": {"is_history_open": False}}
     assert row["areas"]["advisories"] == {"use": "default", "views": []}
 
@@ -247,3 +251,10 @@ def test_access_does_not_import_preferences():
 def test_the_table_is_customer_wide_data_in_the_registry():
     rule = scoped_data.registry.BY_TABLE["preferences"]
     assert isinstance(rule, scoped_data.registry.CustomerWide)
+
+
+def test_the_app_remembers_that_the_person_has_seen_the_pin_tip():
+    # chunk 265 (1 Dec 2026): the pin screen shows once per person, on their first open
+    assert areas.validate("app", {"has_seen_pin_tip": True}) == {"has_seen_pin_tip": True}
+    with pytest.raises(ValueError):
+        areas.validate("app", {"has_seen_pin_tip": "maybe"})

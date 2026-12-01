@@ -26,12 +26,15 @@ class _Area(BaseModel):
 
 
 class App(_Area):
-    """How the app opens: the site it starts on, and whether Ask shows past conversations."""
+    """How the app opens: the site it starts on, whether Ask shows past conversations, and whether
+    the pin tip was seen."""
 
     #: A site id, "all" for the all-sites view, or None for "the app decides".
     default_site: str | None = None
     #: Open until the person hides it, as the app has always started.
     is_history_open: bool = True
+    #: chunk 265: the person pressed OK on the "pin eSmart Eye" screen, which shows only once
+    has_seen_pin_tip: bool = False
 
 
 #: The most days an Admin may set for a line search. A week of lines limited to a site took
