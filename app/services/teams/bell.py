@@ -23,7 +23,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.persistence.models.teams_notification import KINDS, WELCOME_KINDS, TeamsNotification
+from app.persistence.models.teams_notification import KINDS, TeamsNotification
 from app.persistence.repositories.teams_repository import TeamsBindingRepository
 from app.services import access
 from app.services.teams import quiet_hours
@@ -112,9 +112,7 @@ def handed_from(status_code: int, body: dict) -> Handed:
 class HttpBellPoster:
     """POST a notification to the edge with the shared secret; one try, the ledger retries."""
 
-    #: a welcome installs the app and waits for Microsoft to list it (up to about 15 s) before
-    #: ringing, inside the edge's 30 s; a plain bell answers in well under a second
-    def __init__(self, url: str, secret: str, *, timeout_seconds: float = 28.0):
+    def __init__(self, url: str, secret: str, *, timeout_seconds: float = 15.0):
         if not url or not secret:
             raise ValueError("edge notifications URL and shared secret are required")
         self._url, self._secret, self._timeout = url, secret, timeout_seconds
@@ -194,12 +192,10 @@ async def deliver_pending(poster: BellPoster, *, session_factory=None, now: date
                     outcome = tenant
                 else:
                     # Step 2: Hand it over; the edge's answer says what becomes of it
-                    # a welcome installs the app first and may reach an invited person by email
                     outcome = await poster.post({
                         "notification_id": str(row.id), "tenant_id": tenant,
                         "user_object_id": row.object_id or row.email, "kind": row.kind,
-                        "title": row.title, "text": row.text, "tab": row.tab,
-                        "install_first": row.kind in WELCOME_KINDS})
+                        "title": row.title, "text": row.text, "tab": row.tab})
                     if outcome.outcome == "not_configured":
                         is_off = outcome.reason or "the bell is not set up on the edge"
             _settle(row, outcome, now=now, counts=counts)

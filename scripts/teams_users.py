@@ -8,7 +8,7 @@
     PYTHONPATH=. venv/bin/python scripts/teams_users.py invite tmp-live it.admin@cust.com "IT Admin" \\
         --role admin --all-sites
     PYTHONPATH=. venv/bin/python scripts/teams_users.py welcome tmp-live it.admin@cust.com
-    PYTHONPATH=. venv/bin/python scripts/teams_users.py readd tmp-live <object id>
+    PYTHONPATH=. venv/bin/python scripts/teams_users.py invite-text tmp-live it.admin@cust.com
     PYTHONPATH=. venv/bin/python scripts/teams_users.py deactivate tmp-live <object id>
     PYTHONPATH=. venv/bin/python scripts/teams_users.py matrix tmp-live
 
@@ -22,10 +22,11 @@ claims the invite. The email must be in the customer's domains, set on its tenan
 (`PUT /api/v1/teams/bindings/<tenant>` with `email_domains`); invites expire after
 TEAMS_INVITE_DAYS (7).
 
-Since chunk 262 a new active user, an invite and a restored user get the welcome bell: the edge
-installs eSmart Eye for them and rings their Teams bell, which opens Home. The script waits up
-to two minutes for the consumer to deliver it and prints what became of it (`--no-wait` skips
-that, `--no-welcome` sends none). `welcome` sends a refused or failed one again.
+Since chunk 268 nobody installs eSmart Eye for anyone: people add it from an install link. `invite`
+prints the invite message with the link (TEAMS_CATALOG_APP_ID must be set) for the developer to
+email, and records it as sent; `invite-text` prints it again for anyone. A new active user (`set`)
+and a restored one get the welcome bell if they have the app; the script waits up to two minutes
+for it (`--no-wait` skips that, `--no-welcome` sends none). `welcome` sends a refused one again.
 """
 
 from __future__ import annotations
@@ -42,6 +43,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.config.database import async_session, engine  # noqa: E402
 from app.services import access  # noqa: E402
 from app.services.teams.mirror import build_mirror_writer_from_settings  # noqa: E402
+from app.settings import settings  # noqa: E402
 
 
 async def list_users(customer_code: str) -> None:
@@ -86,14 +88,13 @@ async def set_user(customer_code: str, object_id: str, name: str, *, role: str, 
 
 
 async def invite(customer_code: str, email: str, name: str, *, role: str, all_sites: bool,
-                 sites: list[str] | None, actor: str, send_welcome: bool = True) -> object:
+                 sites: list[str] | None, actor: str) -> object:
     change = access.UserChange(display_name=name, role_code=role, all_sites=all_sites,
                               site_ids=tuple(sites) if sites is not None else None)
     async with async_session() as db:
         try:
             user = await access.invite_user(db, customer_code, email, change=change,
-                                           actor=access.Actor.system(actor),
-                                           send_welcome=send_welcome)
+                                           actor=access.Actor.system(actor))
             await db.commit()
         except ValueError as exc:
             raise SystemExit(f"refused: {exc}")
@@ -120,21 +121,26 @@ async def resend_welcome(customer_code: str, person: str, *, actor: str) -> obje
     return user
 
 
-async def readd(customer_code: str, object_id: str, *, actor: str) -> object:
-    """Install eSmart Eye again for someone who removed it, with one bell (chunk 263)."""
+async def invite_text(customer_code: str, person: str, *, actor: str) -> None:
+    """Print one person's invite message with the install link, and record it as sent."""
+    if not settings.teams_catalog_app_id:
+        raise SystemExit("TEAMS_CATALOG_APP_ID is not set: the org catalogue's App ID of the Teams "
+                         "app (Teams admin centre > Manage apps > the app > App ID)")
     async with async_session() as db:
-        user = await access.get_user(db, customer_code, object_id)
-        if user is None:
-            raise SystemExit(f"refused: no user {object_id!r} for {customer_code}")
+        user = (await access.get_user_by_email(db, customer_code, person) if "@" in person
+                else await access.get_user(db, customer_code, person))
+        if user is None or not user.email:
+            raise SystemExit(f"refused: no user with an email for {person!r} in {customer_code}")
         try:
-            await access.readd_app(db, user, actor=access.Actor.system(actor),
-                                   now=datetime.now(timezone.utc))
-            await db.commit()
+            link = await access.install_link_for(db, customer_code, user.email,
+                                                 app_id=settings.teams_catalog_app_id)
         except ValueError as exc:
             raise SystemExit(f"refused: {exc}")
+        await access.record_install_link_sent(db, user, actor=access.Actor.system(actor),
+                                              now=datetime.now(timezone.utc))
+        await db.commit()
         await _mirror(db, customer_code)
-    print(f"app re-add queued for {user.display_name}")
-    return user
+    print(f"send this to {user.display_name} <{user.email}>:\n\n{access.invite_text(link)}\n")
 
 
 async def wait_for_welcome(customer_code: str, user_id) -> None:
@@ -203,8 +209,7 @@ async def _mirror(db, customer_code: str) -> None:
 
 
 def _welcome_flags(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--no-welcome", action="store_true",
-                   help="no welcome bell (no app install, no notification)")
+    p.add_argument("--no-welcome", action="store_true", help="no welcome bell")
     p.add_argument("--no-wait", action="store_true", help="do not wait for the welcome's delivery")
 
 
@@ -223,7 +228,7 @@ def main() -> None:
     p.add_argument("--sites", help="comma-separated site ids, e.g. BRI,BIC")
     p.add_argument("--actor", default="superadmin")
     _welcome_flags(p)
-    p = sub.add_parser("invite", help="invite one person by email (no object id needed)")
+    p = sub.add_parser("invite", help="invite one person by email and print their install link")
     p.add_argument("customer_code")
     p.add_argument("email")
     p.add_argument("name")
@@ -231,17 +236,15 @@ def main() -> None:
     p.add_argument("--all-sites", action="store_true")
     p.add_argument("--sites", help="comma-separated site ids, e.g. BRI,BIC")
     p.add_argument("--actor", default="superadmin")
-    _welcome_flags(p)
     p = sub.add_parser("welcome", help="send a refused or failed welcome bell again")
     p.add_argument("customer_code")
     p.add_argument("person", help="object id, or email for a pending invite")
     p.add_argument("--actor", default="superadmin")
     p.add_argument("--no-wait", action="store_true", help="do not wait for the delivery")
-    p = sub.add_parser("readd", help="install the app again for someone who removed it, with a bell")
+    p = sub.add_parser("invite-text", help="print a person's invite message with the install link")
     p.add_argument("customer_code")
-    p.add_argument("object_id")
+    p.add_argument("person", help="object id, or email")
     p.add_argument("--actor", default="superadmin")
-    p.add_argument("--no-wait", action="store_true", help="do not wait for the delivery")
     p = sub.add_parser("deactivate", help="switch one user off")
     p.add_argument("customer_code")
     p.add_argument("object_id")
@@ -263,19 +266,15 @@ def main() -> None:
                     await wait_for_welcome(args.customer_code, user.id)
             elif args.command == "invite":
                 sites = [s.strip() for s in args.sites.split(",") if s.strip()] if args.sites else None
-                user = await invite(args.customer_code, args.email, args.name, role=args.role,
-                                    all_sites=args.all_sites, sites=sites, actor=args.actor,
-                                    send_welcome=not args.no_welcome)
-                if not (args.no_welcome or args.no_wait):
-                    await wait_for_welcome(args.customer_code, user.id)
+                await invite(args.customer_code, args.email, args.name, role=args.role,
+                             all_sites=args.all_sites, sites=sites, actor=args.actor)
+                await invite_text(args.customer_code, args.email, actor=args.actor)
             elif args.command == "welcome":
                 user = await resend_welcome(args.customer_code, args.person, actor=args.actor)
                 if not args.no_wait:
                     await wait_for_welcome(args.customer_code, user.id)
-            elif args.command == "readd":
-                user = await readd(args.customer_code, args.object_id, actor=args.actor)
-                if not args.no_wait:
-                    await wait_for_welcome(args.customer_code, user.id)
+            elif args.command == "invite-text":
+                await invite_text(args.customer_code, args.person, actor=args.actor)
             elif args.command == "deactivate":
                 await deactivate(args.customer_code, args.object_id, actor=args.actor)
             elif args.command == "matrix":

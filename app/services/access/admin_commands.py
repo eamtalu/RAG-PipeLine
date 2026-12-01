@@ -211,26 +211,25 @@ async def _withdraw_self_request(db: AsyncSession, job: QuestionJob, payload: di
     return f"request withdrawn · {row.reference}"
 
 
-async def _readd_app(db: AsyncSession, job: QuestionJob, record: records.AccessRecord,
-                     actor: users.Actor, payload: dict, now: datetime) -> str:
-    """Install eSmart Eye again for someone who removed it, with one bell (chunk 263).
+async def _install_link_sent(db: AsyncSession, job: QuestionJob, record: records.AccessRecord,
+                             actor: users.Actor, payload: dict, now: datetime) -> str:
+    """Record that an Admin sent a person the install link (chunk 268), from People.
 
-    (admin, {object_id: u-sam}) -> "eSmart Eye re-added for Sam Super; ..." ; (no manage_users,
-    unknown person, or one already on its way) -> Refused
+    (admin, {object_id: u-sam}) -> "install link sent to Sam Super" ; ({email: jo@...}, an invite)
+    -> the same for Jo ; (no manage_users, unknown person) -> Refused
     """
-    # Step 1: The same right as inviting, because it puts the app in a colleague's Teams
+    # Step 1: The same right as inviting, because it asks a colleague to add the app
     decision = records.decide(record, "manage_users")
     if not decision.is_allowed:
         raise Refused(decision.reason)
-    user = await users.get_user(db, job.customer_code, str(payload.get("object_id") or "").strip())
+    object_id = str(payload.get("object_id") or "").strip()
+    user = (await users.get_user(db, job.customer_code, object_id) if object_id
+            else await users.get_user_by_email(db, job.customer_code, str(payload.get("email") or "")))
     if user is None:
         raise Refused("no such person")
-    # Step 2: Queue the install and the bell; the service refuses with its reason
-    try:
-        await welcome.readd_app(db, user, actor=actor, now=now)
-    except ValueError as exc:
-        raise Refused(str(exc)) from None
-    return f"eSmart Eye re-added for {user.display_name}; they get a bell when it is in"
+    # Step 2: Remember it; a signed-in person's next open then shows the pin screen again
+    await welcome.record_install_link_sent(db, user, actor=actor, now=now)
+    return f"install link sent to {user.display_name}"
 
 
 async def _invite(db: AsyncSession, job: QuestionJob, record: records.AccessRecord,
@@ -454,7 +453,7 @@ _HANDLERS = {
     "access_request": _request,
     "access_undo": _undo,
     "access_resend_welcome": _resend_welcome,
-    "access_readd_app": _readd_app,
+    "access_install_link_sent": _install_link_sent,
 }
 
 

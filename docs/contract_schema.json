@@ -1651,7 +1651,7 @@
                 "access_undo",
                 "access_claim",
                 "access_resend_welcome",
-                "access_readd_app",
+                "access_install_link_sent",
                 "access_self_request",
                 "access_request_withdraw",
                 "advisory_act",
@@ -1840,5 +1840,5 @@
       "type": "object"
     }
   },
-  "revision": "3.36"
+  "revision": "3.37"
 }
