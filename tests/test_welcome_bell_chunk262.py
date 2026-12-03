@@ -39,6 +39,7 @@ from app.services.access import admin_commands, audit
 from app.services.access.authorization import records as access_records
 from app.services.access.people import users, welcome
 from app.services.preferences import areas
+from app.services.access import edge_mirror
 from app.services.teams import bell
 from app.services.teams.command_outcome import Refused
 from app.services.teams.contracts import Command, QuestionJob
@@ -95,6 +96,9 @@ class _Poster:
 
 
 async def _deliver(poster, now=NOW) -> dict:
+    # chunk 275: the access rows are mirrored after every change, which releases the welcomes
+    async with async_session() as s:
+        await edge_mirror.mirror_customer(s, InMemoryMirrorWriter(), CC, now=now)
     return await bell.deliver_pending(poster, now=now, only=[CC])
 
 

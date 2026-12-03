@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.persistence.models.access import AuditEvent, TeamsUser, TeamsUserSite
@@ -22,6 +22,7 @@ from app.services.access.authorization import records
 from app.services.access.authorization import roles
 from app.services.access.people import access_requests, approvals, deletion, users, welcome
 from app.services.access import inbox
+from app.services.teams import signal_release
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, envelope, write_if_changed
 from app.services.teams.mirror_rows import invite_key
 from app.settings import settings
@@ -64,6 +65,11 @@ async def mirror_customer(db: AsyncSession, mirror: MirrorWriter, customer_code:
     now = now or datetime.now(timezone.utc)
     as_of, stamp = now.isoformat(), now.timestamp()
     written = 0
+    # Step 0: One access mirror per customer at a time, across processes (chunk 275), so a command's
+    # mirror and the sweep never write the bell from one moment and Approvals from another
+    await db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:k))"), {"k": lock_key(customer_code)})
+    # the change of each person whose row this pass writes, for releasing their welcome
+    people_written: dict = {}
     # Step 1: One record per person, removed for a deactivated one so the edge locks them out
     # on the next request rather than on the next sweep of a stale row
     people = await users.list_users(db, customer_code)
@@ -81,6 +87,7 @@ async def mirror_customer(db: AsyncSession, mirror: MirrorWriter, customer_code:
                                payload=invite_payload(user, sites_by_user, role_names),
                                as_of=as_of, now=stamp, user_id=invite_key(user.email))
                 written += int(await write_if_changed(mirror, tracker, env, now=stamp))
+                people_written[user.id] = user.updated_at
             elif now - user.updated_at <= INVITE_CLEANUP:
                 await mirror.remove(*_key("invite_access", customer_code, invite_key(user.email)))
             continue
@@ -94,6 +101,7 @@ async def mirror_customer(db: AsyncSession, mirror: MirrorWriter, customer_code:
         env = envelope("user_access", customer_code, payload=record.as_payload(), as_of=as_of,
                        now=stamp, user_id=user.object_id)
         written += int(await write_if_changed(mirror, tracker, env, now=stamp))
+        people_written[user.id] = user.updated_at
         records_by_person[user.object_id] = record
     # Step 1b: People deleted within a day (chunk 274) lose their rows again, so a removal that
     # failed right after the deletion is retried without retrying every deletion for ever
@@ -109,7 +117,8 @@ async def mirror_customer(db: AsyncSession, mirror: MirrorWriter, customer_code:
                                             welcome=welcomes.get(u.id),
                                             app_removed_at=removed.get(u.object_id or ""))
                          for u in people]}
-    queue = {"pending": [approvals.approval_payload(a) for a in await approvals.pending(db, customer_code)],
+    pending = await approvals.pending(db, customer_code)
+    queue = {"pending": [approvals.approval_payload(a) for a in pending],
              "recent": [approvals.approval_payload(a)
                         for a in await approvals.recent(db, customer_code, limit=APPROVAL_ROWS)]}
     log = {"events": [audit.event_payload(e)
@@ -129,13 +138,26 @@ async def mirror_customer(db: AsyncSession, mirror: MirrorWriter, customer_code:
         written += int(await write_if_changed(mirror, tracker, env, now=stamp))
     # Step 4: Each person's in-app bell (chunk 273), from one read of the customer's requests;
     # an empty list is written too, so an item that is no longer true leaves the bell
-    facts = await inbox.load_facts(db, customer_code, now=now)
+    facts = await inbox.load_facts(db, customer_code, now=now, pending=pending)
     for object_id, record in records_by_person.items():
         items = [item.as_payload() for item in inbox.build(facts, object_id, record)]
         env = envelope("user_inbox", customer_code, payload={"items": items}, as_of=as_of,
                        now=stamp, user_id=object_id)
         written += int(await write_if_changed(mirror, tracker, env, now=stamp))
+    # Step 5: Every row above is written, so the welcomes of the people they hold may ring; the
+    # commit also ends the lock of Step 0 (chunk 275)
+    await signal_release.release_welcomes(db, customer_code, people_written)
+    await db.commit()
     return written
+
+
+def lock_key(customer_code: str) -> str:
+    """The name of the lock one customer's access mirror holds while it writes.
+
+    >>> lock_key("acme")
+    'access_mirror:acme'
+    """
+    return f"access_mirror:{customer_code}"
 
 
 async def _forget_deleted(db: AsyncSession, mirror: MirrorWriter, customer_code: str,
@@ -198,6 +220,8 @@ async def sweep_once(mirror: MirrorWriter, *, tracker: ChangeTracker | None = No
                 await db.commit()  # the matrix seed, if any
             except Exception:
                 logger.exception("access mirror failed for %s", code)
+                # end the failed pass, so its lock (chunk 275) is not held into the next customer
+                await db.rollback()
     return written
 
 

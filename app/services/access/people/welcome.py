@@ -70,7 +70,8 @@ async def queue(db: AsyncSession, user: TeamsUser, occasion: str, *, now: dateti
         # the moment makes it unique, so a person welcomed again later gets a new row, while the
         # same change is never queued twice
         subject_id=f"{occasion}:{user.id}:{now.isoformat()}", title=occasion, text="", tab="home",
-        status="queued", attempts=0, created_at=now)
+        # chunk 275: held until the person's access row is mirrored with this change
+        status="awaiting_source", attempts=0, created_at=now)
     db.add(row)
     await db.flush()
     return row
@@ -89,7 +90,9 @@ async def latest_by_user(db: AsyncSession, customer_code: str) -> dict[uuid.UUID
         .order_by(TeamsNotification.created_at))).scalars()
     shown: dict[uuid.UUID, dict] = {}
     for row in rows:
-        shown[row.user_id] = {"status": row.status, "kind": row.kind, "reason": row.error,
+        # a welcome held for its source (chunk 275) is on its way, as People says of a queued one
+        status = "queued" if row.status == "awaiting_source" else row.status
+        shown[row.user_id] = {"status": status, "kind": row.kind, "reason": row.error,
                               "at": (row.sent_at or row.created_at).isoformat()}
     return shown
 
@@ -113,7 +116,7 @@ async def resend(db: AsyncSession, user: TeamsUser, *, actor: "Actor", now: date
                          "link instead")
     if row is not None and row.status == "sent":
         raise ValueError(f"{user.display_name}'s welcome was already delivered")
-    if row is not None and row.status == "queued":
+    if row is not None and row.status in ("queued", "awaiting_source"):
         raise ValueError(f"{user.display_name}'s welcome is already on its way")
     # Step 2: Queue it again as the same row, so the ledger keeps one welcome per change and a
     # later success can never be followed by an older failure ringing again

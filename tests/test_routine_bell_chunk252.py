@@ -32,6 +32,7 @@ from app.persistence.models.teams_notification import TeamsNotification
 from app.persistence.models.tenant_site import TenantSite
 from app.services.access.people import users
 from app.services.tasks import commands, forms, runner, store
+from app.services.tasks import mirror as tasks_mirror
 from app.services.teams import bell
 from app.services.teams.contracts import Command, QuestionJob
 from app.services.teams.mirror import InMemoryMirrorWriter
@@ -93,6 +94,9 @@ async def _fire(task_id, answer="42 picks are open\nBrighton, as of 14:00") -> N
         await runner.fire(db, task, now=task.next_fire_at, tz=TZ, run_query=run_query,
                           enqueue=None, catch_up=timedelta(hours=6))
         await db.commit()
+        # chunk 275: the tick mirrors the owner's rows next, which releases the run's alert
+        await tasks_mirror.mirror_user(db, InMemoryMirrorWriter(), task.customer_code,
+                                       task.owner_object_id)
 
 
 async def _queued() -> list[TeamsNotification]:

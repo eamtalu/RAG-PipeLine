@@ -67,7 +67,8 @@ async def is_pointless(db: AsyncSession, task: TeamsTask) -> str | None:
     return None
 
 
-def notification_for(task: TeamsTask, text: str, blocks: list[dict], *, route: Route | None = None) -> NotificationEvent:
+def notification_for(task: TeamsTask, text: str, blocks: list[dict], *, route: Route | None = None,
+                     run_id: str | None = None) -> NotificationEvent:
     """The channel message for a schedule aimed at a group (step 12: its group's channels).
 
     (schedule "Short products list" to group Stock on ch1) -> event schedule:<id>:<planned>, target ch1
@@ -76,7 +77,9 @@ def notification_for(task: TeamsTask, text: str, blocks: list[dict], *, route: R
         event_type="schedule", customer_code=task.customer_code, severity="info", title=task.title,
         summary=text[:2000] or None, dedup_key=f"task:{task.id}:{task.next_fire_at.isoformat() if task.next_fire_at else ''}",
         target_channel_ids=list(route.channel_ids) if route is not None else None,
-        payload={"task_id": str(task.id), "owner_object_id": task.owner_object_id, "show_as": task.show_as,
+        # chunk 275: the run it reports, so the card waits until that run is mirrored
+        payload={"task_id": str(task.id), "run_id": run_id, "owner_object_id": task.owner_object_id,
+                 "show_as": task.show_as,
                  "blocks": blocks[:4], "site_id": task.site_id,
                  "groups": list(route.group_names) if route is not None else []},
     )
@@ -112,7 +115,7 @@ async def fire(db: AsyncSession, task: TeamsTask, *, now: datetime, tz: ZoneInfo
                 if task.kind == "schedule" and task.target == "channel" and enqueue is not None:
                     route = await groups_store.group_route(db, task.customer_code, task.target_group_id)
                     if route.channel_ids:
-                        await enqueue(notification_for(task, text, blocks, route=route))
+                        await enqueue(notification_for(task, text, blocks, route=route, run_id=str(run.id)))
     except Exception as exc:  # noqa: BLE001 - the ledger keeps the reason
         logger.exception("task %s failed to fire", task.id)
         run.outcome, run.error = "failed", f"{type(exc).__name__}: {exc}"[:2000]

@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.persistence.models.watch import Watch
 from app.persistence.repositories.customer_repository import get_customer_timezone
 from app.services import access
+from app.services.teams import signal_release
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, envelope, write_if_changed
 from app.services.teams.sites import list_sites
 from app.services.watchlist import readers, registry, store, suggest
@@ -117,7 +118,12 @@ async def mirror_user(db: AsyncSession, mirror: MirrorWriter, customer_code: str
     payload = await user_payload(db, customer_code, owner_object_id, now=now)
     env = envelope("user_watches", customer_code, payload=payload, as_of=payload["as_of"], now=now.timestamp(),
                    user_id=owner_object_id)
-    return await write_if_changed(mirror, tracker, env, now=now.timestamp())
+    written = await write_if_changed(mirror, tracker, env, now=now.timestamp())
+    # chunk 275: the row now holds today's events, so their Teams alerts may ring
+    await signal_release.release_alerts(db, customer_code, kinds=signal_release.WATCH_KINDS,
+                                        subject_ids=[e["id"] for e in payload["events_today"]])
+    await db.commit()
+    return written
 
 
 async def watchables_payload(db: AsyncSession, customer_code: str, *, now: datetime | None = None,

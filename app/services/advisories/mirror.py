@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.persistence.models.advisory import AdvisoryAgent
 from app.services.advisories import kinds, registry, store
+from app.services.teams import signal_release
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, envelope, write_if_changed
 
 logger = logging.getLogger(__name__)
@@ -72,4 +73,9 @@ async def mirror_customer(db: AsyncSession, mirror: MirrorWriter, customer_code:
     now = now or datetime.now(timezone.utc)
     payload = await advisories_payload(db, customer_code, now=now)
     env = envelope("advisories", customer_code, payload=payload, as_of=payload["as_of"], now=now.timestamp())
-    return await write_if_changed(mirror, tracker, env, now=now.timestamp())
+    written = await write_if_changed(mirror, tracker, env, now=now.timestamp())
+    # chunk 275: the row now holds these advisories, so their channel cards may go out
+    shown = [a["id"] for a in payload["live"]] + [a["id"] for a in payload["recent"]]
+    await signal_release.release_cards(db, customer_code, key="advisory_id", source_ids=shown)
+    await db.commit()
+    return written

@@ -37,7 +37,7 @@ from app.services.access.people import users
 from app.services.preferences import areas
 from app.services.tasks import commands as task_commands
 from app.services.tasks import store as task_store
-from app.services.teams import bell, quiet_hours
+from app.services.teams import bell, quiet_hours, signal_release
 from app.services.teams.contracts import Command, QuestionJob
 from app.services.teams.mirror import InMemoryMirrorWriter
 from app.services.watchlist import mirror as watch_mirror
@@ -94,7 +94,17 @@ async def _check(watch_id, status: str, summary: str = "31 of 36 lines picked", 
         wrote = await watch_runner.apply(db, watch, watch_runner.Assessment(status, {}, summary),
                                          now=at, settle=timedelta(0))
         await db.commit()
+        # chunk 275: the tick mirrors the owner's row next, which releases the event's alert
+        await watch_mirror.mirror_user(db, InMemoryMirrorWriter(), CC, watch.owner_object_id, now=at)
         return wrote
+
+
+async def _source_written(subject_ids: list[str]) -> None:
+    """The routines row now holds these runs, as the tasks mirror would report (chunk 275)."""
+    async with async_session() as db:
+        await signal_release.release_alerts(db, CC, kinds=signal_release.RUN_KINDS,
+                                            subject_ids=subject_ids)
+        await db.commit()
 
 
 async def _ledger() -> list[TeamsNotification]:
@@ -272,6 +282,7 @@ async def test_of_twelve_held_the_ten_newest_go_out_oldest_first_and_two_are_clo
                              title=f"Routine {n:02d}", text="done", tab="routines",
                              now=night + timedelta(minutes=n))
         await db.commit()
+    await _source_written([f"run-{n:02d}" for n in range(12)])
     poster = _Poster()
     counts = await bell.deliver_pending(poster, now=morning, only=[CC])
     assert counts == {"sent": 10, "skipped": 2}
@@ -289,4 +300,5 @@ async def test_a_notification_held_longer_than_twelve_hours_is_still_sent():
         await bell.queue(db, CC, object_id="u-sam", kind="routine_ran", subject_id="run-late",
                          title="Open picks", text="42", tab="routines", now=evening)
         await db.commit()
+    await _source_written(["run-late"])
     assert await bell.deliver_pending(_Poster(), now=morning, only=[CC]) == {"sent": 1}
