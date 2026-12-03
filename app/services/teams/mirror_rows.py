@@ -43,6 +43,9 @@ Row types so far:
 - site_admin (program step 4): every site with its name, whether it is active and the WMS
   company and warehouse pairs it stands for, plus the pairs seen in the last 30 days of data
   with the site each belongs to; rewritten after every site command and by the sweep.
+- user_inbox (chunk 273, 3.39): one person's in-app bell, {items: [{id, kind, title, line, at,
+  opens}]}, newest first, at most 20: requests waiting for someone who may create users, and the
+  outcome of the person's own requests for 14 days. Empty items for a person with nothing there.
 Later steps add their rows here, and the edge's `KEY_LAYOUT` test keeps the Terraform prefix list
 in step with this table.
 """
@@ -148,6 +151,11 @@ KEY_LAYOUT: dict[str, KeySpec] = {
     #: program step 2: one row per person with their preferences, resolved and their own
     "user_prefs": KeySpec(
         pk=f"{KEY_PREFIX}#{{customer_code}}", sk="USER#{user_id}#PREFS", ttl_seconds=None
+    ),
+    #: chunk 273: one row per person with their in-app bell: what needs them or concerns them,
+    #: newest first, at most 20; rewritten by the access sweep
+    "user_inbox": KeySpec(
+        pk=f"{KEY_PREFIX}#{{customer_code}}", sk="USER#{user_id}#INBOX", ttl_seconds=None
     ),
     #: program step 4: what the Admin tab's Sites section draws
     "site_admin": KeySpec(pk=f"{KEY_PREFIX}#{{customer_code}}", sk="SITES#ADMIN", ttl_seconds=None),

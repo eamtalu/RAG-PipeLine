@@ -38,6 +38,9 @@ class App(_Area):
     #: chunk 266: when they last pressed it (ISO time); the screen shows again when an Admin
     #: re-added the app after this moment. None for an OK given before chunk 266.
     pin_tip_seen_at: Annotated[str, StringConstraints(max_length=40)] | None = None
+    #: chunk 273: when they last opened the in-app bell (ISO time); the bell counts the items
+    #: newer than this. None until the first opening.
+    inbox_seen_at: Annotated[str, StringConstraints(max_length=40)] | None = None
 
 
 #: The most days an Admin may set for a line search. A week of lines limited to a site took

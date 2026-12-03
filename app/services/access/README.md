@@ -45,6 +45,10 @@ It never imports a submodule.
 │                  │ every request?                │ (USER#, INVITE#, USERS,      │
 │                  │                               │ ROLES, APPROVALS, AUDIT)     │
 ├──────────────────┼───────────────────────────────┼──────────────────────────────┤
+│ In-app bell      │ What needs this person, or    │ inbox.py, written by         │
+│                  │ answers their request?        │ edge_mirror.py (USER#..#INBOX│
+│                  │                               │ ), chunk 273                 │
+├──────────────────┼───────────────────────────────┼──────────────────────────────┤
 │ Admin surfaces   │ How do Admins change it?      │ admin_commands.py (Admin     │
 │                  │                               │ tab), the ops API, and       │
 │                  │                               │ scripts/teams_users.py       │
@@ -155,6 +159,9 @@ The edge never reaches Postgres.
 │ access_approvals (pending)   │ EYE#<cc> / APPROVALS          │ Approvals list │
 ├──────────────────────────────┼───────────────────────────────┼────────────────┤
 │ audit_events (newest 100)    │ EYE#<cc> / AUDIT              │ Audit list     │
+├──────────────────────────────┼───────────────────────────────┼────────────────┤
+│ access_approvals (access and │ EYE#<cc> / USER#<id>#INBOX    │ In-app bell    │
+│ role requests, 14 days)      │                               │ (chunk 273)    │
 └──────────────────────────────┴───────────────────────────────┴────────────────┘
 ```
 
