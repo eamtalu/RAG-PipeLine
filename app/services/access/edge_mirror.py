@@ -21,6 +21,7 @@ from app.services.access.authorization import matrix as matrix_file
 from app.services.access.authorization import records
 from app.services.access.authorization import roles
 from app.services.access.people import access_requests, approvals, users, welcome
+from app.services.access import inbox
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, envelope, write_if_changed
 from app.services.teams.mirror_rows import invite_key
 from app.settings import settings
@@ -66,6 +67,7 @@ async def mirror_customer(db: AsyncSession, mirror: MirrorWriter, customer_code:
     # Step 1: One record per person, removed for a deactivated one so the edge locks them out
     # on the next request rather than on the next sweep of a stale row
     people = await users.list_users(db, customer_code)
+    records_by_person: dict[str, records.AccessRecord] = {}
     role_names = await roles.role_names(db, customer_code)
     sites_by_user: dict = {}
     for row in (await db.execute(
@@ -92,6 +94,7 @@ async def mirror_customer(db: AsyncSession, mirror: MirrorWriter, customer_code:
         env = envelope("user_access", customer_code, payload=record.as_payload(), as_of=as_of,
                        now=stamp, user_id=user.object_id)
         written += int(await write_if_changed(mirror, tracker, env, now=stamp))
+        records_by_person[user.object_id] = record
     # Step 2: The customer-wide rows the Admin tab lists
     names = await roles.role_names(db, customer_code)
     # what became of each person's welcome bell, for People (chunk 262)
@@ -119,6 +122,14 @@ async def mirror_customer(db: AsyncSession, mirror: MirrorWriter, customer_code:
         env = envelope("access_request", customer_code,
                        payload=access_requests.request_payload(row, names),
                        as_of=as_of, now=stamp, user_id=object_id)
+        written += int(await write_if_changed(mirror, tracker, env, now=stamp))
+    # Step 4: Each person's in-app bell (chunk 273), from one read of the customer's requests;
+    # an empty list is written too, so an item that is no longer true leaves the bell
+    facts = await inbox.load_facts(db, customer_code, now=now)
+    for object_id, record in records_by_person.items():
+        items = [item.as_payload() for item in inbox.build(facts, object_id, record)]
+        env = envelope("user_inbox", customer_code, payload={"items": items}, as_of=as_of,
+                       now=stamp, user_id=object_id)
         written += int(await write_if_changed(mirror, tracker, env, now=stamp))
     return written
 
