@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, model_validator
 #: Logged by both sides at start-up, so an operator can see which revision each runs. The
 #: schema_version fields below stay: every addition since v2 is optional, so an older side
 #: ignores what it does not know and a newer side fills in defaults.
-CONTRACT_REVISION = "3.39"
+CONTRACT_REVISION = "3.40"
 
 
 def _now() -> datetime:
@@ -32,6 +32,9 @@ def _now() -> datetime:
 #:   starts_on?, note?, capabilities?} (creates the user when new, else changes them); since 3.25
 #:   {email, ...} without an object_id invites the person: a pending user, claimed at first sign-in;
 #: access_deactivate_user {object_id} or, for a pending invite, {email};
+#: access_delete_user {object_id} or, for an invite, {email} (3.40, chunk 274: an Admin deletes a
+#:   deactivated person, or a withdrawn or expired invite, with their own routines, watches,
+#:   settings and Ask history; needs Create & edit users allowed outright; audit lines stay);
 #: access_claim {email} (3.25: sent by the edge, never by the page, when a person with no record
 #:   signs in and the token's email matches a pending invite; the email comes from the verified
 #:   token and the sender's object id from the job);
@@ -110,6 +113,7 @@ def _now() -> datetime:
 ACCESS_COMMAND_KINDS = (
     "access_set_user",
     "access_deactivate_user",
+    "access_delete_user",
     "access_set_matrix_cell",
     "access_decide",
     "access_request",
@@ -160,6 +164,7 @@ class Command(BaseModel):
         "at_risk_uncheck",
         "access_set_user",
         "access_deactivate_user",
+        "access_delete_user",
         "access_set_matrix_cell",
         "access_decide",
         "access_request",

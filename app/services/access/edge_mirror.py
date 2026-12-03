@@ -14,13 +14,13 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.persistence.models.access import TeamsUser, TeamsUserSite
+from app.persistence.models.access import AuditEvent, TeamsUser, TeamsUserSite
 from app.persistence.models.teams_binding import TeamsTenantBinding
 from app.services.access import audit
 from app.services.access.authorization import matrix as matrix_file
 from app.services.access.authorization import records
 from app.services.access.authorization import roles
-from app.services.access.people import access_requests, approvals, users, welcome
+from app.services.access.people import access_requests, approvals, deletion, users, welcome
 from app.services.access import inbox
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, envelope, write_if_changed
 from app.services.teams.mirror_rows import invite_key
@@ -95,6 +95,10 @@ async def mirror_customer(db: AsyncSession, mirror: MirrorWriter, customer_code:
                        now=stamp, user_id=user.object_id)
         written += int(await write_if_changed(mirror, tracker, env, now=stamp))
         records_by_person[user.object_id] = record
+    # Step 1b: People deleted within a day (chunk 274) lose their rows again, so a removal that
+    # failed right after the deletion is retried without retrying every deletion for ever
+    present = {u.object_id for u in people if u.object_id} | {u.email for u in people if u.email}
+    await _forget_deleted(db, mirror, customer_code, now, present)
     # Step 2: The customer-wide rows the Admin tab lists
     names = await roles.role_names(db, customer_code)
     # what became of each person's welcome bell, for People (chunk 262)
@@ -132,6 +136,26 @@ async def mirror_customer(db: AsyncSession, mirror: MirrorWriter, customer_code:
                        now=stamp, user_id=object_id)
         written += int(await write_if_changed(mirror, tracker, env, now=stamp))
     return written
+
+
+async def _forget_deleted(db: AsyncSession, mirror: MirrorWriter, customer_code: str,
+                          now: datetime, present: set[str]) -> int:
+    """Remove the edge rows of each person deleted within a day and not added back; how many.
+
+    (Steve deleted 2 h ago) -> 1, his rows removed again ; (deleted 30 h ago, or added back) -> 0
+    """
+    subjects = (await db.execute(
+        select(AuditEvent.subject_id).where(
+            AuditEvent.customer_code == customer_code, AuditEvent.action == "access.user_deleted",
+            AuditEvent.at >= now - INVITE_CLEANUP, AuditEvent.subject_id.is_not(None)))).scalars()
+    gone = sorted(set(subjects) - present)
+    for subject in gone:
+        # an invite's subject is its email, a signed-in person's their object id
+        is_invite = "@" in subject
+        person = deletion.DeletedPerson(subject, None if is_invite else subject,
+                                        subject if is_invite else None, (), {})
+        await deletion.remove_edge_rows(mirror, customer_code, person)
+    return len(gone)
 
 
 def is_open_invite(user: TeamsUser, now: datetime) -> bool:
