@@ -117,10 +117,57 @@ async def decide(db: AsyncSession, customer_code: str, reference: str, *,
     row = await approvals.get(db, customer_code, reference)
     if row is None or row.kind not in DECIDED_BY_USER_MANAGERS:
         raise ValueError(f"{reference!r} is not an access or role request")
-    # Step 2: The approvals queue records the decision and, on approval, creates the user
+    # Step 2: Settle what is decided before anything is recorded, so a bad change or a missing
+    # reason leaves the request pending for the approver to correct (chunk 272)
+    if approve:
+        changes = await _settled_changes(db, customer_code, row, changes)
+    else:
+        note = (note or "").strip()
+        if not note:
+            raise ValueError("give a reason to decline; the person reads it and may ask again")
+        changes = None
+    # Step 3: The approvals queue records the decision and, on approval, creates the user
     return await approvals.decide(db, customer_code, reference, approve=approve,
                                   decided_by=record.object_id, decided_by_name=record.display_name,
                                   changes=changes, note=note, now=now)
+
+
+#: What an approver may change on each kind of request before approving it (chunk 272).
+CHANGEABLE = {KIND: frozenset({"role", "site_ids", "all_sites"}), ROLE_KIND: frozenset({"role"})}
+
+
+async def _settled_changes(db: AsyncSession, customer_code: str, row: AccessApproval,
+                           changes: dict | None) -> dict | None:
+    """The approver's changes, checked and made whole, or None when nothing is changed.
+
+    (USR-14 asks BRI, changes {site_ids: [LON]}) -> {site_ids: [LON], all_sites: False} ;
+    ({all_sites: True}) -> {all_sites: True, site_ids: []} ; ({email: ...}) -> ValueError
+    """
+    if not changes:
+        return None
+    # Step 1: Only the parts the requester chose may change, so an approver never re-points a
+    # request at another person or another email
+    extra = set(changes) - CHANGEABLE[row.kind]
+    if extra:
+        allowed = "the role and the sites" if row.kind == KIND else "the role"
+        raise ValueError(f"an approver may change only {allowed}, not {', '.join(sorted(extra))}")
+    settled = dict(changes)
+    # Step 2: Sites and "all sites" exclude each other, so the user is never granted both
+    if row.kind == KIND and ("site_ids" in settled or "all_sites" in settled):
+        if "all_sites" in settled:
+            is_all = bool(settled["all_sites"])
+        else:
+            is_all = not settled["site_ids"] and bool(row.payload.get("all_sites"))
+        site_ids = [] if is_all else list(settled.get("site_ids", row.payload.get("site_ids") or []))
+        if not is_all and not site_ids:
+            raise ValueError("choose at least one site, or all sites")
+        settled["all_sites"], settled["site_ids"] = is_all, site_ids
+    # Step 3: Check the result against the customer's roles and sites, as a request is checked
+    granted = {**row.payload, **settled}
+    await users.validate_change(db, customer_code, users.UserChange(
+        role_code=granted.get("role"),
+        site_ids=None if row.kind != KIND or granted.get("all_sites") else tuple(granted["site_ids"])))
+    return settled
 
 
 async def submit_role_request(db: AsyncSession, customer_code: str, object_id: str, role: str, *,
