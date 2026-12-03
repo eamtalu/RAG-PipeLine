@@ -37,7 +37,9 @@ WELCOME_KINDS = ("user_welcome", "access_restored")
 #: tried again); failed: three passing failures; not_configured: the edge has no Microsoft
 #: secret; expired: too old to send late; skipped: more than the limit were held through the
 #: person's quiet hours and this was one of the oldest.
-STATUSES = ("queued", "sent", "refused", "failed", "not_configured", "expired", "skipped")
+#: awaiting_source (chunk 275): written with its source, released once that source is mirrored
+STATUSES = ("awaiting_source", "queued", "sent", "refused", "failed", "not_configured", "expired",
+            "skipped")
 
 
 def _now() -> datetime:

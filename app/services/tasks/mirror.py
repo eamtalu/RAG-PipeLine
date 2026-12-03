@@ -23,6 +23,7 @@ from app.persistence.repositories.customer_repository import get_customer_timezo
 from app.persistence.repositories.teams_repository import TeamsConversationRepository
 from app.services import preferences
 from app.services.tasks import proposals, store
+from app.services.teams import signal_release
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, envelope, write_if_changed
 from app.settings import settings
 
@@ -195,6 +196,13 @@ async def mirror_user(db: AsyncSession, mirror: MirrorWriter, customer_code: str
     runs_env = envelope("user_task_runs", customer_code, payload=runs, as_of=runs["as_of"], now=now.timestamp(),
                         user_id=owner_object_id)
     await write_if_changed(mirror, tracker, runs_env, now=now.timestamp())
+    # chunk 275: the row now holds these runs (written, or unchanged since a write that held them),
+    # so their alerts and channel cards may go out
+    run_ids = [run["id"] for run in runs["runs"]]
+    await signal_release.release_alerts(db, customer_code, kinds=signal_release.RUN_KINDS,
+                                        subject_ids=run_ids)
+    await signal_release.release_cards(db, customer_code, key="run_id", source_ids=run_ids)
+    await db.commit()
     return written
 
 

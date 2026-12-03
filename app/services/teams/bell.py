@@ -72,9 +72,10 @@ async def queue(db: AsyncSession, customer_code: str, *, object_id: str, kind: s
                 subject_id: str, title: str, text: str, tab: str = "home",
                 now: datetime | None = None) -> None:
     """Write one notification for one person, once per kind and subject; nothing commits here.
-    Inside the person's quiet hours it is marked to wait for their end.
+    Inside the person's quiet hours it is marked to wait for their end. It waits for its source
+    first (chunk 275): `signal_release` queues it once that row is mirrored.
 
-    ("u-sam", "routine_ran", run 9, "Open picks", "42 picks are open") -> one queued row ;
+    ("u-sam", "routine_ran", run 9, "Open picks", "42 picks are open") -> one held row ;
     (the same run again) -> nothing more ; (22:30, Sam is quiet until 07:00) -> held until 07:00
     """
     if kind not in KINDS:
@@ -83,7 +84,9 @@ async def queue(db: AsyncSession, customer_code: str, *, object_id: str, kind: s
     hold_until = await quiet_hours.hold_until_for(db, customer_code, object_id, now=now)
     await db.execute(pg_insert(TeamsNotification).values(
         id=uuid.uuid4(), customer_code=customer_code, object_id=object_id, kind=kind,
-        subject_id=subject_id, title=title[:200], text=first_line(text), tab=tab, status="queued",
+        subject_id=subject_id, title=title[:200], text=first_line(text), tab=tab,
+        # chunk 275: held until the row its tab reads has been written with this change
+        status="awaiting_source",
         attempts=0, created_at=now, hold_until=hold_until,
     ).on_conflict_do_nothing(constraint="uq_teams_notifications_subject"))
 

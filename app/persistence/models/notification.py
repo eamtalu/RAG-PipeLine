@@ -48,6 +48,9 @@ class DeliveryStatus(str, enum.Enum):
     # sent individually. RECORDED rather than skipped, so "which transactions were in that rollup?"
     # stays answerable — the cursor has already moved past them. Never claimed by the drain.
     suppressed = "suppressed"
+    # Chunk 275: written with its source (an advisory, a routine run) and held until that source is
+    # mirrored, so a card never announces what the app does not show yet. Never claimed by the drain.
+    awaiting_source = "awaiting_source"
 
 
 # ---------------------------------------------------------------------------------------------------

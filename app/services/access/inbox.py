@@ -59,18 +59,25 @@ class CustomerFacts:
     decided: list[AccessApproval]
 
 
-async def load_facts(db: AsyncSession, customer_code: str, *, now: datetime) -> CustomerFacts:
+async def load_facts(db: AsyncSession, customer_code: str, *, now: datetime,
+                     pending: list[AccessApproval] | None = None) -> CustomerFacts:
     """The customer's names and its access and role requests waiting or decided lately.
 
-    (acme, Jo's request pending, Sue's declined yesterday) -> waiting [Jo's], decided [Sue's]
+    (acme, Jo's request pending, Sue's declined yesterday) -> waiting [Jo's], decided [Sue's] ;
+    (pending given) -> waiting taken from exactly that list, as the approvals row was (chunk 275)
     """
     kinds = access_requests.DECIDED_BY_USER_MANAGERS
+    # Step 1: The waiting requests from the list the approvals row was written from, when given,
+    # so the bell never lists a request the Approvals page does not
+    statuses = ("approved", "declined") if pending is not None else ("pending", "approved", "declined")
     rows = list((await db.execute(
         select(AccessApproval).where(
             AccessApproval.customer_code == customer_code, AccessApproval.kind.in_(kinds),
+            AccessApproval.status.in_(statuses),
             (AccessApproval.status == "pending")
-            | (AccessApproval.status.in_(("approved", "declined"))
-               & (AccessApproval.decided_at >= now - timedelta(days=OUTCOME_DAYS)))))).scalars())
+            | (AccessApproval.decided_at >= now - timedelta(days=OUTCOME_DAYS))))).scalars())
+    if pending is not None:
+        rows = [r for r in pending if r.kind in kinds] + rows
     sites = (await db.execute(select(TenantSite.site_id, TenantSite.name).where(
         TenantSite.customer_code == customer_code))).all()
     return CustomerFacts(

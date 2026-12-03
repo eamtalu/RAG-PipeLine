@@ -32,6 +32,7 @@ from app.persistence.models.notification import (
     DeliveryStatus,
 )
 from app import log_context
+from app.services.teams import signal_release
 from app.services.notifications import channel_secrets
 from app.services.notifications import tenant_gate
 from app.services.notifications.bus import bus
@@ -138,6 +139,9 @@ async def enqueue(event: NotificationEvent) -> list[uuid.UUID]:
         await db.flush()  # assign event_row.id
 
         status = await _delivery_status_for(db, event)
+        # chunk 275: a card about something the app shows waits until that thing is mirrored
+        if status == DeliveryStatus.pending.value and signal_release.waits_for_source(event.event_type, event.payload):
+            status = DeliveryStatus.awaiting_source.value
         for ch in channels:
             d = NotificationDelivery(
                 event_id=event_row.id, channel_id=ch.id, channel_type=ch.channel_type,
