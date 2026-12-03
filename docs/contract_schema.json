@@ -1650,6 +1650,7 @@
                 "at_risk_uncheck",
                 "access_set_user",
                 "access_deactivate_user",
+                "access_delete_user",
                 "access_set_matrix_cell",
                 "access_decide",
                 "access_request",
@@ -1845,5 +1846,5 @@
       "type": "object"
     }
   },
-  "revision": "3.39"
+  "revision": "3.40"
 }

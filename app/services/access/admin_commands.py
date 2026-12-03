@@ -9,6 +9,7 @@ Used by app/services/teams/commands.py, which unwraps a confirmed Ask form befor
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -19,7 +20,7 @@ from app.services.access import edge_mirror as access_mirror
 from app.services.access.authorization import matrix as matrix_file
 from app.services.access.authorization import records
 from app.services.access.authorization import roles
-from app.services.access.people import access_requests, approvals, users, welcome
+from app.services.access.people import access_requests, approvals, deletion, users, welcome
 from app.services.teams.command_outcome import CommandOutcome, Refused, receipt
 from app.services.teams.contracts import ACCESS_COMMAND_KINDS, QuestionJob
 from app.services.teams.mirror import MirrorWriter, build_mirror_writer_from_settings
@@ -77,6 +78,14 @@ async def run(job: QuestionJob, *, session_factory=None, mirror: MirrorWriter | 
         # Step 2: Mirror now, so the Admin tab sees the change on its next poll rather than on
         # the next sweep; a failed mirror is a line, the sweep retries within a minute
         writer = mirror if mirror is not None else build_mirror_writer_from_settings()
+        if writer is not None and isinstance(outcome, DeletionOutcome):
+            # Step 2a: A deleted person's own rows leave the edge (chunk 274); a failure is retried
+            # by the sweep for a day, from the audit line of the deletion
+            try:
+                await deletion.remove_edge_rows(writer, job.customer_code, outcome.person)
+            except Exception:
+                logger.warning("edge rows of a deleted person in %s not removed", job.customer_code,
+                               exc_info=True)
         if writer is not None:
             try:
                 await access_mirror.mirror_customer(db, writer, job.customer_code, now=now)
@@ -158,6 +167,42 @@ async def _deactivate_user(db: AsyncSession, job: QuestionJob, record: records.A
     user = await users.update_user(db, job.customer_code, object_id,
                                    change=users.UserChange(status="deactivated"), actor=actor, now=now)
     return f"deactivated {user.display_name}"
+
+
+@dataclass(frozen=True)
+class DeletionOutcome(CommandOutcome):
+    """The line of a deletion, with who went, so `run` can remove their edge rows after the commit."""
+
+    person: deletion.DeletedPerson | None = None
+
+
+async def _delete_user(db: AsyncSession, job: QuestionJob, record: records.AccessRecord,
+                       actor: users.Actor, payload: dict, now: datetime) -> DeletionOutcome:
+    """Delete a deactivated person, or a withdrawn or expired invite, with what is theirs (chunk 274).
+
+    (admin, {object_id: u-steve} deactivated) -> "deleted Steve Example" ; (active) -> Refused ;
+    (with approval only) -> Refused, since a deletion cannot wait in a queue ; (oneself) -> Refused
+    """
+    # Step 1: Only "Create & edit users" allowed outright, because a deletion cannot be undone
+    # and must not wait in a queue for someone to approve it later
+    if record.state("manage_users") != "allowed":
+        raise Refused("Deleting a person needs Create & edit users allowed for your role.")
+    # Step 2: Find the person by object id, or an invite by its email
+    object_id = str(payload.get("object_id") or "").strip()
+    if object_id:
+        user = await users.get_user(db, job.customer_code, object_id)
+    elif payload.get("email"):
+        user = await users.get_user_by_email(db, job.customer_code, str(payload["email"]))
+    else:
+        raise ValueError("an object_id or an email is required")
+    if user is None:
+        raise ValueError("no such person")
+    # Step 3: Only someone already locked out, and never oneself
+    why = deletion.refusal_for(user, actor.object_id, now)
+    if why:
+        raise Refused(why)
+    person = await deletion.delete_person(db, user, actor=actor, now=now)
+    return DeletionOutcome(f"deleted {person.name}", person=person)
 
 
 async def _resend_welcome(db: AsyncSession, job: QuestionJob, record: records.AccessRecord,
@@ -470,6 +515,7 @@ _SELF_REQUEST_HANDLERS = {
 _HANDLERS = {
     "access_set_user": _set_user,
     "access_deactivate_user": _deactivate_user,
+    "access_delete_user": _delete_user,
     "access_set_matrix_cell": _set_matrix_cell,
     "role_set": _set_role,
     "role_retire": _retire_role,
