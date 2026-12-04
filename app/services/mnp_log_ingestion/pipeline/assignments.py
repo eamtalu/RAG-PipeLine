@@ -25,6 +25,11 @@ from app.persistence.models.log_entry import LogEntry
 from app.persistence.models.log_entry_assignment import LogEntryAssignment
 from app.services.mnp_log_ingestion.pipeline.time_bounds import UtcWindow
 
+#: Rows per INSERT. asyncpg refuses more than 32,767 values in one statement and a row carries 5, so
+#: one INSERT could never save a transaction above 6,553 entries (chunk 276: a 10,779-entry Bulk Pick
+#: failed its window on every retry). 5,000 rows is 25,000 values, with room for a sixth column.
+MAX_ROWS_PER_INSERT = 5_000
+
 
 def is_unassigned():
     """Predicate: this entry has no current assignment.
@@ -63,6 +68,12 @@ async def write(db: AsyncSession, *, transaction_id: uuid.UUID,
     transaction id, so re-writing an existing assignment must REPLACE it rather than raise. The
     newest grouping wins.
 
+    Saved in batches of `MAX_ROWS_PER_INSERT`, all inside the caller's transaction, which is what
+    keeps it all or nothing: Postgres aborts that transaction at the first failing batch, so neither
+    the earlier batches nor the caller's other work in it (the regroup's deletes and new
+    transactions) can be committed. A savepoint here would break that, by leaving the transaction
+    usable so a caller that commits anyway saves transactions with no assignments.
+
     Does not commit — the caller owns the transaction boundary.
     """
     if not entries:
@@ -70,14 +81,25 @@ async def write(db: AsyncSession, *, transaction_id: uuid.UUID,
     rows = [{"entry_id": e.id, "entry_ts": e.timestamp, "transaction_id": transaction_id,
              "seq": i, "customer_code": customer_code}
             for i, e in enumerate(entries)]
+    # Batches small enough for the driver, because one INSERT could not hold more than 6,553 rows;
+    # never committed or savepointed here, so a failing batch fails the caller's whole transaction
+    for start in range(0, len(rows), MAX_ROWS_PER_INSERT):
+        await db.execute(_upsert(rows[start:start + MAX_ROWS_PER_INSERT]))
+    return len(rows)
+
+
+def _upsert(rows: list[dict]):
+    """One INSERT of these assignment rows, replacing an entry's earlier assignment (newest wins).
+
+    (3 rows) -> INSERT ... ON CONFLICT (entry_id, entry_ts) DO UPDATE ; the caller executes it
+    """
     stmt = pg_insert(LogEntryAssignment).values(rows)
-    await db.execute(stmt.on_conflict_do_update(
+    return stmt.on_conflict_do_update(
         constraint="uq_log_entry_assignment_entry",
         set_={"transaction_id": stmt.excluded.transaction_id,
               "seq": stmt.excluded.seq,
               "customer_code": stmt.excluded.customer_code},
-    ))
-    return len(rows)
+    )
 
 
 async def delete_for_transactions(db: AsyncSession,
