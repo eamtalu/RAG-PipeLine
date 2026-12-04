@@ -94,6 +94,40 @@ _COUNT_NORMS = f"""
     SELECT count(*) FROM analytics_at_risk_route_profiles p JOIN {_ONE_COMPANY} ON {_NORMS_WHERE}
 """
 
+#: Each route whose deliveries all file under one company and one warehouse (chunk 280). A norm
+#: is learned from its route's deliveries, so where they all agree the norm's place is theirs.
+#: A route seen at two places, or with a delivery that names no place, is left out: not guessed.
+_ONE_PLACE = """
+    (SELECT route, min(company) AS company, min(warehouse) AS warehouse
+       FROM analytics_at_risk_deliveries
+      WHERE customer_code = :cc AND route IS NOT NULL
+      GROUP BY route
+     HAVING count(DISTINCT (company, warehouse)) = 1
+        AND count(*) FILTER (WHERE company IS NULL OR warehouse IS NULL) = 0) place
+"""
+
+#: Which stored norms can take that place: the same route, no warehouse and no company yet,
+#: and no norm of that place already stored for the same route and day.
+_PLACELESS_NORMS_WHERE = """
+    p.customer_code = :cc AND p.route = place.route AND p.warehouse IS NULL AND p.company IS NULL
+    AND NOT EXISTS (SELECT 1 FROM analytics_at_risk_route_profiles q
+                     WHERE q.customer_code = p.customer_code AND q.route = p.route
+                       AND q.as_of_date = p.as_of_date AND q.warehouse = place.warehouse
+                       AND q.company = place.company)
+"""
+
+_FILL_PLACELESS_NORMS = f"""
+    WITH done AS (UPDATE analytics_at_risk_route_profiles p
+                     SET company = place.company, warehouse = place.warehouse
+                    FROM {_ONE_PLACE} WHERE {_PLACELESS_NORMS_WHERE} RETURNING 1)
+    SELECT count(*) FROM done
+"""
+
+_COUNT_PLACELESS_NORMS = f"""
+    SELECT count(*) FROM analytics_at_risk_route_profiles p JOIN {_ONE_PLACE}
+        ON {_PLACELESS_NORMS_WHERE}
+"""
+
 
 @dataclass(frozen=True, slots=True)
 class Filled:
@@ -120,7 +154,9 @@ async def fill(session_factory: SessionFactory, customer_code: str, *,
             deliveries = await db.scalar(text(_COUNT_DELIVERIES), params)
             checks = await db.scalar(text(_COUNT_CHECKS), params)
             norms = await db.scalar(text(_COUNT_NORMS), {"cc": customer_code})
-            return Filled(int(deliveries or 0), int(checks or 0), int(norms or 0))
+            placeless = await db.scalar(text(_COUNT_PLACELESS_NORMS), {"cc": customer_code})
+            return Filled(int(deliveries or 0), int(checks or 0),
+                          int(norms or 0) + int(placeless or 0))
         # Step 1: Deliveries first, because a check takes its place from its delivery.
         deliveries = await db.scalar(text(_FILL_DELIVERIES), params)
         # Step 2: The checks, in the same transaction, so a check never names a place its
@@ -129,5 +165,8 @@ async def fill(session_factory: SessionFactory, customer_code: str, *,
         # Step 3: The stored norms last, because their company is read from the deliveries
         # step 1 has just filled.
         norms = await db.scalar(text(_FILL_NORMS), {"cc": customer_code})
+        # Step 4: The norms stored before they had a warehouse at all, from the one place all
+        # of their route's deliveries share; otherwise they stay outside every company's reads.
+        placeless = await db.scalar(text(_FILL_PLACELESS_NORMS), {"cc": customer_code})
         await db.commit()
-    return Filled(int(deliveries or 0), int(checks or 0), int(norms or 0))
+    return Filled(int(deliveries or 0), int(checks or 0), int(norms or 0) + int(placeless or 0))

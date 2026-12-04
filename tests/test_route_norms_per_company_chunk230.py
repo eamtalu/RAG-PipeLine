@@ -183,3 +183,39 @@ def test_norms_are_limited_by_the_company_and_warehouse_pair():
     sql = str(rule.condition(scope).compile(compile_kwargs={"literal_binds": True}))
     assert "analytics_at_risk_route_profiles.warehouse = 'BRI'" in sql
     assert "analytics_at_risk_route_profiles.company = '915'" in sql
+
+
+# --- chunk 280: a norm stored before it had a warehouse ------------------------------------------
+
+async def test_a_norm_without_a_warehouse_takes_the_one_place_of_its_routes_deliveries():
+    # every delivery of BRI07 files under 915/BRI; MIX was seen at two places; GONE has no delivery
+    await _days("BRI07", "0700", "915", "BRI", days=range(3), tag="a")
+    await _days("MIX", "0700", "915", "BRI", days=range(1), tag="b")
+    await _days("MIX", "0700", "920", "BRI", days=range(1, 2), tag="c")
+    for route in ("BRI07", "MIX", "GONE"):
+        await _plant_norm(route, None)
+    dry = await place_backfill.fill(async_session, CC, dry_run=True)
+    assert dry.norms == 1 and all(company is None for _r, company, _w, _d in await _stored())
+    result = await place_backfill.fill(async_session, CC)
+    stored = {route: (company, warehouse) for route, company, warehouse, _days_ in await _stored()}
+    assert stored == {"BRI07": ("915", "BRI"), "MIX": (None, None), "GONE": (None, None)}
+    assert result.norms == 1
+    # a second run finds nothing left to fill
+    assert (await place_backfill.fill(async_session, CC)).norms == 0
+
+
+async def test_a_placeless_norm_is_left_alone_where_its_place_already_has_one_for_that_day():
+    await _days("BRI07", "0700", "915", "BRI", days=range(2), tag="a")
+    await _plant_norm("BRI07", None)
+    async with async_session() as db:
+        db.add(AnalyticsAtRiskRouteProfile(
+            customer_code=CC, route="BRI07", company="915", warehouse="BRI", as_of_date=AS_OF,
+            window_days=28, sample=2, loaded_sample=2, coverage=Decimal("0.9"),
+            rule_version="new", computed_at=NOW))
+        await db.commit()
+    assert (await place_backfill.fill(async_session, CC)).norms == 0
+    async with async_session() as db:
+        places = {(row.company, row.warehouse) for row in (await db.execute(
+            select(AnalyticsAtRiskRouteProfile).where(
+                AnalyticsAtRiskRouteProfile.customer_code == CC))).scalars()}
+    assert places == {("915", "BRI"), (None, None)}
