@@ -31,9 +31,8 @@ It answers one question: which rows may this run read.
 - A row that names no company is no company's, so a company scope does not read it.
 - A data space with no enabled company, or with more than one, gives a closed scope: nothing is read, and `closed_reason` says why.
   A scope is never widened to make a read work.
-- One temporary exception, until sign-ins get a company (stage 2c): `sign_ins_included(db)`.
-  Inside it, a person with every site still counts the sign-ins that name no company, and only when the data space has only ever shown one company.
-  Only the activity tool opens it; `sign_ins_unavailable(db)` tells that tool to say "not available" instead of showing a zero.
+- A sign-in is tagged with its company and warehouse from the WMS reply when it is written (chunk 281), so it is its company's row like any other.
+  One that could not be tagged is read by nobody; there is no exception for it.
 - A scope with no company (`DataScope.for_system`, the web's service caller) reads as before.
 - Tables with no company column (the forecast, the fact ledger, conversations) are not limited by company yet; the forecast gains it in stage 2d.
 

@@ -37,6 +37,7 @@ from app.persistence.models.log_regroup_pending import LogRegroupPending
 from app.persistence.models.log_regroup_run import LogRegroupRun, LogRegroupRunStatus
 from app.services.mnp_log_ingestion.io_errors import is_disk_io_error, disk_io_detail
 from app.services.mnp_log_ingestion.pipeline import head_lane
+from app.services.mnp_log_ingestion.pipeline import sign_in_place
 from app.services.mnp_log_ingestion.pipeline import (assignments, continuity,
                                                     fingerprints, stream_state,
                                                     time_bounds)
@@ -167,6 +168,15 @@ class _TxnBuilder:
         if response_entry and response_entry.message:
             response_summary = _RESPONSE_PREFIX.sub("", response_entry.message, count=1).strip()[:500]
 
+        # chunk 281: a sign-in's request names no company and no warehouse, but the WMS answers a
+        # good one with both. That reply is the tag, marked so it can be told from a request's own.
+        company, place_source = g("Company", "CONO"), None
+        if (company is None and warehouse is None and method == sign_in_place.SIGN_IN_METHOD
+                and status is not LogTransactionStatus.error and response_entry is not None):
+            said = sign_in_place.place_in_reply(response_entry.message)
+            if said is not None:
+                (company, warehouse), place_source = said, sign_in_place.FROM_REPLY
+
         # catch-all: keep all merged params except secrets
         clean_attrs = {k: v for k, v in attrs.items() if str(k).lower() not in _SENSITIVE}
 
@@ -186,8 +196,9 @@ class _TxnBuilder:
             "user_name": user_name,
             "user_id": g("UserID"),
             "employee_name": g("EmployeeName"),
-            "company": g("Company", "CONO"),
+            "company": company,
             "warehouse": warehouse,
+            "place_source": place_source,
             "warehouse_id": g("WarehouseID"),
             "division": g("Division"),
             "facility": g("Facility"),
