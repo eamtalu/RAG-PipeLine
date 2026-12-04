@@ -632,7 +632,9 @@ async def _expand_records(db: AsyncSession, customer_code: str, *, outcomes,
         if result.rowcount:
             deleted += result.rowcount
             if event_time is not None:
-                hours.add(event_time)
+                # Chunk 276: the HOUR, not the instant. The fold rebuilds an hour only when its start
+                # is in the dirty set, so an instant like 10:37:12 left the 10:00 roll-up untouched.
+                hours.add(n5.hour_of(event_time))
             if o.stored.get("business_date") is not None:
                 dates.add(o.stored["business_date"])
 
@@ -662,7 +664,7 @@ async def _expand_records(db: AsyncSession, customer_code: str, *, outcomes,
                            customer_code, txn_id, len(recs), pl.LOUD_EXPANSION)
         touched.append((txn_id, fact.get("event_time")))
         if fact.get("event_time") is not None:
-            hours.add(fact["event_time"])
+            hours.add(n5.hour_of(fact["event_time"]))   # chunk 276: the hour, as above
         if fact.get("business_date") is not None:
             dates.add(fact["business_date"])
         for index, rec in enumerate(recs):
