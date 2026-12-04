@@ -132,10 +132,12 @@ async def test_a_board_with_nothing_flagged_lists_nothing_and_says_so():
     await _apply([_state("a"), _state("b"), _state("c", lines_expected=None, lines_short=2, packages_loaded=3)])
     async with async_session() as db:
         block = await home_at_risk.compute(db, CC, NOW, LONDON)
+        # read inside the block: a session used after it closes opens a connection nobody returns
+        board = await delivery_store.board_rows(db, CC, dates=[DEP.date()])
     assert block["deliveries"] == [] and block["summary"]["text"] == "3 fine"
     assert block["empty_text"] == "nothing to watch right now · 3 deliveries open, all on course"
     # a lookup gap and a short line read the way the web board prints them
-    flagged = home_at_risk.build_rows([r for r in await delivery_store.board_rows(db, CC, dates=[DEP.date()])], NOW, LONDON)
+    flagged = home_at_risk.build_rows(list(board), NOW, LONDON)
     c = next(r for r in flagged if r["delivery_number"] == "c")
     assert (c["lines_text"], c["packages_text"]) == ("5 / ? · 2 short", "3 / 2")
 
