@@ -1,5 +1,8 @@
 # --- Core ---
 fastapi>=0.115
+# fastapi 0.165 calls opentelemetry's get_logger in a way 1.46.0 (4 Dec 2026) refuses: every request
+# raised TypeError. Held below 1.46 until a fastapi release works with it.
+opentelemetry-api<1.46
 uvicorn[standard]>=0.34
 gunicorn>=21.2  # production process manager (systemd ExecStart)
 python-multipart>=0.0.18

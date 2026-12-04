@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, model_validator
 #: Logged by both sides at start-up, so an operator can see which revision each runs. The
 #: schema_version fields below stay: every addition since v2 is optional, so an older side
 #: ignores what it does not know and a newer side fills in defaults.
-CONTRACT_REVISION = "3.41"
+CONTRACT_REVISION = "3.42"
 
 
 def _now() -> datetime:
@@ -105,6 +105,9 @@ def _now() -> datetime:
 #: site_set {site_id, name?, active?, sort_order?} ; site_places_set {site_id, places: [{company?,
 #:   warehouse}]} (3.27, program step 4: an Admin adds, renames or retires a site and says which
 #:   WMS company and warehouse pairs it stands for; needs manage_users)
+#: company_set {company, space?, state?: enabled|disabled, name?, confirm?} (3.42, chunk 278: an
+#:   Admin enables, disables or names a WMS company the data carries, in the own data space or a
+#:   test space linked to it; a second company in a live space needs `confirm` = the number again)
 #: role_set {name, code?, copy_from?} ; role_retire {code, active} (3.28, program step 4: an Admin
 #:   adds a role as a copy of an existing one's permissions, renames one, retires one nobody
 #:   carries or brings it back; roles are per customer)
@@ -148,6 +151,7 @@ ACCESS_COMMAND_KINDS = (
     "preference_reset",
     "site_set",
     "site_places_set",
+    "company_set",
     "role_set",
     "role_retire",
 )
@@ -201,6 +205,7 @@ class Command(BaseModel):
         "preference_reset",
         "site_set",
         "site_places_set",
+        "company_set",
         "role_set",
         "role_retire",
     ]

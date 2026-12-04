@@ -43,6 +43,11 @@ Row types so far:
 - site_admin (program step 4): every site with its name, whether it is active and the WMS
   company and warehouse pairs it stands for, plus the pairs seen in the last 30 days of data
   with the site each belongs to; rewritten after every site command and by the sweep.
+- companies (chunk 278, 3.42): the data space {code, name, environment}; its `companies`, each
+  {company, name, state: not_configured|enabled|disabled, warehouses, calls, first_seen_at,
+  last_seen_at}; `live_company` and `proposed_live`; `test_spaces`, each {code, name, companies};
+  and `not_assigned` {calls, by_method, days}, the calls of the last 30 days that name no company.
+  Rewritten after every company command and by the sweep. Nobody's reads depend on it yet.
 - user_inbox (chunk 273, 3.39): one person's in-app bell, {items: [{id, kind, title, line, at,
   opens}]}, newest first, at most 20: requests waiting for someone who may create users, and the
   outcome of the person's own requests for 14 days. Empty items for a person with nothing there.
@@ -159,6 +164,8 @@ KEY_LAYOUT: dict[str, KeySpec] = {
     ),
     #: program step 4: what the Admin tab's Sites section draws
     "site_admin": KeySpec(pk=f"{KEY_PREFIX}#{{customer_code}}", sk="SITES#ADMIN", ttl_seconds=None),
+    #: chunk 278: what the Admin tab's Companies section draws
+    "companies": KeySpec(pk=f"{KEY_PREFIX}#{{customer_code}}", sk="COMPANIES", ttl_seconds=None),
     "watchables": KeySpec(pk=f"{KEY_PREFIX}#{{customer_code}}", sk="WATCHABLES", ttl_seconds=600),
     #: step 30: the Forecast page opened from Overview, per site and for "all", rewritten every five minutes
     "site_forecast": KeySpec(

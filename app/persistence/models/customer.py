@@ -18,7 +18,7 @@ import enum
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import String, Boolean, DateTime, Text, Enum
+from sqlalchemy import ForeignKey, String, Boolean, DateTime, Text, Enum
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -61,6 +61,11 @@ class Customer(Base):
     name: Mapped[str | None] = mapped_column(String(128), nullable=True)  # human name of a permanent space
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     environment: Mapped[LogSpaceEnvironment | None] = mapped_column(Enum(LogSpaceEnvironment), nullable=True)
+    #: Chunk 278: the live space this TEST space belongs to (its `customer_code`); none for a live
+    #: space, a disposable one, or a test space nobody linked. Its companies are offered to the
+    #: Admins of that live space only. Set by an operator through the customers API.
+    test_of: Mapped[str | None] = mapped_column(
+        String(64), ForeignKey("customers.customer_code", ondelete="SET NULL"), nullable=True)
     # --- disposable-only (NULL on permanents) ---
     owner_name: Mapped[str | None] = mapped_column(String(128), nullable=True)  # who created the disposable
     # When the disposable auto-expires. NULL = never expires (legacy / omitted-kind creates); the
