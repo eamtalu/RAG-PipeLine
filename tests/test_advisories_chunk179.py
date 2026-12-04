@@ -25,6 +25,7 @@ from app.persistence.models.advisory import Advisory, AdvisoryAgent, AdvisoryAge
 from app.persistence.models.analytics_at_risk import AnalyticsAtRiskDelivery
 from app.persistence.models.analytics_fact import AnalyticsFact
 from app.persistence.models.customer import Customer
+from tests.company_fixtures import COMPANY, enabled_company
 from app.persistence.models.notification import CustomerNotificationChannel
 from app.persistence.models.teams_binding import TeamsTenantBinding
 from app.persistence.models.tenant_site import TenantSite
@@ -61,6 +62,8 @@ async def _customer():
     await _wipe()
     async with async_session() as s:
         s.add(Customer(customer_code=CC, display_name="C179", timezone="Europe/London"))
+        await s.flush()
+        s.add(enabled_company(CC))  # a space is read by nobody until it has one (chunk 279)
         s.add_all([TenantSite(customer_code=CC, site_id="BRI", name="Brighton", sort_order=1),
                    TenantSite(customer_code=CC, site_id="LON", name="London", sort_order=2)])
         await s.commit()
@@ -317,7 +320,7 @@ async def test_acknowledge_assign_snooze_and_dismiss_are_checked_and_audited():
     async with async_session() as db:
         await store.reconcile(db, CC, "delivery", [Finding(
             dedup_key="delivery:D-1:2026-11-13", severity="high", title="Route R14 likely to leave 24 lines behind",
-            site_id="BRI")], now=NOW)
+            site_id="BRI", company=COMPANY)], now=NOW)
         await db.commit()
         advisory_id = str((await db.execute(select(Advisory).where(Advisory.customer_code == CC))).scalar_one().id)
     # a supervisor of another site cannot touch it; a picker of the site can acknowledge but not dismiss

@@ -55,6 +55,7 @@ from app.services.access.tenancy.binding_mirror import BindingMirror, InMemoryMi
 from app.services.access.tenancy.binding_mirror import build_mirror_from_settings as build_binding_mirror
 from app.services.access.tenancy.binding_sweep import sweep_once as sweep_bindings
 from app.services.access.tenancy.companies import KINDS as COMPANY_COMMAND_KINDS
+from app.services.access.tenancy.companies import census as company_census
 from app.services.access.tenancy.companies import run as run_company_command
 from app.services.access.tenancy.companies import sweep_once as sweep_company_rows
 from app.services.access.tenancy.companies import validate_link as validate_test_space_link
@@ -80,7 +81,7 @@ __all__ = [
     # tenancy
     "BindingMirror", "InMemoryBindingMirror", "build_binding_mirror", "sweep_bindings",
     # the customer's sites and their places, set up from Teams
-    "COMPANY_COMMAND_KINDS", "run_company_command", "sweep_company_rows",
+    "COMPANY_COMMAND_KINDS", "company_census", "run_company_command", "sweep_company_rows",
     "validate_test_space_link",
     "SITE_COMMAND_KINDS", "run_site_command", "sites_overview", "sweep_site_rows",
     # the edge's copy and the Admin tab's commands

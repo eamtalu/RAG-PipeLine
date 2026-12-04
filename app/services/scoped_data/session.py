@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
-from typing import AsyncIterator, Callable
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import replace
+from typing import AsyncIterator, Callable, Iterator
 
 from sqlalchemy import Table, event, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,6 +21,51 @@ TABLES_READ = "scoped_data.tables_read"
 
 #: The key under which a limited session keeps the scope it reads within.
 SCOPE = "scoped_data.scope"
+
+#: The key that is set while a tool counts the sign-ins that name no company (chunk 279).
+SIGN_INS = "scoped_data.sign_ins"
+
+
+def counts_sign_ins(db: AsyncSession) -> bool:
+    """Whether this session's person keeps their count of sign-ins that name no company.
+
+    (every site, a space with one company ever seen) -> True ; (anyone else, or no scope) -> False
+
+    For the activity tool, so that it says "not available" instead of showing a zero.
+    """
+    scope = db.info.get(SCOPE)
+    return scope is not None and scope.all_sites and scope.may_count_unassigned_sign_ins
+
+
+def sign_ins_unavailable(db: AsyncSession) -> bool:
+    """Whether this session's person sees every site but may not be shown a sign-in count,
+    because the space has shown more than one company and a sign-in names none.
+
+    (every site, 701 enabled and 702 seen) -> True ; (the same with only 701 ever seen, a person
+    limited to sites, or a caller with no company) -> False
+    """
+    scope = db.info.get(SCOPE)
+    return (scope is not None and scope.company is not None and scope.all_sites
+            and not scope.may_count_unassigned_sign_ins)
+
+
+@contextmanager
+def sign_ins_included(db: AsyncSession) -> Iterator[None]:
+    """While open, the session's reads of the calls also count the sign-ins that name no
+    company, if its scope allows that; every other row without a company stays out.
+
+    (an allowed scope) -> select(LogTransaction) inside also returns CheckOperator rows ;
+    (any other scope) -> nothing changes
+
+    A temporary exception until stage 2c gives each sign-in a company. Only the activity tool
+    opens it, so no general query, report or export reads a row without a company.
+    """
+    before = db.info.get(SIGN_INS, False)
+    db.info[SIGN_INS] = True
+    try:
+        yield
+    finally:
+        db.info[SIGN_INS] = before
 
 
 def is_site_limited(db: AsyncSession) -> bool:
@@ -58,8 +104,9 @@ def limit_session(db: AsyncSession, scope: DataScope) -> AsyncSession:
         db.info.setdefault(TABLES_READ, set()).update(tables)
         # Step 3: Add each classified table's condition wherever it appears in the statement, so
         # that a query built deep in a shared service is limited without that service knowing
+        reading = replace(scope, counts_sign_ins=True) if db.info.get(SIGN_INS) else scope
         state.statement = state.statement.options(*(
-            with_loader_criteria(entry.model, entry.condition(scope), include_aliases=True)
+            with_loader_criteria(entry.model, entry.condition(reading), include_aliases=True)
             for entry in registry.RULES))
 
     def name_customer(_session, _transaction, connection) -> None:

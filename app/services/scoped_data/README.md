@@ -22,6 +22,21 @@ It answers one question: which rows may this run read.
 - `OwnedBy` - a child table with no customer column, limited through the row that owns it.
 - `Shared` - a list that is the same for every customer and names no one.
 
+## The company (chunk 279)
+
+- A scope built for a person, or for a group's sites, names one company: the one enabled company of its data space (`access.company_census`).
+- Every table that carries a company is then read by it, for a person with every site as well as for a person limited to sites.
+  Example: an Admin with every site asks for today's picks and gets company 701's picks, never company 702's that arrived in the same data space.
+  Example: a supervisor of a site whose warehouse code exists under two companies reads the rows of the enabled company only.
+- A row that names no company is no company's, so a company scope does not read it.
+- A data space with no enabled company, or with more than one, gives a closed scope: nothing is read, and `closed_reason` says why.
+  A scope is never widened to make a read work.
+- One temporary exception, until sign-ins get a company (stage 2c): `sign_ins_included(db)`.
+  Inside it, a person with every site still counts the sign-ins that name no company, and only when the data space has only ever shown one company.
+  Only the activity tool opens it; `sign_ins_unavailable(db)` tells that tool to say "not available" instead of showing a zero.
+- A scope with no company (`DataScope.for_system`, the web's service caller) reads as before.
+- Tables with no company column (the forecast, the fact ledger, conversations) are not limited by company yet; the forecast gains it in stage 2d.
+
 ## Adding a table
 
 Add one line to `RULES` in `registry.py` with the rule that fits.

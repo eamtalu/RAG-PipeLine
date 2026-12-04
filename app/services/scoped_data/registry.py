@@ -100,11 +100,15 @@ class SiteLimited:
     company_column: str | None = None
     holds_site_id: bool = False
     person_column: str | None = None
+    #: (column, value) that marks a person's sign-in, which names no company and no warehouse.
+    sign_in: tuple[str, str] | None = None
 
     def condition(self, scope: DataScope) -> ColumnElement[bool]:
         mine = self.model.customer_code == scope.customer_code
-        if scope.category_is_closed(self.category):
+        if scope.category_is_closed(self.category) or scope.is_closed:
             return false()
+        if scope.company is not None and self.company_column is not None:
+            return self._within_company(scope, mine)
         if scope.all_sites:
             return mine
         places = scope.site_places
@@ -140,6 +144,30 @@ class SiteLimited:
             by_place.append(site.in_(other_ids))
         return and_(mine, or_(*by_place))
 
+    def _within_company(self, scope: DataScope, mine: ColumnElement[bool]) -> ColumnElement[bool]:
+        """The rows of the scope's one company (chunk 279); a row that names no company is no
+        company's, so it is not read, whatever the person's sites.
+
+        (every site, 701) -> mine AND company = '701' ; (site AAA, 701) -> the same AND
+        warehouse IN ('AAA') ; (a tool counting sign-ins, where allowed) -> also the sign-ins
+        """
+        company = getattr(self.model, self.company_column)
+        in_company = company == scope.company
+        if scope.all_sites:
+            if self.sign_in is not None and scope.counts_sign_ins \
+                    and scope.may_count_unassigned_sign_ins:
+                # Until sign-ins carry a company (stage 2c): counted, not given to the company
+                column, value = self.sign_in
+                is_sign_in = and_(company.is_(None), getattr(self.model, column) == value)
+                return and_(mine, or_(in_company, is_sign_in))
+            return and_(mine, in_company)
+        places = scope.site_places
+        if not places:
+            return false()
+        site = getattr(self.model, self.site_column)
+        warehouses = sorted({place.warehouse for place in places})
+        return and_(mine, in_company, site.in_(warehouses))
+
 
 @dataclass(frozen=True, slots=True)
 class SubjectLimited:
@@ -150,7 +178,7 @@ class SubjectLimited:
 
     def condition(self, scope: DataScope) -> ColumnElement[bool]:
         mine = self.model.customer_code == scope.customer_code
-        if scope.category_is_closed(self.category):
+        if scope.category_is_closed(self.category) or scope.is_closed:
             return false()
         if scope.all_sites:
             return mine
@@ -166,7 +194,7 @@ class AllSitesOnly:
     category: str = "operations"
 
     def condition(self, scope: DataScope) -> ColumnElement[bool]:
-        if scope.category_is_closed(self.category) or not scope.all_sites:
+        if scope.category_is_closed(self.category) or scope.is_closed or not scope.all_sites:
             return false()
         return self.model.customer_code == scope.customer_code
 
@@ -189,11 +217,13 @@ class ThroughTransaction:
 
     def condition(self, scope: DataScope) -> ColumnElement[bool]:
         mine = self.model.customer_code == scope.customer_code
-        if scope.category_is_closed(self.category):
+        if scope.category_is_closed(self.category) or scope.is_closed:
             return false()
-        if scope.all_sites:
+        # With a company (chunk 279) a person with every site reads the lines of that company's
+        # transactions too, so the customer alone is no longer enough for them.
+        if scope.all_sites and scope.company is None:
             return mine
-        if not scope.site_places:
+        if not scope.all_sites and not scope.site_places:
             return false()
         # Plain table aliases, so that the session's own limit is not added a second time to
         # the transaction inside this condition.
@@ -267,7 +297,7 @@ _LONGEST_SQL = literal_column("INTERVAL '1 day'")
 
 #: How a transaction is limited; its log lines follow it (`ThroughTransaction`).
 TRANSACTION_RULE = SiteLimited(LogTransaction, "warehouse", company_column="company",
-                               person_column="user_name")
+                               person_column="user_name", sign_in=("method", "CheckOperator"))
 
 RULES: tuple[Rule, ...] = (
     # the WMS activity and what is derived from it, each row with its warehouse

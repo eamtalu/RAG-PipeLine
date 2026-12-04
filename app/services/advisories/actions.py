@@ -13,7 +13,8 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config.database import async_session
-from app.services import access
+from app.persistence.models.advisory import Advisory
+from app.services import access, scoped_data
 from app.services.teams.command_outcome import CommandOutcome, Refused, receipt
 from app.services.advisories import mirror as advisories_mirror
 from app.services.advisories import store
@@ -58,6 +59,9 @@ async def run(job: QuestionJob, *, session_factory=None, mirror: MirrorWriter | 
         # cannot act on a site its sender cannot see; in a batch the refused ones are counted,
         # not fatal, because a selection may straddle sites
         record = await access.access_record_for(db, job.customer_code, job.sender_object_id)
+        # The same limit that decides what the actor reads (chunk 279): an advisory of another
+        # company, or of none, is not theirs to change even on a site they hold.
+        scope = await scoped_data.scope_for(db, record, customer_code=job.customer_code)
         done: list = []
         refused: list[str] = []
         for advisory_id in ids:
@@ -68,6 +72,9 @@ async def run(job: QuestionJob, *, session_factory=None, mirror: MirrorWriter | 
             decision = access.decide(record, CAPABILITY[action], row.site_id)
             if not decision.is_allowed:
                 refused.append(decision.reason or f"{action} is not allowed for you")
+                continue
+            if not await scoped_data.can_read(db, scope, Advisory, row.id):
+                refused.append("that advisory is outside the data you may see")
                 continue
             # Step 2: Apply the action and write its audit line, one per advisory, in one transaction
             text = _apply(row, action, payload, actor, now)

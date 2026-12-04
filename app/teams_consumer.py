@@ -233,7 +233,13 @@ async def _before_the_model(job: QuestionJob) -> tuple[str, dict | None]:
     if resolved is not None and resolved.report_command is not None:
         # step 39: /brief and /review are the routine library's reports, answered without the model
         from app.services.ask import briefs
-        async with async_session() as db:
+        # The report reads inside the asker's own scope (chunk 279), as every Ask tool does, so
+        # it holds one company's rows and none that name no company.
+        scope = await _data_scope(job)
+        if scope.is_closed:
+            return question, _direct_answer(f"No figures to report: {scope.closed_reason}.", [])
+        # the consumer's own database user, as before this chunk; only the scope is added
+        async with scoped_data.open_session(async_session, scope) as db:
             text, blocks = await briefs.answer(db, resolved.report_command, job.customer_code, job.site_id, record)
         return question, _direct_answer(text, blocks)
     if resolved is not None and resolved.answer is not None:

@@ -20,6 +20,7 @@ from app.config.database import async_session
 from app.persistence.models.access import AuditEvent, TeamsUser
 from app.persistence.models.advisory import Advisory
 from app.persistence.models.customer import Customer
+from tests.company_fixtures import COMPANY, enabled_company
 from app.persistence.models.notification import CustomerNotificationChannel
 from app.persistence.models.notification_group import NotificationGroup
 from app.persistence.models.teams_conversation_turn import TeamsConversationTurn
@@ -58,6 +59,8 @@ async def _customer():
     await _wipe()
     async with async_session() as s:
         s.add(Customer(customer_code=CC, display_name="C189", timezone="Europe/London"))
+        await s.flush()
+        s.add(enabled_company(CC))  # a space is read by nobody until it has one (chunk 279)
         s.add_all([TenantSite(customer_code=CC, site_id="BRI", name="Brighton", sort_order=1),
                    TenantSite(customer_code=CC, site_id="LON", name="London", sort_order=2)])
         await s.commit()
@@ -290,7 +293,7 @@ async def test_the_usage_tool_counts_people_questions_and_acknowledgements_for_t
                                      content="a", created_at=NOW - timedelta(days=1), sender_object_id="u-sup", site_id="BRI"))
         await advisory_store.reconcile(db, CC, "location", [Finding(dedup_key="location:M02B:2026-11-14", severity="high",
                                                                      title="Location M02B turned up empty 32 times today",
-                                                                     site_id="BRI", kind="empty_location",
+                                                                     site_id="BRI", kind="empty_location", company=COMPANY,
                                                                      about=kinds.about_location("M02B"))], now=NOW)
         await db.commit()
         row_id = str((await db.execute(select(Advisory).where(Advisory.customer_code == CC))).scalar_one().id)

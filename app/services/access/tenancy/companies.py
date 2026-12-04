@@ -87,6 +87,19 @@ async def discover(db: AsyncSession, customer_code: str, *, now: datetime | None
     return len(found)
 
 
+async def census(db: AsyncSession, customer_code: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """The enabled companies of a data space, and every company recorded for it.
+
+    (701 enabled, 702 not configured) -> (("701",), ("701", "702")) ; (nothing recorded) -> ((), ())
+    """
+    rows = (await db.execute(
+        select(TenantCompany.company, TenantCompany.state)
+        .where(TenantCompany.customer_code == customer_code)
+        .order_by(TenantCompany.company))).all()
+    return (tuple(company for company, state in rows if state == ENABLED),
+            tuple(company for company, _ in rows))
+
+
 async def _space_block(db: AsyncSession, space: Customer, *, now: datetime) -> dict:
     """One data space with its recorded companies, each with what the recent calls show.
 
