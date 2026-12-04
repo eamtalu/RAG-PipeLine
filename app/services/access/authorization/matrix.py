@@ -13,6 +13,9 @@ import yaml
 
 STATES = ("allowed", "with_approval", "no")
 ALLOWED, WITH_APPROVAL, NO = STATES
+#: Chunk 277: the states a cell or an override may be set to. "with_approval" stays in STATES only
+#: so old audit lines and a stray row still read; it is never written and decides as No.
+WRITABLE_STATES = (ALLOWED, NO)
 
 MATRIX_FILE = Path(__file__).with_name("matrix.yaml")
 
@@ -44,7 +47,7 @@ class Matrix:
         """The file's state for one cell; "no" for a pair the file does not name.
 
         >>> load().default("supervisor", "view_all_sites"), load().default("picker", "approve")
-        ('with_approval', 'no')
+        ('no', 'no')
         """
         return self.defaults.get((role_code, capability_code), NO)
 

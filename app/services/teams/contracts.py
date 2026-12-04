@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, model_validator
 #: Logged by both sides at start-up, so an operator can see which revision each runs. The
 #: schema_version fields below stay: every addition since v2 is optional, so an older side
 #: ignores what it does not know and a newer side fills in defaults.
-CONTRACT_REVISION = "3.40"
+CONTRACT_REVISION = "3.41"
 
 
 def _now() -> datetime:
@@ -38,7 +38,8 @@ def _now() -> datetime:
 #: access_claim {email} (3.25: sent by the edge, never by the page, when a person with no record
 #:   signs in and the token's email matches a pending invite; the email comes from the verified
 #:   token and the sender's object id from the job);
-#: access_set_matrix_cell {role, capability, state};
+#: access_set_matrix_cell {role, capability, state} (state is allowed or no since 3.41, chunk 277:
+#:   "with_approval" was removed and is refused);
 #: access_decide {reference, approve: bool, changes?, note?};
 #: access_request {capability} or {site_ids} or {role, reason?} (the person asking for more, for
 #:   themselves; {role} since 3.38, chunk 270, decided by Create & edit users allowed);

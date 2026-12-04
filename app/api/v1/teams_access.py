@@ -39,7 +39,7 @@ class UserRequest(BaseModel):
     all_sites: bool | None = None
     site_ids: list[str] | None = None
     capabilities: dict[str, str] | None = Field(
-        default=None, description="Per-user overrides, capability code -> allowed|with_approval|no")
+        default=None, description="Per-user overrides, capability code -> allowed|no")
     status: str | None = Field(default=None, max_length=16)
     starts_on: date | None = None
     note: str | None = Field(default=None, max_length=300)
@@ -55,7 +55,7 @@ class UserRequest(BaseModel):
 
 
 class MatrixCellRequest(BaseModel):
-    state: str = Field(..., pattern="^(allowed|with_approval|no)$")
+    state: str = Field(..., pattern="^(allowed|no)$")
     actor: str | None = Field(default=None, max_length=128)
 
 

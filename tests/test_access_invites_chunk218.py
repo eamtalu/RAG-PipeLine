@@ -220,7 +220,8 @@ async def test_a_pending_invite_is_edited_by_email_not_invited_twice():
     assert user.role_code == "ops_manager" and user.status == "pending" and user.object_id is None
 
 
-async def test_a_supervisors_invite_waits_for_an_ops_manager():
+async def test_a_supervisors_invite_is_refused_since_with_approval_was_removed():
+    # chunk 277: Create & edit users is No for a Supervisor, so an invite is refused, not queued
     from app.services.access.people import approvals
 
     mirror = InMemoryMirrorWriter()
@@ -231,18 +232,14 @@ async def test_a_supervisors_invite_waits_for_an_ops_manager():
         await users.create_user(db, CC, "u-ops", actor=SUPER, now=NOW, change=users.UserChange(
             display_name="Olu Ops", role_code="ops_manager", all_sites=True))
         await db.commit()
-    outcome = await access_commands.run(
-        _command("u-sup", "access_set_user", {"email": JO, "display_name": "Jo Bloggs",
-                                              "role": "picker", "site_ids": ["BRI"]}, "Sam"),
-        mirror=mirror, now=NOW)
-    assert outcome.text.startswith("sent for approval")
+    with pytest.raises(access_commands.Refused, match="manage_users is not allowed for Supervisor"):
+        await access_commands.run(
+            _command("u-sup", "access_set_user", {"email": JO, "display_name": "Jo Bloggs",
+                                                  "role": "picker", "site_ids": ["BRI"]}, "Sam"),
+            mirror=mirror, now=NOW)
     async with async_session() as db:
-        [pending] = await approvals.pending(db, CC)
-        await approvals.decide(db, CC, pending.reference, approve=True, decided_by="u-ops",
-                               decided_by_name="Olu", now=NOW)
-        await db.commit()
-        user = await users.get_user_by_email(db, CC, JO)
-    assert user.status == "pending" and user.object_id is None and user.role_code == "picker"
+        assert await approvals.pending(db, CC) == []
+        assert await users.get_user_by_email(db, CC, JO) is None
 
 
 # ==================================================== 5. the superadmin's doors

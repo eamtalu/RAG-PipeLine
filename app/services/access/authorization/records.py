@@ -109,7 +109,7 @@ def decide(record: AccessRecord | None, capability: str, site_id: str | None = N
     >>> decide(r, "ask", "BRI").outcome, decide(r, "ask", "LON").outcome
     ('allowed', 'refused')
     >>> decide(r, "view_all_sites", "all").outcome, decide(r, "approve").outcome
-    ('needs_approval', 'refused')
+    ('refused', 'refused')
     >>> decide(None, "ask").outcome
     'refused'
     """
@@ -121,15 +121,14 @@ def decide(record: AccessRecord | None, capability: str, site_id: str | None = N
         return Decision("refused", f"user is {record.status}")
     # Step 2: The capability's own state decides, except that a site outside the person's scope
     # is a refusal unless the capability is the one that widens the scope (view_all_sites)
+    # (chunk 277: "with approval" was removed, so a stray one decides as No, never as a request)
     state = record.state(capability)
-    if state == NO:
+    if state in (NO, WITH_APPROVAL):
         return Decision("refused", f"{capability} is not allowed for {record.role_name}")
     if site_id is not None and capability != "view_all_sites" and not record.may_see(site_id):
         if record.state("view_all_sites") == ALLOWED:
-            return Decision(state if state != ALLOWED else "allowed", "")
+            return Decision("allowed")
         return Decision("refused", f"site {site_id} is outside this user's sites")
-    if state == WITH_APPROVAL:
-        return Decision("needs_approval", f"{capability} needs approval for {record.role_name}")
     return Decision("allowed")
 
 
@@ -226,7 +225,7 @@ async def set_matrix_cell(db: AsyncSession, customer_code: str, role_code: str, 
     ("acme", "supervisor", "export", "allowed") -> the cell, an audit line ; (unknown role) -> ValueError
     """
     from app.services.access import audit  # local: audit imports nothing from here
-    from app.services.access.authorization.matrix import STATES
+    from app.services.access.authorization.matrix import WRITABLE_STATES
 
     from app.services.access.authorization import roles  # local: roles imports the models only
 
@@ -235,8 +234,8 @@ async def set_matrix_cell(db: AsyncSession, customer_code: str, role_code: str, 
         raise ValueError(f"unknown role {role_code!r}")
     if capability_code not in m.capability_codes:
         raise ValueError(f"unknown capability {capability_code!r}")
-    if state not in STATES:
-        raise ValueError(f"unknown state {state!r}")
+    if state not in WRITABLE_STATES:
+        raise ValueError("a cell is Allowed or No")
     await ensure_matrix(db, customer_code)
     row = (await db.execute(
         select(AccessRoleCapability).where(AccessRoleCapability.customer_code == customer_code,

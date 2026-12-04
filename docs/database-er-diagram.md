@@ -1376,7 +1376,7 @@ The binding's `customer_code` is an enforced foreign key: a binding to a missing
 The consumer computes the Home snapshot once for the whole customer and once per active site and mirrors them to the edge under one key prefix, `EYE#<customer_code>`; a site of a missing log space must fail at write time, so the key is an enforced foreign key too.
 The turns carry the soft tenant key like the log tables, so a tenant purge can remove them and a turn can never be replayed into another tenant's question.
 Since stage D step 6 the answer row also carries who asked, the site, the typed blocks and the times, so the same table is the Ask history of the Teams app: the consumer mirrors one person's last 30 days to the edge (`EYE#<customer>` / `USER#<object id>#HISTORY` and one `TURN` row per answer) and purges older turns every hour (`teams_history_retention_days`).
-Access control (stage D, step 7) is the matrix of screen 07 as data: `access_roles` and `access_capabilities` are seeded from `app/services/access/matrix.yaml`, `access_role_capabilities` holds one state per cell per customer (seeded from the file on first use, changed by an Admin in the app), `teams_users` is a person (Entra object id) within a customer with a role, `teams_user_sites` the sites they may see (none when `all_sites`), `teams_user_capabilities` a per-person override of a cell set by an Admin or granted for good by an approval, `access_approvals` the queue of "with approval" requests (24 h expiry), and `audit_events` every permission decision that changed data, append-only, purged after 90 days.
+Access control (stage D, step 7) is the matrix of screen 07 as data: `access_roles` and `access_capabilities` are seeded from `app/services/access/matrix.yaml`, `access_role_capabilities` holds one state per cell per customer (seeded from the file on first use, changed by an Admin in the app), `teams_users` is a person (Entra object id) within a customer with a role, `teams_user_sites` the sites they may see (none when `all_sites`), `teams_user_capabilities` a per-person override of a cell set by an Admin or granted for good by an approval, `access_approvals` the queue of requests an approver decides (a newcomer's access, more sites or another role; 24 h expiry; since chunk 277 no matrix cell is "with approval"), and `audit_events` every permission decision that changed data, append-only, purged after 90 days.
 Since 27 Nov 2026 (migration `b4e9f7a1c3d8`) roles are per customer: `access_customer_roles` holds the roles a customer added and a row for each built-in role it renamed or retired; a built-in role it left alone has no row and is read from the matrix file.
 A new role's code is also inserted into the shared `access_roles`, so the foreign keys of `teams_users` and `access_role_capabilities` are unchanged.
 Every one of them is a real foreign key to the customer; the effective record a person gets is computed in `app/services/access/records.py` and mirrored to the edge.
@@ -1482,7 +1482,7 @@ erDiagram
         string customer_code PK,FK "customers; seeded per customer from matrix.yaml"
         string role_code PK,FK "access_roles"
         string capability_code PK,FK "access_capabilities"
-        string state "allowed | with_approval | no"
+        string state "allowed | no (with_approval retired, chunk 277)"
         datetime updated_at
         string updated_by
     }

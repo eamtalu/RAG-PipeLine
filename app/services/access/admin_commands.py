@@ -20,6 +20,7 @@ from app.services.access import edge_mirror as access_mirror
 from app.services.access.authorization import matrix as matrix_file
 from app.services.access.authorization import records
 from app.services.access.authorization import roles
+from app.services.access.authorization.matrix import WRITABLE_STATES
 from app.services.access.people import access_requests, approvals, deletion, users, welcome
 from app.services.teams.command_outcome import CommandOutcome, Refused, receipt
 from app.services.teams.contracts import ACCESS_COMMAND_KINDS, QuestionJob
@@ -347,6 +348,9 @@ async def _set_matrix_cell(db: AsyncSession, job: QuestionJob, record: records.A
     if record.role_code != "admin":
         raise Refused("only an Admin may change the matrix")
     role, capability, state = (str(payload.get(k) or "") for k in ("role", "capability", "state"))
+    # chunk 277: two states only, so a page that still offers "with approval" is told plainly
+    if state not in WRITABLE_STATES:
+        raise Refused("a cell is Allowed or No")
     await records.set_matrix_cell(db, job.customer_code, role, capability, state, actor=actor)
     return f"{capability} for {_role_name(role)}: {state.replace('_', ' ')}"
 
