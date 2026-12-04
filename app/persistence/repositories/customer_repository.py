@@ -46,7 +46,8 @@ class CustomerRepository:
     async def update_fields(self, customer_code: str, *,
                             name: Any = _UNSET,
                             description: Any = _UNSET,
-                            environment: Any = _UNSET) -> Customer | None:
+                            environment: Any = _UNSET,
+                            test_of: Any = _UNSET) -> Customer | None:
         """Update the permanent-space fields. Only args explicitly passed are touched (a passed None
         clears the column; an omitted arg leaves it unchanged)."""
         cust = await self.get_by_code(customer_code)
@@ -58,6 +59,8 @@ class CustomerRepository:
             cust.description = description
         if environment is not _UNSET:
             cust.environment = environment
+        if test_of is not _UNSET:
+            cust.test_of = test_of
         await self.db.commit()
         await self.db.refresh(cust)
         return cust

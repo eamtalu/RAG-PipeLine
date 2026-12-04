@@ -67,6 +67,8 @@ erDiagram
     customers ||--o{ logspace_presence : "presence"
     customers ||--o{ teams_tenant_bindings : "Teams tenant"
     customers ||--o{ tenant_sites : "runs the sites"
+    customers ||--o{ tenant_companies : "carries the companies"
+    customers ||--o{ customers : "test space of"
 
     notification_events ||--o{ notification_deliveries : "fans out to"
     customer_notification_channels ||--o{ notification_deliveries : "sent via"
@@ -75,7 +77,7 @@ erDiagram
 ### Tenant partitioning (`customer_code`, soft links)
 
 `customer_code` is the multi-tenant key.
-It is a real foreign key only from `customer_display_names`, `logspace_presence`, `teams_tenant_bindings` and `tenant_sites` to `customers` (solid lines below).
+It is a real foreign key only from `customer_display_names`, `logspace_presence`, `teams_tenant_bindings`, `tenant_sites` and `tenant_companies` to `customers` (solid lines below).
 On every other table it is a soft convention with no constraint (dashed lines below).
 
 ```mermaid
@@ -84,6 +86,7 @@ erDiagram
     customers ||--o{ logspace_presence : "FK (enforced)"
     customers ||--o{ teams_tenant_bindings : "FK (enforced)"
     customers ||--o{ tenant_sites : "FK (enforced)"
+    customers ||--o{ tenant_companies : "FK (enforced)"
     customers ||..o{ teams_conversation_turns : "soft"
     customers ||..o{ agent_runs : "soft"
     customers ||..o{ agent_traces : "soft"
@@ -571,6 +574,7 @@ erDiagram
         string name "permanent-only"
         text description "permanent-only"
         enum environment "permanent-only: live | test"
+        string test_of FK "nullable; a test space's live space -> customers.customer_code (SET NULL)"
         string owner_name "disposable-only"
         datetime expires_at "disposable-only: auto-purge"
         bool active
@@ -1372,6 +1376,9 @@ Every message carries the sender's Entra tenant id, set by Microsoft, and `teams
 Postgres is the source of truth; the bot edge on AWS reads a mirrored DynamoDB copy, and `mirrored_at` older than `updated_at` means the consumer must push the row again.
 `teams_conversation_turns` keeps the last questions and answers per Teams conversation so a follow-up question carries context.
 The binding's `customer_code` is an enforced foreign key: a binding to a missing log space must fail at write time.
+`tenant_companies` (chunk 278) records each WMS company a data space's rows carry, discovered by itself as `not_configured`; an Admin enables, disables and names it, and a live space has one enabled company.
+`customers.test_of` links a permanent test space to the live space whose Admins may look at it.
+No read depends on either yet.
 `tenant_sites` (stage D, step 4) names the warehouses a customer runs for the eSmart Eye Teams app: the `warehouse` value as it appears on the rows, a display name and the switcher order.
 The consumer computes the Home snapshot once for the whole customer and once per active site and mirrors them to the edge under one key prefix, `EYE#<customer_code>`; a site of a missing log space must fail at write time, so the key is an enforced foreign key too.
 The turns carry the soft tenant key like the log tables, so a tenant purge can remove them and a turn can never be replayed into another tenant's question.
@@ -1443,6 +1450,18 @@ erDiagram
         bool active "false hides the site from the switcher"
         datetime created_at
         datetime updated_at
+    }
+
+    tenant_companies {
+        string customer_code PK,FK "-> customers.customer_code (CASCADE)"
+        string company PK "the WMS company number on the rows, as sent"
+        string name "nullable; the Admin's name for it"
+        string state "not_configured | enabled | disabled"
+        datetime first_seen_at
+        datetime last_seen_at
+        string reviewed_by "nullable; who last enabled, disabled or named it"
+        datetime reviewed_at "nullable"
+        datetime created_at
     }
 
     tenant_site_places {
@@ -1896,6 +1915,8 @@ erDiagram
 
     customers ||--o{ teams_tenant_bindings : "is answered from"
     customers ||--o{ tenant_sites : "runs the sites"
+    customers ||--o{ tenant_companies : "carries the companies"
+    customers ||--o{ customers : "test space of"
     customers ||..o{ teams_conversation_turns : "tenant of"
     customers ||..o{ teams_conversations : "tenant of"
     customers ||--o{ access_role_capabilities : "matrix of"
@@ -2033,6 +2054,8 @@ No table or column changed.
 | `customers.customer_code` | `logspace_presence.customer_code` | CASCADE |
 | `customers.customer_code` | `teams_tenant_bindings.customer_code` | CASCADE |
 | `customers.customer_code` | `tenant_sites.customer_code` | CASCADE |
+| `customers.customer_code` | `tenant_companies.customer_code` | CASCADE |
+| `customers.customer_code` | `customers.test_of` | SET NULL |
 | `tenant_sites (customer_code, site_id)` | `tenant_site_places (customer_code, site_id)` | CASCADE |
 | `customers.customer_code` | `access_role_capabilities.customer_code` | CASCADE |
 | `customers.customer_code` | `access_customer_roles.customer_code` | CASCADE |

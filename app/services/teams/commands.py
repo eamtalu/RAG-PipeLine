@@ -61,6 +61,9 @@ async def run_command(job: QuestionJob, *, run_query=None) -> str:
     # the customer's sites and their places (program step 4) live with access tenancy
     if command.kind in access.SITE_COMMAND_KINDS:
         return await access.run_site_command(job)  # a CommandOutcome: the line
+    # the data space's WMS companies (chunk 278) live with access tenancy too
+    if command.kind in access.COMPANY_COMMAND_KINDS:
+        return await access.run_company_command(job)  # a CommandOutcome: the line
     # the watchlist (step 14) lives with the watchlist service
     if command.kind in watch_commands.KINDS:
         return await watch_commands.run(job)  # a CommandOutcome: the line, a receipt or a choice

@@ -626,6 +626,8 @@ async def _watches_loop(stop: asyncio.Event) -> None:
         try:
             if asyncio.get_running_loop().time() - last_sites >= SITES_SWEEP_SECONDS:
                 await access.sweep_site_rows(mirror, tracker=sites_tracker)
+                # the Companies row (chunk 278): discovery and the Admin's list, same cadence
+                await access.sweep_company_rows(mirror, tracker=sites_tracker)
                 last_sites = asyncio.get_running_loop().time()
             events = await watch_runner.sweep_once(mirror, tracker=tracker)
             if any(events.values()):

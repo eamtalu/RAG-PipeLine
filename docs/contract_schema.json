@@ -30,6 +30,11 @@
       "sk": "AUDIT",
       "ttl_seconds": null
     },
+    "companies": {
+      "pk": "EYE#{customer_code}",
+      "sk": "COMPANIES",
+      "ttl_seconds": null
+    },
     "exec_home": {
       "pk": "EYE#{customer_code}",
       "sk": "EXEC#HOME",
@@ -1684,6 +1689,7 @@
                 "preference_reset",
                 "site_set",
                 "site_places_set",
+                "company_set",
                 "role_set",
                 "role_retire"
               ],
@@ -1846,5 +1852,5 @@
       "type": "object"
     }
   },
-  "revision": "3.41"
+  "revision": "3.42"
 }

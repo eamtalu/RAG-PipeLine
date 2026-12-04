@@ -24,6 +24,7 @@ from app.persistence.repositories.logspace_presence_repository import (
     LogspacePresenceRepository, get_logspace_presence_repository)
 from app.services.logspace_cleanup import purge_logspace
 from app.services import timezone_change_guard
+from app.services import access
 
 router = APIRouter(prefix="/customers", tags=["customers"])
 
@@ -73,6 +74,11 @@ class UpdateCustomerRequest(BaseModel):
     name: str | None = Field(default=None, description="Human name of a permanent space.")
     description: str | None = Field(default=None, description="Free-text description of a permanent space.")
     environment: LogSpaceEnvironment | None = Field(default=None, description="'live' | 'test'.")
+    test_of: str | None = Field(
+        default=None,
+        description="Chunk 278, admin-only: the live space this TEST space belongs to (its code). "
+                    "Its companies are then offered to that live space's Admins in Teams. An empty "
+                    "string removes the link.")
 
 
 class AddDisplayNameRequest(BaseModel):
@@ -124,6 +130,7 @@ def _serialize(c: Customer, presence: list[LogspacePresence] | None = None) -> d
         "name": c.name,                                              # permanent
         "description": c.description,                                # permanent
         "environment": c.environment.value if c.environment else None,  # permanent
+        "test_of": c.test_of,                                        # permanent test (chunk 278)
         # derived from ingestion metrics; not computed yet → always null (never stored).
         "ingest_rate": None,
         "active_presence": [_presence_brief(p) for p in (presence or [])],
@@ -272,6 +279,7 @@ def _log_space_row(c: Customer, label: str, presence: list[LogspacePresence]) ->
         "name": c.name,
         "description": c.description,
         "environment": c.environment.value if c.environment else None,
+        "test_of": c.test_of,
         "ingest_rate": None,
         "active_presence": [_presence_brief(p) for p in presence],
     }
@@ -384,14 +392,31 @@ def _permanent_fields(body: UpdateCustomerRequest) -> dict:
             if (v := getattr(body, k)) is not None}
 
 
+async def _set_test_of(db: AsyncSession, repo: CustomerRepository, code: str,
+                       requested: str) -> Customer:
+    """Link a test space to its live space, or remove the link with an empty string.
+
+    ("tmp-test", "tmp-live") -> linked ; ("tmp-test", "") -> unlinked ; (a live space, any) -> 400
+    """
+    target = normalize_customer_code(requested) if requested.strip() else None
+    if requested.strip() and target is None:
+        raise HTTPException(400, detail=f"Unknown log space: {requested!r}")
+    if target is not None:
+        try:
+            await access.validate_test_space_link(db, code, target)
+        except ValueError as exc:
+            raise HTTPException(400, detail=str(exc)) from None
+    return await repo.update_fields(code, test_of=target)
+
+
 def _require_something_to_update(body: UpdateCustomerRequest, perm_kwargs: dict) -> None:
     """Reject an empty PATCH rather than silently returning the unchanged tenant, which reads to the
     caller exactly like a successful update."""
-    if (body.active is None and body.timezone is None
+    if (body.active is None and body.timezone is None and body.test_of is None
             and body.notifications_enabled is None and not perm_kwargs):
         raise HTTPException(400, detail="Provide 'active', 'timezone', 'notifications_enabled', "
                                         "and/or a permanent field "
-                                        "('name'/'description'/'environment') to update.")
+                                        "('name'/'description'/'environment'/'test_of') to update.")
 
 
 async def _set_timezone_guarded(db: AsyncSession, repo: CustomerRepository, cust: Customer,
@@ -455,6 +480,10 @@ async def update_customer(
     if perm_kwargs:
         await require_admin()
         cust = await repo.update_fields(code, **perm_kwargs)
+    if body.test_of is not None:
+        # chunk 278: which live space a test space belongs to decides who may look at its data
+        await require_admin()
+        cust = await _set_test_of(db, repo, code, body.test_of)
     if body.timezone is not None:
         cust = await _set_timezone_guarded(db, repo, cust, body.timezone,
                                            allow_mixed=allow_mixed_timezones)
