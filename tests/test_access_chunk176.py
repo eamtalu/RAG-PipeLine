@@ -28,7 +28,7 @@ from app.services.access import audit
 from app.services.access import edge_mirror as access_mirror
 from app.services.access.authorization import records
 from app.services.access.people import users
-from app.services.access.authorization.matrix import ALLOWED, NO, WITH_APPROVAL, load
+from app.services.access.authorization.matrix import ALLOWED, NO, load
 from app.services.teams.contracts import QuestionJob
 from app.services.teams.mirror import InMemoryMirrorWriter
 from tests.test_teams_consumer_chunk123 import Harness, job
@@ -67,7 +67,8 @@ async def _supervisor(db, object_id: str = "u-sup") -> TeamsUser:
 
 async def test_the_matrix_is_seeded_from_the_file_once_and_a_cell_can_be_changed():
     m = load()
-    assert m.default("supervisor", "export") == WITH_APPROVAL and m.default("picker", "ask") == WITH_APPROVAL
+    # chunk 277: the cells that were "with approval" in the file start as No
+    assert m.default("supervisor", "export") == NO and m.default("picker", "ask") == NO
     async with async_session() as db:
         # six roles by nine capabilities (manage_groups arrived with chunk 249)
         assert await records.ensure_matrix(db, CC) == 54
@@ -79,7 +80,7 @@ async def test_the_matrix_is_seeded_from_the_file_once_and_a_cell_can_be_changed
         with pytest.raises(ValueError, match="unknown role"):
             await records.set_matrix_cell(db, CC, "boss", "export", ALLOWED, actor=SUPER)
         events = await audit.recent_events(db, CC)
-        assert events[0].action == "access.matrix_changed" and "with_approval → allowed" in events[0].text
+        assert events[0].action == "access.matrix_changed" and "no → allowed" in events[0].text
 
 
 # ==================================================== 2. records and decisions
@@ -96,7 +97,7 @@ async def test_a_supervisor_sees_their_site_only_and_cannot_approve():
     refused = records.decide(record, "ask", "LON")
     assert refused.outcome == "refused" and "outside" in refused.reason
     assert records.decide(record, "approve").outcome == "refused"
-    assert records.decide(record, "view_all_sites", "all").outcome == "needs_approval"
+    assert records.decide(record, "view_all_sites", "all").outcome == "refused"  # chunk 277: No, never a request
     assert records.decide(record, "ask", "all").outcome == "refused"
     assert records.decide(None, "ask").outcome == "refused"
 
@@ -114,7 +115,7 @@ async def test_an_override_and_an_admin_with_all_sites():
         sup = await records.access_record_for(db, CC, "u-sup")
         adm = await records.access_record_for(db, CC, "u-adm")
         events = await audit.recent_events(db, CC)
-    assert sup.capabilities["export"] == ALLOWED and sup.capabilities["view_all_sites"] == WITH_APPROVAL
+    assert sup.capabilities["export"] == ALLOWED and sup.capabilities["view_all_sites"] == NO
     assert adm.all_sites and adm.site_ids == () and records.decide(adm, "ask", "LON").is_allowed
     assert records.decide(adm, "approve").is_allowed
     assert [e.action for e in events][:3] == ["access.user_created", "access.user_updated", "access.user_created"]
@@ -168,7 +169,7 @@ async def test_an_approval_grants_the_capability_for_good():
         await db.commit()
         assert second.reference == "ACC-2" and second.status == "declined"
         record = await records.access_record_for(db, CC, "u-sup")
-        assert record.capabilities["export"] == WITH_APPROVAL
+        assert record.capabilities["export"] == NO
         # an old pending one expires on the sweep
         stale = await approvals.request(db, CC, kind="export", requested_by="u-sup", requested_by_name="Sam",
                                         requested_via="ask", title="Board pack", now=NOW - timedelta(days=2))
@@ -344,32 +345,22 @@ async def test_an_admin_creates_changes_and_deactivates_users_by_command():
                                       command=Command(kind="at_risk_check", by="Ada")))
 
 
-async def test_a_supervisors_user_change_becomes_a_request_and_an_ops_manager_decides_it():
+async def test_a_supervisors_user_change_is_refused_since_with_approval_was_removed():
+    # chunk 277: Create & edit users is No for a Supervisor, so the change is refused, not queued
     mirror = InMemoryMirrorWriter()
     async with async_session() as db:
         await _supervisor(db)
         await users.create_user(db, CC, "u-ops", actor=SUPER, now=NOW,
                                 change=users.UserChange(display_name="Olu Ops", role_code="ops_manager", all_sites=True))
         await db.commit()
-    text = (await access_commands.run(
-        _command("u-sup", "access_set_user", {"object_id": "u-new", "display_name": "Dan Roberts",
-                                              "role": "picker", "site_ids": ["BRI"], "note": "night shift"}, "Sam"),
-        mirror=mirror, now=NOW)).text
-    assert text == "sent for approval · USR-1"
+    with pytest.raises(access_commands.Refused, match="manage_users is not allowed for Supervisor"):
+        await access_commands.run(
+            _command("u-sup", "access_set_user", {"object_id": "u-new", "display_name": "Dan Roberts",
+                                                  "role": "picker", "site_ids": ["BRI"], "note": "night shift"}, "Sam"),
+            mirror=mirror, now=NOW)
     async with async_session() as db:
         assert await users.get_user(db, CC, "u-new") is None
-        queue = await approvals.pending(db, CC)
-        assert queue[0].title == "New user: Dan Roberts" and queue[0].detail == "Picker · BRI · night shift"
-    # the supervisor may not decide; the ops manager may, and the approval creates the user
-    with pytest.raises(access_commands.Refused, match="approve"):
-        await access_commands.run(_command("u-sup", "access_decide", {"reference": "USR-1", "approve": True}), mirror=mirror)
-    text = (await access_commands.run(
-        _command("u-ops", "access_decide", {"reference": "USR-1", "approve": True, "changes": {"role": "shift_lead"}}, "Olu"),
-        mirror=mirror, now=NOW)).text
-    assert text == "approved USR-1 · New user: Dan Roberts"
-    async with async_session() as db:
-        new = await users.get_user(db, CC, "u-new")
-        assert new is not None and new.role_code == "shift_lead"  # the approver's change won
+        assert await approvals.pending(db, CC) == []
     # the matrix is the Admin's alone
     with pytest.raises(access_commands.Refused, match="only an Admin"):
         await access_commands.run(_command("u-ops", "access_set_matrix_cell",

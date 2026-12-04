@@ -145,7 +145,7 @@ async def test_a_change_that_leaves_nobody_to_manage_users_is_refused_and_undone
 
 @pytest.mark.parametrize("kind, payload", [
     ("access_set_user", {"object_id": "u-ada", "role": "supervisor"}),
-    ("access_set_matrix_cell", {"role": "admin", "capability": "manage_users", "state": "with_approval"}),
+    ("access_set_matrix_cell", {"role": "admin", "capability": "manage_users", "state": "no"}),
 ], ids=["role change", "matrix"])
 async def test_the_same_change_passes_while_someone_else_keeps_the_right(kind, payload):
     # Oli, an Ops manager, may create users by the default matrix

@@ -65,7 +65,7 @@ def _command(sender: str, kind: str, payload: dict, name: str = "Someone") -> Qu
 # ==================================================== 1. the proposed form
 
 
-async def test_the_form_is_filled_from_the_asker_and_marked_for_approval_when_the_matrix_says_so():
+async def test_the_form_is_filled_from_the_asker_and_refused_to_a_role_the_matrix_says_no_to():
     async with async_session() as db:
         raw = await action_tools.run_action_tool(db, CC, "u-adm", "BRI", "propose_create_user",
                                                  {"display_name": "Dan Roberts", "shift": "night", "note": "handheld only"})
@@ -86,10 +86,8 @@ async def test_the_form_is_filled_from_the_asker_and_marked_for_approval_when_th
     assert fields["shift"]["value"] == "Night · 22:00 – 06:00"
     assert fields["note"]["value"] == "Night · 22:00 – 06:00 · handheld only"
     assert fields["object_id"]["required"] is True and fields["object_id"]["value"] is None
-    assert sup["requires_approval"] is True and sup["block"]["submit_label"] == "Create & send for approval"
-    sup_fields = {f["name"]: f for f in sup["block"]["fields"]}
-    assert sup_fields["role"]["value"] == "shift_lead" and sup_fields["site_id"]["value"] == "LON"
-    assert "Needs approval" in sup["block"]["note"]
+    # chunk 277: "with approval" was removed, so a Supervisor (Create & edit users No) is refused too
+    assert sup["problems"][0].startswith("you cannot do that: manage_users is not allowed")
     # step 18: one gate in the registry refuses before any builder runs, with one wording
     assert picker["problems"][0].startswith("you cannot do that: manage_users is not allowed")
     assert "display_name is required" in empty["problems"][0]
@@ -134,26 +132,14 @@ async def test_an_admins_confirmed_form_creates_the_user_with_a_receipt_that_can
         assert (await users.get_user(db, CC, "u-dan")).status == "deactivated"
 
 
-async def test_a_supervisors_confirmed_form_is_a_request_with_a_receipt_that_withdraws_it():
+async def test_a_supervisors_confirmed_form_is_refused_since_with_approval_was_removed():
+    # chunk 277: a Supervisor's Create & edit users is No, so the confirmed form changes nothing
     mirror = InMemoryMirrorWriter()
     form_payload = {"object_id": "u-dan", "display_name": "Dan Roberts", "role": "picker", "site_id": "BRI", "via": "ask"}
-    outcome = await access_commands.run(_command("u-sup", "access_set_user", form_payload, "Sam"), mirror=mirror, now=NOW)
-    assert outcome.text == "sent for approval · USR-1"
-    receipt = outcome.blocks[0]
-    assert receipt["status"] == "needs_approval" and receipt["reference"] == "USR-1" and receipt["undo"] == {"reference": "USR-1"}
-    async with async_session() as db:
-        queue = await approvals.pending(db, CC)
-        assert queue[0].requested_via == "ask" and queue[0].payload["site_ids"] == ["BRI"]
-    # only the requester may take it back
-    with pytest.raises(ValueError, match="not requested by you"):
-        await access_commands.run(_command("u-adm", "access_undo", {"reference": "USR-1"}), mirror=mirror, now=NOW)
-    undone = await access_commands.run(_command("u-sup", "access_undo", {"reference": "USR-1"}, "Sam"), mirror=mirror,
-                                       now=NOW + timedelta(minutes=2))
-    assert undone.text == "withdrawn · USR-1"
+    with pytest.raises(access_commands.Refused, match="manage_users is not allowed for Supervisor"):
+        await access_commands.run(_command("u-sup", "access_set_user", form_payload, "Sam"), mirror=mirror, now=NOW)
     async with async_session() as db:
         assert await approvals.pending(db, CC) == []
-        queue = json.loads(mirror.items[(f"EYE#{CC}", "APPROVALS")].payload_json)
-        assert queue["recent"][0]["status"] == "withdrawn"
 
 
 async def test_the_consumer_carries_the_receipt_in_the_answer():

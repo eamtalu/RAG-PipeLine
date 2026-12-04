@@ -108,10 +108,11 @@ async def test_the_catalogue_is_filtered_by_what_a_record_may_do():
     seen_by_admin = {t.id: t for t in catalogue.visible_topics(admin)}
     assert len(seen_by_admin) == 8
     assert [q.kind for q in seen_by_admin["admin"].questions].count(catalogue.DEMO) == 3
-    # a supervisor runs actions (so sees the demo starters) but may not manage users without approval: kept
+    # a supervisor runs actions (so sees the demo starters) but may not manage users (chunk 277:
+    # No, not "with approval"), so the user starters are hidden
     sup = await _record("u-sup")
     admin_topic = {t.id: t for t in catalogue.visible_topics(sup)}["admin"]
-    assert any(q.text.startswith("Create a user") for q in admin_topic.questions)
+    assert not any(q.text.startswith("Create a user") for q in admin_topic.questions)
     assert not any(q.text.startswith("Approve") for q in admin_topic.questions)
     assert catalogue.visible_topics(None)[0].id == "stock" and len(catalogue.visible_topics(None)) == 6
 
@@ -136,7 +137,8 @@ async def test_slash_commands_are_framed_for_the_model_or_answered_with_the_list
     assert slash.resolve("/graph fill rate this week", sup).text == "Show fill rate this week as a chart"
     picker = await _record("u-pick")
     answer = slash.resolve("/approve USR-1", picker).answer
-    assert answer.startswith("I do not know /approve") and "/remind-me" in answer and "/approve" not in answer.split(":")[1]
+    # chunk 277: a Picker's Ask is No, so only the shortcuts that need no question are offered
+    assert answer.startswith("I do not know /approve") and "/remind-me" not in answer and "/approve" not in answer.split(":")[1]
     assert slash.resolve("/graph", sup).answer.startswith("Tell me what to draw")
     job = QuestionJob(job_id="j", tenant_id="t", customer_code=CC, conversation_id="c", sender_object_id="u-sup",
                       sender_name="Sam", question="/schedule the short products list every weekday at 4pm", source="tab")
@@ -162,9 +164,9 @@ async def test_a_real_action_proposes_its_form_asks_for_what_is_missing_and_refu
         # a picker may not change users
         out = json.loads(await action_tools.run_action_tool(db, CC, "u-pick", "BRI", "propose_change_user", {"who": "Sam"}))
         assert out["problems"][0].startswith("you cannot do that")
-        # a supervisor's user change needs approval, and the form says so
+        # chunk 277: a supervisor may not change users either ("with approval" was removed)
         out = json.loads(await action_tools.run_action_tool(db, CC, "u-sup", "BRI", "propose_change_user", {"who": "Pat"}))
-        assert out["requires_approval"] is True and out["block"]["submit_label"] == "Send for approval"
+        assert out["problems"][0].startswith("you cannot do that")
 
 
 async def test_a_confirmed_change_user_form_becomes_access_set_user_and_decide_becomes_access_decide():

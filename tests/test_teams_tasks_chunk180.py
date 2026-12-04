@@ -216,8 +216,8 @@ async def test_the_commands_make_pause_run_finish_and_delete_with_an_audit_line_
         "when": {"kind": "recurring", "weekdays": [0, 1, 2, 3, 4], "time": "16:00"}, "target": "me"}), mirror=mirror, now=NOW)
     assert outcome.text == "added to your routines · Every weekday at 16:00 · Short products list"
     schedule_id = outcome.blocks[0]["reference"]
-    # a picker may not schedule questions (ask needs approval); another person may not touch Sam's
-    with pytest.raises(access_commands.Refused, match="needs approval"):
+    # a picker may not schedule questions (ask is No for a Picker); another person may not touch Sam's
+    with pytest.raises(access_commands.Refused, match="not allowed"):
         await commands.run(_command("u-pick", "task_create", {"kind": "schedule", "title": "x", "query_text": "x",
                                                                 "when": {"kind": "recurring", "weekdays": [0], "time": "08:00"}}), mirror=mirror, now=NOW)
     with pytest.raises(access_commands.Refused, match="not yours"):

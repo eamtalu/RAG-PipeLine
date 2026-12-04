@@ -24,7 +24,7 @@ from app.services.access import audit
 from app.services.access.people import welcome
 from app.services.access.authorization import matrix as matrix_file
 from app.services.access.authorization import records, roles
-from app.services.access.authorization.matrix import STATES
+from app.services.access.authorization.matrix import WRITABLE_STATES
 from app.services.access.tenancy.bindings import customer_email_domains
 from app.services.teams.mirror_rows import email_domain, normalize_email
 from app.settings import settings
@@ -76,8 +76,9 @@ def _check(change: UserChange, customer_sites: set[str],
     for code, state in (change.capabilities or {}).items():
         if code not in m.capability_codes:
             raise ValueError(f"unknown capability {code!r}")
-        if state not in STATES:
-            raise ValueError(f"unknown state {state!r} for {code}")
+        # chunk 277: an override is Allowed or No, like a matrix cell
+        if state not in WRITABLE_STATES:
+            raise ValueError(f"{code} is Allowed or No, not {state!r}")
 
 
 async def validate_change(db: AsyncSession, customer_code: str, change: UserChange) -> None:

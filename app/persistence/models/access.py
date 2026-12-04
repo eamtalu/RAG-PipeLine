@@ -84,7 +84,7 @@ class AccessCustomerRole(Base):
 
 
 class AccessRoleCapability(Base):
-    """One cell of a customer's matrix: allowed | with_approval | no."""
+    """One cell of a customer's matrix: allowed | no (chunk 277 retired with_approval)."""
 
     __tablename__ = "access_role_capabilities"
 
