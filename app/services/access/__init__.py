@@ -29,7 +29,7 @@ from app.services.access.authorization.records import (
     set_matrix_cell,
 )
 from app.services.access.authorization.roles import role_names
-from app.services.access.edge_mirror import mirror_customer, roles_payload
+from app.services.access.edge_mirror import mirror_customer, mirror_inbox, register_inbox_source, roles_payload
 from app.services.access.edge_mirror import sweep_once as sweep_edge_rows
 from app.services.access.tables import ACCESS_TABLES, AccessTable
 from app.services.access.people.approvals import expire_once as expire_approvals
@@ -85,7 +85,7 @@ __all__ = [
     "validate_test_space_link",
     "SITE_COMMAND_KINDS", "run_site_command", "sites_overview", "sweep_site_rows",
     # the edge's copy and the Admin tab's commands
-    "mirror_customer", "roles_payload", "sweep_edge_rows", "run_admin_command",
+    "mirror_customer", "mirror_inbox", "register_inbox_source", "roles_payload", "sweep_edge_rows", "run_admin_command",
     "run_role_command",
     # usage
     "PeopleActivity", "people_activity", "audit_action_counts", "audit_actor_counts",

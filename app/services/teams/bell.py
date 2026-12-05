@@ -194,15 +194,25 @@ async def deliver_pending(poster: BellPoster, *, session_factory=None, now: date
                 if isinstance(tenant, Handed):
                     outcome = tenant
                 else:
-                    # Step 2: Hand it over; the edge's answer says what becomes of it
-                    # a welcome's title is its occasion, which the edge words (chunk 269)
-                    outcome = await poster.post({
-                        "notification_id": str(row.id), "tenant_id": tenant,
-                        "user_object_id": row.object_id or row.email, "kind": row.kind,
-                        "title": row.title, "text": row.text, "tab": row.tab,
-                        "occasion": row.title if row.kind in WELCOME_KINDS else None})
-                    if outcome.outcome == "not_configured":
-                        is_off = outcome.reason or "the bell is not set up on the edge"
+                    # Step 2: Check it once more against the scope it is about (chunk 298): the row
+                    # may have waited through quiet hours, and nothing is sent on a permission
+                    # that changed meanwhile. The words go with their scope's label in front.
+                    from app.services.tasks import delivery  # here: the tasks package imports this module
+
+                    checked = await delivery.for_bell(db, row, now=now)
+                    if checked is None:
+                        outcome = Handed("skipped", "access changed before delivery")
+                    else:
+                        # Step 3: Hand it over; the edge's answer says what becomes of it
+                        # a welcome's title is its occasion, which the edge words (chunk 269)
+                        outcome = await poster.post({
+                            "notification_id": str(row.id), "tenant_id": tenant,
+                            "user_object_id": row.object_id or row.email, "kind": checked["kind"],
+                            "title": row.title, "text": checked["text"], "tab": row.tab,
+                            "subject_id": checked["subject_id"], "scope_label": checked["scope_label"],
+                            "occasion": row.title if row.kind in WELCOME_KINDS else None})
+                        if outcome.outcome == "not_configured":
+                            is_off = outcome.reason or "the bell is not set up on the edge"
             _settle(row, outcome, now=now, counts=counts)
         await db.commit()
     if counts:

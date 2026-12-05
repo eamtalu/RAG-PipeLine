@@ -51,6 +51,10 @@ class NotificationGroup(Base):
     #: Every site of the customer, including any added later. True for a group made before
     #: groups had sites, so it behaves as it did until someone narrows it.
     all_sites: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")
+    #: The WMS company the group is approved for (chunk 298): the company in use when it was made
+    #: or last changed. A routine's result is posted to its channels only when it is that
+    #: company's and inside the group's sites. NULL on a group made before that.
+    company: Mapped[str | None] = mapped_column(String(16), nullable=True)
     created_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, onupdate=_now, nullable=False)

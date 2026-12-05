@@ -1408,6 +1408,9 @@ Notification groups (stage D, step 12) route what the agents and the schedules p
 Since chunk 247 (28 Nov 2026, migration `c5f0a8b2d4e9`, program step 3) a group is about some sites: every site of the customer (`notification_groups.all_sites`) or the ones listed in `notification_group_sites`.
 An advisory reaches a group only when its place is one of the group's sites, and a routine sent to a group's channels reads inside those sites and its owner's own.
 The group's name is shown and posted with its sites in front ("BRI · Stock alerts"); the stored `name` stays plain.
+Since chunk 298 (5 Dec 2026, migration `f0c6e8a2d4b7`) a group is also approved for one WMS company (`notification_groups.company`, the company in use when the group was made or last saved).
+A routine's result is posted to a group only when it is that company's and inside the group's sites, and this is checked again at the moment of posting.
+A result that was made and then not delivered, because its owner or its destination lost the scope meanwhile, is discarded and its owner is told with a `teams_notifications` row of kind `routine_not_delivered`, which carries the scope label and no figure.
 Since chunks 249 and 250 (28 Nov 2026, migrations `d6a1b9c3e5f0` and `e7b2c0d4f6a1`) a group and a channel belong to who made them (`notification_groups.created_by`, `customer_notification_channels.created_by`) and to Admins: whoever holds the capability `manage_groups` makes groups and connects channels and manages their own, the Admin role manages all of them, and a group posts only to channels its maker connected.
 Since chunk 251 (28 Nov 2026, migration `f8c3d1e5a7b2`, program step 3) a routine set up for a colleague is a row in `teams_task_proposals` until the colleague answers.
 Accepting makes a `teams_tasks` row the colleague owns, marked with `proposed_by`, so a run always reads with the access of the person it is for.
@@ -1693,6 +1696,7 @@ erDiagram
         int max_per_hour "advisory cards per clock hour; default 5"
         boolean enabled
         boolean all_sites "every site of the customer; true for a group made before chunk 247"
+        string company "WMS company the group is approved for; NULL before chunk 298"
         string created_by
         datetime created_at
         datetime updated_at
@@ -1777,7 +1781,7 @@ erDiagram
         string object_id "the person told; NULL only for a welcome to an invited person (chunk 262)"
         string email "the invited person's email, when object_id is NULL"
         uuid user_id FK "teams_users, for a welcome: whose it is (CASCADE)"
-        string kind "routine_ran | routine_paused | reminder_due | watch_alert | user_welcome | access_restored; unique with subject_id"
+        string kind "routine_ran | routine_paused | reminder_due | watch_alert | user_welcome | access_restored | routine_not_delivered; unique with subject_id"
         string subject_id "what it is about: a routine run's id, a watch event's id"
         string title
         string text "the preview line, at most 150 characters"

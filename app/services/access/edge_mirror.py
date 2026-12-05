@@ -140,7 +140,7 @@ async def mirror_customer(db: AsyncSession, mirror: MirrorWriter, customer_code:
     # an empty list is written too, so an item that is no longer true leaves the bell
     facts = await inbox.load_facts(db, customer_code, now=now, pending=pending)
     for object_id, record in records_by_person.items():
-        items = [item.as_payload() for item in inbox.build(facts, object_id, record)]
+        items = await inbox_items(db, customer_code, object_id, record, facts, now=now)
         env = envelope("user_inbox", customer_code, payload={"items": items}, as_of=as_of,
                        now=stamp, user_id=object_id)
         written += int(await write_if_changed(mirror, tracker, env, now=stamp))
@@ -149,6 +149,50 @@ async def mirror_customer(db: AsyncSession, mirror: MirrorWriter, customer_code:
     await signal_release.release_welcomes(db, customer_code, people_written)
     await db.commit()
     return written
+
+
+#: What other features add to a person's in-app bell (chunk 298): async functions
+#: (db, customer_code, object_id, record=..., now=...) -> [{id, kind, title, line, at, opens}].
+#: They register themselves, because this package may not import theirs.
+INBOX_SOURCES: list = []
+
+
+def register_inbox_source(source) -> None:
+    """Add a feature's items to every person's in-app bell, once however often it is asked."""
+    if source not in INBOX_SOURCES:
+        INBOX_SOURCES.append(source)
+
+
+async def inbox_items(db: AsyncSession, customer_code: str, object_id: str, record, facts, *,
+                      now: datetime) -> list[dict]:
+    """One person's in-app bell: the access items and what the registered features add, newest
+    first, at most `inbox.MAX_ITEMS`.
+
+    (a request waiting, a routine that ran at 07:00) -> [the run, the request], by time
+    """
+    items = [item.as_payload() for item in inbox.build(facts, object_id, record)]
+    for source in INBOX_SOURCES:
+        try:
+            items += await source(db, customer_code, object_id, record=record, now=now)
+        except Exception:  # noqa: BLE001 - one feature's failure must not empty the person's bell
+            logger.exception("inbox source %s failed for %s", getattr(source, "__module__", source), object_id)
+    return sorted(items, key=lambda item: str(item.get("at") or ""), reverse=True)[:inbox.MAX_ITEMS]
+
+
+async def mirror_inbox(db: AsyncSession, mirror: MirrorWriter, customer_code: str, object_id: str, *,
+                       now: datetime | None = None, tracker: ChangeTracker | None = None) -> bool:
+    """Rewrite one person's in-app bell row now, for a feature that has just made something the
+    list should show (a routine's result); whether it was written.
+
+    (Sam's routine has just run) -> Sam's `user_inbox` row with "… ran" on top
+    """
+    now = now or datetime.now(timezone.utc)
+    record = await records.access_record_for(db, customer_code, object_id)
+    facts = await inbox.load_facts(db, customer_code, now=now)
+    items = await inbox_items(db, customer_code, object_id, record, facts, now=now)
+    env = envelope("user_inbox", customer_code, payload={"items": items}, as_of=now.isoformat(),
+                   now=now.timestamp(), user_id=object_id)
+    return await write_if_changed(mirror, tracker, env, now=now.timestamp())
 
 
 def lock_key(customer_code: str) -> str:

@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import func, select
@@ -216,6 +217,11 @@ def _record_success(delivery: NotificationDelivery) -> None:
     delivery.next_attempt_at = None
 
 
+#: Checks made again at the moment a card would be sent, by event type: async (db, event row) ->
+#: why it must not be sent, or None. The feature that makes the event registers its own.
+SEND_GUARDS: dict[str, Callable[..., Awaitable[str | None]]] = {}
+
+
 async def _load_for_send(db, delivery_id: uuid.UUID):
     """The delivery plus everything needed to send it, or None if there is nothing to do.
 
@@ -240,6 +246,17 @@ async def _attempt_delivery(delivery_id: uuid.UUID) -> None:
 
         with log_context.bind(request_id=str(delivery.id),
                               tenant=getattr(event_row, "customer_code", None)):
+            # A card about something scoped is checked once more at the moment it would be sent
+            # (chunk 298): a retry hours later must not post on a permission that has changed
+            guard = SEND_GUARDS.get(getattr(event_row, "event_type", None))
+            refusal = await guard(db, event_row) if guard is not None else None
+            if refusal:
+                delivery.status = DeliveryStatus.suppressed.value
+                delivery.last_error = f"not sent: {refusal}"[:500]
+                delivery.next_attempt_at = None
+                logger.info("notification delivery %s not sent: %s", delivery.id, refusal)
+                await db.commit()
+                return
             try:
                 await _send(get_channel(delivery.channel_type), delivery, channel_row,
                             event_row, db=db)
