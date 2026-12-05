@@ -404,8 +404,9 @@ async def test_the_seed_definition_is_created_as_a_registry_row():
     async with async_session() as db:
         rows = list((await db.execute(select(AnalyticsMetric).where(
             AnalyticsMetric.customer_code == CC))).scalars().all())
-    assert [r.name for r in rows] == ["consumption"]
-    assert rows[0].status == "active"
+    # chunk 282: every tenant is given the logins metric beside consumption
+    assert sorted(r.name for r in rows) == ["consumption", "logins"]
+    assert {r.status for r in rows} == {"active"}
 
 
 async def test_a_second_definition_folds_with_no_code_change():

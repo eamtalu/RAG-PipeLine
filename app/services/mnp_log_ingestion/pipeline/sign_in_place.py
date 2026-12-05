@@ -11,7 +11,9 @@ without a place.
 - `backfill` tags the calls written before, from the reply text that was stored with them;
   `scripts/backfill_sign_in_places.py` runs it.
 Both keep the facts of the calls they change in step, and neither moves `updated_at`, so no
-notification rule looks at an old sign-in again.
+notification rule looks at an old sign-in again. A sign-in is counted by the "logins" metric
+(chunk 282), so `cross_check` also asks the analytics worker to fold the hours it changed again;
+after a `backfill` the operator refolds the days with `scripts/refold_rollups_by_day.py`.
 """
 
 from __future__ import annotations
@@ -21,6 +23,8 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.services.analytics import pending_windows
 
 #: The handheld's sign-in call.
 SIGN_IN_METHOD = "CheckOperator"
@@ -113,7 +117,7 @@ _TAG = f"""
 _COUNT_UNTAGGED = f"SELECT count(*) FROM log_transactions l WHERE {_UNTAGGED}"
 
 #: The facts of the sign-ins in a window take the place their call has now, so a fact never
-#: says another company than its call. A sign-in is in no metric, so no roll-up holds it.
+#: says another company than its call.
 _SYNC_FACTS = """
     UPDATE analytics_facts f SET company = l.company, warehouse = l.warehouse
       FROM log_transactions l
@@ -125,7 +129,7 @@ _SYNC_FACTS = """
 
 
 async def cross_check(db: AsyncSession, customer_code: str, *, since: datetime,
-                      until: datetime) -> int:
+                      until: datetime, should_request_refold: bool = True) -> int:
     """Take the tag away from each sign-in in the window whose next call names another place;
     how many were flagged. Does not commit.
 
@@ -138,6 +142,12 @@ async def cross_check(db: AsyncSession, customer_code: str, *, since: datetime,
     if flagged:
         await db.execute(text(_SYNC_FACTS), {"cc": customer_code, "method": SIGN_IN_METHOD,
                                              "since": since})
+        # The roll-ups of the "logins" metric still count the sign-in under the company it lost;
+        # the diff sees no changed fact, so only a refold ticket makes the worker fold the window again
+        # (the backfill script turns this off: over 60 days it would be one ticket per day, and
+        # its operator refolds those days afterwards anyway)
+        if should_request_refold:
+            await pending_windows.publish(db, customer_code, lo=since, hi=until, refold=True)
     return flagged
 
 

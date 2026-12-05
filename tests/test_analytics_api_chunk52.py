@@ -386,7 +386,9 @@ async def test_the_live_half_adds_every_dimension_combo_in_a_bucket():
     ])
 
     async with async_session() as db:
-        (definition_id, definition), = await registry.active_definitions(db, CC)
+        # the tenant also has the seeded logins metric (chunk 282); this test reads consumption
+        (definition_id, definition), = [x for x in await registry.active_definitions(db, CC)
+                                        if x[1].name == "consumption"]
         # A watermark BEFORE the data forces the whole window through the live half.
         out = await n6.series(db, CC, definition_id, definition,
                               window=UtcWindow(start=T0 - WIDE, end=T0 + WIDE),
@@ -412,7 +414,9 @@ async def test_the_live_half_still_separates_combos_when_grouping_is_asked_for()
         {"at": T0 + timedelta(minutes=5), "qty": "4.0", "method": "ReportCount"},
     ])
     async with async_session() as db:
-        (definition_id, definition), = await registry.active_definitions(db, CC)
+        # the tenant also has the seeded logins metric (chunk 282); this test reads consumption
+        (definition_id, definition), = [x for x in await registry.active_definitions(db, CC)
+                                        if x[1].name == "consumption"]
         out = await n6.series(db, CC, definition_id, definition,
                               window=UtcWindow(start=T0 - WIDE, end=T0 + WIDE),
                               measure="quantity", group_by=("method",),

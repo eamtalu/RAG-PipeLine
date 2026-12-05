@@ -139,8 +139,9 @@ def test_the_three_tools_are_registered_with_schemas():
 async def test_list_metrics_returns_active_metrics_with_meaning_and_hides_drafts():
     out = await _run("list_metrics", {})
     names = [m["name"] for m in out["metrics"]]
-    # `consumption` is seeded by the first fold for every tenant, so it is legitimately listed.
-    assert names == ["attempts", "consumption", "picks"]
+    # `consumption` and `logins` (chunk 282) are seeded by the first fold for every tenant, so
+    # they are legitimately listed.
+    assert names == ["attempts", "consumption", "logins", "picks"]
     assert "draft-idea" not in names and "secret" not in names
     picks = next(m for m in out["metrics"] if m["name"] == "picks")
     assert picks["description"] == "Units confirmed as picked, by method and warehouse"

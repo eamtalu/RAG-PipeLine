@@ -1,6 +1,7 @@
 """Step 41 (D41) chunk 217: `wms_activity` answers "logins per user per day" with a grid of people
 down and days across, in two layers (logins, transactions) the page switches between, and narrows
-to one company: a call tagged with it, or an untagged call (a login) by someone who worked for it."""
+to one company: the calls tagged with it and no other. A good sign-in carries its company from
+the WMS reply since chunk 281, so nothing is given to a company by who made it (chunk 282)."""
 
 import json
 from datetime import datetime, timedelta, timezone
@@ -23,17 +24,17 @@ OK, SOFT, ERROR = LogTransactionStatus.success, LogTransactionStatus.soft, LogTr
 
 #: (day of November, hour, minute, user, employee, method, company, status)
 CALLS = [
-    (17, 6, 0, "UA", None, "CheckOperator", None, OK),  # a login
+    (17, 6, 0, "UA", None, "CheckOperator", "920", OK),  # a login, tagged from the WMS reply
     (17, 6, 5, "UA", None, "CheckOperator", None, ERROR),  # a failed login: a call, not a login
     (17, 6, 10, "UA", "User A", "ConfirmPickLine", "920", OK),
     (17, 6, 11, "UA", "User A", "ConfirmPickLine", "920", OK),
     (17, 6, 20, "UA", None, "GetAccessToken", None, OK),  # background: neither
-    (19, 5, 0, "UA", None, "CheckOperator", None, SOFT),  # a login with M3's location warning
+    (19, 5, 0, "UA", None, "CheckOperator", "920", SOFT),  # a login with M3's location warning
     (19, 5, 10, "UA", "User A", "ReportCount", "920", OK),
-    (18, 22, 0, "UB", None, "CheckOperator", None, OK),
+    (18, 22, 0, "UB", None, "CheckOperator", "930", OK),
     (18, 22, 30, "UB", "User B", "LoadDeliveryPackage", "930", OK),
     (18, 23, 0, "UB", None, "CheckServer", None, OK),  # background: neither
-    (18, 10, 0, "UC", None, "CheckOperator", None, OK),  # no name and no tagged work
+    (18, 10, 0, "UC", None, "CheckOperator", None, OK),  # a login whose reply named no company
 ]
 
 
@@ -125,14 +126,15 @@ def test_a_label_names_the_person_and_keeps_the_user_id_within_forty_characters(
 # ==================================================== 2. the company
 
 
-async def test_a_company_keeps_its_tagged_calls_and_the_untagged_calls_of_the_people_who_worked_for_it():
+async def test_a_company_keeps_the_calls_tagged_with_it_and_no_untagged_call():
     out = await _rows(company="920")
     user_day = out["user_day"]
-    # UA worked for 920: their logins (untagged) count; UB worked for 930 and UC for nobody
+    # UA's two good logins are tagged 920; the failed one names no company and is nobody's,
+    # although UA worked for 920 that morning; UC's login names none either
     assert user_day["users"] == ["UA"]
-    assert _layer(user_day, "logins") == [[1, 0, 1]] and _layer(user_day, "transactions") == [[4, 0, 2]]
+    assert _layer(user_day, "logins") == [[1, 0, 1]] and _layer(user_day, "transactions") == [[3, 0, 2]]
     assert out["company"] == "920" and out["total"]["users"] == 1
-    assert any(n.startswith("company 920: an untagged call, such as a login,") for n in out["notes"])
+    assert not any("untagged" in n for n in out.get("notes", []))
     other = (await _rows(company="930"))["user_day"]
     assert other["users"] == ["UB"] and _layer(other, "transactions") == [[0, 2, 0]]
 
@@ -157,7 +159,7 @@ async def test_the_lift_draws_the_grid_as_a_heat_map_with_both_layers_and_totals
     assert heat.rows == ["User A (UA)"] and heat.columns == ["Tu 17/11", "We 18/11", "Th 19/11"]
     assert heat.totals is True and [layer.label for layer in heat.layers] == ["Logins", "Transactions"]
     assert heat.values == [[1.0, 0.0, 1.0]] and heat.unit == "logins" and heat.scale == [1, 2, 4, 8]
-    assert heat.layers[1].values == [[4.0, 0.0, 2.0]] and heat.layers[1].unit == "transactions"
+    assert heat.layers[1].values == [[3.0, 0.0, 2.0]] and heat.layers[1].unit == "transactions"
     # a withheld answer keeps it, because it is drawn from the data
     assert [b["type"] for b in blocks.grounded_blocks_from_trace([call])] == ["heatmap"]
 
