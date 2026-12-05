@@ -206,7 +206,8 @@ class ThroughTransaction:
     names the transaction it belongs to and the transaction has its company and warehouse. The
     transaction's own rule is applied to it here, so a change to that rule changes both. A line
     that belongs to no transaction yet is read by everyone of the customer who has a site (the
-    owner's decision, 27 Nov 2026: nothing is hidden for lack of grouping). A line with no
+    owner's decision, 27 Nov 2026: nothing is hidden for lack of grouping), except by a caller
+    with no sign-in, who reads only lines of a call it may read (5 Dec 2026). A line with no
     timestamp cannot be matched to its transaction here, so only a person who may see every
     site reads it. That person's condition is the customer alone, as it was before.
     """
@@ -248,6 +249,13 @@ class ThroughTransaction:
         is_someone_elses = exists().where(link.c.entry_id == LogEntry.id,
                                           link.c.entry_ts == LogEntry.timestamp,
                                           ~owned(link.c.transaction_id, link.c.entry_ts))
+        if scope.is_unsigned:
+            # Without a sign-in a line must belong to a call the scope may read (chunk 293): a
+            # line of no call names no company, and nothing unassigned is shown to nobody-knows-who
+            is_owned = exists().where(link.c.entry_id == LogEntry.id,
+                                      link.c.entry_ts == LogEntry.timestamp,
+                                      owned(link.c.transaction_id, link.c.entry_ts))
+            return and_(mine, LogEntry.timestamp.isnot(None), is_owned)
         return and_(mine, LogEntry.timestamp.isnot(None), ~is_someone_elses)
 
 

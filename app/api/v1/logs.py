@@ -18,8 +18,9 @@ from sqlalchemy import (func, select, delete, table as sa_table, column as sa_co
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config.database import async_session, get_session
+from app.services import scoped_data
 from app.settings import settings
-from app.api.deps import (admission, get_current_customer, get_active_customer, model_router,
+from app.api.deps import (admission, get_company_session, get_current_customer, get_active_customer, model_router,
                           tool_registry, trace_store, usage_store)
 from app.persistence.models.job import Job
 from app.persistence.models.log_entry import LogEntry, LogEntryType
@@ -108,6 +109,20 @@ async def read_pending_state(
     not-yet-grouped tail is missing, and the flag says so. Passing finalize=true stitches first
     (same session, committed) so the read is fully current. This never raises: a burst of new data
     can't interrupt an analyst mid-session."""
+    # The gate's own bookkeeping (which windows wait to be stitched, and the stitch itself) is
+    # not company data. When the route's session is limited to a company (chunk 293) the gate
+    # works through a short plain session of its own, otherwise through the session it was given.
+    if scoped_data.is_limited(db):
+        async with async_session() as own:
+            return await _pending_state(own, customer, finalize)
+    return await _pending_state(db, customer, finalize)
+
+
+async def _pending_state(db: AsyncSession, customer: str, finalize: bool) -> dict:
+    """What `read_pending_state` answers, read (and stitched, when asked) through `db`.
+
+    (2 open windows, finalize=False) -> {"pending": True, "pending_windows": 2, ...}
+    """
     async def _open_backlog() -> tuple[int, datetime | None]:
         """Outstanding, still-retryable windows. Abandoned ones are excluded: they are parked
         awaiting a human, not queued work, and counting them would pin `pending` true forever.
@@ -239,7 +254,7 @@ async def get_log_job(job_id: uuid.UUID, customer: str = Depends(get_current_cus
 @router.get("/entries")
 async def list_entries(
     customer: str = Depends(get_current_customer),
-    db: AsyncSession = Depends(get_session),
+    db: AsyncSession = Depends(get_company_session),
     job_id: uuid.UUID | None = None,
     entry_type: LogEntryType | None = None,
     level: str | None = None,
@@ -855,7 +870,7 @@ async def delete_log_data(
 @router.get("/transactions")
 async def list_transactions(
     customer: str = Depends(get_current_customer),
-    db: AsyncSession = Depends(get_session),
+    db: AsyncSession = Depends(get_company_session),
     pending: dict = Depends(read_pending_state),
     user: str | None = Query(default=None, description="matches user_name"),
     date: date_type | None = Query(default=None, description="YYYY-MM-DD"),
@@ -924,7 +939,7 @@ async def list_transactions(
 @router.get("/transactions/view", response_class=PlainTextResponse)
 async def view_transactions(
     customer: str = Depends(get_current_customer),
-    db: AsyncSession = Depends(get_session),
+    db: AsyncSession = Depends(get_company_session),
     pending: dict = Depends(read_pending_state),
     date: date_type = Query(..., description="YYYY-MM-DD (REQUIRED). The day to browse; the feed is scoped to this date."),
     limit: int = Query(default=100, ge=1, le=500, description="page size (transactions per page)"),
@@ -966,6 +981,9 @@ async def view_transactions(
     page_count = max(1, (total + limit - 1) // limit)
     pager = {"X-Total-Count": str(total), "X-Offset": str(offset), "X-Limit": str(limit),
              "X-Page": str(page), "X-Page-Count": str(page_count)}
+    # whose data this feed is (chunk 293): the one enabled company, or why nothing is shown
+    pager.update({"X-Data-Company": scoped_data.company_of(db) or "",
+                  "X-Data-Scope-Note": scoped_data.closed_note(db)})
 
     header = f"Showing {len(txns)} of {total} transaction(s) on {date}"
     if user:
@@ -1067,7 +1085,7 @@ async def get_transaction_view(
     transaction_id: uuid.UUID,
     customer: str = Depends(get_current_customer),
     verbose: bool = Query(default=False, description="also render plain INFO narration steps"),
-    db: AsyncSession = Depends(get_session),
+    db: AsyncSession = Depends(get_company_session),
     pending: dict = Depends(read_pending_state),
 ):
     """Canonical §6 Transaction Detail View as human-readable text (request → steps → response)."""
@@ -1083,7 +1101,7 @@ async def get_transaction_view(
 @router.get("/transactions/{transaction_id}")
 async def get_transaction(transaction_id: uuid.UUID,
                           customer: str = Depends(get_current_customer),
-                          db: AsyncSession = Depends(get_session),
+                          db: AsyncSession = Depends(get_company_session),
                           pending: dict = Depends(read_pending_state)):
     """Canonical Transaction Detail View — header + the ordered step-by-step entry timeline.
 
@@ -1164,6 +1182,9 @@ async def debug_ask(
     """
     tz_name = active_timezone_name()
     today = local_today(tz_name)
+    # read on a short session of its own, so the request's session is only ever asked to commit
+    async with async_session() as own:
+        data_scope = await scoped_data.space_scope(own, customer)
     # Step 1: End the transaction the tenant lookup and the pending gate began on the request
     # session, so that its pooled connection is free for the whole model wait.
     await db.commit()
@@ -1176,7 +1197,10 @@ async def debug_ask(
         tenant=customer,
         principal=Principal.for_service(customer, caller.name if caller else ANONYMOUS),
         profile="logspace", text=body.question, conversation_id=None,
-        scope=body.scope, tz_name=tz_name, today=today)
+        scope=body.scope, tz_name=tz_name, today=today,
+        # the enabled company of the logspace, every site (chunk 293): the web has no signed-in
+        # person, so the tools cannot be limited to anyone's sites
+        data_scope=data_scope)
     # Step 3: Run through the gateway; the profile lists its namespaces and the registry binds
     # their tools, which open their own short sessions.
     try:
