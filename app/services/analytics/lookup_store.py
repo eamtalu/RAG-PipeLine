@@ -25,7 +25,7 @@ import logging
 import uuid
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from typing import Iterable, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 from sqlalchemy import and_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -77,10 +77,15 @@ async def load(db: AsyncSession, customer_code: str, *,
 
 # ==================================================================== observations
 
-def _reduce(observations: Iterable[lk.Observation]) -> dict[tuple[str, str, str], list[lk.Observation]]:
-    grouped: dict[tuple[str, str, str], list[lk.Observation]] = defaultdict(list)
+#: What one stored value is about: (company, lookup, key, attribute). The company comes first
+#: because the key is a company's own number (chunk 292).
+_Subject = tuple[str | None, str, str, str]
+
+
+def _reduce(observations: Iterable[lk.Observation]) -> dict[_Subject, list[lk.Observation]]:
+    grouped: dict[_Subject, list[lk.Observation]] = defaultdict(list)
     for o in observations:
-        grouped[(o.lookup, o.key, o.attribute)].append(o)
+        grouped[(o.company, o.lookup, o.key, o.attribute)].append(o)
     for group in grouped.values():
         group.sort(key=lambda o: o.at)
     return grouped
@@ -101,8 +106,8 @@ async def record(db: AsyncSession, customer_code: str, observations: Sequence[lk
         return stats
     grouped = _reduce(observations)
 
-    wanted = {(lookup, key) for lookup, key, _attribute in grouped}
-    existing: dict[tuple[str, str, str], list[AnalyticsLookupValue]] = defaultdict(list)
+    wanted = {(lookup, key) for _company, lookup, key, _attribute in grouped}
+    existing: dict[_Subject, list[AnalyticsLookupValue]] = defaultdict(list)
     if wanted:
         # Chunk 129: in batches. A lookup keyed by the release has one key per release, and the
         # first 60-day backfill of `pick line` named 150k+ keys in one IN list, past PostgreSQL's
@@ -116,17 +121,17 @@ async def record(db: AsyncSession, customer_code: str, observations: Sequence[lk
                     AnalyticsLookupValue.lookup.in_(lookups_named),
                     AnalyticsLookupValue.key.in_(keys_named[i:i + _KEY_BATCH])))).scalars().all()
             for row in rows:
-                existing[(row.lookup, row.key, row.attribute)].append(row)
+                existing[(row.company, row.lookup, row.key, row.attribute)].append(row)
 
     now = datetime.now(timezone.utc)
     fresh: list[dict] = []
-    for (lookup_name, key, attribute_name), group in grouped.items():
+    for (company, lookup_name, key, attribute_name), group in grouped.items():
         declared = lookups.get(lookup_name)
         attribute = declared.attribute(attribute_name) if declared else None
         stable = True if attribute is None else attribute.stable
         latest_wins = bool(attribute and attribute.on_conflict == "latest_wins")
         all_values = bool(attribute and attribute.on_conflict == "all_values")
-        periods = sorted(existing.get((lookup_name, key, attribute_name), ()),
+        periods = sorted(existing.get((company, lookup_name, key, attribute_name), ()),
                          key=lambda r: lk._aware(r.valid_from))
 
         if not periods:
@@ -138,7 +143,8 @@ async def record(db: AsyncSession, customer_code: str, observations: Sequence[lk
                 for o in group:
                     first_value = lk.combine_values(first_value, o.value)
             fresh.append({
-                "id": uuid.uuid4(), "customer_code": customer_code, "lookup": lookup_name,
+                "id": uuid.uuid4(), "customer_code": customer_code, "company": company,
+                "lookup": lookup_name,
                 "key": key, "attribute": attribute_name, "value": first_value,
                 "valid_from": lk.BEGINNING, "valid_to": None, "origin": "observed",
                 "source_method": chosen.source_method, "observations": len(group),
@@ -189,7 +195,8 @@ async def record(db: AsyncSession, customer_code: str, observations: Sequence[lk
             if open_period.valid_to is None and lk._aware(o.at) > lk._aware(open_period.valid_from):
                 open_period.valid_to = o.at
                 fresh.append({
-                    "id": uuid.uuid4(), "customer_code": customer_code, "lookup": lookup_name,
+                    "id": uuid.uuid4(), "customer_code": customer_code, "company": company,
+                    "lookup": lookup_name,
                     "key": key, "attribute": attribute_name, "value": o.value,
                     "valid_from": o.at, "valid_to": None, "origin": "observed",
                     "source_method": o.source_method, "observations": 1,
@@ -228,14 +235,25 @@ class _Pending:
 
 # ==================================================================== resolving
 
+#: "The caller did not name a company": the session's own limit decides what is read.
+SESSION_COMPANY: Any = object()
+
+
 async def resolver(db: AsyncSession, customer_code: str,
                    needed: Mapping[str, Iterable[str]],
-                   attributes: Iterable[tuple[str, str]] = ()) -> lk.Resolver:
+                   attributes: Iterable[tuple[str, str]] = (), *,
+                   company: Any = SESSION_COMPANY) -> lk.Resolver:
     """A `Resolver` holding only the keys one answer names.
 
     Never a scan. An answer has as many keys as it has groups - a few hundred at most, because a
     grouping with more lines than that is not something anybody reads - while the table behind it
     grows with distinct entities.
+
+    A value belongs to a company (chunk 292). A session limited to a company reads that company's
+    values without being told; a caller on a plain session that works one company at a time (the
+    fold settling a key) names it, and None there means "the values told by calls of no company".
+
+    ({"delivery": ["29616"]}, company="701") -> 701's customer of 29616, never 702's
     """
     out = lk.Resolver()
     wanted_attributes = {a for _lookup, a in attributes}
@@ -247,6 +265,8 @@ async def resolver(db: AsyncSession, customer_code: str,
             AnalyticsLookupValue.customer_code == customer_code,
             AnalyticsLookupValue.lookup == lookup_name,
             AnalyticsLookupValue.key.in_(keys))
+        if company is not SESSION_COMPANY:
+            stmt = stmt.where(AnalyticsLookupValue.company.is_not_distinct_from(company))
         if wanted_attributes:
             stmt = stmt.where(AnalyticsLookupValue.attribute.in_(sorted(wanted_attributes)))
         for row in (await db.execute(stmt)).scalars().all():
@@ -305,7 +325,8 @@ async def _harvest_lists_from_entries(db: AsyncSession, customer_code: str, decl
 
     # Step 1: The list calls in time order, so each batch covers a short span of the partitioned tables
     list_methods = {src.method for a in declared.attributes for src in a.sources if src.list}
-    rows = sorted(({"id": f["source_transaction_id"], "method": f["method"], "event_time": f["event_time"]}
+    rows = sorted(({"id": f["source_transaction_id"], "method": f["method"], "event_time": f["event_time"],
+                    "company": f.get("company")}
                    for f in facts if f.get("method") in list_methods and f.get("source_transaction_id")
                    and f.get("event_time") is not None), key=lambda r: r["event_time"])
     out: list[lk.Observation] = []

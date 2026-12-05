@@ -208,6 +208,8 @@ class Observation:
     value: str
     at: datetime
     source_method: str
+    #: The WMS company of the call that told the value (chunk 292); None when the call named none.
+    company: str | None = None
 
 
 def _text(value: Any) -> str | None:
@@ -261,7 +263,8 @@ def harvest(rows: Iterable[Mapping[str, Any]], lookups: Iterable[Lookup]) -> lis
                 if key is None or value is None:
                     continue
                 out.append(Observation(lookup=lookup.name, key=key, attribute=attribute_name,
-                                       value=value, at=at, source_method=method))
+                                       value=value, at=at, source_method=method,
+                                       company=_text(row.get("company"))))
     return out
 
 
@@ -269,7 +272,7 @@ def harvest_lists(rows: Iterable[Mapping[str, Any]], entries_by_txn: Mapping[Any
                   lookups: Iterable[Lookup]) -> list[Observation]:
     """Every (key, attribute, value) the LIST responses of these transactions supply.
 
-    `rows` are source transaction rows (`id`, `method`, `event_time`); `entries_by_txn` maps a
+    `rows` are source transaction rows (`id`, `method`, `event_time`, `company`); `entries_by_txn` maps a
     transaction id to its `(entry_type, fields)` entries, the same pairs the fold reads to build
     facts. A response's list lives under `fields["response"]`; each element that is a dict with both
     the key and the value supplies one observation, timed at the transaction.
@@ -303,7 +306,8 @@ def harvest_lists(rows: Iterable[Mapping[str, Any]], entries_by_txn: Mapping[Any
                     if key is None or value is None:
                         continue
                     out.append(Observation(lookup=lookup.name, key=key, attribute=attribute_name,
-                                           value=value, at=at, source_method=method))
+                                           value=value, at=at, source_method=method,
+                                           company=_text(row.get("company"))))
     return out
 
 

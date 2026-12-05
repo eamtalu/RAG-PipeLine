@@ -352,12 +352,15 @@ def _list_harvest_rows(source_rows: Sequence[Mapping[str, Any]]) -> list[dict]:
     """The source rows in the shape `lk.harvest_lists` reads, timed as their facts are timed.
 
     >>> _list_harvest_rows([{"id": 1, "method": "ListPickLinesByUser", "started_at": "t0", "status": "ok"}])
-    [{'id': 1, 'method': 'ListPickLinesByUser', 'event_time': 't0'}]
+    [{'id': 1, 'method': 'ListPickLinesByUser', 'event_time': 't0', 'company': None}]
     """
     # Chunk 211: a source row carries `started_at`, never `event_time`; handed over as it was, every
     # row was skipped and no list lookup was harvested live from chunk 129 on (only backfills were).
     # The normaliser times a fact by `started_at` (normalizer.py), so the observation is timed alike.
-    return [{"id": r["id"], "method": r.get("method"), "event_time": r.get("started_at")} for r in source_rows]
+    # Chunk 292: the call's company goes with it, because a lookup value belongs to the company
+    # of the call that told it.
+    return [{"id": r["id"], "method": r.get("method"), "event_time": r.get("started_at"),
+             "company": r.get("company")} for r in source_rows]
 
 
 async def _read_response_entries(db: AsyncSession, customer_code: str, window: UtcWindow,

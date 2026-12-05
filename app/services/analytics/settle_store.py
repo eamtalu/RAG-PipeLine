@@ -25,7 +25,7 @@ from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import Date, Integer, Numeric, and_, case, func, or_, select
+from sqlalchemy import Date, Integer, Numeric, and_, case, delete, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -102,6 +102,9 @@ async def load(db: AsyncSession, customer_code: str, *, enabled_only: bool = Tru
 
 
 # ============================================================== keeping rows current
+
+#: "Whatever company": the nearby calls and lookup values are not narrowed to one company.
+ANY_COMPANY: Any = object()
 
 def keys_touched(facts: Iterable[Mapping[str, Any]], settlement: st.Settlement) -> set[tuple[str, ...]]:
     """The keys among these facts that this settlement would settle. One pass over memory, no query,
@@ -187,7 +190,7 @@ def _to_row(customer_code: str, settlement: st.Settlement, settled: st.SettledRo
 
 
 async def _context_for(db: AsyncSession, customer_code: str, settlement: st.Settlement,
-                       calls: Sequence[Mapping[str, Any]]) -> list[dict]:
+                       calls: Sequence[Mapping[str, Any]], *, company: Any = ANY_COMPANY) -> list[dict]:
     """Chunk 129: the calls of other methods the settlement's `nearby_*` rules may read, for these
     releases. Bounded three ways: only the methods the rules name, only the match values the calls
     carry, and only from the widest window before the earliest call to the latest call."""
@@ -201,6 +204,10 @@ async def _context_for(db: AsyncSession, customer_code: str, settlement: st.Sett
     hi = max(c["event_time"] for c in timed)
     conditions = [AnalyticsFact.customer_code == customer_code, AnalyticsFact.method.in_(methods),
                   AnalyticsFact.event_time >= lo, AnalyticsFact.event_time <= hi]
+    # the nearby calls of the same company only (chunk 292): another company's call that happens
+    # to carry the same location or delivery number is not this release's neighbour
+    if company is not ANY_COMPANY:
+        conditions.append(AnalyticsFact.company.is_not_distinct_from(company))
     for field in sorted({m for v in rules for m in v.match}):
         wanted = sorted({str(x) for x in (st._read(c, field) for c in calls) if x is not None})
         if not wanted:
@@ -218,7 +225,8 @@ _MAX_LOOKUP_ROUNDS = 6
 
 
 async def _settle_with_lookups(db: AsyncSession, customer_code: str, settlement: st.Settlement,
-                               calls: list[dict], context: list[dict], tz) -> dict:
+                               calls: list[dict], context: list[dict], tz, *,
+                               company: Any = ANY_COMPANY) -> dict:
     """Settle, loading exactly the lookup values the `lookup` rules ask for.
 
     A rule may key on an earlier rule's answer, so the keys are not all known up front. Each round
@@ -247,7 +255,9 @@ async def _settle_with_lookups(db: AsyncSession, customer_code: str, settlement:
         for lookup, _attribute, key in missing:
             by_lookup.setdefault(lookup, set()).add(key)
         attributes = {(lookup, attribute) for lookup, attribute, _key in missing}
-        resolver = await lookup_store.resolver(db, customer_code, by_lookup, attributes)
+        resolver = await lookup_store.resolver(
+            db, customer_code, by_lookup, attributes,
+            company=lookup_store.SESSION_COMPANY if company is ANY_COMPANY else company)
         now = datetime.now(timezone.utc)
         for lookup, attribute, key in missing:
             fetched.add((lookup, attribute, key))
@@ -255,23 +265,70 @@ async def _settle_with_lookups(db: AsyncSession, customer_code: str, settlement:
     return settled
 
 
+def by_company(calls: Iterable[Mapping[str, Any]]) -> dict[str | None, list]:
+    """The calls of some keys, one list per WMS company, because a key is a company's own number.
+
+    >>> sorted(by_company([{"company": "701", "n": 1}, {"company": None, "n": 2}, {"company": "701", "n": 3}]).items(),
+    ...        key=lambda kv: kv[0] or "")
+    [(None, [{'company': None, 'n': 2}]), ('701', [{'company': '701', 'n': 1}, {'company': '701', 'n': 3}])]
+    """
+    out: dict[str | None, list] = {}
+    for call in calls:
+        out.setdefault(call.get("company") or None, []).append(call)
+    return out
+
+
+async def _settle_per_company(db: AsyncSession, customer_code: str, settlement: st.Settlement,
+                              calls: list[dict], tz) -> list[tuple[str | None, st.SettledRow]]:
+    """Settle the calls one company at a time; (company, settled row) pairs.
+
+    (calls of 29616 from 701 and from 702) -> [("701", row of 29616), ("702", row of 29616)]
+    """
+    out: list[tuple[str | None, st.SettledRow]] = []
+    for company, own in by_company(calls).items():
+        context = await _context_for(db, customer_code, settlement, own, company=company)
+        settled = await _settle_with_lookups(db, customer_code, settlement, own, context, tz, company=company)
+        out += [(company, row) for row in settled.values()]
+    return out
+
+
 async def settle_keys(db: AsyncSession, customer_code: str, settlement: st.Settlement,
                       keys: Iterable[tuple[str, ...]], *, now: datetime | None = None) -> int:
-    """Recompute these keys from all their calls and upsert their rows. Does NOT commit. Returns how
-    many rows were written."""
+    """Recompute these keys from all their calls and upsert their rows, one row per company and
+    key (chunk 292). Does NOT commit. Returns how many rows were written.
+
+    (key 29616 with calls of 701 and of 702) -> 2, a row each ; (no calls) -> 0
+    """
     keys = sorted(set(keys))
     if not keys:
         return 0
     now = now or datetime.now(timezone.utc)
+    # Step 1: Read every call of these keys once, then settle them one company at a time, so two
+    # companies that use the same delivery or reporting number never become one settled row
     calls = await _calls_for(db, customer_code, settlement, keys)
-    context = await _context_for(db, customer_code, settlement, calls)
     tz = await _tenant_zone(db, customer_code)
-    settled = await _settle_with_lookups(db, customer_code, settlement, calls, context, tz)
-    rows = [_to_row(customer_code, settlement, s, now, tz) for s in settled.values()]
+    rows = []
+    for company, settled in await _settle_per_company(db, customer_code, settlement, calls, tz):
+        row = _to_row(customer_code, settlement, settled, now, tz)
+        row["company"] = company
+        rows.append(row)
+    # Step 2: Remove a key's row under a company its calls no longer name, otherwise a call that
+    # gained its company later (a sign-in tagged after the fact) would be counted twice
+    kept = {(row["company"], row["key"]) for row in rows}
+    key_texts = [KEY_SEP.join(key) for key in keys]
+    stored = (await db.execute(
+        select(AnalyticsSettledRow.id, AnalyticsSettledRow.company, AnalyticsSettledRow.key).where(
+            AnalyticsSettledRow.customer_code == customer_code,
+            AnalyticsSettledRow.settlement == settlement.name,
+            AnalyticsSettledRow.key.in_(key_texts)))).all()
+    stale = [row_id for row_id, company, key in stored if (company, key) not in kept]
+    if stale and calls:
+        await db.execute(delete(AnalyticsSettledRow).where(AnalyticsSettledRow.id.in_(stale)))
     if not rows:
         return 0
     stmt = pg_insert(AnalyticsSettledRow).values(rows)
-    update_cols = {c: getattr(stmt.excluded, c) for c in rows[0] if c not in ("id", "customer_code", "settlement", "key")}
+    update_cols = {c: getattr(stmt.excluded, c) for c in rows[0]
+                   if c not in ("id", "customer_code", "settlement", "company", "key")}
     await db.execute(stmt.on_conflict_do_update(constraint="uq_analytics_settled_rows_key",
                                                 set_=update_cols))
     return len(rows)
@@ -471,11 +528,20 @@ async def read_grouped(db: AsyncSession, customer_code: str, settlement: st.Sett
 async def read_key(db: AsyncSession, customer_code: str, settlement: st.Settlement,
                    key: tuple[str, ...]) -> tuple[list[dict], st.SettledRow | None]:
     """The preview: every call for one key, and the row they settle to. Computed live from the
-    calls, so it is right even before the fold has run."""
+    calls, so it is right even before the fold has run. The calls are the ones the session may
+    read, so a company session previews its own company's row (chunk 292); on a plain session
+    where two companies use the key, the row is the first company's and the calls say whose.
+
+    (a 701 session, key 600001 used by 701 and 702) -> (701's calls, 701's row)
+    """
     calls = await _calls_for(db, customer_code, settlement, [key])
-    context = await _context_for(db, customer_code, settlement, calls)
-    settled = (await _settle_with_lookups(db, customer_code, settlement, calls, context,
-                                          await _tenant_zone(db, customer_code))).get(key)
+    tz = await _tenant_zone(db, customer_code)
+    settled = next((row for _company, row in sorted(
+        await _settle_per_company(db, customer_code, settlement, calls, tz), key=lambda pair: pair[0] or "")
+        if row.key == key), None)
+    if settled is not None:
+        own = settled.carried.get("company")
+        calls = [c for c in calls if (c.get("company") or None) == (own or None)]
     calls.sort(key=lambda r: (r.get("event_time") is None, r.get("event_time")))
     return calls, settled
 
