@@ -33,6 +33,18 @@ def is_site_limited(db: AsyncSession) -> bool:
     return scope is not None and not scope.all_sites
 
 
+def company_of(db: AsyncSession) -> str | None:
+    """The one company this session reads within, or None when it has none.
+
+    (a session limited to company 701) -> "701" ; (a session never limited, a system caller's
+    session, or a closed scope) -> None
+
+    For a read that must never mix companies: it runs only when this names one.
+    """
+    scope = db.info.get(SCOPE)
+    return None if scope is None or scope.is_closed else scope.company
+
+
 def tables_read(db: AsyncSession) -> set[str]:
     """Every table a limited session has read so far, for the run's trace.
 

@@ -15,7 +15,7 @@ from app.services.ask import actions, catalogue
 #: Commands that are shortcuts for a question rather than an action.
 SHORTCUTS = {"/graph": "Show {words} as a chart", "/chart": "Show {words} as a chart", "/table": "Show {words} as a table"}
 #: Commands answered from the routine library's reports without the model (step 39, app/services/ask/briefs.py).
-REPORT_COMMANDS = ("/brief", "/review")
+REPORT_COMMANDS = ("/brief", "/review", "/logins")
 _COMMAND = re.compile(r"^\s*(/[a-z][a-z-]*)(?:\s+me)?\b\s*(.*)$", re.I | re.S)
 
 
@@ -26,7 +26,7 @@ class Slash:
     text: str
     #: A direct answer (the list of commands) when the command is unknown; None otherwise.
     answer: str | None = None
-    #: /brief or /review (step 39): answered from the routine library's reports, without the model.
+    #: /brief, /review or /logins (step 39, chunk 283): answered from the routine library's reports, without the model.
     report_command: str | None = None
 
 
