@@ -23,6 +23,7 @@ from app.persistence.models.analytics_settlement import AnalyticsSettledRow, Ana
 from app.persistence.models.customer import Customer
 from app.persistence.models.teams_binding import TeamsTenantBinding
 from app.services.teams import home_snapshot
+from tests.company_fixtures import COMPANY, enabled_company
 from tests.test_analytics_agent_chunk124 import BODY
 
 CC = "test_chunk127"
@@ -60,7 +61,8 @@ def _fact(when: datetime, expected, picked, *, rep, item="104568", delivery="279
         business_date=when.astimezone(TZ).date(),
         transaction_name="JIT and Shorts Pick (Brighton)", method="ConfirmPickLine", status=status,
         quantity_classification="pick" if picked > 0 else "attempt",
-        warehouse="BRI", delivery_number=delivery, item_number=item, lot_number="2609161191", user_name=user,
+        company=COMPANY, warehouse="BRI", delivery_number=delivery, item_number=item, lot_number="2609161191",
+        user_name=user,
         attributes={"ReportingNumber": rep, "ExpectedQuantity": str(expected), "QuantityPicked": str(picked),
                     "OrderLine": "21"}, created_at=when)
 
@@ -176,6 +178,8 @@ async def test_one_sweep_writes_a_snapshot_per_bound_customer_and_survives_one_f
         pytest.skip("the planted rows would fall on yesterday this close to midnight")
     await _plant(now)
     async with async_session() as db:
+        # the sweep reads inside the data space's enabled company (chunk 286), so the space has one
+        db.add(enabled_company(CC))
         db.add(TeamsTenantBinding(tenant_id="11111111-1111-1111-1111-111111111111", customer_code=CC, enabled=True))
         db.add(TeamsTenantBinding(tenant_id="22222222-2222-2222-2222-222222222222", customer_code=CC, enabled=True))
         await db.commit()
