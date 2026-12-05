@@ -24,7 +24,7 @@ from app.api.v1 import analytics_forecast as web
 from app.services.analytics_forecast import run_store
 from app.services.teams.home_forecast import NO_RUN_NOTE
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, envelope, write_if_changed
-from app.services.teams.sites import ALL_SITES_ID, Site, list_sites
+from app.services.teams.sites import ALL_SITES_ID, Site, company_reader, list_sites
 
 logger = logging.getLogger(__name__)
 
@@ -170,11 +170,14 @@ async def sweep_once(mirror: MirrorWriter, *, only: list[str] | None = None, tra
                 # Step 1: The whole customer first, then each site in switcher order, capped because
                 # every site costs a full set of forecast reads
                 targets: list[Site | None] = [None, *(await list_sites(db, code))[:max_sites]]
-                for site in targets:
-                    row = await compute(db, code, site)
-                    stamp = datetime.now(timezone.utc).timestamp()
-                    env = envelope(ROW_TYPE, code, site_id=row["site_id"], payload=row, as_of=row["as_of"], now=stamp)
-                    await write_if_changed(mirror, tracker, env, now=stamp)
+                # the rows are read inside the data space's enabled company (chunk 286), never across companies
+                async with company_reader(db, code, session_factory=factory) as reader:
+                    for site in targets:
+                        row = await compute(reader, code, site)
+                        stamp = datetime.now(timezone.utc).timestamp()
+                        env = envelope(ROW_TYPE, code, site_id=row["site_id"], payload=row, as_of=row["as_of"],
+                                       now=stamp)
+                        await write_if_changed(mirror, tracker, env, now=stamp)
                 written.append(code)
             except Exception:
                 logger.exception("teams.forecast_detail_failed customer=%s", code)

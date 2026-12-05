@@ -39,7 +39,7 @@ from app.services.analytics_agent.tools import aggregate_releases, list_releases
 from app.services.teams import freshness as freshness_rules
 from app.services.teams import home_at_risk, home_forecast, home_shape
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, envelope, write_if_changed
-from app.services.teams.sites import ALL_SITES_ID, Site, list_sites, with_site
+from app.services.teams.sites import ALL_SITES_ID, Site, company_reader, list_sites, with_site
 from app.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -309,13 +309,15 @@ async def sweep_once(writer: HomeSnapshotWriter, *, only: list[str] | None = Non
         written: list[str] = []
         for code in codes:
             try:
-                snapshot = await compute(db, code)
-                if snapshot is None:
-                    continue
-                await writer.put(code, snapshot)
-                written.append(code)
-                if mirror is not None:
-                    await _mirror_customer(db, code, snapshot, mirror, tracker, max_sites=max_sites)
+                # the rows are read inside the data space's enabled company (chunk 286), never across companies
+                async with company_reader(db, code) as reader:
+                    snapshot = await compute(reader, code)
+                    if snapshot is None:
+                        continue
+                    await writer.put(code, snapshot)
+                    written.append(code)
+                    if mirror is not None:
+                        await _mirror_customer(reader, code, snapshot, mirror, tracker, max_sites=max_sites)
             except Exception:
                 logger.exception("home snapshot for %s failed", code)
     return written

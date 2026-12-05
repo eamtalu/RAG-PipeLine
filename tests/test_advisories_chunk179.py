@@ -83,6 +83,7 @@ def _at_risk(delivery: str, tier: str, *, lines_expected=84, lines_picked=60, ro
     return AnalyticsAtRiskDelivery(
         customer_code=CC, delivery_number=delivery, departure_date=NOW.astimezone(TZ).date(),
         departure_at=NOW + timedelta(minutes=45), route=route, customer_name=customer, warehouse=warehouse,
+        company=COMPANY,  # an agent reads inside the enabled company (chunk 287)
         tier=tier, max_tier=tier, first_flagged_at=NOW - timedelta(minutes=5), first_flagged_tier=tier,
         lines_expected=lines_expected, lines_confirmed=lines_picked, lines_picked=lines_picked, packages_created=3,
         packages_loaded=1, last_pick_at=NOW - timedelta(minutes=2), usual_ready_at=NOW + timedelta(minutes=25),

@@ -23,7 +23,7 @@ from app.services.analytics_agent.tools import aggregate_releases
 from app.services.analytics_at_risk import delivery_store, model
 from app.services.teams import exec_home
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, envelope, write_if_changed
-from app.services.teams.sites import Site, list_sites, with_site
+from app.services.teams.sites import Site, company_reader, list_sites, with_site
 
 logger = logging.getLogger(__name__)
 
@@ -256,7 +256,9 @@ async def sweep_once(mirror: MirrorWriter, *, only: list[str] | None = None, tra
             {b.customer_code for b in await TeamsBindingRepository(db).list_all() if b.enabled})
         for code in codes:
             try:
-                row = await compute(db, code, target=target, max_sites=max_sites)
+                # the rows are read inside the data space's enabled company (chunk 286), never across companies
+                async with company_reader(db, code, session_factory=factory) as reader:
+                    row = await compute(reader, code, target=target, max_sites=max_sites)
                 stamp = datetime.now(timezone.utc).timestamp()
                 env = envelope(ROW_TYPE, code, site_id="all", payload=row, as_of=row["as_of"], now=stamp)
                 await write_if_changed(mirror, tracker, env, now=stamp)

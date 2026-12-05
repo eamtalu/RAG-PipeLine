@@ -4,13 +4,20 @@ A site is one `warehouse` value on the rows, named in `tenant_sites`. The Home s
 `Site` and narrows every settlement read to it; `None` means the whole customer, which the mirror
 stores under the id "all". The model never chooses the site: the snapshot writer and, from step 7,
 the execution context do.
+
+The page sweeps have no person behind them, so they read through `company_reader` (chunk 286):
+a session limited to the data space's one enabled company, every site of it. A page row then
+holds that company's figures and no row that names another company or none.
 """
 
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from typing import AsyncIterator
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.persistence.repositories.site_repository import SiteRepository
+from app.services import scoped_data
 
 #: The id the whole customer is mirrored under, beside the real sites.
 ALL_SITES_ID = "all"
@@ -22,6 +29,22 @@ class Site:
 
     site_id: str
     name: str
+
+
+@asynccontextmanager
+async def company_reader(db: AsyncSession, customer_code: str, *,
+                         session_factory=None) -> AsyncIterator[AsyncSession]:
+    """A short session that reads inside the data space's enabled company, every site of it, for
+    a sweep that builds page rows for nobody in particular.
+
+    ("acme" with 701 enabled) -> a session whose selects return 701's rows only ;
+    ("acme" with no company enabled, or two) -> a session that reads no operational row
+    """
+    from app.config.database import async_session
+
+    scope = await scoped_data.sites_scope(db, customer_code, all_sites=True, site_ids=())
+    async with scoped_data.open_session(session_factory or async_session, scope) as reader:
+        yield reader
 
 
 def with_site(args: dict, site: Site | None) -> dict:

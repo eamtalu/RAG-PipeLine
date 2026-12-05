@@ -24,6 +24,7 @@ from app.services.groups import store as groups_store
 from app.services.groups.store import Route
 from app.services.notifications.events import NotificationEvent
 from app.services.teams.mirror import ChangeTracker, MirrorWriter
+from app.services.teams.sites import company_reader
 from app.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -51,15 +52,20 @@ async def due_agents(db: AsyncSession, customer_code: str, *, now: datetime) -> 
 
 
 async def run_agent(db: AsyncSession, customer_code: str, switch: AdvisoryAgent, *, now: datetime,
-                    tz: ZoneInfo) -> AdvisoryAgentRun:
-    """Run one agent once, reconcile its findings, write its ledger row; the ledger row."""
+                    tz: ZoneInfo, reader: AsyncSession | None = None) -> AdvisoryAgentRun:
+    """Run one agent once, reconcile its findings, write its ledger row; the ledger row. The
+    agent reads through `reader` when one is given (the enabled company's session, chunk 287);
+    its findings are reconciled through `db`, because that is a write.
+
+    (delivery agent, a reader of company 701) -> advisories for 701's deliveries only
+    """
     spec = registry.spec(switch.agent)
     run = AdvisoryAgentRun(id=uuid.uuid4(), customer_code=customer_code, agent=spec.name, started_at=now)
     db.add(run)
     try:
         # Step 1: The agent reads the customer's data and returns findings; an agent that raises
         # must not take the others down, so the error lands on its ledger row instead
-        findings = await spec.run(db, customer_code, now, tz)
+        findings = await spec.run(reader or db, customer_code, now, tz)
         run.opened, run.resolved = await store.reconcile(
             db, customer_code, spec.name, findings, now=now,
             reannounce_after=timedelta(hours=settings.teams_advisories_reannounce_hours))
@@ -141,12 +147,14 @@ async def notify(db: AsyncSession, customer_code: str, *, now: datetime, enqueue
     return sent
 
 
-async def run_due(db: AsyncSession, customer_code: str, *, now: datetime, enqueue=None) -> list[AdvisoryAgentRun]:
-    """Everything one tick owes one customer: seed, wake snoozes, run due agents, announce HIGH."""
+async def run_due(db: AsyncSession, customer_code: str, *, now: datetime, enqueue=None,
+                  reader: AsyncSession | None = None) -> list[AdvisoryAgentRun]:
+    """Everything one tick owes one customer: seed, wake snoozes, run due agents, announce HIGH.
+    `reader` is the session the agents read through; without one they read through `db`."""
     await ensure_agents(db, customer_code)
     await store.wake_snoozed(db, customer_code, now=now)
     tz = ZoneInfo(await get_customer_timezone(db, customer_code))
-    runs = [await run_agent(db, customer_code, switch, now=now, tz=tz)
+    runs = [await run_agent(db, customer_code, switch, now=now, tz=tz, reader=reader)
             for switch in await due_agents(db, customer_code, now=now)]
     if enqueue is not None:
         await notify(db, customer_code, now=now, enqueue=enqueue, tz=tz)
@@ -171,7 +179,10 @@ async def sweep_once(mirror: MirrorWriter | None, *, only: list[str] | None = No
             codes = list(only)
         for code in codes:
             try:
-                runs = await run_due(db, code, now=now, enqueue=enqueue)
+                # the agents read inside the data space's enabled company (chunk 287), so a row of
+                # another company, or of none, never opens an advisory or rings a channel
+                async with company_reader(db, code, session_factory=factory) as reader:
+                    runs = await run_due(db, code, now=now, enqueue=enqueue, reader=reader)
                 await db.commit()
                 ran[code] = len(runs)
                 if mirror is not None:

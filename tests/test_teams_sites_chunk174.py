@@ -29,6 +29,7 @@ from app.persistence.repositories.site_repository import SiteRepository
 from app.services.analytics_at_risk import delivery_store, model as at_risk_model
 from app.services.teams import freshness, home_snapshot, mirror, mirror_rows
 from app.services.teams.sites import Site
+from tests.company_fixtures import COMPANY, enabled_company
 from tests.test_analytics_agent_chunk124 import BODY as GOLDEN_BODY
 
 CC = "test_chunk174"
@@ -53,6 +54,9 @@ async def clean():
     await _wipe()
     async with async_session() as db:
         db.add(Customer(customer_code=CC, name="Sites probe", display_name="Acme", timezone="Europe/London"))
+        await db.flush()
+        # the page sweeps read inside the enabled company (chunk 286), so the space has one
+        db.add(enabled_company(CC))
         for f in ("ReportingNumber", "ExpectedQuantity", "QuantityPicked", "OrderLine"):
             db.add(AnalyticsFieldRegistry(customer_code=CC, method="ConfirmPickLine", source="request", field=f,
                                           captured=True, seen_count=9))
@@ -67,6 +71,7 @@ def _fact(when: datetime, expected, picked, *, rep, warehouse, delivery="D1", it
         source_version_hash=uuid.uuid4().hex[:8], revision=1, event_time=when,
         business_date=when.astimezone(TZ).date(), transaction_name="JIT and Shorts Pick", method="ConfirmPickLine",
         status="success", quantity_classification="pick" if picked > 0 else "attempt", warehouse=warehouse,
+        company=COMPANY,
         delivery_number=delivery, item_number=item, lot_number="2609161191", user_name=user,
         attributes={"ReportingNumber": rep, "ExpectedQuantity": str(expected), "QuantityPicked": str(picked),
                     "OrderLine": "21"}, created_at=when)

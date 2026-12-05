@@ -25,7 +25,7 @@ from app.services.analytics.settle_reads import ReadProblem, UnknownSettlement
 from app.services.analytics_agent.tools import aggregate_releases
 from app.services.analytics_at_risk import delivery_store
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, envelope, write_if_changed
-from app.services.teams.sites import ALL_SITES_ID, Site, list_sites, with_site
+from app.services.teams.sites import ALL_SITES_ID, Site, company_reader, list_sites, with_site
 
 logger = logging.getLogger(__name__)
 
@@ -153,8 +153,10 @@ async def daily_fill_rates(db: AsyncSession, cc: str, site: Site | None, start: 
 
 
 async def compute(db: AsyncSession, customer_code: str, *, now: datetime | None = None,
-                  target: float = 0.98, max_sites: int = 3) -> dict | None:
-    """The executive Home for one customer, or None when it has no pick_release settlement.
+                  target: float = 0.98, max_sites: int = 3, people_db: AsyncSession | None = None) -> dict | None:
+    """The executive Home for one customer, or None when it has no pick_release settlement. The
+    approvals waiting are about people, not about a company's data, so a caller whose `db` is
+    limited to a company passes an open `people_db` for them (chunk 286).
 
     (customer with sites BRI, LON) -> {"periods": {"week": {"all": {...}, "sites": {"BRI": {...},
     "LON": {...}}}, ...}, "series": {...}, "decisions": [...], ...}
@@ -202,7 +204,7 @@ async def compute(db: AsyncSession, customer_code: str, *, now: datetime | None 
     decisions = [
         {"reference": a.reference, "kind": a.kind, "title": a.title, "detail": a.detail,
          "requested_by_name": a.requested_by_name, "created_at": a.created_at.isoformat()}
-        for a in await access.pending_approvals(db, customer_code)
+        for a in await access.pending_approvals(people_db or db, customer_code)
     ]
     return {
         "customer_code": customer_code,
@@ -261,7 +263,9 @@ async def sweep_once(mirror: MirrorWriter, *, only: list[str] | None = None,
             codes = list(only)
         for code in codes:
             try:
-                payload = await compute(db, code, target=target, max_sites=max_sites)
+                # the rows are read inside the data space's enabled company (chunk 286), never across companies
+                async with company_reader(db, code, session_factory=factory) as reader:
+                    payload = await compute(reader, code, target=target, max_sites=max_sites, people_db=db)
                 if payload is None:
                     continue
                 stamp = datetime.now(timezone.utc).timestamp()
