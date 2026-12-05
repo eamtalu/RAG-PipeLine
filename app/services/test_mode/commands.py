@@ -21,7 +21,9 @@ from app.services.teams.command_outcome import CommandOutcome, Refused
 from app.services.teams.contracts import QuestionJob
 from app.services.teams.mirror import MirrorWriter, build_mirror_writer_from_settings
 from app.services.test_mode import mirror as test_mirror
-from app.services.test_mode.store import label_of, linked_space, may_switch
+from app.services.test_mode import pages as test_pages
+from app.services.test_mode.store import TestView, label_of, linked_space, may_switch
+from app.settings import settings as app_settings
 
 KINDS = ("test_mode_set", "test_mode_clear")
 SET, CLEAR = KINDS
@@ -57,10 +59,16 @@ async def run(job: QuestionJob, *, session_factory=None, mirror: MirrorWriter | 
             subject_id=row.test_space if row else None, request_id=job.job_id,
             text=f"{job.sender_name or job.sender_object_id}: {text}", at=now)
         await db.commit()
-        # Step 3: Mirror the person's row now, so the page shows test data as soon as it asks again
+        # Step 3: Build the test company's pages first, then mirror the person's row, so the page
+        # finds the pages the moment it shows the Test strip; the minute sweep keeps them fresh
         writer = mirror or build_mirror_writer_from_settings()
         if writer is not None:
             try:
+                if row is not None:
+                    await test_pages.build_view(TestView(row.test_space, row.company), writer,
+                                                max_sites=app_settings.teams_max_sites_per_customer,
+                                                target=app_settings.teams_fill_rate_target,
+                                                share_limit=app_settings.teams_provisional_share)
                 await test_mirror.mirror_person(db, writer, job.customer_code, job.sender_object_id, row, now=now)
             except Exception:
                 logging.getLogger(__name__).exception("test_mode.mirror_failed user=%s", job.sender_object_id)

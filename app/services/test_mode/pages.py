@@ -45,6 +45,21 @@ async def sweep_once(mirror: MirrorWriter, *, tracker: ChangeTracker | None = No
     return built
 
 
+async def build_view(view: TestView, mirror: MirrorWriter, *, tracker: ChangeTracker | None = None,
+                     max_sites: int = 3, target: float = 0.98, share_limit: float = 0.20,
+                     session_factory=None) -> None:
+    """Build one test company's pages now, as a switch does before it answers.
+
+    (acme-test 940) -> its CO#940#... rows and the site list written
+    """
+    from app.config.database import async_session
+
+    factory = session_factory or async_session
+    async with factory() as db:
+        await _build(db, view, mirror, tracker, factory, max_sites=max_sites, target=target,
+                     share_limit=share_limit)
+
+
 async def _build(db, view: TestView, mirror: MirrorWriter, tracker: ChangeTracker | None, factory, *,
                  max_sites: int, target: float, share_limit: float) -> None:
     """One test company's pages: each site and the whole company, then the site list last."""

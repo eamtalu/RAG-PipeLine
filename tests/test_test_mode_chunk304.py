@@ -329,3 +329,11 @@ async def test_the_companies_row_says_when_each_test_company_was_last_used():
         view = await companies.overview(db, LIVE)
     tested = {c["company"]: c["last_tested_at"] for c in view["test_spaces"][0]["companies"]}
     assert tested["802"] is not None and tested["803"] is None
+
+
+async def test_a_switch_builds_the_test_companys_pages_before_it_answers():
+    # the page shows the Test strip as soon as the switch answers; its pages must already be there
+    mirror = InMemoryMirrorWriter()
+    await _switch("802", mirror=mirror)
+    keys = {sk for pk, sk in mirror.items if pk == f"EYE#{TEST}"}
+    assert {"CO#802#SITE#all#CHECKS", "CO#802#SITE#AAA#CHECKS", "SITES"} <= keys
