@@ -16,6 +16,7 @@ Two levels:
 import re
 
 from fastapi import Depends, Header, HTTPException
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from functools import cache
 
@@ -24,7 +25,8 @@ from app.agent.router.router import ModelRouter
 from app.api.service_auth import require_admin_caller
 
 from app.persistence.repositories.customer_repository import CustomerRepository, get_customer_repository
-from app.config.database import async_session
+from app.config.database import async_session, get_session
+from app.services import scoped_data
 from app.services.agent_quotas.admission import PostgresAdmission, QuotaLimits
 from app.services.agent_traces.store import PostgresTraceStore
 from app.services.agent_usage.store import PostgresUsageStore
@@ -129,3 +131,22 @@ async def get_active_customer(
                                         f"log space first (POST /api/v1/customers).")
     set_display_timezone(cust.timezone)
     return code
+
+
+async def get_company_session(customer: str = Depends(get_current_customer),
+                              db: AsyncSession = Depends(get_session)):
+    """The request's session, limited to the enabled company of the data space the request
+    names, for a route that returns operational figures (chunk 291). The web app has no sign-in,
+    so the limit is the company and every site of it, never a person's sites.
+
+    (space with 701 enabled) -> the session, reading 701's rows only ; (space with no company
+    recorded) -> the session as it is ; (companies recorded, none enabled) -> reading no row
+    """
+    # Step 1: A test may stand a route up without a database; there is nothing to limit then
+    if db is None:
+        yield db
+        return
+    # Step 2: Limit the request's own session in place, so the route needs no second connection
+    # and every select it runs afterwards carries the company, whichever service builds it
+    scope = await scoped_data.space_scope(db, customer)
+    yield db if scope is None else scoped_data.limit_session(db, scope)
