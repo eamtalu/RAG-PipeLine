@@ -39,6 +39,8 @@ from app.services.teams.mirror import InMemoryMirrorWriter
 from app.services.watchlist import commands, registry, runner, search, store
 from app.services.watchlist import mirror as watch_mirror
 
+from tests.company_fixtures import COMPANY, enabled_company  # noqa: E402
+
 CC = "test_c185"
 TZ = ZoneInfo("Europe/London")
 NOW = datetime(2026, 11, 13, 15, 10, tzinfo=timezone.utc)
@@ -59,6 +61,9 @@ async def _customer():
     await _wipe()
     async with async_session() as s:
         s.add(Customer(customer_code=CC, display_name="C185", timezone="Europe/London"))
+        await s.flush()
+        # a watch is checked inside the data space's enabled company (chunk 288), so it has one
+        s.add(enabled_company(CC))
         s.add_all([TenantSite(customer_code=CC, site_id="BRI", name="Brighton", sort_order=1),
                    TenantSite(customer_code=CC, site_id="LON", name="London", sort_order=2)])
         await s.commit()
@@ -77,7 +82,7 @@ def _at_risk(delivery: str, tier: str = "none", *, route="R14", customer="Hove D
     departure = NOW + timedelta(hours=3, days=days_ahead)
     return AnalyticsAtRiskDelivery(
         customer_code=CC, delivery_number=delivery, departure_date=departure.astimezone(TZ).date(),
-        departure_at=departure, route=route, customer_name=customer, warehouse=warehouse,
+        departure_at=departure, route=route, customer_name=customer, warehouse=warehouse, company=COMPANY,
         tier=tier, max_tier=tier, first_flagged_at=NOW - timedelta(minutes=5), first_flagged_tier=tier,
         lines_expected=lines_expected, lines_confirmed=lines_picked if lines_confirmed is None else lines_confirmed,
         lines_picked=lines_picked, lines_short=lines_short, packages_created=3,
@@ -90,7 +95,8 @@ def _pick(item: str, location: str, *, zero: bool = False, when: datetime = NOW)
         id=uuid.uuid4(), customer_code=CC, source_transaction_id=uuid.uuid4(), source_started_at=when,
         source_version_hash=uuid.uuid4().hex[:8], revision=1, event_time=when, business_date=when.astimezone(TZ).date(),
         transaction_name="JIT and Shorts Pick", method="ConfirmPickLine", status="success",
-        quantity_classification="attempt" if zero else "pick", warehouse="BRI", item_number=item, user_name="PICKER1",
+        quantity_classification="attempt" if zero else "pick", warehouse="BRI", company=COMPANY, item_number=item,
+        user_name="PICKER1",
         attributes={"FromLocation": location}, created_at=when)
 
 
@@ -99,7 +105,7 @@ def _count(item: str, location: str, counted: str, balance: str, when: datetime 
         id=uuid.uuid4(), customer_code=CC, source_transaction_id=uuid.uuid4(), source_started_at=when,
         source_version_hash=uuid.uuid4().hex[:8], revision=1, event_time=when, business_date=when.astimezone(TZ).date(),
         transaction_name="Quick Stock Count", method="ReportCount", status="success", quantity_classification="pick",
-        warehouse="BRI", item_number=item, user_name="PICKER1",
+        warehouse="BRI", company=COMPANY, item_number=item, user_name="PICKER1",
         attributes={"Location": location, "CountedQuantity": counted, "BalanceQuantity": balance}, created_at=when)
 
 
@@ -244,7 +250,7 @@ async def test_a_route_rolls_up_its_deliveries_and_a_measure_crosses_its_line_wi
     async with async_session() as db:
         db.add_all([_at_risk("D-1", route="R14"), _at_risk("D-2", route="R14", customer="Brighton Bakes", lines_picked=10)])
         await db.commit()
-    home_snapshot._LATEST_FILL_RATES[(CC, "BRI")] = {"fill_rate": 0.98, "as_of": NOW.isoformat(), "provisional": False, "expected": 400}
+    home_snapshot._LATEST_FILL_RATES[(CC, COMPANY, "BRI")] = {"fill_rate": 0.98, "as_of": NOW.isoformat(), "provisional": False, "expected": 400}
     await commands.run(_command("u-sup", "watch_add", {"kind": "route", "entity_id": "R14"}, "Sam"), mirror=mirror, now=NOW)
     measure = await commands.run(_command("u-sup", "watch_add", {"kind": "measure", "entity_id": "fill_rate:BRI", "alert": {"rule": "below", "level": 97}}, "Sam"), mirror=mirror, now=NOW)
     assert "Watching · Fill rate · Brighton · Tells you if it drops below 97%" in measure.text
@@ -258,15 +264,15 @@ async def test_a_route_rolls_up_its_deliveries_and_a_measure_crosses_its_line_wi
         row = (await db.execute(select(AnalyticsAtRiskDelivery).where(AnalyticsAtRiskDelivery.delivery_number == "D-2"))).scalar_one()
         row.tier = "left_behind"
         await db.commit()
-    home_snapshot._LATEST_FILL_RATES[(CC, "BRI")]["fill_rate"] = 0.965
+    home_snapshot._LATEST_FILL_RATES[(CC, COMPANY, "BRI")]["fill_rate"] = 0.965
     assert await _tick(NOW + timedelta(minutes=2), mirror) == {CC: 2}
     # the route names what is flagged by its tier, never a vague "behind"
     row_payload = json.loads(mirror.items[(f"EYE#{CC}", "USER#u-sup#WATCHES")].payload_json)
     assert {w["kind"]: w for w in row_payload["watches"]}["route"]["summary"].startswith("2 deliveries to go · 1 left behind · 41 of 72 lines picked")
     # Step 2: the figure hovers back over the line but under the band: still below; over the band: above, a quiet event
-    home_snapshot._LATEST_FILL_RATES[(CC, "BRI")]["fill_rate"] = 0.972
+    home_snapshot._LATEST_FILL_RATES[(CC, COMPANY, "BRI")]["fill_rate"] = 0.972
     assert await _tick(NOW + timedelta(minutes=4), mirror) == {CC: 0}
-    home_snapshot._LATEST_FILL_RATES[(CC, "BRI")]["fill_rate"] = 0.976
+    home_snapshot._LATEST_FILL_RATES[(CC, COMPANY, "BRI")]["fill_rate"] = 0.976
     assert await _tick(NOW + timedelta(minutes=6), mirror) == {CC: 1}
     async with async_session() as db:
         events = (await db.execute(select(WatchEvent).where(WatchEvent.customer_code == CC).order_by(WatchEvent.at, WatchEvent.new_status))).scalars().all()
@@ -373,10 +379,11 @@ async def test_stop_undo_change_alert_not_now_and_the_rows_the_edge_reads():
     # stopped theirs and had no change, so only the customer's row is written
     sweep = InMemoryMirrorWriter()
     assert await watch_mirror.sweep_once(sweep, only=[CC], now=NOW) == {CC: 1}
-    assert {k[1] for k in sweep.items} == {"WATCHABLES"}
+    # the row under the company's key, and under the old key as the way back (chunk 288)
+    assert {k[1] for k in sweep.items} == {"WATCHABLES", f"CO#{COMPANY}#WATCHABLES"}
     await commands.run(_command("u-ops", "watch_add", {"kind": "delivery", "entity_id": "D-1"}, "Olu"), mirror=mirror, now=NOW)
     assert await watch_mirror.sweep_once(sweep, only=[CC], now=NOW) == {CC: 2}  # no tracker: both rows written
-    assert {k[1] for k in sweep.items} == {"WATCHABLES", "USER#u-ops#WATCHES"}
+    assert {k[1] for k in sweep.items} == {"WATCHABLES", f"CO#{COMPANY}#WATCHABLES", "USER#u-ops#WATCHES"}
 
 
 async def test_a_delivery_without_an_expected_count_is_worded_from_its_confirmed_lines():

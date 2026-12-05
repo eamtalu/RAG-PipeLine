@@ -35,7 +35,7 @@ from app.services.analytics.settle_reads import ReadProblem, UnknownSettlement
 from app.services.analytics_agent.tools import aggregate_releases
 from app.services.analytics_at_risk import delivery_store, model
 from app.services.teams import all_sites, exec_home
-from app.services.teams.mirror import ChangeTracker, MirrorWriter, envelope, write_if_changed
+from app.services.teams.mirror import ChangeTracker, MirrorWriter, write_company_row
 from app.services.teams.sites import ALL_SITES_ID, Site, company_reader, list_sites, with_site
 
 logger = logging.getLogger(__name__)
@@ -517,13 +517,14 @@ async def sweep_once(mirror: MirrorWriter, *, only: list[str] | None = None, tra
             try:
                 targets: list[Site | None] = [None, *(await list_sites(db, code))[:max_sites]]
                 # the rows are read inside the data space's enabled company (chunk 286)
-                async with company_reader(db, code, session_factory=factory) as reader:
-                    for site in targets:
+                for site in targets:
+                    # a site's row is read inside that site's own scope (chunk 289)
+                    async with company_reader(db, code, site=site, session_factory=factory) as reader:
                         row = await compute(reader, code, site, target=target, max_sites=max_sites)
                         stamp = datetime.now(timezone.utc).timestamp()
-                        env = envelope(ROW_TYPE, code, site_id=row["site_id"], payload=row, as_of=row["as_of"],
-                                       now=stamp)
-                        await write_if_changed(mirror, tracker, env, now=stamp)
+                        await write_company_row(mirror, tracker, ROW_TYPE, code, site_id=row["site_id"],
+                                                company=scoped_data.company_of(reader), payload=row,
+                                                as_of=row["as_of"], now=stamp)
                 written.append(code)
             except Exception:
                 logger.exception("teams.routine_reports_failed customer=%s", code)

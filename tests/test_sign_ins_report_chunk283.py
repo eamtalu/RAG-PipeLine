@@ -190,7 +190,9 @@ async def test_logins_in_ask_answers_with_the_reports_figures(planted):
 async def test_the_sweep_gives_every_library_row_the_report_read_by_company(planted):
     mirror = InMemoryMirrorWriter()
     assert await rr.sweep_once(mirror, only=[CC]) == [CC]
-    rows = {sk: json.loads(env.payload_json) for (_, sk), env in mirror.items.items()}
+    # the rows under the company's key, which the edge reads (chunk 288)
+    rows = {sk.removeprefix("CO#701#"): json.loads(env.payload_json) for (_, sk), env in mirror.items.items()
+            if sk.startswith("CO#701#")}
     headline = lambda sk: rows[sk]["reports"]["sign_ins"]["headline"]  # noqa: E731
     assert sorted(rows) == ["SITE#AAA#REPORTS", "SITE#BBB#REPORTS", "SITE#all#REPORTS"]
     # the sweep ran at the real "now", so only the shape and the company limit are checked here

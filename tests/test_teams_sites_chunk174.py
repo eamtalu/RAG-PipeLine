@@ -213,9 +213,12 @@ async def test_one_sweep_writes_the_legacy_row_the_whole_customer_each_site_and_
     rows = mirror.InMemoryMirrorWriter()
     written = await home_snapshot.sweep_once(legacy, only=[CC], mirror=rows)
     assert written == [CC] and legacy.puts == [(CC, "all")]
-    keys = sorted(rows.items)
+    # every Home row twice: under the company's key (chunk 288) and under the key without one
+    keys = sorted(k for k in rows.items if not k[1].startswith("CO#"))
     assert keys == [("EYE#test_chunk174", "SITE#BRI#HOME"), ("EYE#test_chunk174", "SITE#LON#HOME"),
                     ("EYE#test_chunk174", "SITE#all#HOME"), ("EYE#test_chunk174", "SITES")]
+    assert sorted(k[1] for k in rows.items if k[1].startswith("CO#")) == [
+        f"CO#{COMPANY}#SITE#BRI#HOME", f"CO#{COMPANY}#SITE#LON#HOME", f"CO#{COMPANY}#SITE#all#HOME"]
     listing = json.loads(rows.items[("EYE#test_chunk174", "SITES")].payload_json)
     assert listing == {"customer_code": CC, "customer_name": "Acme", "default_site_id": "BRI",
                        "sites": [{"site_id": "BRI", "name": "Brighton"}, {"site_id": "LON", "name": "London"}]}
@@ -227,7 +230,8 @@ async def test_one_sweep_writes_the_legacy_row_the_whole_customer_each_site_and_
     await home_snapshot.sweep_once(legacy, only=[CC], mirror=rows2, tracker=tracker)
     first = len(rows2.items)
     await home_snapshot.sweep_once(legacy, only=[CC], mirror=rows2, tracker=tracker)
-    assert first == 4 and rows2.put_count == 4
+    # four rows, three of them also under the company key; the second sweep writes none again
+    assert first == 7 and rows2.put_count == 7
 
 
 async def test_a_customer_without_sites_still_gets_the_whole_customer_row_and_an_empty_list():
@@ -240,7 +244,8 @@ async def test_a_customer_without_sites_still_gets_the_whole_customer_row_and_an
 
     rows = mirror.InMemoryMirrorWriter()
     await home_snapshot.sweep_once(Legacy(), only=[CC], mirror=rows)
-    assert sorted(rows.items) == [("EYE#test_chunk174", "SITE#all#HOME"), ("EYE#test_chunk174", "SITES")]
+    assert sorted(k for k in rows.items if not k[1].startswith("CO#")) == [
+        ("EYE#test_chunk174", "SITE#all#HOME"), ("EYE#test_chunk174", "SITES")]
     listing = json.loads(rows.items[("EYE#test_chunk174", "SITES")].payload_json)
     assert listing["sites"] == [] and listing["default_site_id"] == "all"
 

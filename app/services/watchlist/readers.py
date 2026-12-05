@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.persistence.models.analytics_at_risk import AnalyticsAtRiskDelivery
 from app.persistence.models.analytics_fact import AnalyticsFact
 from app.persistence.models.analytics_lookup import AnalyticsLookupValue
+from app.services import access, scoped_data
 from app.services.advisories.agents import stock as stock_agent
 from app.services.teams import home_snapshot
 
@@ -208,7 +209,23 @@ async def locations_matching(db: AsyncSession, customer_code: str, text: str, *,
 
 # ============================================================== measures
 
-def fill_rate(customer_code: str, site_id: str | None) -> dict | None:
-    """The site's latest fill rate as the Home snapshot loop computed it, or None before the
-    first snapshot: {"fill_rate": 0.976|None, "as_of": iso, "provisional": bool}."""
-    return home_snapshot.latest_fill_rate(customer_code, site_id)
+async def company_for(db: AsyncSession, customer_code: str) -> str | None:
+    """The company a watch read is about: the one the session is limited to, else the data
+    space's one enabled company; None when there is not exactly one.
+
+    (a session of 701) -> "701" ; (an open session, 701 the only enabled company) -> "701" ;
+    (no company enabled, or two, or a session whose scope is closed) -> None
+    """
+    # Step 1: A limited session already says which company it reads, or that it reads none;
+    # it must not be asked for the company list, which is not a table a data scope may read
+    if scoped_data.is_limited(db):
+        return scoped_data.company_of(db)
+    enabled, _recorded = await access.company_census(db, customer_code)
+    return enabled[0] if len(enabled) == 1 else None
+
+
+def fill_rate(customer_code: str, site_id: str | None, *, company: str | None) -> dict | None:
+    """The site's latest fill rate for one company as the Home snapshot loop computed it, or None
+    before the first snapshot or without a company: {"fill_rate": 0.976|None, "as_of": iso,
+    "provisional": bool}."""
+    return home_snapshot.latest_fill_rate(customer_code, site_id, company=company)

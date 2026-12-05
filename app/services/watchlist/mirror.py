@@ -20,7 +20,9 @@ from app.persistence.models.watch import Watch
 from app.persistence.repositories.customer_repository import get_customer_timezone
 from app.services import access
 from app.services.teams import signal_release
-from app.services.teams.mirror import ChangeTracker, MirrorWriter, envelope, write_if_changed
+from app.services import scoped_data
+from app.services.teams.mirror import ChangeTracker, MirrorWriter, envelope, write_if_changed, write_company_row
+from app.services.teams.sites import company_reader
 from app.services.teams.sites import list_sites
 from app.services.watchlist import readers, registry, store, suggest
 from app.settings import settings
@@ -146,8 +148,9 @@ async def watchables_payload(db: AsyncSession, customer_code: str, *, now: datet
         "site_id": a["warehouses"][0] if len(a["warehouses"]) == 1 else None, "site_ids": a["warehouses"],
     } for route, a in ((r, aggregates[r]) for r in routes)]
     sites = await list_sites(db, customer_code)
+    company = await readers.company_for(db, customer_code)
     measures = [{"entity_id": f"fill_rate:{s.site_id}", "label": f"Fill rate · {s.name}", "site_id": s.site_id,
-                 "detail": f"{registry.pct((readers.fill_rate(customer_code, s.site_id) or {}).get('fill_rate'))} today so far"} for s in sites]
+                 "detail": f"{registry.pct((readers.fill_rate(customer_code, s.site_id, company=company) or {}).get('fill_rate'))} today so far"} for s in sites]
     zones = await readers.zone_locations(db, customer_code)
     zone_rows = [{"entity_id": z, "label": f"Zone {z}", "detail": f"{len(locs)} locations", "site_id": None} for z, locs in zones.items()]
     location_rows = [{"entity_id": loc, "label": f"Location {loc}", "detail": f"zone {z}", "zone": z, "site_id": None}
@@ -161,9 +164,12 @@ async def watchables_payload(db: AsyncSession, customer_code: str, *, now: datet
 async def mirror_watchables(db: AsyncSession, mirror: MirrorWriter, customer_code: str, *,
                             tracker: ChangeTracker | None = None, now: datetime | None = None) -> bool:
     now = now or datetime.now(timezone.utc)
-    payload = await watchables_payload(db, customer_code, now=now)
-    env = envelope("watchables", customer_code, payload=payload, as_of=payload["as_of"], now=now.timestamp())
-    return await write_if_changed(mirror, tracker, env, now=now.timestamp())
+    # what can be watched is listed inside the data space's enabled company (chunk 288)
+    async with company_reader(db, customer_code) as reader:
+        company = scoped_data.company_of(reader)
+        payload = await watchables_payload(reader, customer_code, now=now)
+    return await write_company_row(mirror, tracker, "watchables", customer_code, company=company, payload=payload,
+                                   as_of=payload["as_of"], now=now.timestamp())
 
 
 async def sweep_once(mirror: MirrorWriter, *, only: list[str] | None = None, tracker: ChangeTracker | None = None,

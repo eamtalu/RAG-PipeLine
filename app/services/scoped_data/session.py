@@ -33,6 +33,14 @@ def is_site_limited(db: AsyncSession) -> bool:
     return scope is not None and not scope.all_sites
 
 
+def is_limited(db: AsyncSession) -> bool:
+    """Whether this session was limited to a data scope at all, open or closed.
+
+    (a session of company 701, or one whose scope is closed) -> True ; (a plain session) -> False
+    """
+    return db.info.get(SCOPE) is not None
+
+
 def company_of(db: AsyncSession) -> str | None:
     """The one company this session reads within, or None when it has none.
 

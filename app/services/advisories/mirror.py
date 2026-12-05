@@ -15,7 +15,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.persistence.models.advisory import AdvisoryAgent
 from app.services.advisories import kinds, registry, store
 from app.services.teams import signal_release
-from app.services.teams.mirror import ChangeTracker, MirrorWriter, envelope, write_if_changed
+from app.services import scoped_data
+from app.services.teams.mirror import ChangeTracker, MirrorWriter, write_company_row
 from app.services.teams.sites import company_reader
 
 logger = logging.getLogger(__name__)
@@ -74,9 +75,10 @@ async def mirror_customer(db: AsyncSession, mirror: MirrorWriter, customer_code:
     row is read inside the data space's enabled company (chunk 287), whoever asked for it."""
     now = now or datetime.now(timezone.utc)
     async with company_reader(db, customer_code) as reader:
+        company = scoped_data.company_of(reader)
         payload = await advisories_payload(reader, customer_code, now=now)
-    env = envelope("advisories", customer_code, payload=payload, as_of=payload["as_of"], now=now.timestamp())
-    written = await write_if_changed(mirror, tracker, env, now=now.timestamp())
+    written = await write_company_row(mirror, tracker, "advisories", customer_code, company=company,
+                                      payload=payload, as_of=payload["as_of"], now=now.timestamp())
     # chunk 275: the row now holds these advisories, so their channel cards may go out
     shown = [a["id"] for a in payload["live"]] + [a["id"] for a in payload["recent"]]
     await signal_release.release_cards(db, customer_code, key="advisory_id", source_ids=shown)

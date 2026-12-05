@@ -21,6 +21,7 @@ from app.services import access
 from app.services.watchlist import readers, registry, store
 from app.services.watchlist import mirror as watch_mirror
 from app.services.teams import bell
+from app.services.teams.sites import company_reader
 from app.services.teams.mirror import ChangeTracker, MirrorWriter
 from app.settings import settings
 
@@ -81,10 +82,11 @@ async def assess_routes(db: AsyncSession, customer_code: str, watches: list[Watc
     return out
 
 
-def assess_measures(customer_code: str, watches: list[Watch]) -> dict[uuid.UUID, Assessment]:
+def assess_measures(customer_code: str, watches: list[Watch], *,
+                    company: str | None) -> dict[uuid.UUID, Assessment]:
     out: dict[uuid.UUID, Assessment] = {}
     for w in watches:
-        latest = readers.fill_rate(customer_code, str(w.entity_ref.get("site_id") or "all"))
+        latest = readers.fill_rate(customer_code, str(w.entity_ref.get("site_id") or "all"), company=company)
         rate = latest["fill_rate"] if latest else None
         status = registry.measure_status(w.alert or {}, rate, w.last_status)
         level = float((w.alert or {}).get("level") or registry.DEFAULT_LEVEL)
@@ -204,8 +206,13 @@ async def apply(db: AsyncSession, watch: Watch, found: Assessment, *, now: datet
 
 
 async def evaluate_customer(db: AsyncSession, customer_code: str, watches: list[Watch], *, now: datetime,
-                            tz: ZoneInfo, settle: timedelta) -> tuple[set[str], int]:
-    """Check every claimed watch of one customer; the owners touched and the events written."""
+                            tz: ZoneInfo, settle: timedelta,
+                            reader: AsyncSession | None = None) -> tuple[set[str], int]:
+    """Check every claimed watch of one customer; the owners touched and the events written. What
+    a watch is about is read through `reader` when one is given (the enabled company's session,
+    chunk 288), so a delivery, route or location of another company never moves a watch; the
+    people and the events are read and written through `db`."""
+    reads = reader or db
     owners: set[str] = set()
     events = 0
     # Step 1: A watch whose owner lost the site (or the record) ends quietly, so a watch never
@@ -229,14 +236,15 @@ async def evaluate_customer(db: AsyncSession, customer_code: str, watches: list[
         by_kind.setdefault(w.kind, []).append(w)
     found: dict[uuid.UUID, Assessment] = {}
     if by_kind.get("delivery"):
-        found.update(await assess_deliveries(db, customer_code, by_kind["delivery"], now=now, tz=tz))
+        found.update(await assess_deliveries(reads, customer_code, by_kind["delivery"], now=now, tz=tz))
     if by_kind.get("route"):
-        found.update(await assess_routes(db, customer_code, by_kind["route"], now=now, tz=tz))
+        found.update(await assess_routes(reads, customer_code, by_kind["route"], now=now, tz=tz))
     if by_kind.get("measure"):
-        found.update(assess_measures(customer_code, by_kind["measure"]))
+        found.update(assess_measures(customer_code, by_kind["measure"],
+                                     company=await readers.company_for(reads, customer_code)))
     stock = [w for k in ("product", "location", "zone") for w in by_kind.get(k, [])]
     if stock:
-        found.update(await assess_stock(db, customer_code, stock, now=now, tz=tz))
+        found.update(await assess_stock(reads, customer_code, stock, now=now, tz=tz))
     for w in alive:
         a = found.get(w.id)
         if a is None:
@@ -266,7 +274,9 @@ async def sweep_once(mirror: MirrorWriter | None, *, only: list[str] | None = No
                 if not due:
                     continue
                 tz = ZoneInfo(await get_customer_timezone(db, code))
-                owners, events = await evaluate_customer(db, code, due, now=now, tz=tz, settle=settle)
+                async with company_reader(db, code, session_factory=factory) as reader:
+                    owners, events = await evaluate_customer(db, code, due, now=now, tz=tz, settle=settle,
+                                                             reader=reader)
                 await db.commit()
                 written[code] = events
                 if mirror is not None:

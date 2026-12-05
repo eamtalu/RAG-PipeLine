@@ -22,7 +22,8 @@ from app.services.analytics.settle_reads import ReadProblem, UnknownSettlement
 from app.services.analytics_agent.tools import aggregate_releases
 from app.services.analytics_at_risk import delivery_store, model
 from app.services.teams import exec_home
-from app.services.teams.mirror import ChangeTracker, MirrorWriter, envelope, write_if_changed
+from app.services import scoped_data
+from app.services.teams.mirror import ChangeTracker, MirrorWriter, write_company_row
 from app.services.teams.sites import Site, company_reader, list_sites, with_site
 
 logger = logging.getLogger(__name__)
@@ -258,10 +259,11 @@ async def sweep_once(mirror: MirrorWriter, *, only: list[str] | None = None, tra
             try:
                 # the rows are read inside the data space's enabled company (chunk 286), never across companies
                 async with company_reader(db, code, session_factory=factory) as reader:
+                    company = scoped_data.company_of(reader)
                     row = await compute(reader, code, target=target, max_sites=max_sites)
                 stamp = datetime.now(timezone.utc).timestamp()
-                env = envelope(ROW_TYPE, code, site_id="all", payload=row, as_of=row["as_of"], now=stamp)
-                await write_if_changed(mirror, tracker, env, now=stamp)
+                await write_company_row(mirror, tracker, ROW_TYPE, code, site_id="all", company=company,
+                                        payload=row, as_of=row["as_of"], now=stamp)
                 written.append(code)
             except Exception:
                 logger.exception("teams.all_sites_failed customer=%s", code)

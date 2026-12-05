@@ -53,6 +53,12 @@ Row types so far:
   outcome of the person's own requests for 14 days. Empty items for a person with nothing there.
 Later steps add their rows here, and the edge's `KEY_LAYOUT` test keeps the Terraform prefix list
 in step with this table.
+
+Step 81: a row that holds one company's figures (`is_company_keyed`) has a second key with the
+company in front of its sort key, `CO#<company>#SITE#<site>#HOME`. The backend writes that key
+for the data space's enabled company and the edge reads it for the live company, so two
+companies of one data space that use the same warehouse code never share a row. The key without
+a company stays written until the edge has switched, as the way back.
 """
 
 import hashlib
@@ -73,6 +79,8 @@ class KeySpec(BaseModel):
     sk: str
     #: None means the row never expires: the mirror removes it when it is gone.
     ttl_seconds: int | None = None
+    #: Step 81: the row holds one company's figures, so it also has a key with the company.
+    is_company_keyed: bool = False
 
     def key(
         self,
@@ -81,10 +89,13 @@ class KeySpec(BaseModel):
         site_id: str | None = None,
         user_id: str | None = None,
         job_id: str | None = None,
+        company_id: str | None = None,
     ) -> tuple[str, str]:
-        """The concrete pk and sk for one customer and the ids the row type needs.
+        """The concrete pk and sk for one customer and the ids the row type needs. A company is
+        put in front of the sort key of a company-keyed row, and ignored by every other row.
 
         (site_home, "acme", site_id="BRI") -> ("EYE#acme", "SITE#BRI#HOME") ;
+        (site_home, "acme", site_id="BRI", company_id="701") -> ("EYE#acme", "CO#701#SITE#BRI#HOME") ;
         (history_turn, "acme", user_id="u-7", job_id="j1") -> ("EYE#acme", "USER#u-7#TURN#j1")
         """
         values = {
@@ -93,12 +104,15 @@ class KeySpec(BaseModel):
             "user_id": user_id or "",
             "job_id": job_id or "",
         }
-        return self.pk.format(**values), self.sk.format(**values)
+        sk = self.sk.format(**values)
+        if self.is_company_keyed and company_id:
+            sk = f"CO#{company_id}#{sk}"
+        return self.pk.format(**values), sk
 
 
 KEY_LAYOUT: dict[str, KeySpec] = {
     "site_home": KeySpec(
-        pk=f"{KEY_PREFIX}#{{customer_code}}", sk="SITE#{site_id}#HOME", ttl_seconds=3600
+        pk=f"{KEY_PREFIX}#{{customer_code}}", sk="SITE#{site_id}#HOME", ttl_seconds=3600, is_company_keyed=True
     ),
     "sites": KeySpec(pk=f"{KEY_PREFIX}#{{customer_code}}", sk="SITES", ttl_seconds=None),
     "user_history": KeySpec(
@@ -128,8 +142,8 @@ KEY_LAYOUT: dict[str, KeySpec] = {
     "access_request": KeySpec(
         pk=f"{KEY_PREFIX}#{{customer_code}}", sk="REQUEST#{user_id}", ttl_seconds=14 * 86400
     ),
-    "exec_home": KeySpec(pk=f"{KEY_PREFIX}#{{customer_code}}", sk="EXEC#HOME", ttl_seconds=7200),
-    "advisories": KeySpec(pk=f"{KEY_PREFIX}#{{customer_code}}", sk="ADVISORIES", ttl_seconds=None),
+    "exec_home": KeySpec(pk=f"{KEY_PREFIX}#{{customer_code}}", sk="EXEC#HOME", ttl_seconds=7200, is_company_keyed=True),
+    "advisories": KeySpec(pk=f"{KEY_PREFIX}#{{customer_code}}", sk="ADVISORIES", ttl_seconds=None, is_company_keyed=True),
     #: step 18: the Ask catalogue (topics, starters, actions, slash commands), unfiltered; the edge
     #: filters it per record. Written with the access rows.
     "ask_catalogue": KeySpec(
@@ -166,25 +180,25 @@ KEY_LAYOUT: dict[str, KeySpec] = {
     "site_admin": KeySpec(pk=f"{KEY_PREFIX}#{{customer_code}}", sk="SITES#ADMIN", ttl_seconds=None),
     #: chunk 278: what the Admin tab's Companies section draws
     "companies": KeySpec(pk=f"{KEY_PREFIX}#{{customer_code}}", sk="COMPANIES", ttl_seconds=None),
-    "watchables": KeySpec(pk=f"{KEY_PREFIX}#{{customer_code}}", sk="WATCHABLES", ttl_seconds=600),
+    "watchables": KeySpec(pk=f"{KEY_PREFIX}#{{customer_code}}", sk="WATCHABLES", ttl_seconds=600, is_company_keyed=True),
     #: step 30: the Forecast page opened from Overview, per site and for "all", rewritten every five minutes
     "site_forecast": KeySpec(
-        pk=f"{KEY_PREFIX}#{{customer_code}}", sk="SITE#{site_id}#FORECAST", ttl_seconds=3600
+        pk=f"{KEY_PREFIX}#{{customer_code}}", sk="SITE#{site_id}#FORECAST", ttl_seconds=3600, is_company_keyed=True
     ),
     #: step 31: the Pick releases page opened from Overview, per site and for "all", three fixed
     #: windows, rewritten every five minutes
     "site_releases": KeySpec(
-        pk=f"{KEY_PREFIX}#{{customer_code}}", sk="SITE#{site_id}#RELEASES", ttl_seconds=3600
+        pk=f"{KEY_PREFIX}#{{customer_code}}", sk="SITE#{site_id}#RELEASES", ttl_seconds=3600, is_company_keyed=True
     ),
     #: step 34: Overview's all-sites view (every site side by side, fill rate by site by day, the last
     #: 8 weeks against the target, what changed since last week), rewritten every five minutes
     #: step 38: the routine library's reports per site and for "all" (what happened, why, what to do),
     #: rewritten every five minutes
     "site_reports": KeySpec(
-        pk=f"{KEY_PREFIX}#{{customer_code}}", sk="SITE#{site_id}#REPORTS", ttl_seconds=3600
+        pk=f"{KEY_PREFIX}#{{customer_code}}", sk="SITE#{site_id}#REPORTS", ttl_seconds=3600, is_company_keyed=True
     ),
     "all_sites": KeySpec(
-        pk=f"{KEY_PREFIX}#{{customer_code}}", sk="SITE#all#SITES", ttl_seconds=3600
+        pk=f"{KEY_PREFIX}#{{customer_code}}", sk="SITE#all#SITES", ttl_seconds=3600, is_company_keyed=True
     ),
 }
 
