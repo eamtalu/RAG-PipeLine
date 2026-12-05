@@ -42,6 +42,7 @@ def details_from(job: QuestionJob, payload: AnswerPayload) -> ExchangeDetails:
         answered_at=payload.answered_at,
         data_as_of=payload.data_as_of,
         provisional=payload.provisional,
+        test_label=payload.test_label,
     )
 
 
@@ -91,6 +92,8 @@ def history_entry(question: TeamsConversationTurn, answer: TeamsConversationTurn
         "data_as_of": answer.data_as_of.isoformat() if answer.data_as_of else None,
         "provisional": bool(answer.provisional),
         "site_id": answer.site_id,
+        # step 90: "Test · 940" on an answer read from test data, so the rail can say so
+        "test_label": answer.test_label,
     }
 
 

@@ -57,6 +57,10 @@ Row types so far:
   [{id, title, kind, query_text, note, show_as, when, when_text, company, site_ids (null = every
   site), scope_label, published_by_name, published_at}]}. Rewritten after every template command
   and by the sweep. A template is not a routine: nothing in the row runs.
+- user_test_mode (step 90, 3.46): whether one person is looking at test data, {space, company,
+  name, label, since} while they are and {} when they are on live data. Only the backend writes it,
+  after a test_mode_set or test_mode_clear command; the edge reads the test space's rows for that
+  person while it is set. It stays until the person goes back to live (owner, 5 Dec 2026).
 - user_inbox (chunk 273, 3.39): one person's in-app bell, {items: [{id, kind, title, line, at,
   opens}]}, newest first, at most 20: requests waiting for someone who may create users, and the
   outcome of the person's own requests for 14 days. Empty items for a person with nothing there.
@@ -208,6 +212,10 @@ KEY_LAYOUT: dict[str, KeySpec] = {
     #: program step 2: one row per person with their preferences, resolved and their own
     "user_prefs": KeySpec(
         pk=f"{KEY_PREFIX}#{{customer_code}}", sk="USER#{user_id}#PREFS", ttl_seconds=None
+    ),
+    #: step 90: whether one person is looking at test data, and which company; until they go back
+    "user_test_mode": KeySpec(
+        pk=f"{KEY_PREFIX}#{{customer_code}}", sk="USER#{user_id}#TESTMODE", ttl_seconds=None
     ),
     #: chunk 273: one row per person with their in-app bell: what needs them or concerns them,
     #: newest first, at most 20; rewritten by the access sweep

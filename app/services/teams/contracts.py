@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, model_validator
 #: Logged by both sides at start-up, so an operator can see which revision each runs. The
 #: schema_version fields below stay: every addition since v2 is optional, so an older side
 #: ignores what it does not know and a newer side fills in defaults.
-CONTRACT_REVISION = "3.45"
+CONTRACT_REVISION = "3.46"
 
 
 def _now() -> datetime:
@@ -122,6 +122,9 @@ def _now() -> datetime:
 #: demo_act {action_id, form_id, values} (step 18: a confirmed demo form; one audit line marked demo,
 #:   nothing else changes, the receipt's status is "demo"). A confirmed form of any kind may also
 #:   arrive as {form_id, values, via}: the service unwraps it into its own fields (step 18).
+#: test_mode_set {company} (step 90: look at the linked test space's company, an Admin only, the
+#:   company enabled there; stays until test_mode_clear) and test_mode_clear {} (back to live data).
+#:   Each is one audit line; the backend rewrites the person's user_test_mode row.
 ACCESS_COMMAND_KINDS = (
     "access_set_user",
     "access_deactivate_user",
@@ -164,6 +167,8 @@ ACCESS_COMMAND_KINDS = (
     "company_set",
     "role_set",
     "role_retire",
+    "test_mode_set",
+    "test_mode_clear",
 )
 
 
@@ -220,6 +225,8 @@ class Command(BaseModel):
         "company_set",
         "role_set",
         "role_retire",
+        "test_mode_set",
+        "test_mode_clear",
     ]
     #: The at-risk fields; required for the two at-risk kinds, checked by the backend's runner.
     delivery_number: str | None = Field(default=None, max_length=64)
@@ -648,3 +655,5 @@ class AnswerPayload(BaseModel):
     #: When the figures are from (the tenant's analytics watermark), and whether they still move.
     data_as_of: datetime | None = None
     provisional: bool = False
+    #: step 90, 3.46: "Test · 940" when the answer was read from test data; None on live data.
+    test_label: str | None = Field(default=None, max_length=40)

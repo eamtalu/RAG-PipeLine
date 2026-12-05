@@ -106,13 +106,16 @@ def test_the_entry_summarises_an_exchange():
     q = Row(content="How many?", created_at=NOW)
     a = Row(content="Two.\n\n| a |", job_id="j1", blocks=[{"type": "table"}, {"type": "followups"}],
             asked_at=None, answered_at=NOW, data_as_of=NOW - timedelta(minutes=5), provisional=True,
-            site_id="BRI", created_at=NOW)
+            site_id="BRI", created_at=NOW, test_label=None)
     entry = history.history_entry(q, a)
     assert entry == {"job_id": "j1", "question": "How many?", "answer_preview": "Two.",
                      "kinds": ["table"], "asked_at": NOW.isoformat(),
                      "answered_at": NOW.isoformat(),
                      "data_as_of": (NOW - timedelta(minutes=5)).isoformat(),
-                     "provisional": True, "site_id": "BRI"}
+                     "provisional": True, "site_id": "BRI", "test_label": None}
+    # step 90: an answer read from test data says so in the history
+    a.test_label = "Test · 940"
+    assert history.history_entry(q, a)["test_label"] == "Test · 940"
 
 
 async def test_the_history_rows_are_written_under_the_person():

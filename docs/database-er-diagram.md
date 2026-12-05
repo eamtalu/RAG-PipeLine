@@ -69,6 +69,7 @@ erDiagram
     customers ||--o{ tenant_sites : "runs the sites"
     customers ||--o{ tenant_companies : "carries the companies"
     customers ||--o{ customers : "test space of"
+    customers ||--o{ teams_test_modes : "people looking at test data"
 
     notification_events ||--o{ notification_deliveries : "fans out to"
     customer_notification_channels ||--o{ notification_deliveries : "sent via"
@@ -77,7 +78,7 @@ erDiagram
 ### Tenant partitioning (`customer_code`, soft links)
 
 `customer_code` is the multi-tenant key.
-It is a real foreign key only from `customer_display_names`, `logspace_presence`, `teams_tenant_bindings`, `tenant_sites` and `tenant_companies` to `customers` (solid lines below).
+It is a real foreign key only from `customer_display_names`, `logspace_presence`, `teams_tenant_bindings`, `tenant_sites`, `tenant_companies` and `teams_test_modes` to `customers` (solid lines below).
 On every other table it is a soft convention with no constraint (dashed lines below).
 
 ```mermaid
@@ -87,6 +88,7 @@ erDiagram
     customers ||--o{ teams_tenant_bindings : "FK (enforced)"
     customers ||--o{ tenant_sites : "FK (enforced)"
     customers ||--o{ tenant_companies : "FK (enforced)"
+    customers ||--o{ teams_test_modes : "FK (enforced)"
     customers ||..o{ teams_conversation_turns : "soft"
     customers ||..o{ agent_runs : "soft"
     customers ||..o{ agent_traces : "soft"
@@ -1413,6 +1415,9 @@ A routine's result is posted to a group only when it is that company's and insid
 A result that was made and then not delivered, because its owner or its destination lost the scope meanwhile, is discarded and its owner is told with a `teams_notifications` row of kind `routine_not_delivered`, which carries the scope label and no figure.
 Since chunk 299 (5 Dec 2026, migration `a2c8e0f4b6d9`) an Admin publishes a routine as a template: a row in `teams_task_templates` for one company, for every site (`site_ids` NULL) or for the sites listed.
 A template is not a routine: no row of it is claimed by the routine clock, and it names no owner, no destination and no site of its publisher.
+Since step 90 (5 Dec 2026, migration `b4d6f8a0c2e5`) an Admin can look at a company of the linked test space instead of live data: one `teams_test_modes` row per person of the live space while they do, naming the test space and the company, kept until they go back to live.
+It has two enforced foreign keys to `customers`: the live space (`customer_code`) and the test space (`test_space`).
+`tenant_companies.last_tested_at` is when someone last chose that test company ("Last used"), and `teams_conversation_turns.test_label` ("Test · 940") marks an answer read from test data, so the history says so and the agent's memory never mixes test and live turns.
 A person adopts one, which makes an ordinary `teams_tasks` row they own, saved with their own sites kept inside the template's, with `created_via` "template" and the template named in `source.template_id`.
 Retiring a template (`retired_at`) takes it out of the list and leaves the routines made from it as they are.
 Since chunks 249 and 250 (28 Nov 2026, migrations `d6a1b9c3e5f0` and `e7b2c0d4f6a1`) a group and a channel belong to who made them (`notification_groups.created_by`, `customer_notification_channels.created_by`) and to Admins: whoever holds the capability `manage_groups` makes groups and connects channels and manages their own, the Admin role manages all of them, and a group posts only to channels its maker connected.
@@ -1481,7 +1486,16 @@ erDiagram
         datetime last_seen_at
         string reviewed_by "nullable; who last enabled, disabled or named it"
         datetime reviewed_at "nullable"
+        datetime last_tested_at "nullable; when someone last chose this test company (step 90)"
         datetime created_at
+    }
+
+    teams_test_modes {
+        string customer_code PK,FK "the live space -> customers.customer_code (CASCADE)"
+        string user_object_id PK "Entra object id of the person in Test"
+        string test_space FK "the linked test space -> customers.customer_code (CASCADE)"
+        string company "the test company looked at, enabled in test_space"
+        datetime started_at
     }
 
     tenant_site_places {
@@ -1873,6 +1887,7 @@ erDiagram
         datetime answered_at "nullable"
         datetime data_as_of "the figures' watermark when answered (nullable)"
         bool provisional "nullable"
+        string test_label "nullable; Test · 940 on an answer read from test data (step 90)"
     }
 
     agent_runs {
@@ -1956,6 +1971,7 @@ erDiagram
     customers ||--o{ tenant_sites : "runs the sites"
     customers ||--o{ tenant_companies : "carries the companies"
     customers ||--o{ customers : "test space of"
+    customers ||--o{ teams_test_modes : "people looking at test data (live space and test space)"
     customers ||..o{ teams_conversation_turns : "tenant of"
     customers ||..o{ teams_conversations : "tenant of"
     customers ||--o{ access_role_capabilities : "matrix of"
@@ -2113,6 +2129,8 @@ No table or column changed.
 | `teams_tasks.id` | `teams_task_proposals.task_id` | SET NULL |
 | `customers.customer_code` | `teams_task_proposals.customer_code` | CASCADE |
 | `customers.customer_code` | `teams_task_templates.customer_code` | CASCADE |
+| `customers.customer_code` | `teams_test_modes.customer_code` | CASCADE |
+| `customers.customer_code` | `teams_test_modes.test_space` | CASCADE |
 | `customers.customer_code` | `teams_notifications.customer_code` | CASCADE |
 | `teams_users.id` | `teams_notifications.user_id` | CASCADE |
 | `customers.customer_code` | `notification_groups.customer_code` | CASCADE |

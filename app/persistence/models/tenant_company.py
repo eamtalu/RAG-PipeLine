@@ -37,5 +37,7 @@ class TenantCompany(Base):
     #: Who last enabled, disabled or named it, and when; none while only discovery has touched it.
     reviewed_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    #: step 90: when someone last chose this company of a test space, for "Last used"; None otherwise.
+    last_tested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)

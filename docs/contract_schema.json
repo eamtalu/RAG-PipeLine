@@ -168,6 +168,12 @@
       "sk": "USER#{user_id}#TASKS",
       "ttl_seconds": null
     },
+    "user_test_mode": {
+      "is_company_keyed": false,
+      "pk": "EYE#{customer_code}",
+      "sk": "USER#{user_id}#TESTMODE",
+      "ttl_seconds": null
+    },
     "user_watches": {
       "is_company_keyed": false,
       "pk": "EYE#{customer_code}",
@@ -1569,6 +1575,19 @@
           "title": "Status",
           "type": "string"
         },
+        "test_label": {
+          "anyOf": [
+            {
+              "maxLength": 40,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Test Label"
+        },
         "tool_call_count": {
           "default": 0,
           "title": "Tool Call Count",
@@ -1734,7 +1753,9 @@
                 "site_places_set",
                 "company_set",
                 "role_set",
-                "role_retire"
+                "role_retire",
+                "test_mode_set",
+                "test_mode_clear"
               ],
               "title": "Kind",
               "type": "string"
@@ -1895,5 +1916,5 @@
       "type": "object"
     }
   },
-  "revision": "3.45"
+  "revision": "3.46"
 }

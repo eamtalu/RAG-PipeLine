@@ -22,6 +22,9 @@ from app.services.groups import commands as group_commands
 from app.services.watchlist import commands as watch_commands
 from app.services.preferences import commands as preference_commands
 from app.services.teams.contracts import ACCESS_COMMAND_KINDS, QuestionJob
+from app.services.teams.command_outcome import Refused
+from app.services.test_mode import commands as test_commands
+from app.services.test_mode import store as test_store
 
 
 def _departure_date(text: str | None) -> date | None:
@@ -47,6 +50,28 @@ def unwrap_form(job: QuestionJob) -> QuestionJob:
     return job.model_copy(update={"command": command})
 
 
+#: step 90: the commands that act on data, refused while the sender is in Test.
+DATA_ACTION_PREFIXES = ("watch_", "task_", "template_", "at_risk_")
+DATA_ACTIONS = ("advisory_act",)
+IN_TEST = "Not available on test data: go back to Live to do this"
+
+
+def is_data_action(kind: str) -> bool:
+    """Whether a command acts on data, and so is refused in Test.
+
+    >>> is_data_action("watch_add"), is_data_action("advisory_act"), is_data_action("preference_set")
+    (True, True, False)
+    """
+    return kind in DATA_ACTIONS or kind.startswith(DATA_ACTION_PREFIXES)
+
+
+async def refuse_in_test(job: QuestionJob) -> None:
+    """Raise Refused when the sender looks at test data; return when they are on live data."""
+    async with async_session() as db:
+        if await test_store.current(db, job.customer_code, job.sender_object_id) is not None:
+            raise Refused(IN_TEST)
+
+
 async def run_command(job: QuestionJob, *, run_query=None) -> str:
     """Route one command to its service; `run_query` lets a routine's "Run now" answer its question
     (step 15; the consumer passes its agent runner)."""
@@ -55,6 +80,13 @@ async def run_command(job: QuestionJob, *, run_query=None) -> str:
         raise ValueError("the job carries no command")
     job = unwrap_form(job)
     command = job.command
+    # step 90: switching to test data and back lives with the test mode service
+    if command.kind in test_commands.KINDS:
+        return await test_commands.run(job)  # a CommandOutcome: the line
+    # step 90: what acts on data is refused while the sender looks at test data, so nothing is
+    # watched, scheduled, acknowledged or checked from a test company
+    if is_data_action(command.kind):
+        await refuse_in_test(job)
     # a person's preferences (program step 2) live with the preferences service
     if command.kind in preference_commands.KINDS:
         return await preference_commands.run(job)  # a CommandOutcome: the line

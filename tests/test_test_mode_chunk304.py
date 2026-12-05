@@ -1,0 +1,331 @@
+"""Chunk 304 (eSmart Eye v2, step 90): Test mode on the backend.
+
+An Admin of a live data space can look at a company of its linked test space instead of live data.
+The choice is theirs alone, stays until they go back to live (owner, 5 Dec 2026), and is held here,
+never decided by the page. While someone is in Test, the test company's pages are built under the
+test space's own keys, their questions read only the test space, and what would act on data
+(watches, routines, issue actions, delivery checks) is refused. Made-up spaces and companies.
+
+Pinned here
+-----------
+    who        only an Admin, only a company enabled in the linked test space; one audit line each
+    the row    the person's choice is mirrored as USER#<id>#TESTMODE, {} once they are back
+    the scope  a question by someone in Test reads the test space and the chosen company only;
+               a routine run of theirs does not, and nobody else's is touched
+    companies  a test space may have several enabled companies; a scope names the one it reads
+    pages      built only for companies someone is in Test on, only under company keys of the
+               test space, and never under a key a live row uses
+    writes     refused in Test with one plain sentence; preferences and Admin work go on
+    answers    labelled "Test · 802" and kept in the history; the agent's memory never mixes them
+"""
+
+import json
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from sqlalchemy import delete, select
+
+from app.config.database import async_session
+from app.persistence.models.access import AuditEvent
+from app.persistence.models.customer import Customer, LogSpaceEnvironment, LogSpaceKind
+from app.persistence.models.job import Job
+from app.persistence.models.log_transaction import LogTransaction, LogTransactionStatus
+from app.persistence.models.teams_conversation_turn import TeamsConversationTurn
+from app.persistence.models.teams_test_mode import TeamsTestMode
+from app.persistence.models.tenant_company import ENABLED, NOT_CONFIGURED, TenantCompany
+from app.persistence.repositories.site_repository import SiteRepository
+from app.services import access, scoped_data
+from app.services.access.people import users
+from app.services.teams import history
+from app.services.teams.command_outcome import Refused
+from app.services.teams.commands import run_command
+from app.services.teams.contracts import AnswerPayload, Command, QuestionJob
+from app.services.teams.memory import ConversationMemory
+from app.services.teams.mirror import InMemoryMirrorWriter
+from app.services.test_mode import commands as test_commands
+from app.services.test_mode import pages as test_pages
+from app.services.test_mode import store as test_store
+
+LIVE, TEST = "test_c304_live", "test_c304_test"
+NOW = datetime.now(timezone.utc).replace(microsecond=0)
+
+
+async def _wipe() -> None:
+    async with async_session() as s:
+        for model in (TeamsTestMode, TeamsConversationTurn, LogTransaction, Job, TenantCompany, AuditEvent):
+            await s.execute(delete(model).where(model.customer_code.in_((LIVE, TEST))))
+        for space in (LIVE, TEST):
+            for site in ("AAA", "BBB"):
+                await SiteRepository(s).remove(space, site)
+        await s.execute(delete(Customer).where(Customer.customer_code == TEST))
+        await s.execute(delete(Customer).where(Customer.customer_code == LIVE))
+        await s.commit()
+
+
+@pytest.fixture(autouse=True)
+async def spaces():
+    """A live space (company 701, site AAA) and its linked test space (802 and 803 enabled, 804 not
+    configured; site AAA standing for 802/AAA and 803/AAA, site BBB for 802/BBB); an Admin and an
+    Ops manager of the live space; calls at AAA in both spaces."""
+    await _wipe()
+    async with async_session() as db:
+        db.add(Customer(customer_code=LIVE, display_name="Live Co", kind=LogSpaceKind.permanent,
+                        environment=LogSpaceEnvironment.live))
+        await db.flush()
+        db.add(Customer(customer_code=TEST, display_name="Test Co", kind=LogSpaceKind.permanent,
+                        environment=LogSpaceEnvironment.test, test_of=LIVE))
+        await db.flush()
+        for space, company, state in ((LIVE, "701", ENABLED), (TEST, "802", ENABLED), (TEST, "803", ENABLED),
+                                      (TEST, "804", NOT_CONFIGURED)):
+            db.add(TenantCompany(customer_code=space, company=company, state=state, first_seen_at=NOW,
+                                 last_seen_at=NOW))
+        repo = SiteRepository(db)
+        await repo.upsert(LIVE, "AAA", "Alpha", sort_order=0)
+        await repo.set_places(LIVE, "AAA", [("701", "AAA")], actor="test")
+        await repo.upsert(TEST, "AAA", "Alpha test", sort_order=0)
+        await repo.set_places(TEST, "AAA", [("802", "AAA"), ("803", "AAA")], actor="test")
+        await repo.upsert(TEST, "BBB", "Beta test", sort_order=1)
+        await repo.set_places(TEST, "BBB", [("802", "BBB")], actor="test")
+        for object_id, role in (("u-adm", "admin"), ("u-ops", "ops_manager")):
+            await users.create_user(
+                db, LIVE, object_id, actor=users.Actor.system("superadmin"), now=NOW,
+                change=users.UserChange(display_name=object_id, role_code=role, all_sites=True))
+        job = Job(customer_code=TEST, filename="t.log", document_type="transaction_log",
+                  storage_key=f"{TEST}/{uuid.uuid4().hex}/t.log", status="completed")
+        db.add(job)
+        await db.flush()
+        for company, qty in (("802", 8), ("803", 3)):
+            for i in range(qty):
+                at = NOW - timedelta(hours=1, minutes=i)
+                db.add(LogTransaction(customer_code=TEST, job_id=job.id, sealed=True, started_at=at, ended_at=at,
+                                      date=at.date(), method="ConfirmPickLine", company=company, warehouse="AAA",
+                                      status=LogTransactionStatus.success))
+        await db.commit()
+    yield
+    await _wipe()
+
+
+def _job(sender: str, kind: str, payload: dict | None = None) -> QuestionJob:
+    return QuestionJob(job_id=f"j-{uuid.uuid4()}", tenant_id="t", customer_code=LIVE, conversation_id="c",
+                       sender_object_id=sender, sender_name=sender, question=f"admin: {kind}", source="tab",
+                       command=Command(kind=kind, by=sender, payload=payload or {}))
+
+
+async def _switch(company: str = "802", sender: str = "u-adm", mirror=None):
+    return await test_commands.run(_job(sender, "test_mode_set", {"company": company}),
+                                   mirror=mirror or InMemoryMirrorWriter())
+
+
+def _row(mirror: InMemoryMirrorWriter, sk: str) -> dict | None:
+    env = mirror.items.get((f"EYE#{LIVE}", sk))
+    return json.loads(env.payload_json) if env else None
+
+
+# ==================================================== 1. who may switch, and the row
+
+
+async def test_an_admin_switches_to_an_enabled_test_company_and_the_row_says_so():
+    mirror = InMemoryMirrorWriter()
+    outcome = await _switch("802", mirror=mirror)
+    assert "802" in str(outcome)
+    async with async_session() as db:
+        row = await test_store.current(db, LIVE, "u-adm")
+        company = (await db.execute(select(TenantCompany).where(
+            TenantCompany.customer_code == TEST, TenantCompany.company == "802"))).scalar_one()
+        audit = (await db.execute(select(AuditEvent).where(AuditEvent.customer_code == LIVE))).scalars().all()
+    assert (row.test_space, row.company) == (TEST, "802")
+    assert company.last_tested_at is not None
+    assert [a.action for a in audit if a.action.startswith("test_mode.")] == ["test_mode.started"]
+    mirrored = _row(mirror, "USER#u-adm#TESTMODE")
+    assert (mirrored["space"], mirrored["company"], mirrored["label"]) == (TEST, "802", "Test · 802")
+
+
+async def test_going_back_to_live_clears_the_row_and_the_mirror():
+    await _switch("802")
+    mirror = InMemoryMirrorWriter()
+    await test_commands.run(_job("u-adm", "test_mode_clear"), mirror=mirror)
+    async with async_session() as db:
+        assert await test_store.current(db, LIVE, "u-adm") is None
+    assert _row(mirror, "USER#u-adm#TESTMODE") == {}
+
+
+async def test_switching_company_while_in_test_moves_the_one_row():
+    await _switch("802")
+    await _switch("803")
+    async with async_session() as db:
+        rows = (await db.execute(select(TeamsTestMode).where(TeamsTestMode.customer_code == LIVE))).scalars().all()
+    assert [(r.user_object_id, r.company) for r in rows] == [("u-adm", "803")]
+
+
+@pytest.mark.parametrize("sender,company,why", [
+    ("u-ops", "802", "Admin"),            # not an Admin
+    ("u-adm", "804", "not enabled"),      # in the test space, not configured
+    ("u-adm", "701", "not enabled"),      # the live company is not a test company
+    ("u-adm", "9x9", "not enabled"),      # never seen anywhere
+])
+async def test_a_switch_is_refused_for_anyone_but_an_admin_and_any_company_not_enabled(sender, company, why):
+    with pytest.raises(Refused, match=why):
+        await _switch(company, sender=sender)
+    async with async_session() as db:
+        assert await test_store.current(db, LIVE, sender) is None
+
+
+# ==================================================== 2. the scope
+
+
+async def test_a_test_space_with_two_enabled_companies_reads_the_one_the_scope_names():
+    async with async_session() as db:
+        named = await scoped_data.sites_scope(db, TEST, all_sites=True, site_ids=(), company="803")
+        unnamed = await scoped_data.sites_scope(db, TEST, all_sites=True, site_ids=())
+        not_enabled = await scoped_data.sites_scope(db, TEST, all_sites=True, site_ids=(), company="804")
+    assert (named.company, named.closed_reason) == ("803", "")
+    # without a name the old rule holds: two enabled companies and none chosen read nothing
+    assert unnamed.closed_reason == scoped_data.SEVERAL_COMPANIES
+    assert not_enabled.closed_reason
+
+
+async def test_the_live_space_still_reads_its_one_company():
+    async with async_session() as db:
+        live = await scoped_data.sites_scope(db, LIVE, all_sites=True, site_ids=())
+    assert (live.customer_code, live.company, live.closed_reason) == (LIVE, "701", "")
+
+
+async def test_a_question_by_someone_in_test_reads_the_test_company_only():
+    await _switch("803")
+    from app import teams_consumer
+
+    ask = QuestionJob(job_id="j-ask", tenant_id="t", customer_code=LIVE, conversation_id="c",
+                      sender_object_id="u-adm", sender_name="u-adm", question="how many picks?", source="tab")
+    _, scope = await teams_consumer._asker(ask)
+    assert (scope.customer_code, scope.company, scope.all_sites) == (TEST, "803", True)
+    async with scoped_data.open_session(async_session, scope) as db:
+        companies = set((await db.execute(select(LogTransaction.company))).scalars().all())
+    assert companies == {"803"}
+
+
+async def test_a_routine_run_and_another_person_stay_on_live():
+    await _switch("802")
+    from app import teams_consumer
+
+    routine = QuestionJob(job_id="task-7-1764072000", tenant_id="t", customer_code=LIVE, conversation_id="c",
+                          sender_object_id="u-adm", sender_name="u-adm", question="picks?", source="tab")
+    other = QuestionJob(job_id="j-2", tenant_id="t", customer_code=LIVE, conversation_id="c",
+                        sender_object_id="u-ops", sender_name="u-ops", question="picks?", source="tab")
+    assert (await teams_consumer._asker(routine))[1].customer_code == LIVE
+    assert (await teams_consumer._asker(other))[1].customer_code == LIVE
+
+
+async def test_a_test_company_disabled_after_the_switch_reads_nothing():
+    await _switch("802")
+    async with async_session() as db:
+        company = (await db.execute(select(TenantCompany).where(
+            TenantCompany.customer_code == TEST, TenantCompany.company == "802"))).scalar_one()
+        company.state = "disabled"
+        await db.commit()
+        record = await access.access_record_for(db, LIVE, "u-adm")
+        scope = await test_store.scope_for(db, record, LIVE)
+    assert scope.customer_code == TEST and scope.closed_reason
+
+
+# ==================================================== 3. the pages
+
+
+async def test_pages_are_built_only_for_the_test_company_under_the_test_spaces_company_keys():
+    mirror = InMemoryMirrorWriter()
+    assert await test_pages.sweep_once(mirror) == []
+    await _switch("802")
+    assert await test_pages.sweep_once(mirror) == [(TEST, "802")]
+    keys = sorted(sk for pk, sk in mirror.items)
+    assert {pk for pk, _ in mirror.items} == {f"EYE#{TEST}"}
+    # Overview needs the analytics of the space, which this fixture does not plant; the server's
+    # test space has them, so its Overview row is written there like every other
+    for wanted in ("CO#802#SITE#all#CHECKS", "CO#802#SITE#AAA#CHECKS", "CO#802#SITE#BBB#CHECKS",
+                   "CO#802#SITE#all#RELEASES", "CO#802#SITE#AAA#RELEASES", "CO#802#SITE#all#SITES", "SITES"):
+        assert wanted in keys, wanted
+    assert not [k for k in keys if "#803#" in k]
+    # never the key without a company: two test companies would overwrite each other there
+    assert not [k for k in keys if k.startswith("SITE#")]
+    sites = json.loads(mirror.items[(f"EYE#{TEST}", "SITES")].payload_json)
+    assert [s["site_id"] for s in sites["sites"]] == ["AAA", "BBB"]
+
+
+# ==================================================== 4. writes, and answers
+
+
+@pytest.mark.parametrize("kind,payload", [
+    ("watch_add", {"kind": "delivery", "target": "D-1"}),
+    ("task_create", {"title": "x"}),
+    ("advisory_act", {"advisory_id": "a-1", "action": "acknowledge"}),
+])
+async def test_what_acts_on_data_is_refused_in_test(kind, payload):
+    await _switch("802")
+    with pytest.raises(Refused, match="test data"):
+        await run_command(_job("u-adm", kind, payload))
+
+
+async def test_preferences_go_on_in_test():
+    await _switch("802")
+    outcome = await run_command(_job("u-adm", "preference_set", {"area": "app", "settings": {"view": "simple"}}))
+    assert "test data" not in str(outcome)
+
+
+async def test_a_test_answer_is_kept_with_its_label_and_never_feeds_a_live_question():
+    async with async_session() as db:
+        memory = ConversationMemory(db, max_turns=10)
+        live_job = QuestionJob(job_id="j-live", tenant_id="t", customer_code=LIVE, conversation_id="conv",
+                               sender_object_id="u-adm", sender_name="u-adm", question="live q", source="tab")
+        test_job = live_job.model_copy(update={"job_id": "j-test", "question": "test q"})
+        await memory.record("conv", LIVE, question="live q", answer="live a", job_id="j-live",
+                            details=history.details_from(live_job, AnswerPayload(job_id="j-live", conversation_id="conv",
+                                                                                 answer="live a")))
+        await memory.record("conv", LIVE, question="test q", answer="test a", job_id="j-test",
+                            details=history.details_from(test_job, AnswerPayload(
+                                job_id="j-test", conversation_id="conv", answer="test a", test_label="Test · 802")))
+        await db.commit()
+        as_live = [t["content"] for t in await memory.history("conv", LIVE)]
+        as_test = [t["content"] for t in await memory.history("conv", LIVE, test_label="Test · 802")]
+        stored = (await db.execute(select(TeamsConversationTurn.test_label).where(
+            TeamsConversationTurn.job_id == "j-test", TeamsConversationTurn.role == "assistant"))).scalar_one()
+    assert as_live == ["live q", "live a"]
+    assert as_test == ["test q", "test a"]
+    assert stored == "Test · 802"
+
+
+# ==================================================== 5. a check only passes when its agent looked
+
+
+def test_an_agents_check_is_no_data_when_the_agent_has_not_looked_lately():
+    from app.services.checks import registry
+
+    facts = dict(issues=(), has_counts=True, lines_today=120, lines_week=900, deliveries_today=12, fill_rate=0.991,
+                 fill_target=0.98, unsealed_share=0.05, calls_last_day=400, share_limit=0.20)
+    looked = {c["id"]: c for c in registry.judge_all(registry.Facts(**facts, agents_ran=frozenset({"stock", "location",
+                                                                                                    "delivery"})))}
+    nobody = {c["id"]: c for c in registry.judge_all(registry.Facts(**facts, agents_ran=frozenset()))}
+    assert looked["counts_match"]["status"] == "passing"
+    # test data no agent has looked at, or an agent switched off: never "All counts match"
+    assert (nobody["counts_match"]["status"], nobody["counts_match"]["result"]) == ("no_data", "Not checked lately")
+    assert nobody["leave_complete"]["status"] == "no_data"
+    # a figure needs no agent
+    assert nobody["picked_in_full"]["status"] == "passing"
+
+
+def test_an_open_issue_still_fails_its_check_when_the_agent_has_not_looked_lately():
+    from app.services.checks import registry
+
+    high = registry.IssueFact(id="i", kind="count_gap", severity="high", status="open", title="x", snoozed_until=None)
+    facts = registry.Facts(issues=(high,), has_counts=True, lines_today=1, lines_week=1, deliveries_today=1,
+                           fill_rate=0.99, fill_target=0.98, unsealed_share=0.0, calls_last_day=1, share_limit=0.2,
+                           agents_ran=frozenset())
+    assert {c["id"]: c for c in registry.judge_all(facts)}["counts_match"]["status"] == "failing"
+
+
+async def test_the_companies_row_says_when_each_test_company_was_last_used():
+    from app.services.access.tenancy import companies
+
+    await _switch("802")
+    async with async_session() as db:
+        view = await companies.overview(db, LIVE)
+    tested = {c["company"]: c["last_tested_at"] for c in view["test_spaces"][0]["companies"]}
+    assert tested["802"] is not None and tested["803"] is None

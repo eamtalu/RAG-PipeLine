@@ -56,6 +56,9 @@ from app.services.tasks import scope as routine_scope
 from app.services.tasks import runner as tasks_runner
 from app.services.teams import all_sites, exec_home, forecast_detail, history, releases_detail, routine_reports
 from app.services.checks import site_checks
+from app.services.test_mode import mirror as test_mirror
+from app.services.test_mode import pages as test_pages
+from app.services.test_mode import store as test_store
 from app.services.teams.memory import ConversationMemory
 from app.services.teams.progress import ProgressReporter
 from app.settings import settings
@@ -110,6 +113,32 @@ def framed_question(job: QuestionJob) -> str:
     return job.question
 
 
+def _is_question(job: QuestionJob) -> bool:
+    """Whether a job is a person's own question, not a routine's run (step 90: only a question
+    follows the asker into test data; a routine of theirs keeps running on live data).
+
+    >>> _is_question(QuestionJob(job_id="j1", tenant_id="t", customer_code="c", conversation_id="c",
+    ...                          sender_object_id="u", question="q", source="tab"))
+    True
+    """
+    return _trigger(job) == "ask"
+
+
+async def _test_view_of(job: QuestionJob) -> tuple[str, str] | None:
+    """(test space, label) when the asker of a question looks at test data, else None (step 90).
+
+    (Admin in Test on acme-test 940, a question) -> ("acme-test", "Test · 940") ; (a routine run) -> None
+    """
+    if not _is_question(job) or job.command is not None:
+        return None
+    async with async_session() as db:
+        record = await access.access_record_for(db, job.customer_code, job.sender_object_id)
+        if not test_store.may_switch(record):
+            return None
+        view = await test_store.view_for(db, job.customer_code, job.sender_object_id)
+    return (view.space, view.label) if view else None
+
+
 async def _asker(job: QuestionJob, within=None) -> tuple[access.AccessRecord | None, scoped_data.DataScope]:
     """The asker's record as it is now and the data it lets them read; no record reads nothing.
     `within` (a group's sites) cuts that down further, for an answer that is posted to a group.
@@ -120,6 +149,11 @@ async def _asker(job: QuestionJob, within=None) -> tuple[access.AccessRecord | N
     """
     async with async_session() as db:
         record = await access.access_record_for(db, job.customer_code, job.sender_object_id)
+        # step 90: a person's own question follows them into test data: the linked test space and
+        # the chosen company only; a routine of theirs keeps running on live data
+        test = await test_store.scope_for(db, record, job.customer_code) if _is_question(job) else None
+        if test is not None:
+            return record, test
         # each site is resolved to the company and warehouse pairs it stands for (chunk 223)
         scope = await scoped_data.scope_for(db, record, customer_code=job.customer_code)
         if within is not None:
@@ -252,10 +286,10 @@ async def _before_the_model(job: QuestionJob, within=None) -> tuple[str, dict | 
     return resolved.text if resolved is not None else framed_question(job), None
 
 
-async def _load_history(conversation_id: str, customer_code: str) -> list[dict]:
+async def _load_history(conversation_id: str, customer_code: str, *, test_label: str | None = None) -> list[dict]:
     async with async_session() as db:
         return await ConversationMemory(db, max_turns=settings.teams_history_turns).history(
-            conversation_id, customer_code)
+            conversation_id, customer_code, test_label=test_label)
 
 
 async def _read_freshness(customer_code: str) -> dict:
@@ -395,6 +429,17 @@ async def _snapshot_loop(stop: asyncio.Event) -> None:
             logger.debug("home snapshot written for %s", written)
         except Exception:
             logger.exception("home snapshot sweep failed")
+        # step 90: the test companies someone looks at, every minute and only while they do
+        if mirror is None:
+            continue
+        try:
+            built = await test_pages.sweep_once(mirror, tracker=tracker, max_sites=settings.teams_max_sites_per_customer,
+                                                target=settings.teams_fill_rate_target,
+                                                share_limit=settings.teams_provisional_share)
+            if built:
+                logger.debug("test_mode.pages_written %s", built)
+        except Exception:
+            logger.exception("test_mode.pages_sweep_failed")
         try:
             await asyncio.wait_for(stop.wait(), timeout=settings.teams_home_snapshot_seconds)
         except asyncio.TimeoutError:
@@ -468,6 +513,8 @@ async def _access_loop(stop: asyncio.Event) -> None:
             for code in written:
                 await ask_mirror.mirror_catalogue(mirror, code, tracker=tracker)
             await groups_mirror.sweep_once(mirror, tracker=tracker)
+            # step 90: who looks at test data, put right within a minute if a switch's write was lost
+            await test_mirror.sweep_once(mirror, tracker=tracker)
         except Exception:
             logger.exception("access sweep failed")
         try:
@@ -687,7 +734,7 @@ async def _amain() -> None:
         visibility_seconds=settings.teams_sqs_visibility_seconds, wait_seconds=settings.teams_sqs_wait_seconds,
         run_command=functools.partial(run_command, run_query=_run_task_query),
         run_timeout_seconds=settings.analytics_agent_run_timeout_seconds,
-        claim_run=_claim_run, finish_run=_finish_run, read_freshness=_read_freshness,
+        claim_run=_claim_run, finish_run=_finish_run, read_freshness=_read_freshness, test_view_of=_test_view_of,
         progress_factory=_progress_factory, check_access=_check_access)
 
     stop = asyncio.Event()

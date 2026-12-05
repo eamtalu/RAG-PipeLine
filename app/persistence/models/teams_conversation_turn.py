@@ -57,3 +57,5 @@ class TeamsConversationTurn(Base):
     answered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     data_as_of: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     provisional: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    #: step 90: "Test · 940" on an answer read from test data; NULL is live data.
+    test_label: Mapped[str | None] = mapped_column(String(40), nullable=True)

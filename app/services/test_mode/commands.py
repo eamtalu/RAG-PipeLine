@@ -1,0 +1,94 @@
+"""Switching to test data and back, arriving as commands on the question queue (step 90).
+
+`test_mode_set {company}` puts the sender on a company of the live space's linked test space and
+`test_mode_clear` puts them back on live data. Only an active Admin may switch, and only to a company
+enabled in the test space; each switch is one audit line, and the person's row is mirrored at once.
+The choice stays until they go back (owner, 5 Dec 2026). Used by app/services/teams/commands.py.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timezone
+
+from sqlalchemy import delete, select
+
+from app.config.database import async_session
+from app.persistence.models.teams_test_mode import TeamsTestMode
+from app.persistence.models.tenant_company import ENABLED, TenantCompany
+from app.services import access
+from app.services.teams.command_outcome import CommandOutcome, Refused
+from app.services.teams.contracts import QuestionJob
+from app.services.teams.mirror import MirrorWriter, build_mirror_writer_from_settings
+from app.services.test_mode import mirror as test_mirror
+from app.services.test_mode.store import label_of, linked_space, may_switch
+
+KINDS = ("test_mode_set", "test_mode_clear")
+SET, CLEAR = KINDS
+
+
+async def run(job: QuestionJob, *, session_factory=None, mirror: MirrorWriter | None = None,
+              now: datetime | None = None) -> CommandOutcome:
+    """Switch the sender to a test company, or back to live data; the line the page shows.
+
+    (Admin, test_mode_set 940 enabled in acme-test) -> "Now showing test data for company 940" ;
+    (test_mode_clear) -> "Back on live data" ; (not an Admin, or 940 not enabled) -> Refused
+    """
+    command = job.command
+    if command is None or command.kind not in KINDS:
+        raise ValueError("the job carries no test mode command")
+    now = now or datetime.now(timezone.utc)
+    async with (session_factory or async_session)() as db:
+        # Step 1: The sender's own live record decides, so a forged job cannot put anyone in Test
+        record = await access.access_record_for(db, job.customer_code, job.sender_object_id)
+        if not may_switch(record):
+            raise Refused("only an Admin may look at test data")
+        if command.kind == CLEAR:
+            await db.execute(delete(TeamsTestMode).where(TeamsTestMode.customer_code == job.customer_code,
+                                                         TeamsTestMode.user_object_id == job.sender_object_id))
+            action, text, row = "test_mode.stopped", "Back on live data", None
+        else:
+            row = await _set(db, job, str((command.payload or {}).get("company") or "").strip(), now=now)
+            action, text = "test_mode.started", f"Now showing test data for company {row.company}"
+        # Step 2: One audit line, committed with the change, so the two never disagree
+        await access.record_audit_event(
+            db, job.customer_code, actor_object_id=job.sender_object_id, actor_name=job.sender_name,
+            action=action, decision="allowed", subject_kind="test_space",
+            subject_id=row.test_space if row else None, request_id=job.job_id,
+            text=f"{job.sender_name or job.sender_object_id}: {text}", at=now)
+        await db.commit()
+        # Step 3: Mirror the person's row now, so the page shows test data as soon as it asks again
+        writer = mirror or build_mirror_writer_from_settings()
+        if writer is not None:
+            try:
+                await test_mirror.mirror_person(db, writer, job.customer_code, job.sender_object_id, row, now=now)
+            except Exception:
+                logging.getLogger(__name__).exception("test_mode.mirror_failed user=%s", job.sender_object_id)
+    return CommandOutcome(text=text)
+
+
+async def _set(db, job: QuestionJob, company: str, *, now: datetime) -> TeamsTestMode:
+    """Store the sender's Test row for an enabled company of the linked test space."""
+    # Step 1: Only a company an Admin enabled in the test space: "not configured" is readable by nobody
+    space = await linked_space(db, job.customer_code)
+    if space is None:
+        raise Refused("no test data is linked to this space yet")
+    enabled = await db.scalar(select(TenantCompany).where(
+        TenantCompany.customer_code == space, TenantCompany.company == company, TenantCompany.state == ENABLED))
+    if enabled is None:
+        raise Refused(f"company {company or '(none)'} is not enabled for test data; an Admin enables it "
+                      "under Admin, Companies")
+    # Step 2: One row per person: a new company replaces the old one
+    row = await db.get(TeamsTestMode, (job.customer_code, job.sender_object_id))
+    if row is None:
+        row = TeamsTestMode(customer_code=job.customer_code, user_object_id=job.sender_object_id,
+                            test_space=space, company=company, started_at=now)
+        db.add(row)
+    else:
+        row.test_space, row.company, row.started_at = space, company, now
+    enabled.last_tested_at = now
+    await db.flush()
+    return row
+
+
+__all__ = ["KINDS", "run", "label_of"]

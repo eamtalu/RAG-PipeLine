@@ -18,6 +18,8 @@ from app.services.advisories import registry as agents
 FAILING, WATCH, PASSING, NO_DATA, NOT_SET_UP = "failing", "watch", "passing", "no_data", "not_set_up"
 #: The statuses of a check that was judged: the only ones the pass rate counts.
 JUDGED = (FAILING, WATCH, PASSING)
+#: The words of an agent's check whose agent has not looked lately (step 90).
+NOT_LOOKED = "Not checked lately"
 #: The most issues one check carries to the page; the count is always the whole number.
 MAX_LISTED = 10
 
@@ -51,6 +53,8 @@ class Facts:
     unsealed_share: float | None
     calls_last_day: int
     share_limit: float
+    #: The agents that looked at this space lately (step 90); None when not known, as in old callers.
+    agents_ran: frozenset[str] | None = None
 
 
 def _plural(n: int, one: str, many: str) -> str:
@@ -197,7 +201,11 @@ def judge(check: Check, facts: Facts) -> dict:
     # snoozing would make a check look healthy
     if snoozed:
         return {**head, **listed, "status": WATCH, "result": f"{len(snoozed)} snoozed"}
-    # Step 4: With nothing to judge the check says so; "passing" is only for something looked at
+    # Step 4: With nothing to judge the check says so; "passing" is only for something looked at,
+    # and an agent's check only when the agent looked lately (step 90: test data no agent reads,
+    # or an agent switched off, must never read "All counts match")
+    if check.agent and facts.agents_ran is not None and check.agent not in facts.agents_ran:
+        return {**head, **listed, "status": NO_DATA, "result": NOT_LOOKED}
     if not check.has_data(facts):
         return {**head, **listed, "status": NO_DATA, "result": check.empty}
     return {**head, **listed, "status": PASSING, "result": check.clear(facts)}
