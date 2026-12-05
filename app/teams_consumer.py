@@ -52,6 +52,7 @@ from app.services.groups import store as groups_store
 from app.services.teams import bell
 from app.services.notifications import dispatcher as notifications
 from app.services.tasks import mirror as tasks_mirror
+from app.services.tasks import scope as routine_scope
 from app.services.tasks import runner as tasks_runner
 from app.services.teams import all_sites, exec_home, forecast_detail, history, releases_detail, routine_reports
 from app.services.teams.memory import ConversationMemory
@@ -570,6 +571,9 @@ async def _run_task_query(task) -> dict:
     if getattr(task, "target", None) == "channel" and getattr(task, "target_group_id", None):
         async with async_session() as db:
             within = await groups_store.sites_of(db, task.customer_code, task.target_group_id)
+    # and always inside the sites the routine was saved for (chunk 296): a site its owner was
+    # given since is not read, whatever the owner may see today
+    within = routine_scope.within_for(task, within)
     # the run's trace id rides with the answer, so the routine's run row can name it (chunk 221)
     answer, trace_id = await _run_agent_traced(job, [], within=within)
     return {**answer, "trace_id": trace_id}

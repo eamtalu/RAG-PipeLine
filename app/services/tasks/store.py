@@ -29,8 +29,10 @@ async def create(db: AsyncSession, customer_code: str, *, owner_object_id: str, 
                  note: str | None = None, site_id: str | None = None, query_text: str | None = None,
                  skip_if: dict | None = None, target: str = "me", show_as: str = "table",
                  until: datetime | None = None, created_via: str = "tab", source: dict | None = None,
-                 target_group_id=None, notify_bell: bool = True) -> TeamsTask:
+                 target_group_id=None, notify_bell: bool = True, company: str | None = None,
+                 site_ids: list[str] | None = None) -> TeamsTask:
     """A new task with its first firing booked; ValueError for a spec or field that is wrong.
+    `company` and `site_ids` are the scope it is saved with (chunk 296, `scope.saved_for`).
 
     (reminder "Check the 9 short lines", once 17:45) -> TeamsTask(next_fire_at 17:45 UTC)
     """
@@ -50,7 +52,9 @@ async def create(db: AsyncSession, customer_code: str, *, owner_object_id: str, 
         raise ValueError("a schedule needs the question it runs")
     task = TeamsTask(id=uuid.uuid4(), customer_code=customer_code, owner_object_id=owner_object_id,
                      owner_name=owner_name, kind=kind, title=title.strip()[:200], note=(note or None),
-                     site_id=site_id, when=spec, status="active", next_fire_at=first,
+                     site_id=site_id, company=company,
+                     site_ids=sorted(set(site_ids)) if site_ids is not None else None,
+                     when=spec, status="active", next_fire_at=first,
                      query_text=(query_text or "").strip() or None, skip_if=skip_if, target=target,
                      show_as=show_as, until=until, created_via=created_via, source=dict(source or {}),
                      target_group_id=_uuid_or_none(target_group_id), notify_bell=bool(notify_bell),
@@ -206,9 +210,10 @@ async def copy_from(db: AsyncSession, task: TeamsTask, *, overrides: dict[str, A
             if name == "until":
                 value = datetime.fromisoformat(str(value).replace("Z", "+00:00")) if value else None
             fields[name] = value
+    # the copy is the same person's routine about the same data, so it keeps the saved scope
     return await create(db, task.customer_code, owner_object_id=task.owner_object_id, owner_name=task.owner_name,
                         tz=tz, now=now, created_via=created_via, source={"task_id": str(task.id), **dict(source or {})},
-                        **fields)
+                        company=task.company, site_ids=task.site_ids, **fields)
 
 
 async def list_runs(db: AsyncSession, customer_code: str, owner_object_id: str, *, since: datetime,
@@ -263,7 +268,9 @@ def task_payload(task: TeamsTask, tz: ZoneInfo) -> dict:
     last = task.last_result or {}
     return {
         "id": str(task.id), "kind": task.kind, "shape": shape_of(task), "title": task.title, "note": task.note,
-        "site_id": task.site_id, "last_outcome": last.get("outcome"), "last_note": last.get("note"),
+        "site_id": task.site_id, "company": task.company,
+        "site_ids": list(task.site_ids) if task.site_ids is not None else None,
+        "last_outcome": last.get("outcome"), "last_note": last.get("note"),
         "status": task.status, "when": dict(task.when), "when_text": specs.when_text(task.when, tz),
         "next_fire_at": _iso(task.next_fire_at), "last_fired_at": _iso(task.last_fired_at),
         "fire_count": task.fire_count, "query_text": task.query_text, "skip_if": task.skip_if,

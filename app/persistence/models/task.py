@@ -58,6 +58,13 @@ class TeamsTask(Base):
     title: Mapped[str] = mapped_column(String(200), nullable=False)
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
     site_id: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    #: The WMS company the routine is about, saved when it is made (chunk 296). A run reads this
+    #: company only; NULL on a routine saved before that.
+    company: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    #: The sites the routine reads, a fixed list saved when it is made (chunk 296): the one site
+    #: of the view, or the owner's sites of that moment for "All sites". A run reads the ones its
+    #: owner still has and never a site gained later. NULL on a routine saved before that.
+    site_ids: Mapped[list | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
     #: The spec: {"kind": "once", "at": iso} | {"kind": "recurring", "weekdays": [0..6], "time": "16:00"}
     #: | {"kind": "condition", "metric": "fill_rate", "op": "<", "value": 0.97, "cooldown_minutes": 60}
     when: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
