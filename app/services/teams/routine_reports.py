@@ -3,7 +3,8 @@
 Twelve routines in six categories, one for the supervisor and one for the manager in each; four are
 ready (the data supports them today), eight are planned. Chunk 283 adds a thirteenth, Handheld
 sign-ins, read from the roll-ups of the "logins" metric and only through a session limited to
-one company (`scoped_data.company_of`), so it never adds two companies together. A ready routine is one builder returning one
+one company (`scoped_data.company_of`), so it never adds two companies together. The sweep
+reads every report inside the data space's enabled company (chunk 286, `sites.company_reader`). A ready routine is one builder returning one
 shape: a headline, tiles (what happened), findings with their evidence (why), numbered actions (what
 to do) and placeholders for figures no transaction supplies yet (shown as "not available yet", never
 a number). Findings and actions come from fixed rules over the figures and from the advisories' own
@@ -35,7 +36,7 @@ from app.services.analytics_agent.tools import aggregate_releases
 from app.services.analytics_at_risk import delivery_store, model
 from app.services.teams import all_sites, exec_home
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, envelope, write_if_changed
-from app.services.teams.sites import ALL_SITES_ID, Site, list_sites, with_site
+from app.services.teams.sites import ALL_SITES_ID, Site, company_reader, list_sites, with_site
 
 logger = logging.getLogger(__name__)
 
@@ -456,10 +457,10 @@ async def _sign_ins_report(db: AsyncSession, customer_code: str, site: Site | No
 
 
 async def compute(db: AsyncSession, customer_code: str, site: Site | None, *, now: datetime | None = None,
-                  target: float = 0.98, max_sites: int = 3, company_db: AsyncSession | None = None) -> dict:
+                  target: float = 0.98, max_sites: int = 3) -> dict:
     """The library and its ready reports for one site, or for the whole customer (which adds the
-    manager's site performance). The sign-ins report is read through `company_db`, or through `db`
-    when none is given, and only when that session is limited to one company.
+    manager's site performance). The sign-ins report is built only when `db` is limited to one
+    company.
 
     (Site BRI) -> {"site_id": "BRI", "reports": {health_check, dispatch_readiness, outstanding_exceptions}} ;
     (None) -> the same plus site_performance ; (no settlement) -> {"available": False, ...} ;
@@ -475,7 +476,7 @@ async def compute(db: AsyncSession, customer_code: str, site: Site | None, *, no
     # Step 2: The sign-ins first and on their own, because they need no pick release and a data
     # space without that settlement still has people signing in
     extra = {}
-    sign_in_report = await _sign_ins_report(company_db or db, customer_code, site, scope, now)
+    sign_in_report = await _sign_ins_report(db, customer_code, site, scope, now)
     if sign_in_report is not None:
         extra["sign_ins"] = sign_in_report
     # Step 3: The day's facts once, every supervisor report from them, so the reports cannot disagree
@@ -515,17 +516,14 @@ async def sweep_once(mirror: MirrorWriter, *, only: list[str] | None = None, tra
         for code in codes:
             try:
                 targets: list[Site | None] = [None, *(await list_sites(db, code))[:max_sites]]
-                for site in targets:
-                    # the sign-ins are read inside the site's own scope and company (chunk 283);
-                    # the other reports read as they did, until the sweeps take the scope too
-                    scope = await scoped_data.sites_scope(db, code, all_sites=site is None,
-                                                          site_ids=() if site is None else (site.site_id,))
-                    async with scoped_data.open_session(factory, scope) as company_db:
-                        row = await compute(db, code, site, target=target, max_sites=max_sites,
-                                            company_db=company_db)
-                    stamp = datetime.now(timezone.utc).timestamp()
-                    env = envelope(ROW_TYPE, code, site_id=row["site_id"], payload=row, as_of=row["as_of"], now=stamp)
-                    await write_if_changed(mirror, tracker, env, now=stamp)
+                # the rows are read inside the data space's enabled company (chunk 286)
+                async with company_reader(db, code, session_factory=factory) as reader:
+                    for site in targets:
+                        row = await compute(reader, code, site, target=target, max_sites=max_sites)
+                        stamp = datetime.now(timezone.utc).timestamp()
+                        env = envelope(ROW_TYPE, code, site_id=row["site_id"], payload=row, as_of=row["as_of"],
+                                       now=stamp)
+                        await write_if_changed(mirror, tracker, env, now=stamp)
                 written.append(code)
             except Exception:
                 logger.exception("teams.routine_reports_failed customer=%s", code)
