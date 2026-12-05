@@ -100,7 +100,7 @@ def test_every_area_has_complete_built_in_defaults():
     # the app shows past conversations until the person hides them
     assert areas.defaults("app") == {"default_site": None, "is_history_open": True,
                                      "has_seen_pin_tip": False, "pin_tip_seen_at": None,
-                 "inbox_seen_at": None}
+                 "inbox_seen_at": None, "view": None}
     # a page starts on its default with no saved view (chunk 242)
     assert areas.defaults("advisories") == {"use": "default", "views": []}
 
@@ -119,11 +119,11 @@ async def test_values_resolve_from_default_then_role_then_person_field_by_field(
     # the person's site, the role's panel setting
     assert (await _resolved("u-two"))["app"] == {"default_site": "LON", "is_history_open": False,
                                                  "has_seen_pin_tip": False, "pin_tip_seen_at": None,
-                 "inbox_seen_at": None}
+                 "inbox_seen_at": None, "view": None}
     # another supervisor gets the role's values, an Admin the built-in ones
     assert (await _resolved("u-sup"))["app"] == {"default_site": "BRI", "is_history_open": False,
                                                  "has_seen_pin_tip": False, "pin_tip_seen_at": None,
-                 "inbox_seen_at": None}
+                 "inbox_seen_at": None, "view": None}
     assert (await _resolved("u-adm"))["app"] == areas.defaults("app")
 
 
@@ -173,7 +173,7 @@ async def test_the_command_reaches_the_service_through_the_dispatcher():
     assert "saved" in out.text.lower()
     assert (await _resolved("u-two"))["app"] == {"default_site": "LON", "is_history_open": True,
                                                  "has_seen_pin_tip": False, "pin_tip_seen_at": None,
-                 "inbox_seen_at": None}
+                 "inbox_seen_at": None, "view": None}
 
 
 @pytest.mark.parametrize("payload, words", [
@@ -240,7 +240,7 @@ async def test_the_persons_row_holds_the_resolved_values_and_follows_a_change():
     row = json.loads(mirror.items[(f"EYE#{CC}", "USER#u-sup#PREFS")].payload_json)
     assert row["areas"]["app"] == {"default_site": None, "is_history_open": False,
                                    "has_seen_pin_tip": False, "pin_tip_seen_at": None,
-                 "inbox_seen_at": None}
+                 "inbox_seen_at": None, "view": None}
     assert row["own"] == {"app": {"is_history_open": False}}
     assert row["areas"]["advisories"] == {"use": "default", "views": []}
 
