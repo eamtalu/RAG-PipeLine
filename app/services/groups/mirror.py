@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.services.teams import scope_label
 from app.services import access
 from app.services.groups import caps, routing, store
 from app.services.notifications import channel_secrets
@@ -29,6 +30,7 @@ async def groups_payload(db: AsyncSession, customer_code: str, *, now: datetime 
     names_of = {u.object_id: u.display_name for u in people}
     names = {c.id: c.name for c in channels}
     views = await store.list_groups(db, customer_code)
+    site_names = await scope_label.site_names(db, customer_code)
     window = routing.window_start(now)
     counts = await caps.window_counts(db, customer_code, window)
     return {
@@ -41,8 +43,14 @@ async def groups_payload(db: AsyncSession, customer_code: str, *, now: datetime 
                      for c in channels],
         "people": [{"object_id": u.object_id, "name": u.display_name or u.object_id}
                    for u in people if u.status == "active"],
+        # chunk 300: the company a group is approved for, and the label of its scope, to show
+        # on the Admin screen. Display only: what may be posted is decided where it is posted
         "groups": [{**store.group_payload(v, names, counts.get(v.group.id)),
-                    "created_by_name": names_of.get(v.group.created_by)} for v in views],
+                    "created_by_name": names_of.get(v.group.created_by),
+                    "company": v.group.company,
+                    "scope_label": scope_label.text(
+                        v.group.company, None if v.sites.all_sites else list(v.sites.site_ids), names=site_names)}
+                   for v in views],
     }
 
 
