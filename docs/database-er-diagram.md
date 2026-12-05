@@ -1658,6 +1658,8 @@ erDiagram
         string title
         text note
         string site_id
+        string company "nullable; the WMS company the routine is about, saved when it is made (chunk 296)"
+        jsonb site_ids "nullable; the fixed list of sites the routine reads, saved when it is made (chunk 296)"
         jsonb when "once | recurring | condition spec"
         string status "active | paused | done | stopped; indexed with next_fire_at"
         datetime next_fire_at

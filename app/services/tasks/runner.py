@@ -25,6 +25,7 @@ from app.services import access, scoped_data
 from app.services.notifications.events import NotificationEvent
 from app.services.tasks import store
 from app.services.tasks import mirror as tasks_mirror
+from app.services.tasks import scope as routine_scope
 from app.services.groups import store as groups_store
 from app.services.groups.store import Route
 from app.services.teams import bell
@@ -71,6 +72,18 @@ async def is_pointless(db: AsyncSession, task: TeamsTask) -> str | None:
     return None
 
 
+async def _out_of_scope(db: AsyncSession, task: TeamsTask) -> str | None:
+    """Why a run may not read what the routine was saved for, as its owner is now, or None.
+
+    (saved for Brighton, its owner lost Brighton) -> "its owner no longer has access to Brighton" ;
+    (saved for company 915, 920 in use now) -> "it belongs to company 915, ..." ; (in scope) -> None
+    """
+    owner = await access.access_record_for(db, task.customer_code, task.owner_object_id)
+    if owner is None or not owner.is_active:
+        return "its owner no longer has access"
+    return (await routine_scope.for_run(db, task, owner)).reason
+
+
 def notification_for(task: TeamsTask, text: str, blocks: list[dict], *, route: Route | None = None,
                      run_id: str | None = None) -> NotificationEvent:
     """The channel message for a schedule aimed at a group (step 12: its group's channels).
@@ -103,7 +116,7 @@ async def fire(db: AsyncSession, task: TeamsTask, *, now: datetime, tz: ZoneInfo
         if now - planned > catch_up:
             run.outcome, run.text = "missed", f"missed by {int((now - planned).total_seconds() // 3600)} h"
         else:
-            reason = await is_pointless(db, task)
+            reason = await is_pointless(db, task) or await _out_of_scope(db, task)
             if reason:
                 run.outcome, run.text = "skipped", f"skipped: {reason}"
             else:

@@ -25,6 +25,7 @@ from app.services import access, preferences
 from app.services.teams.command_outcome import CommandOutcome, Refused, receipt
 from app.services.tasks import forms, proposals, runner, specs, store
 from app.services.tasks import mirror as tasks_mirror
+from app.services.tasks import scope as routine_scope
 from app.services.teams.contracts import QuestionJob
 from app.services.teams.mirror import MirrorWriter, build_mirror_writer_from_settings
 from app.settings import settings
@@ -162,7 +163,10 @@ async def _proposal(db: AsyncSession, job: QuestionJob, record: access.AccessRec
                 if not decision.is_allowed:
                     raise Refused(decision.reason or "you cannot schedule questions")
             await _check_room(db, record)
-        task = await proposals.accept(db, proposal, site_id=job.site_id, tz=tz, now=now)
+        # the copy is saved with the receiver's own company and sites, as their own routine is
+        company, site_ids = await routine_scope.saved_for(db, record, job.customer_code, job.site_id)
+        task = await proposals.accept(db, proposal, site_id=job.site_id, tz=tz, now=now,
+                                      company=company, site_ids=site_ids)
         text = f"added to your routines · {store.task_payload(task, tz)['when_text']} · {task.title}"
         await _audit(db, job, actor, "task.proposal.accepted", str(proposal.id), now,
                      f"{actor.name or actor.object_id} accepted {task.title} from {proposal.sender_name}")
@@ -209,6 +213,9 @@ async def _create(db: AsyncSession, job: QuestionJob, record: access.AccessRecor
             raise Refused(decision.reason or "you cannot schedule questions")
     await _check_room(db, record)
     until = payload.get("until")
+    # Step 3: Save the scope with the routine: the company in use and the sites of the view, so
+    # every later run reads what it was made for and nothing the owner was given since
+    company, site_ids = await routine_scope.saved_for(db, record, job.customer_code, site_id)
     try:
         task = await store.create(
             db, job.customer_code, owner_object_id=actor.object_id, owner_name=actor.name, kind=kind,
@@ -219,7 +226,8 @@ async def _create(db: AsyncSession, job: QuestionJob, record: access.AccessRecor
             # ticked unless the person unticked it (chunk 255)
             notify_bell=bool(payload.get("notify_bell", True)),
             until=datetime.fromisoformat(str(until).replace("Z", "+00:00")) if until else None,
-            created_via=str(payload.get("via") or "tab"), source=payload.get("source") or {})
+            created_via=str(payload.get("via") or "tab"), source=payload.get("source") or {},
+            company=company, site_ids=site_ids)
     except ValueError as exc:
         raise Refused(str(exc))
     # step 15: one word for both kinds, the clock says which it is

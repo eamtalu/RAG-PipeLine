@@ -115,7 +115,8 @@ def _refuse_answered(proposal: TeamsTaskProposal) -> None:
 
 
 async def accept(db: AsyncSession, proposal: TeamsTaskProposal, *, site_id: str | None,
-                 tz: ZoneInfo, now: datetime) -> TeamsTask:
+                 tz: ZoneInfo, now: datetime, company: str | None = None,
+                 site_ids: list[str] | None = None) -> TeamsTask:
     """Make the receiver's own routine from a waiting proposal; ValueError when it was answered
     or its time has passed since.
 
@@ -127,6 +128,8 @@ async def accept(db: AsyncSession, proposal: TeamsTaskProposal, *, site_id: str 
     task = await store.create(
         db, proposal.customer_code, owner_object_id=proposal.receiver_object_id,
         owner_name=proposal.receiver_name, tz=tz, now=now, site_id=site_id, target="me",
+        # the receiver's own scope (chunk 296), never the sender's
+        company=company, site_ids=site_ids,
         until=datetime.fromisoformat(str(until).replace("Z", "+00:00")) if until else None,
         created_via="proposal", source={"proposal_id": str(proposal.id)}, **fields)
     task.proposed_by, task.proposed_by_name = proposal.sender_object_id, proposal.sender_name
