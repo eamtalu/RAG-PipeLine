@@ -551,7 +551,7 @@ async def _advisories_loop(stop: asyncio.Event) -> None:
             pass
 
 
-async def _run_task_query(task) -> dict:
+async def _run_task_query(task, site_ids=None) -> dict:
     """A task's attached question answered as its owner (step 10): the same gateway as a Teams
     question, the owner's record deciding, no conversation memory.
 
@@ -574,6 +574,11 @@ async def _run_task_query(task) -> dict:
     # and always inside the sites the routine was saved for (chunk 296): a site its owner was
     # given since is not read, whatever the owner may see today
     within = routine_scope.within_for(task, within)
+    # the run's own frozen sites (chunk 297) narrow it once more: a run started from the
+    # Brighton view reads Brighton, whatever is selected by the time the model answers
+    if site_ids is not None:
+        frozen = set(site_ids) if within is None or within.all_sites else set(site_ids) & set(within.site_ids)
+        within = groups_store.GroupSites.of(False, sorted(frozen))
     # the run's trace id rides with the answer, so the routine's run row can name it (chunk 221)
     answer, trace_id = await _run_agent_traced(job, [], within=within)
     return {**answer, "trace_id": trace_id}

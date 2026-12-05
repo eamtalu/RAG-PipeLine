@@ -300,8 +300,12 @@ async def _routine_action(db: AsyncSession, job: QuestionJob, record: access.Acc
                 raise Refused(decision.reason or "you cannot run questions")
             if run_query is None:
                 raise Refused("questions cannot be run from here; try again in a moment")
-        run = await runner.run_by_hand(db, task, actor_object_id=actor.object_id, actor_name=actor.name, now=now,
-                                       run_query=run_query)
+        # the run stays inside the view it was started from: the site selected, or All sites
+        try:
+            run = await runner.run_by_hand(db, task, actor_object_id=actor.object_id, actor_name=actor.name,
+                                           now=now, run_query=run_query, view_site_id=job.site_id)
+        except ValueError as exc:
+            raise Refused(str(exc))
         first_line = (run.text or run.error or "").strip().split("\n", 1)[0][:160]
         text = f"ran · {task.title}" + (f" · {first_line}" if first_line else "")
         if run.outcome == "failed":

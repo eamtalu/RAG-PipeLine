@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime, timedelta, timezone
+from collections.abc import Mapping
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -15,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.persistence.models.task import SHOW_AS, TARGETS, TASK_KINDS, TeamsTask, TeamsTaskRun
 from app.services.tasks import specs
+from app.services.teams import scope_label
 
 ACTIONS = ("pause", "resume", "run_now", "done", "skip", "stop", "delete", "edit", "plan_again", "copy", "repeat")
 #: The actions the store applies to the row itself; run_now, done, skip, plan_again and copy are
@@ -233,10 +235,18 @@ async def purge_runs_before(db: AsyncSession, cutoff: datetime) -> int:
     return int(result.rowcount or 0)
 
 
-def run_payload(run: TeamsTaskRun, task: TeamsTask, tz: ZoneInfo, *, with_blocks: bool) -> dict:
-    """One run as the History view draws it (step 15)."""
+def run_payload(run: TeamsTaskRun, task: TeamsTask, tz: ZoneInfo, *, with_blocks: bool,
+                names: Mapping[str, str] | None = None) -> dict:
+    """One run as the History view draws it (step 15), with the scope it read and its label
+    (chunk 297). `names` are the data space's sites, id to name.
+
+    (a run of 915 for Brighton) -> {..., "company": "915", "site_ids": ["BRI"],
+    "scope_label": "Company 915 · Brighton"}
+    """
     text = (run.text or "").strip()
     return {
+        "company": run.company, "site_ids": list(run.site_ids) if run.site_ids is not None else None,
+        "scope_label": scope_label.text(run.company, run.site_ids, names=names or {}),
         "id": str(run.id), "task_id": str(task.id), "title": task.title, "kind": task.kind, "shape": shape_of(task),
         "trigger": run.trigger, "by_name": run.by_name, "by_object_id": run.by_object_id,
         "outcome": run.outcome, "text": text[:500], "note": run.note, "error": run.error,
@@ -263,10 +273,11 @@ def _without_blocks(last_result: dict | None) -> dict | None:
     return {k: v for k, v in last_result.items() if k != "blocks"}
 
 
-def task_payload(task: TeamsTask, tz: ZoneInfo) -> dict:
-    """One task as the tab draws it."""
+def task_payload(task: TeamsTask, tz: ZoneInfo, *, names: Mapping[str, str] | None = None) -> dict:
+    """One task as the tab draws it, with the label of the scope it is saved for (chunk 297)."""
     last = task.last_result or {}
     return {
+        "scope_label": scope_label.text(task.company, task.site_ids, names=names or {}),
         "id": str(task.id), "kind": task.kind, "shape": shape_of(task), "title": task.title, "note": task.note,
         "site_id": task.site_id, "company": task.company,
         "site_ids": list(task.site_ids) if task.site_ids is not None else None,

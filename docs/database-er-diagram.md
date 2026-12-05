@@ -1812,6 +1812,8 @@ erDiagram
         datetime started_at
         datetime finished_at
         string outcome "sent | done | skipped | missed | failed"
+        string company "nullable; the company the run read, decided when it started (chunk 297)"
+        jsonb site_ids "nullable; the sites the run read, decided when it started (chunk 297)"
         text text
         jsonb blocks
         text error

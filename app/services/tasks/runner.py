@@ -8,8 +8,10 @@ noted, not fired. Conditions ("when fill rate drops below") are watches since st
 
 from __future__ import annotations
 
+import inspect
 import logging
 import uuid
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable
 from zoneinfo import ZoneInfo
@@ -28,7 +30,7 @@ from app.services.tasks import mirror as tasks_mirror
 from app.services.tasks import scope as routine_scope
 from app.services.groups import store as groups_store
 from app.services.groups.store import Route
-from app.services.teams import bell
+from app.services.teams import bell, scope_label
 from app.services.teams.mirror import ChangeTracker, MirrorWriter
 from app.settings import settings
 
@@ -72,16 +74,60 @@ async def is_pointless(db: AsyncSession, task: TeamsTask) -> str | None:
     return None
 
 
-async def _out_of_scope(db: AsyncSession, task: TeamsTask) -> str | None:
-    """Why a run may not read what the routine was saved for, as its owner is now, or None.
+@dataclass(frozen=True)
+class Frozen:
+    """The scope one run reads, decided once when it starts, or why it may not run."""
 
-    (saved for Brighton, its owner lost Brighton) -> "its owner no longer has access to Brighton" ;
-    (saved for company 915, 920 in use now) -> "it belongs to company 915, ..." ; (in scope) -> None
+    company: str | None = None
+    site_ids: tuple[str, ...] | None = None
+    reason: str | None = None
+
+
+async def freeze_scope(db: AsyncSession, task: TeamsTask, *, view_site_id: str | None = None,
+                       is_by_hand: bool = False) -> Frozen:
+    """Decide what this run may read, as its owner is now: the saved sites the owner still has,
+    cut down to the view for a run by hand. Never a site outside the saved list.
+
+    (saved Brighton + Bicester, owner lost Bicester) -> Frozen("915", ("BRI",)) ;
+    (by hand from the Brighton view) -> Frozen("915", ("BRI",)) ; (by hand from London) -> ValueError ;
+    (owner lost every saved site) -> Frozen(reason="its owner no longer has access to ...")
     """
     owner = await access.access_record_for(db, task.customer_code, task.owner_object_id)
     if owner is None or not owner.is_active:
-        return "its owner no longer has access"
-    return (await routine_scope.for_run(db, task, owner)).reason
+        return Frozen(reason="its owner no longer has access")
+    decided = await routine_scope.for_run(db, task, owner)
+    if decided.reason:
+        return Frozen(reason=decided.reason)
+    # Step 1: A routine saved before routines had a scope reads as its owner does; the run
+    # still records the company it read and the one site it was made on, when it had one
+    if decided.is_legacy:
+        return Frozen(await scoped_data.company_for(db, task.customer_code),
+                      (task.site_id,) if task.site_id else None)
+    sites = decided.site_ids
+    # Step 2: A run by hand stays inside the view it was started from, and "All sites" means
+    # all of the routine's own sites, never more
+    if is_by_hand and view_site_id:
+        if view_site_id not in sites:
+            names = await scope_label.site_names(db, task.customer_code)
+            here = " or ".join([", ".join(names.get(s, s) for s in sites), scope_label.ALL_SITES])
+            raise ValueError(f"this routine is not about {names.get(view_site_id, view_site_id)}; open it from {here}")
+        sites = (view_site_id,)
+    return Frozen(task.company, sites)
+
+
+async def _ask(run_query: RunQuery, task: TeamsTask, site_ids: tuple[str, ...] | None) -> dict[str, Any]:
+    """Ask the routine's question inside the run's frozen sites. A runner that takes no sites (an
+    older one, or a test's) is asked as before.
+
+    (the consumer's runner, ("BRI",)) -> the answer read inside Brighton only
+    """
+    if "site_ids" in inspect.signature(run_query).parameters:
+        return await run_query(task, site_ids=site_ids)
+    return await run_query(task)
+
+
+def _listed(site_ids: tuple[str, ...] | None) -> list[str] | None:
+    return None if site_ids is None else list(site_ids)
 
 
 def notification_for(task: TeamsTask, text: str, blocks: list[dict], *, route: Route | None = None,
@@ -116,13 +162,17 @@ async def fire(db: AsyncSession, task: TeamsTask, *, now: datetime, tz: ZoneInfo
         if now - planned > catch_up:
             run.outcome, run.text = "missed", f"missed by {int((now - planned).total_seconds() // 3600)} h"
         else:
-            reason = await is_pointless(db, task) or await _out_of_scope(db, task)
+            # Step 1a: Decide once what this run may read and write it on the run, so the
+            # result is labelled and its delivery checked with what it actually read
+            frozen = await freeze_scope(db, task)
+            run.company, run.site_ids = frozen.company, _listed(frozen.site_ids)
+            reason = await is_pointless(db, task) or frozen.reason
             if reason:
                 run.outcome, run.text = "skipped", f"skipped: {reason}"
             else:
                 text, blocks = task.note or "", []
                 if task.query_text and run_query is not None:
-                    answer = await run_query(task)
+                    answer = await _ask(run_query, task, frozen.site_ids)
                     text = str(answer.get("answer") or "")
                     blocks = list(answer.get("blocks") or [])
                     run.trace_id = answer.get("trace_id")
@@ -202,15 +252,24 @@ def _last_result(run: TeamsTaskRun, now: datetime) -> dict[str, Any]:
 
 
 async def run_by_hand(db: AsyncSession, task: TeamsTask, *, actor_object_id: str, actor_name: str | None,
-                      now: datetime, run_query: RunQuery | None) -> TeamsTaskRun:
+                      now: datetime, run_query: RunQuery | None,
+                      view_site_id: str | None = None) -> TeamsTaskRun:
     """Run a routine now because the person asked (step 15): the ledger row says so, the question
     is answered as the owner, the clock is left alone (the next planned run still comes), and
     nothing is posted to a channel (the answer is theirs to read here).
 
     (check "short products today") -> run(trigger hand, outcome sent, the answer) ; (an action) -> run with its note
+
+    The run reads the routine's saved sites cut down to the view it was started from (chunk
+    297): `view_site_id` is that view's site, None for All sites. ValueError when the routine is
+    not about that site, or may not run at all.
     """
+    frozen = await freeze_scope(db, task, view_site_id=view_site_id, is_by_hand=True)
+    if frozen.reason:
+        raise ValueError(f"this routine cannot run: {frozen.reason}")
     run = TeamsTaskRun(id=uuid.uuid4(), task_id=task.id, customer_code=task.customer_code, planned_at=now,
-                       started_at=now, trigger="hand", by_object_id=actor_object_id, by_name=actor_name)
+                       started_at=now, trigger="hand", by_object_id=actor_object_id, by_name=actor_name,
+                       company=frozen.company, site_ids=_listed(frozen.site_ids))
     db.add(run)
     await db.flush()
     try:
@@ -218,7 +277,7 @@ async def run_by_hand(db: AsyncSession, task: TeamsTask, *, actor_object_id: str
         if task.query_text:
             if run_query is None:
                 raise RuntimeError("no question runner is wired here")
-            answer = await run_query(task)
+            answer = await _ask(run_query, task, frozen.site_ids)
             text = str(answer.get("answer") or "")
             blocks = list(answer.get("blocks") or [])
             run.trace_id = answer.get("trace_id")
