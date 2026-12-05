@@ -90,6 +90,12 @@
       "sk": "SITES#ADMIN",
       "ttl_seconds": null
     },
+    "site_checks": {
+      "is_company_keyed": true,
+      "pk": "EYE#{customer_code}",
+      "sk": "SITE#{site_id}#CHECKS",
+      "ttl_seconds": 3600
+    },
     "site_forecast": {
       "is_company_keyed": true,
       "pk": "EYE#{customer_code}",
@@ -1889,5 +1895,5 @@
       "type": "object"
     }
   },
-  "revision": "3.44"
+  "revision": "3.45"
 }

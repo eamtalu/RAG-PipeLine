@@ -48,6 +48,11 @@ Row types so far:
   last_seen_at}; `live_company` and `proposed_live`; `test_spaces`, each {code, name, companies};
   and `not_assigned` {calls, by_method, days}, the calls of the last 30 days that name no company.
   Rewritten after every company command and by the sweep. Nobody's reads depend on it yet.
+- site_checks (step 89, 3.45): the Health check page's checks for one site or for "all",
+  {site_id, scope, as_of, counts: {failing, watch, passing, no_data, not_set_up, judged, total},
+  checks: [{id, area, name, what, status, result, reason?, last_checked, runs, issue_count,
+  snoozed_count, issues: [{id, title, severity, status}], snoozed: [...]}]}. A check that is not
+  set up or has no data is not counted in `judged`, which the pass rate is taken over.
 - routine_templates (step 85, 3.43): one company's live templates, {company, as_of, templates:
   [{id, title, kind, query_text, note, show_as, when, when_text, company, site_ids (null = every
   site), scope_label, published_by_name, published_at}]}. Rewritten after every template command
@@ -165,6 +170,14 @@ KEY_LAYOUT: dict[str, KeySpec] = {
     #: filters it per record. Written with the access rows.
     "ask_catalogue": KeySpec(
         pk=f"{KEY_PREFIX}#{{customer_code}}", sk="ASK_CATALOGUE", ttl_seconds=None
+    ),
+    #: v2 phase 3 (step 89): the checks of the Health check page, per site and for "all": each
+    #: check's status, its words, its open and its snoozed issues; rewritten every five minutes
+    "site_checks": KeySpec(
+        pk=f"{KEY_PREFIX}#{{customer_code}}",
+        sk="SITE#{site_id}#CHECKS",
+        ttl_seconds=3600,
+        is_company_keyed=True,
     ),
     #: step 85: the templates an Admin published for one company, every site's and each site's own;
     #: the edge shows a person the ones about a site they have
