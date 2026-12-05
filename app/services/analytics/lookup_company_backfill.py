@@ -2,8 +2,8 @@
 
 A lookup value belongs to the WMS company of the call that told it. The values stored before
 that carry none, and a company session does not read a value with no company. They are tagged
-only when it is certain whose they are: every call the data space has ever stored names one and
-the same company. Otherwise they stay untagged, and a re-harvest (the lookup's own backfill)
+only when it is certain whose they are: every stored call that could have told a value (one that
+carries the key of a lookup source) names one and the same company. Otherwise they stay untagged, and a re-harvest (the lookup's own backfill)
 writes tagged values beside them from the calls that still exist. Used by
 scripts/backfill_lookup_company.py.
 """
@@ -25,22 +25,42 @@ class Report:
     tagged: int
 
 
-async def only_company(db: AsyncSession, customer_code: str) -> str | None:
-    """The one company every stored call of the data space names, or None when there is not
-    exactly one.
+#: The fact columns a lookup source may name as its key; any other name is an attribute.
+_KEY_COLUMNS = ("delivery_number", "item_number", "lot_number", "user_name", "warehouse", "transaction_name")
 
-    (every call names 701) -> "701" ; (701 and 702) -> None ; (701 and some with none on a
-    method a lookup reads) -> None ; (no calls) -> None
+
+async def only_company(db: AsyncSession, customer_code: str) -> str | None:
+    """The one company named by every stored call that could have told a lookup value, or None
+    when there is not exactly one.
+
+    (every such call names 701) -> "701" ; (701 and 702) -> None ; (701 and one with no company
+    that carries a key) -> None ; (701 and a failed call with no company and no key) -> "701",
+    because a call without the key told no value ; (no calls) -> None
     """
-    # Step 1: Only the methods a lookup harvests from count, because a sign-in or a server check
-    # with no company tells no lookup value and must not block the tagging
-    found = [company for (company,) in (await db.execute(text(
-        "SELECT DISTINCT f.company FROM analytics_facts f "
-        "WHERE f.customer_code = :cc AND f.method IN ("
-        "  SELECT DISTINCT s->>'method' FROM analytics_lookups l, "
-        "         jsonb_array_elements(l.attributes) a, jsonb_array_elements(a->'sources') s "
-        "  WHERE l.customer_code = :cc) LIMIT 3"), {"cc": customer_code})).all()]
-    return found[0] if len(found) == 1 and found[0] else None
+    # Step 1: The sources the data space's lookups read: (method, key field, read from a list)
+    sources = (await db.execute(text(
+        "SELECT DISTINCT s->>'method', s->>'key_field', coalesce((s->>'list')::boolean, false) "
+        "FROM analytics_lookups l, jsonb_array_elements(l.attributes) a, "
+        "     jsonb_array_elements(a->'sources') s WHERE l.customer_code = :cc"),
+        {"cc": customer_code})).all()
+    found: set[str | None] = set()
+    for method, key_field, is_list in sources:
+        # Step 2: Only a call that carries the source's key can have told a value. A list source
+        # keeps its key inside the response entries, not on the fact, so every call of it counts
+        if is_list:
+            carries_key = "TRUE"
+        elif key_field in _KEY_COLUMNS:
+            carries_key = f"nullif(f.{key_field}, '') IS NOT NULL"
+        else:
+            carries_key = "nullif(f.attributes ->> :key, '') IS NOT NULL"
+        rows = (await db.execute(text(
+            "SELECT DISTINCT f.company FROM analytics_facts f "
+            f"WHERE f.customer_code = :cc AND f.method = :method AND {carries_key} LIMIT 3"),
+            {"cc": customer_code, "method": method, "key": (key_field or "").removeprefix("attr:")})).all()
+        found.update(company for (company,) in rows)
+        if len(found) > 1:
+            return None
+    return next(iter(found)) if len(found) == 1 and None not in found else None
 
 
 #: How many values one statement tags; about a second of work on the live server's disk.

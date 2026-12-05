@@ -278,3 +278,17 @@ async def test_stored_lookup_values_stay_untagged_when_the_calls_are_not_one_com
         await db.commit()
     assert (report.company, report.tagged) == (None, 0)
     assert await _values() == {None: "Shop"}
+
+
+async def test_a_call_that_carries_no_key_does_not_stop_the_tagging():
+    # measured on the live server on 5 Dec 2026: one failed label print of 24 Sep names no company
+    # and carries no delivery number or any other field, so it told no lookup value
+    await _plant_untagged_value()
+    empty = _route(None, "x")
+    empty.attributes = {"__norm_v": 2}
+    empty.status = "error"
+    await fx.plant([_route("701"), empty])
+    async with async_session() as db:
+        report = await lookup_company_backfill.fill(db, CC)
+        await db.commit()
+    assert (report.company, report.tagged) == ("701", 1)
