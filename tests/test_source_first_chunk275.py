@@ -40,6 +40,8 @@ from app.services.teams.mirror import InMemoryMirrorWriter
 from app.services.watchlist import mirror as watch_mirror
 from app.services.watchlist import store as watch_store
 
+from tests.company_fixtures import COMPANY, enabled_company  # noqa: E402
+
 CC = "test_c275"
 TENANT = "tenant-275"
 SUPER = users.Actor.system("superadmin")
@@ -171,8 +173,11 @@ async def test_an_advisory_card_waits_until_the_advisory_is_written():
     async with async_session() as s:
         s.add(CustomerNotificationChannel(customer_code=CC, channel_type="teams", name="Ops",
                                           config={}, enabled=True))
+        # the advisories row is built inside the enabled company (chunk 287), so the space has
+        # one and the advisory names it
+        s.add(enabled_company(CC))
         advisory = Advisory(customer_code=CC, agent="stock", severity="high", title="Short pick BRI",
-                            dedup_key="k-275")
+                            dedup_key="k-275", company=COMPANY)
         s.add(advisory)
         await s.commit()
         advisory_id = advisory.id
