@@ -53,6 +53,16 @@ def company_of(db: AsyncSession) -> str | None:
     return None if scope is None or scope.is_closed else scope.company
 
 
+def closed_note(db: AsyncSession) -> str:
+    """Why this session reads no operational row, in words for a screen; empty when it reads.
+
+    (a session whose space has no company enabled) -> "no company is enabled for this data yet;
+    ..." ; (a session of company 701, or one never limited) -> ""
+    """
+    scope = db.info.get(SCOPE)
+    return scope.closed_reason if scope is not None and scope.is_closed else ""
+
+
 def tables_read(db: AsyncSession) -> set[str]:
     """Every table a limited session has read so far, for the run's trace.
 

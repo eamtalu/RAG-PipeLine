@@ -209,19 +209,8 @@ async def locations_matching(db: AsyncSession, customer_code: str, text: str, *,
 
 # ============================================================== measures
 
-async def company_for(db: AsyncSession, customer_code: str) -> str | None:
-    """The company a watch read is about: the one the session is limited to, else the data
-    space's one enabled company; None when there is not exactly one.
-
-    (a session of 701) -> "701" ; (an open session, 701 the only enabled company) -> "701" ;
-    (no company enabled, or two, or a session whose scope is closed) -> None
-    """
-    # Step 1: A limited session already says which company it reads, or that it reads none;
-    # it must not be asked for the company list, which is not a table a data scope may read
-    if scoped_data.is_limited(db):
-        return scoped_data.company_of(db)
-    enabled, _recorded = await access.company_census(db, customer_code)
-    return enabled[0] if len(enabled) == 1 else None
+#: The company a watch read is about (the session's, else the space's one enabled company).
+company_for = scoped_data.company_for
 
 
 def fill_rate(customer_code: str, site_id: str | None, *, company: str | None) -> dict | None:

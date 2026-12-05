@@ -135,7 +135,8 @@ async def backfill_day(cc: str, *, day: date, now: datetime, replace: bool = Fal
             counts["replaced"] = int(result.rowcount or 0)
         existing = await delivery_store.rows_for(db, cc, [s.delivery_number for s in states])
         for state in states:
-            if any(r.departure_date == day for r in existing.get(state.delivery_number, [])):
+            if any(r.departure_date == day and r.company == state.company
+                   for r in existing.get(state.delivery_number, [])):
                 counts["existing"] += 1
                 continue
             clock = clock_for(state)

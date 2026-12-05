@@ -1319,7 +1319,7 @@ erDiagram
     log_transactions ||..o{ analytics_at_risk_deliveries : "departures of past days read by the backfill (soft)"
 ```
 
-Unique keys: `analytics_at_risk_deliveries (customer_code, delivery_number, departure_date)`, `analytics_at_risk_route_profiles (customer_code, route, as_of_date)`, `analytics_at_risk_settings (customer_code)`, `analytics_at_risk_tenant_state (customer_code)`.
+Unique keys: `analytics_at_risk_deliveries (customer_code, company, delivery_number, departure_date)` (NULLS NOT DISTINCT; the company since chunk 290, because a delivery number is a WMS company's own), `analytics_at_risk_route_profiles (customer_code, company, warehouse, route, as_of_date)`, `analytics_at_risk_settings (customer_code)`, `analytics_at_risk_tenant_state (customer_code)`.
 Read indexes on the deliveries table: `(customer_code, departure_date, tier)` for the board and history, `(customer_code, departure_at) WHERE status = 'open'` for the close sweep, `(customer_code, checked_at DESC) WHERE checked_at IS NOT NULL` for the checked view, `(customer_code, route, departure_date)` for the profile aggregate.
 
 ### One writer per table
@@ -1396,7 +1396,7 @@ A new role's code is also inserted into the shared `access_roles`, so the foreig
 Every one of them is a real foreign key to the customer; the effective record a person gets is computed in `app/services/access/records.py` and mirrored to the edge.
 Since step 43 a person can be invited by email before they sign in: a `teams_users` row with status `pending` and no `object_id`, claimed at their first sign-in (`claimed_at`), expired after `TEAMS_INVITE_DAYS`.
 Emails are stored lower case and are unique per customer, and an invite must be to one of the `email_domains` on the customer's `teams_tenant_bindings`.
-Advisories (stage D, step 9) are what the agents found: `advisories` holds one row per thing (unique on `customer_code` + `dedup_key`), kept open while the agent keeps finding it, resolved with reason `cleared` when it stops, reopened on the same row when it returns, and moved by people to `acknowledged`, `snoozed`, `dismissed` or `resolved` with an `audit_events` line each (`advisory.<action>`; since step 17 one command may act on up to 50 at once, one line each); since step 17 each row says its `kind` and what it is `about` in words (`app/services/advisories/kinds.py`), so the tab groups the feed without parsing titles; `advisory_agents` is each agent's switch and cadence per customer, seeded from `app/services/advisories/registry.py` on the first tick (Delivery, Stock controller and Location on; the others off with a reason); `advisory_agent_runs` the ledger of every run with what it opened, resolved or raised.
+Advisories (stage D, step 9) are what the agents found: `advisories` holds one row per thing (unique on `customer_code` + `company` + `dedup_key`, NULLS NOT DISTINCT, since chunk 290), kept open while the agent keeps finding it, resolved with reason `cleared` when it stops, reopened on the same row when it returns, and moved by people to `acknowledged`, `snoozed`, `dismissed` or `resolved` with an `audit_events` line each (`advisory.<action>`; since step 17 one command may act on up to 50 at once, one line each); since step 17 each row says its `kind` and what it is `about` in words (`app/services/advisories/kinds.py`), so the tab groups the feed without parsing titles; `advisory_agents` is each agent's switch and cadence per customer, seeded from `app/services/advisories/registry.py` on the first tick (Delivery, Stock controller and Location on; the others off with a reason); `advisory_agent_runs` the ledger of every run with what it opened, resolved or raised.
 All three are real foreign keys to the customer; the agents read `analytics_at_risk_deliveries` and `analytics_facts`, never a table of their own.
 Notification groups (stage D, step 12) route what the agents and the schedules produce: `notification_groups` is a named route per customer (the topics it takes as a JSON list, the lowest severity it takes, enabled), `notification_group_channels` the Teams channels it posts to (`customer_notification_channels`, by webhook), `notification_group_members` the people who see it in the app; `teams_tasks.target_group_id` names the group a schedule posts to.
 Since chunk 247 (28 Nov 2026, migration `c5f0a8b2d4e9`, program step 3) a group is about some sites: every site of the customer (`notification_groups.all_sites`) or the ones listed in `notification_group_sites`.
@@ -1591,7 +1591,7 @@ erDiagram
 
     advisories {
         uuid id PK
-        string customer_code FK "customers; unique with dedup_key; indexed with status, opened_at"
+        string customer_code FK "customers; unique with company and dedup_key; indexed with status, opened_at"
         string site_id
         string company "nullable; the WMS company of the row the agent read, chunk 231"
         string agent "delivery | stock | location | ..."
@@ -1713,7 +1713,8 @@ erDiagram
     watches {
         uuid id PK
         string customer_code FK "customers"
-        string owner_object_id "unique with kind and entity_id while active"
+        string owner_object_id "unique with company, kind and entity_id while active"
+        string company "the enabled WMS company when the watch was added (chunk 290); NULL before that"
         string kind "delivery | route | location | zone | product | measure"
         string entity_id
         jsonb entity_ref "row id, locations, site"

@@ -57,7 +57,10 @@ class AnalyticsAtRiskDelivery(Base):
 
     __tablename__ = "analytics_at_risk_deliveries"
     __table_args__ = (
-        UniqueConstraint("customer_code", "delivery_number", "departure_date", name="uq_analytics_at_risk_deliveries_key"),
+        # One row per company, delivery and departure (chunk 290): a delivery number is the WMS
+        # company's own, so two companies of a data space can use the same one.
+        UniqueConstraint("customer_code", "company", "delivery_number", "departure_date",
+                         name="uq_analytics_at_risk_deliveries_key", postgresql_nulls_not_distinct=True),
         # The board and the history: one tenant, a day or a range of days, optionally one tier.
         Index("ix_analytics_at_risk_deliveries_board", "customer_code", "departure_date", "tier"),
         # The close sweep: the open rows whose departure has passed.

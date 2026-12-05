@@ -13,7 +13,7 @@ from datetime import date, datetime, timezone
 
 from app.config.database import async_session
 from app.services.analytics_at_risk import check_store
-from app.services import access
+from app.services import access, scoped_data
 from app.services.advisories import actions as advisory_actions
 from app.services.ask import demo as demo_actions
 from app.services.ask import forms as ask_forms
@@ -88,14 +88,17 @@ async def run_command(job: QuestionJob, *, run_query=None) -> str:
     departure_date = _departure_date(command.departure_date)
     now = datetime.now(timezone.utc)
     async with async_session() as db:
+        # the delivery is the enabled company's (chunk 290): another company of the data space
+        # can use the same delivery number, and a person's check must never land on its row
+        company = await scoped_data.company_for(db, job.customer_code)
         if command.kind == "at_risk_check":
             row = await check_store.check(db, job.customer_code, command.delivery_number, actor=actor, note=command.note,
-                                          now=now, departure_date=departure_date)
+                                          now=now, departure_date=departure_date, company=company)
             await db.commit()
             return f"checked · delivery {row.delivery_number} · {actor}"
         if command.kind == "at_risk_uncheck":
             row = await check_store.uncheck(db, job.customer_code, command.delivery_number, actor=actor, now=now,
-                                            departure_date=departure_date)
+                                            departure_date=departure_date, company=company)
             await db.commit()
             return f"check removed · delivery {row.delivery_number} · {actor}"
     raise ValueError(f"unknown command {command.kind!r}")

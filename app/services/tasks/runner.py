@@ -21,7 +21,7 @@ from app.persistence.models.advisory import Advisory
 from app.persistence.models.analytics_at_risk import AnalyticsAtRiskDelivery
 from app.persistence.models.task import TeamsTask, TeamsTaskRun
 from app.persistence.repositories.customer_repository import get_customer_timezone
-from app.services import access
+from app.services import access, scoped_data
 from app.services.notifications.events import NotificationEvent
 from app.services.tasks import store
 from app.services.tasks import mirror as tasks_mirror
@@ -57,10 +57,14 @@ async def is_pointless(db: AsyncSession, task: TeamsTask) -> str | None:
             departure = date.fromisoformat(str(rule.get("departure_date")))
         except (TypeError, ValueError):
             return None
+        company = await scoped_data.company_for(db, task.customer_code)
         row = await db.scalar(select(AnalyticsAtRiskDelivery).where(
             AnalyticsAtRiskDelivery.customer_code == task.customer_code,
             AnalyticsAtRiskDelivery.delivery_number == str(rule.get("delivery_number")),
-            AnalyticsAtRiskDelivery.departure_date == departure))
+            AnalyticsAtRiskDelivery.departure_date == departure,
+            # the enabled company's delivery (chunk 290): the same number of another company
+            # having gone must not silence this one's reminder
+            *(() if company is None else (AnalyticsAtRiskDelivery.company == company,))))
         if row is not None and row.status == "closed":
             return f"delivery {row.delivery_number} has gone"
         return None

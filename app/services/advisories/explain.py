@@ -95,8 +95,13 @@ async def short_releases(db: AsyncSession, customer_code: str, item: str, now: d
     return out
 
 
-async def delivery_facts(db: AsyncSession, customer_code: str, source: dict, tz: ZoneInfo) -> dict | None:
-    """The at-risk board's row for the delivery, in its own words."""
+async def delivery_facts(db: AsyncSession, customer_code: str, source: dict, tz: ZoneInfo, *,
+                         company: str | None = None) -> dict | None:
+    """The at-risk board's row for the delivery, in its own words; the advisory's own company's
+    row when it names one (chunk 290).
+
+    ({delivery D-1, departure 2 Oct}, company="702") -> 702's row of D-1 as facts ; (no row) -> None
+    """
     try:
         departure = datetime.fromisoformat(str(source.get("departure_date"))).date()
     except (TypeError, ValueError):
@@ -104,7 +109,8 @@ async def delivery_facts(db: AsyncSession, customer_code: str, source: dict, tz:
     row = await db.scalar(select(AnalyticsAtRiskDelivery).where(
         AnalyticsAtRiskDelivery.customer_code == customer_code,
         AnalyticsAtRiskDelivery.delivery_number == str(source.get("delivery_number")),
-        AnalyticsAtRiskDelivery.departure_date == departure))
+        AnalyticsAtRiskDelivery.departure_date == departure,
+        *(() if company is None else (AnalyticsAtRiskDelivery.company == company,))))
     if row is None:
         return None
     return {
@@ -144,7 +150,7 @@ async def explain(db: AsyncSession, customer_code: str, advisory_id: str, *, now
     elif source.get("kind") == "item":
         facts["short_releases_last_7_days"] = await short_releases(db, customer_code, str(source.get("item")), now)
     elif source.get("kind") == "delivery":
-        facts["delivery"] = await delivery_facts(db, customer_code, source, tz)
+        facts["delivery"] = await delivery_facts(db, customer_code, source, tz, company=row.company)
     return {
         "advisory": {"id": str(row.id), "agent": row.agent, "severity": row.severity, "status": row.status,
                      "site_id": row.site_id, "title": row.title, "evidence": row.evidence, "impact": row.impact,

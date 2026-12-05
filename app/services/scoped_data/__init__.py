@@ -7,11 +7,11 @@ and the persistence layer.
 """
 
 from app.services.scoped_data.registry import UnclassifiedTable, closed_tables
-from app.services.scoped_data.places import can_read, narrow, scope_for, sites_scope
+from app.services.scoped_data.places import can_read, company_for, narrow, scope_for, sites_scope, space_scope
 from app.services.scoped_data.scope import DataScope, Place
-from app.services.scoped_data.session import (company_of, is_limited, is_site_limited,
+from app.services.scoped_data.session import (closed_note, company_of, is_limited, is_site_limited,
                                               limit_session, open_session, scope_of, tables_read)
 
-__all__ = ["DataScope", "Place", "UnclassifiedTable", "can_read", "closed_tables", "company_of", "is_limited",
+__all__ = ["DataScope", "Place", "UnclassifiedTable", "can_read", "closed_note", "closed_tables", "company_for", "company_of", "is_limited",
            "is_site_limited", "limit_session", "narrow", "open_session", "scope_for", "scope_of",
-           "sites_scope", "tables_read"]
+           "sites_scope", "space_scope", "tables_read"]

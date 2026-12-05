@@ -20,31 +20,41 @@ SEVERITY_RANK = {s: i for i, s in enumerate(SEVERITIES)}
 
 
 async def reconcile(db: AsyncSession, customer_code: str, agent: str, findings: list[Finding], *,
-                    now: datetime, reannounce_after: timedelta | None = None) -> tuple[int, int]:
+                    now: datetime, reannounce_after: timedelta | None = None,
+                    company: str | None = None) -> tuple[int, int]:
     """Apply one run's findings: new ones open, repeated ones stay open and refresh, absent ones
     resolve; how many opened and resolved. A finding back within `reannounce_after` of its last
     announcement keeps its stamp (step 13), so a count that flaps is not a card every time.
+    `company` is the company the run read within (chunk 290): only that company's rows are
+    refreshed, reopened or resolved; without one the run owns every row of the agent, as before.
 
     (2 findings, 1 already open, 1 other open row) -> (1, 1) ; (same findings again) -> (0, 0)
+    ; (a run of 702 that found nothing, 701 has an open row) -> (0, 0), 701's row stays open
     """
-    # Step 1: Load this agent's live rows by dedup_key so repeats refresh rather than duplicate,
-    # otherwise the unique constraint fires and the tab shows the same problem twice
-    live = {row.dedup_key: row for row in (await db.execute(
-        select(Advisory).where(Advisory.customer_code == customer_code, Advisory.agent == agent,
-                               Advisory.status.in_(OPEN_STATUSES)))).scalars()}
+    # Step 1: Load this agent's live rows by company and dedup_key so repeats refresh rather
+    # than duplicate, otherwise the unique constraint fires and the tab shows the same problem
+    # twice. A run made inside one company loads that company's rows only, otherwise it would
+    # resolve another company's findings just because it cannot see them
+    mine = [Advisory.customer_code == customer_code, Advisory.agent == agent,
+            Advisory.status.in_(OPEN_STATUSES)]
+    if company is not None:
+        mine.append(Advisory.company == company)
+    live = {(row.company, row.dedup_key): row for row in (await db.execute(select(Advisory).where(*mine))).scalars()}
     opened = 0
-    seen: set[str] = set()
+    seen: set[tuple[str | None, str]] = set()
     for f in findings:
-        seen.add(f.dedup_key)
-        row = live.get(f.dedup_key)
+        seen.add((f.company, f.dedup_key))
+        row = live.get((f.company, f.dedup_key))
         if row is None:
             # Step 2: A finding resolved earlier may come back (a count variance recounted and
-            # found again); its old row is reopened so the history stays on one row
+            # found again); its old row is reopened so the history stays on one row. The row is
+            # the finding's own company's, never another company's with the same key
             row = await db.scalar(select(Advisory).where(Advisory.customer_code == customer_code,
+                                                         Advisory.company.is_not_distinct_from(f.company),
                                                          Advisory.dedup_key == f.dedup_key))
             if row is None:
                 row = Advisory(id=uuid.uuid4(), customer_code=customer_code, agent=agent, dedup_key=f.dedup_key,
-                               opened_at=now, status="open")
+                               company=f.company, opened_at=now, status="open")
                 db.add(row)
             else:
                 row.status, row.opened_at, row.resolved_at, row.resolved_reason = "open", now, None, None

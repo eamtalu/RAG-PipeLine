@@ -44,6 +44,14 @@ class ApplyStats:
     def as_dict(self) -> dict:
         return dict(self.__dict__)
 
+    def __add__(self, other: "ApplyStats") -> "ApplyStats":
+        """The counts of two passes together, for a tenant evaluated one company at a time.
+
+        >>> (ApplyStats(evaluated=2, created=1) + ApplyStats(evaluated=3)).as_dict()["evaluated"]
+        5
+        """
+        return ApplyStats(**{name: value + getattr(other, name) for name, value in self.__dict__.items()})
+
 
 def _rank(tier: str | None) -> int:
     return model.TIER_RANK[model.Tier(tier or "none")]
@@ -63,13 +71,21 @@ def history_entry(tier: model.Tier, at: datetime, minutes: Decimal, clock: model
 
 # ============================================================== reading rows
 
-async def rows_for(db: AsyncSession, cc: str, deliveries: Sequence[str]) -> dict[str, list[AnalyticsAtRiskDelivery]]:
-    """Every row (open or closed) for these delivery numbers, by number."""
+async def rows_for(db: AsyncSession, cc: str, deliveries: Sequence[str], *,
+                   company: str | None = None) -> dict[str, list[AnalyticsAtRiskDelivery]]:
+    """Every row (open or closed) for these delivery numbers, by number; one company's rows only
+    when a company is named, because a delivery number is a company's own (chunk 290).
+
+    (["D-1"]) -> {"D-1": [its rows of any company]} ; (["D-1"], company="701") -> 701's rows only
+    """
     out: dict[str, list[AnalyticsAtRiskDelivery]] = defaultdict(list)
     for i in range(0, len(deliveries), BATCH):
         batch = list(deliveries[i:i + BATCH])
-        rows = (await db.execute(select(AnalyticsAtRiskDelivery).where(
-            AnalyticsAtRiskDelivery.customer_code == cc, AnalyticsAtRiskDelivery.delivery_number.in_(batch)))).scalars().all()
+        stmt = select(AnalyticsAtRiskDelivery).where(
+            AnalyticsAtRiskDelivery.customer_code == cc, AnalyticsAtRiskDelivery.delivery_number.in_(batch))
+        if company is not None:
+            stmt = stmt.where(AnalyticsAtRiskDelivery.company == company)
+        rows = (await db.execute(stmt)).scalars().all()
         for row in rows:
             out[row.delivery_number].append(row)
     return dict(out)
@@ -152,12 +168,18 @@ def _clock_from_row(row: AnalyticsAtRiskDelivery, *, warn_before: timedelta, gon
 # ============================================================== apply
 
 async def apply(db: AsyncSession, cc: str, states: Iterable[model.DeliveryState], *, now: datetime, tz: tzinfo,
-                clock_for: Callable[[model.DeliveryState], model.RouteClock], rule_version: str) -> ApplyStats:
+                clock_for: Callable[[model.DeliveryState], model.RouteClock], rule_version: str,
+                company: str | None = None) -> ApplyStats:
     """Upsert one row per state and judge its tier. A delivery whose row for that departure is already
-    closed is left alone: the board still names it the next morning, and that is not news."""
+    closed is left alone: the board still names it the next morning, and that is not news. `company`
+    is the company the states were read within (chunk 290): only its rows are matched, so the same
+    delivery number of another company is another row.
+
+    (state D-1 of 701, a row D-1 of 702 exists) -> a new row for 701 ; (same state again) -> refreshed
+    """
     stats = ApplyStats()
     states = list(states)
-    existing = await rows_for(db, cc, [s.delivery_number for s in states])
+    existing = await rows_for(db, cc, [s.delivery_number for s in states], company=company)
     for state in states:
         departure_date = state.departure_at.astimezone(tz).date()
         rows = existing.get(state.delivery_number, [])
@@ -166,6 +188,7 @@ async def apply(db: AsyncSession, cc: str, states: Iterable[model.DeliveryState]
             if any(r.departure_date == departure_date for r in rows):
                 continue  # closed for this departure already
             row = AnalyticsAtRiskDelivery(customer_code=cc, delivery_number=state.delivery_number,
+                                          company=company if company is not None else state.company,
                                           departure_date=departure_date, departure_at=state.departure_at,
                                           tier="none", max_tier="none", tier_history=[], rule_version=rule_version,
                                           last_evaluated_at=now)
@@ -191,18 +214,23 @@ async def apply(db: AsyncSession, cc: str, states: Iterable[model.DeliveryState]
 
 # ============================================================== closing
 
-async def close_due(db: AsyncSession, cc: str, states: Mapping[str, model.DeliveryState], *, now: datetime,
+async def close_due(db: AsyncSession, cc: str, states: Mapping[tuple[str | None, str], model.DeliveryState], *,
+                    now: datetime,
                     grace: timedelta, tz: tzinfo, warn_before: timedelta = timedelta(minutes=30),
                     gone_after: timedelta = timedelta(minutes=20)) -> int:
     """Close every open row whose WMS departure plus `grace` has passed (the van is hours gone by then).
     The latest state, when the board still has one, refreshes the progress first so a load that landed
     after the last evaluation counts. The final tier is judged at `now`: a row still open closes
-    `left_behind`."""
+    `left_behind`. `states` is keyed by (company, delivery number), so a row is refreshed from its
+    own company's state only (chunk 290); every due row closes, whatever its company.
+
+    (open rows D-1 of 701 and of 702, states {("702", "D-1"): ...}) -> 2, 701's row closes as stored
+    """
     closed = 0
     for row in await open_rows(db, cc):
         if row.departure_at + grace > now:
             continue
-        state = states.get(row.delivery_number)
+        state = states.get((row.company, row.delivery_number))
         if state is not None and state.departure_at.astimezone(tz).date() == row.departure_date:
             _write_progress(row, state)
         state = state_from_row(row)

@@ -25,6 +25,10 @@ It answers one question: which rows may this run read.
 ## The company (chunk 279)
 
 - A scope built for a person, or for a group's sites, names one company: the one enabled company of its data space (`access.company_census`).
+- A caller that names a data space and nobody in it (the standalone web app, which has no sign-in) gets `space_scope`: the one enabled company, every site.
+  It cannot be limited to a person's sites, because the server does not know who is asking.
+  A data space with no company recorded has no such scope and is read as before; one with companies recorded but not exactly one enabled is closed.
+- `company_for` names the company a lookup by key is about (a delivery number, an advisory key, a watch): the session's own, else the data space's one enabled company.
 - Every table that carries a company is then read by it, for a person with every site as well as for a person limited to sites.
   Example: an Admin with every site asks for today's picks and gets company 701's picks, never company 702's that arrived in the same data space.
   Example: a supervisor of a site whose warehouse code exists under two companies reads the rows of the enabled company only.
