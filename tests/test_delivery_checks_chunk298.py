@@ -323,3 +323,21 @@ async def test_a_group_made_before_groups_had_a_company_can_be_approved_for_one(
     assert await scope_backfill.fill_groups(space, CC, company="701", dry_run=True) == 1
     assert await scope_backfill.fill_groups(space, CC, company="701") == 1
     assert (old.company, old.all_sites, kept.company) == ("701", True, "702")
+
+
+# ==================================================== chunk 300: the company is shown, nothing more
+
+
+async def test_the_groups_row_names_the_company_each_group_is_approved_for(space):
+    """Display only: the Admin screen reads the company from the row; what may be posted is
+    still decided by check_destination, which this does not touch."""
+    from app.services.groups import mirror as groups_mirror
+    approved = await _group(space, "Approved", company="701", sites=("AAA",))
+    older = await _group(space, "Older", company=None, sites=("AAA",))
+    row = await groups_mirror.groups_payload(space, CC, now=NOW)
+    shown = {g["name"]: (g["company"], g["scope_label"]) for g in row["groups"]}
+    assert shown == {"Approved": ("701", "Company 701 · Alpha"), "Older": (None, None)}
+    # the checks before a post are as they were: the older group still receives nothing of 701
+    assert await delivery.check_destination(space, CC, company="701", site_ids=["AAA"], group_id=approved.id) is None
+    assert "has no company set" in await delivery.check_destination(
+        space, CC, company="701", site_ids=["AAA"], group_id=older.id)
