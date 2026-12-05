@@ -9,6 +9,10 @@ Since program step 3 a person also sets a routine up for colleagues (`task_propo
 whom accepts or declines it (`task_proposal_answer`); the sender withdraws one not yet answered
 (`task_proposal_withdraw`). And a person has at most as many active routines as the customer
 allows, whichever way a routine would become active.
+
+Since chunk 299 an Admin publishes a routine as a template (`template_publish`) and retires one
+(`template_retire`); a template never runs. A person adopts one with `task_create` naming it,
+which makes their own routine in their own scope, shown to them.
 """
 
 from __future__ import annotations
@@ -21,13 +25,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config.database import async_session
 from app.persistence.repositories.customer_repository import get_customer_timezone
-from app.services import access, preferences
+from app.services import access, preferences, scoped_data
 from app.services.teams.command_outcome import CommandOutcome, Refused, receipt
-from app.services.tasks import delivery, forms, proposals, runner, specs, store
+from app.services.tasks import delivery, forms, proposals, runner, specs, store, templates
 from app.services.tasks import mirror as tasks_mirror
 from app.services.tasks import scope as routine_scope
 from app.services.teams.contracts import QuestionJob
 from app.services.teams.mirror import MirrorWriter, build_mirror_writer_from_settings
+from app.services.teams import scope_label
 from app.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -35,7 +40,9 @@ logger = logging.getLogger(__name__)
 FORM_IDS = ("new_reminder", "new_schedule")
 OWN_KINDS = ("task_create", "task_update")
 PROPOSAL_KINDS = ("task_propose", "task_proposal_answer", "task_proposal_withdraw")
-KINDS = OWN_KINDS + PROPOSAL_KINDS
+TEMPLATE_KINDS = ("template_publish", "template_retire")
+KINDS = OWN_KINDS + PROPOSAL_KINDS + TEMPLATE_KINDS
+ADMIN_ROLE = "admin"
 
 
 async def run(job: QuestionJob, *, session_factory=None, mirror: MirrorWriter | None = None,
@@ -74,6 +81,8 @@ async def run(job: QuestionJob, *, session_factory=None, mirror: MirrorWriter | 
             text, task, undo = await _create(db, job, record, actor, payload, now, tz)
         elif command.kind == "task_update":
             text, task, undo = await _update(db, job, record, actor, payload, now, tz, run_query=run_query)
+        elif command.kind in TEMPLATE_KINDS:
+            text, task, undo = await _template(db, job, record, actor, payload, now)
         else:
             text, task, undo, others = await _proposal(db, job, record, actor, payload, now, tz)
             touched += others
@@ -81,6 +90,14 @@ async def run(job: QuestionJob, *, session_factory=None, mirror: MirrorWriter | 
         # Step 2: Mirror the rows now; a failed mirror is a line, the loop rewrites it
         writer = mirror if mirror is not None else build_mirror_writer_from_settings()
         if writer is not None:
+            # a template command changes the company's list, not anyone's routines
+            if command.kind in TEMPLATE_KINDS:
+                touched = []
+                try:
+                    await templates.mirror_company(db, writer, job.customer_code, now=now)
+                except Exception:
+                    logger.warning("templates of %s not mirrored after %s", job.customer_code, command.kind,
+                                   exc_info=True)
             for object_id in dict.fromkeys(touched):
                 try:
                     await tasks_mirror.mirror_user(db, writer, job.customer_code, object_id, now=now)
@@ -175,6 +192,63 @@ async def _proposal(db: AsyncSession, job: QuestionJob, record: access.AccessRec
         raise Refused(str(exc))
 
 
+async def _template(db: AsyncSession, job: QuestionJob, record: access.AccessRecord, actor: access.Actor,
+                    payload: dict, now: datetime):
+    """Publish a template or retire one; the line, the template, and no undo.
+
+    (template_publish by Ada, every site) -> "published as a template for Company 701 · All sites · …" ;
+    (template_retire) -> "template retired · …" ; (by anyone but an Admin) -> Refused
+    """
+    kind = job.command.kind
+    is_publish = kind == "template_publish"
+    # Step 1: Only an Admin offers a routine to everyone or takes one back, because a template
+    # is seen across sites its publisher's colleagues may not share
+    if record.role_code != ADMIN_ROLE:
+        raise Refused(f"only an Admin {'publishes' if is_publish else 'retires'} a template")
+    if not is_publish:
+        template = await templates.get(db, job.customer_code, str(payload.get("template_id") or ""))
+        if template is None:
+            raise Refused("that template no longer exists")
+        if template.retired_at is None:
+            template.retired_at, template.retired_by = now, actor.object_id
+        text = f"template retired · {template.fields.get('title')}"
+        await _template_audit(db, job, actor, "template.retired", str(template.id), text, now)
+        return text, template, None
+    # Step 2: A template belongs to the company in use; with none there is nothing to publish for
+    company = await scoped_data.company_for(db, job.customer_code)
+    if not company:
+        raise Refused("no company is in use in this data space, so there is nothing to publish a template for")
+    # Step 3: Made from one of the Admin's own routines, it takes what the routine asks and
+    # never who owns it, where it is sent or which sites it reads
+    source = payload
+    if payload.get("task_id"):
+        task = await store.get(db, job.customer_code, str(payload["task_id"]))
+        if task is None:
+            raise Refused("that routine no longer exists")
+        if task.owner_object_id != actor.object_id:
+            raise Refused("that routine is not yours")
+        source = templates.fields_from_task(task)
+    try:
+        fields = templates.clean_fields(source)
+        site_ids = await templates.clean_sites(db, job.customer_code, payload.get("site_ids"))
+    except ValueError as exc:
+        raise Refused(str(exc))
+    template = await templates.publish(db, job.customer_code, actor=actor, company=company, site_ids=site_ids,
+                                       fields=fields, now=now)
+    label = scope_label.text(company, site_ids, names=await scope_label.site_names(db, job.customer_code))
+    text = f"published as a template for {label} · {fields['title']}"
+    await _template_audit(db, job, actor, "template.published", str(template.id), text, now)
+    return text, template, None
+
+
+async def _template_audit(db: AsyncSession, job: QuestionJob, actor: access.Actor, action: str,
+                          subject_id: str, text: str, now: datetime) -> None:
+    await access.record_audit_event(
+        db, job.customer_code, actor_object_id=actor.object_id, actor_name=actor.name, action=action,
+        decision="allowed", subject_kind="task_template", subject_id=subject_id, site_id=job.site_id,
+        request_id=job.job_id, text=f"{actor.name or actor.object_id}: {text}", at=now)
+
+
 async def _audit(db: AsyncSession, job: QuestionJob, actor: access.Actor, action: str, subject_id: str,
                  now: datetime, text: str) -> None:
     await access.record_audit_event(
@@ -216,6 +290,20 @@ async def _create(db: AsyncSession, job: QuestionJob, record: access.AccessRecor
     # Step 3: Save the scope with the routine: the company in use and the sites of the view, so
     # every later run reads what it was made for and nothing the owner was given since
     company, site_ids = await routine_scope.saved_for(db, record, job.customer_code, site_id)
+    # Step 3b: Made from a template, it must be one this person may use here; the routine is
+    # theirs alone, kept inside the template's sites, and starts with no destination, because
+    # a template never carries one
+    if payload.get("template_id"):
+        template = await templates.get(db, job.customer_code, str(payload["template_id"]))
+        refusal = templates.refusal_for(template, record, company=company, view_site_id=site_id,
+                                        names=await scope_label.site_names(db, job.customer_code))
+        site_ids = templates.adopted_sites(template, site_ids) if refusal is None else site_ids
+        if refusal is None and not site_ids:
+            refusal = "this template is not for any of your sites"
+        if refusal:
+            raise Refused(refusal)
+        payload = {**payload, "target": "me", "target_group_id": None, "via": "template",
+                   "source": {"template_id": str(template.id)}}
     # Step 4: A destination is checked apart from the owner and the scope: the group must be
     # approved for this company and cover every site the routine reads, or it is not saved
     if str(payload.get("target") or "me") == "channel":

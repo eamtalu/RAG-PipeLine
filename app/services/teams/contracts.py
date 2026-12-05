@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, model_validator
 #: Logged by both sides at start-up, so an operator can see which revision each runs. The
 #: schema_version fields below stay: every addition since v2 is optional, so an older side
 #: ignores what it does not know and a newer side fills in defaults.
-CONTRACT_REVISION = "3.42"
+CONTRACT_REVISION = "3.43"
 
 
 def _now() -> datetime:
@@ -68,6 +68,12 @@ def _now() -> datetime:
 #:   program step 3: a routine set up for a colleague is a proposal; accepting makes it the
 #:   colleague's own routine, declining removes it, its sender withdraws one not yet answered.
 #:   A USER#<id>#TASKS row carries `proposals` {waiting, sent}, `people` and `limit`.)
+#: template_publish {task_id? | kind, title, when?, query_text?, note?, show_as?; site_ids?: [id]}
+#:   ; template_retire {template_id} (3.43, step 85: an Admin publishes a routine as a template for
+#:   the company in use, for every site (no site_ids) or for the sites named. A template is not a
+#:   routine: it never runs and never carries an owner, a destination or a schedule in force. A
+#:   person adopts one with task_create {..., template_id}, which makes their own routine in
+#:   their own scope. The ROUTINE_TEMPLATES row lists the company's live templates.)
 #:   preference_set / preference_reset with `customer: true` also take area `routines`
 #:   {max_active: 1..100}, how many active routines one person may have.
 #: group_set {group_id?, name, topics, min_severity, channel_ids, members, max_per_hour?} (step 12;
@@ -134,6 +140,8 @@ ACCESS_COMMAND_KINDS = (
     "task_propose",
     "task_proposal_answer",
     "task_proposal_withdraw",
+    "template_publish",
+    "template_retire",
     "group_set",
     "group_delete",
     "group_join",
@@ -188,6 +196,8 @@ class Command(BaseModel):
         "task_propose",
         "task_proposal_answer",
         "task_proposal_withdraw",
+        "template_publish",
+        "template_retire",
         "group_set",
         "group_delete",
         "group_join",
