@@ -32,17 +32,20 @@ class Site:
 
 
 @asynccontextmanager
-async def company_reader(db: AsyncSession, customer_code: str, *,
+async def company_reader(db: AsyncSession, customer_code: str, *, site: "Site | None" = None,
                          session_factory=None) -> AsyncIterator[AsyncSession]:
-    """A short session that reads inside the data space's enabled company, every site of it, for
-    a sweep that builds page rows for nobody in particular.
+    """A short session that reads inside the data space's enabled company, for a sweep that
+    builds page rows for nobody in particular: every site of the company, or one site when the
+    row is a site's.
 
     ("acme" with 701 enabled) -> a session whose selects return 701's rows only ;
+    (site BRI) -> 701's rows of Brighton only, and no company-wide forecast ;
     ("acme" with no company enabled, or two) -> a session that reads no operational row
     """
     from app.config.database import async_session
 
-    scope = await scoped_data.sites_scope(db, customer_code, all_sites=True, site_ids=())
+    scope = await scoped_data.sites_scope(db, customer_code, all_sites=site is None,
+                                          site_ids=() if site is None else (site.site_id,))
     async with scoped_data.open_session(session_factory or async_session, scope) as reader:
         yield reader
 

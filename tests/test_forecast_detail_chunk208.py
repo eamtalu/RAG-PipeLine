@@ -122,9 +122,12 @@ async def test_a_sites_row_reads_that_warehouses_series_and_names_what_is_for_al
         site_lines = await _web_series(db, "lines", "warehouse", "BRI")
     assert row["site_id"] == "BRI" and row["scope"] == "Brighton"
     assert row["series"]["lines"]["day"] == [forecast_detail.slim(p) for p in site_lines["grains"]["day"]["points"]]
-    # pickers per hour, the shifts, the transactions, the items and the accuracy exist for the whole
-    # customer only, and the row says so rather than letting them pass for the site's
-    assert row["all_sites_panels"] == ["accuracy", "hourly_pickers", "heatmap", "by_transaction", "items"]
+    # chunk 289: a site's row no longer shows any panel read for all sites. Its accuracy, pickers
+    # and shifts are the site's own; the transactions and the items exist for the whole company
+    # only, so they are left out and named
+    assert row["all_sites_panels"] == [] and row["withheld_panels"] == ["by_transaction", "items"]
+    assert row["items"] == [] and row["by_transaction"] == {"lines": [], "units": []}
+    assert row["accuracy"]["subject_kind"] == "warehouse" and row["accuracy"]["subject"] == "BRI"
 
 
 # ==================================================== 3. the row fits a DynamoDB item
