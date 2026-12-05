@@ -306,3 +306,48 @@ async def test_the_active_watch_key_holds_the_company(space):
     definition = await space.scalar(text("select indexdef from pg_indexes where indexname = 'uq_watches_active'"))
     assert "(customer_code, owner_object_id, company, kind, entity_id) NULLS NOT DISTINCT" in definition
     assert "WHERE" in definition and "active" in definition
+
+
+# ==================================================== 7. the watches stored before they had a company
+
+
+async def _old_watch(db, entity: str = "D-100") -> None:
+    from app.persistence.models.watch import Watch
+    db.add(Watch(customer_code=CC, owner_object_id="u-1", kind="delivery", entity_id=entity, label=entity,
+                 status="active", created_at=NOW, updated_at=NOW))
+    await db.flush()
+
+
+async def _fact_of(db, company: str | None) -> None:
+    import uuid
+
+    from app.persistence.models.analytics_fact import AnalyticsFact
+    db.add(AnalyticsFact(customer_code=CC, source_transaction_id=uuid.uuid4(), source_started_at=NOW,
+                         event_time=NOW, source_version_hash="h" * 64, item_number="i", company=company,
+                         warehouse="AAA"))
+    await db.flush()
+
+
+async def test_old_watches_take_the_enabled_company_when_it_is_the_only_one_the_data_names(space):
+    from app.services.watchlist import company_backfill
+    db = space
+    await _enable(db, "701")
+    await _old_watch(db)
+    await _fact_of(db, "701")
+    await _fact_of(db, None)  # a call with no company (a server check) does not block it
+    assert await company_backfill.fill(db, CC, dry_run=True) == ("701", 1)
+    assert await _listed(db) == [(None, "D-100")]
+    assert await company_backfill.fill(db, CC) == ("701", 1)
+    assert await _listed(db) == [("701", "D-100")]
+
+
+async def test_old_watches_stay_untagged_when_the_data_names_two_companies_or_none_is_enabled(space):
+    from app.services.watchlist import company_backfill
+    db = space
+    await _old_watch(db)
+    await _fact_of(db, "701")
+    assert await company_backfill.fill(db, CC) == (None, 0)  # no company enabled
+    await _enable(db, "701")
+    await _fact_of(db, "702")
+    assert await company_backfill.fill(db, CC) == (None, 0)  # the data names two companies
+    assert await _listed(db) == [(None, "D-100")]

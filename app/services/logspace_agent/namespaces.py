@@ -12,6 +12,7 @@ from typing import Any, Mapping
 from app.agent.capabilities.spec import Namespace, ToolSpec
 from app.agent.contracts import AgentRequest, ExecutionContext
 from app.config.database import SessionFactory, async_session
+from app.services import scoped_data
 from app.services.log_feed.scope import FeedScope, describe, scope_from
 from app.services.logspace_agent.tools import LOGSPACE_TOOLS, run_logspace_tool
 
@@ -36,7 +37,11 @@ def logspace_namespace(session_factory: SessionFactory = async_session) -> Names
     async def run(
         context: ExecutionContext, request: AgentRequest, name: str, args: Mapping[str, Any]
     ) -> str:
-        async with session_factory() as db:
+        # A request that carries a data scope (the web's: the enabled company, chunk 293) reads
+        # through it, so the tools never return a call of another company or of none
+        scope = getattr(request, "data_scope", None)
+        opened = session_factory() if scope is None else scoped_data.open_session(session_factory, scope)
+        async with opened as db:
             return await run_logspace_tool(
                 name,
                 dict(args),

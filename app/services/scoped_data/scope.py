@@ -31,6 +31,9 @@ class DataScope:
     #: The one enabled company of the data space (chunk 279). Every table that carries a company
     #: is read by it. None is a caller with no person behind it, which reads as before.
     company: str | None = None
+    #: A caller with no sign-in, such as the standalone web app (chunk 293): the server does not
+    #: know who is asking, so a log line that belongs to no call, and so to no company, is not read.
+    is_unsigned: bool = False
     #: Why nothing may be read, in words for the person; empty when the scope is open.
     closed_reason: str = ""
 

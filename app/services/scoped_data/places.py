@@ -134,4 +134,4 @@ async def space_scope(db: AsyncSession, customer_code: str) -> DataScope | None:
     enabled, recorded = await access.company_census(db, customer_code)
     if not recorded:
         return None
-    return await _within_company(db, DataScope.for_system(customer_code))
+    return await _within_company(db, replace(DataScope.for_system(customer_code), is_unsigned=True))
