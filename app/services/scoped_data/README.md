@@ -37,7 +37,10 @@ It answers one question: which rows may this run read.
 - A read that must never add two companies together asks the session first: `scoped_data.company_of(db)` names the one company the session reads within, or nothing (chunk 283).
   Example: the library's sweep builds the Handheld sign-ins report through a session of the site's scope, so Brighton's row holds company 701's Brighton sign-ins.
   Example: the same builder given an open session returns no sign-ins report at all, instead of a figure that mixes companies.
-- Tables with no company column (the forecast, the fact ledger, conversations) are not limited by company yet; the forecast gains it in stage 2d.
+- The forecast is made per company (chunk 284): its four tables carry the company, a company scope reads its own company's rows, and a forecast row with no company is read by no company scope.
+  Example: an Admin of company 701 opens the forecast and sees 701's lines per day, learned from 701's picks only.
+  Example: a supervisor of site AAA in company 701 reads the AAA forecast of 701, never the AAA forecast of 702.
+- Tables with no company column (the fact ledger, conversations) are not limited by company.
 
 ## Adding a table
 

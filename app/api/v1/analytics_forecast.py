@@ -74,7 +74,8 @@ async def _as_of(db: AsyncSession, cc: str, tz: ZoneInfo) -> tuple[date, object 
 
 
 def _run_json(run) -> dict:
-    return {"run_id": str(run.id), "status": run.status, "trigger": run.trigger, "as_of_date": run.as_of_date.isoformat(),
+    return {"run_id": str(run.id), "company": run.company, "status": run.status, "trigger": run.trigger,
+            "as_of_date": run.as_of_date.isoformat(),
             "model_version": run.model_version, "created_at": run.created_at.isoformat(),
             "started_at": run.started_at.isoformat() if run.started_at else None,
             "finished_at": run.finished_at.isoformat() if run.finished_at else None,
@@ -397,24 +398,46 @@ async def list_subjects(subject_kind: str = "transaction_name", metric: str = "l
 @router.post("/runs", status_code=202)
 async def trigger_run(body: dict = Body(default={}), customer: str = Depends(get_current_customer),
                       db: AsyncSession = Depends(get_session)):
-    """Run the forecast for this tenant now. 202 + a poll URL; 409 while one is already in progress."""
+    """Run the forecast for this tenant now, one run per company that gets a forecast (chunk 284).
+    202 + a poll URL for the first run; 409 while one is in progress or when no company is enabled.
+
+    (a space with 701 enabled) -> 202, one run for 701 ; (companies known, none enabled) -> 409
+    """
     tz = await _tz(db, customer)
     as_of_text = (body or {}).get("as_of_date")
     try:
         as_of = date.fromisoformat(as_of_text) if as_of_text else _now().astimezone(tz).date() - timedelta(days=1)
     except ValueError:
         raise HTTPException(422, detail="as_of_date must be YYYY-MM-DD")
-    existing = await run_store.running(db, customer)
-    if existing is not None:
-        raise HTTPException(409, detail={"message": "A forecast run is already in progress for this logspace",
-                                         "run_id": str(existing.id)})
-    run = await run_store.create(db, customer, as_of_date=as_of, trigger="manual", model_version=MODEL_VERSION)
+    # Step 1: Find the companies to forecast, because a space is forecast one company at a time
+    # and one with companies but none enabled must not be forecast as a blend
+    companies = await runner.forecast_companies(db, customer)
+    if not companies:
+        raise HTTPException(409, detail={"message": "No company is enabled for this logspace, so there is "
+                                                    "nothing to forecast. Enable a company first."})
+    for company in companies:
+        existing = await run_store.running(db, customer, company=company)
+        if existing is not None:
+            raise HTTPException(409, detail={"message": "A forecast run is already in progress for this logspace",
+                                             "run_id": str(existing.id)})
+    # Step 2: Queue every run before any starts, so the reply can name them all
+    runs = [await run_store.create(db, customer, as_of_date=as_of, trigger="manual", model_version=MODEL_VERSION,
+                                   company=company) for company in companies]
     await db.commit()
-    task = asyncio.create_task(runner.run_tenant(customer, as_of_date=as_of, trigger="manual", run_id=run.id))
-    _run_tasks[str(run.id)] = task
-    task.add_done_callback(lambda t, rid=str(run.id): _run_tasks.pop(rid, None))
-    return {"run_id": str(run.id), "status": "queued", "as_of_date": as_of.isoformat(),
-            "poll": f"/api/v1/analytics/forecast/runs/{run.id}"}
+    queued = [(run.id, run.company) for run in runs]
+
+    async def _run_each() -> None:
+        # one after the other: they share the tenant's write lock and the server's disk
+        for run_id, company in queued:
+            await runner.run_tenant(customer, as_of_date=as_of, trigger="manual", run_id=run_id, company=company)
+
+    first = str(queued[0][0])
+    task = asyncio.create_task(_run_each())
+    _run_tasks[first] = task
+    task.add_done_callback(lambda t, rid=first: _run_tasks.pop(rid, None))
+    return {"run_id": first, "status": "queued", "as_of_date": as_of.isoformat(),
+            "poll": f"/api/v1/analytics/forecast/runs/{first}",
+            "runs": [{"run_id": str(run_id), "company": company} for run_id, company in queued]}
 
 
 @router.get("/runs/{run_id}")

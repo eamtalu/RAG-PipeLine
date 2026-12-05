@@ -3,6 +3,11 @@
 A prediction is keyed by what it is about, how far ahead, and when it is for. Re-running the same
 night upserts in place; the next night writes a NEW row for the same target at a shorter horizon.
 That is the design, not duplication: it is how "how good were we a week out" can be answered.
+
+Chunk 284: a forecast is made per company. The writers and the scoring read take the `company`
+of the run and keep to its rows (None is a whole data space's forecast, and matches only rows
+with no company). The page reads take none: a person's session is limited to their company by
+the data scope, which is what decides whose forecast a reader sees.
 """
 
 from __future__ import annotations
@@ -66,11 +71,14 @@ def _chunks(rows: Sequence, size: int):
         yield rows[i:i + size]
 
 
-async def upsert(db: AsyncSession, cc: str, rows: Sequence[PredictionRow]) -> int:
-    """Insert or replace by the unique key. Returns how many rows were sent."""
+async def upsert(db: AsyncSession, cc: str, rows: Sequence[PredictionRow], *, company: str | None = None) -> int:
+    """Insert or replace by the unique key, under the run's company. Returns how many rows were sent.
+
+    (3 rows, company "701") -> 3, and 702's rows for the same subjects are left alone
+    """
     for chunk in _chunks(list(rows), BATCH):
         stmt = pg_insert(AnalyticsPrediction).values([{
-            "id": uuid.uuid4(), "customer_code": cc, "metric": r.metric, "grain": r.grain,
+            "id": uuid.uuid4(), "customer_code": cc, "company": company, "metric": r.metric, "grain": r.grain,
             "subject_kind": r.subject_kind, "subject": r.subject, "horizon": r.horizon,
             "model_version": r.model_version, "target_at": r.target_at, "predicted_at": r.predicted_at,
             "value": r.value, "p10": r.p10, "p90": r.p90, "detail": r.detail, "run_id": r.run_id,
@@ -140,17 +148,20 @@ def bucket_close(target_at: datetime, grain: str, tz: tzinfo) -> datetime:
 
 
 async def scorable_page(db: AsyncSession, cc: str, *, since: datetime, until: datetime, tz: tzinfo,
-                        after: ScoreCursor | None, limit: int = 5000,
+                        after: ScoreCursor | None, limit: int = 5000, company: str | None = None,
                         ) -> tuple[list[Row], ScoreCursor | None]:
-    """One page of predictions whose bucket started at or after `since` and had closed by `until`.
+    """One page of one company's predictions whose bucket started at or after `since` and had
+    closed by `until`.
 
-    (9 closed rows, limit 4) -> 4 rows + cursor ; 4 rows + cursor ; 1 row + None
+    (9 closed rows, limit 4) -> 4 rows + cursor ; 4 rows + cursor ; 1 row + None ;
+    (company "701") -> 701's rows only, so they are scored against 701's actuals
     """
     # Step 1: Read only the columns scoring needs, in (target_at, id) order, so that a page is
     # small in memory and the walk along `ix_analytics_predictions_score` never sorts the window.
     P = AnalyticsPrediction
     q = select(P.id, P.metric, P.grain, P.subject_kind, P.subject, P.target_at, P.actual,
-               P.scored_at).where(P.customer_code == cc, P.target_at >= since, P.target_at < until)
+               P.scored_at).where(P.customer_code == cc, P.company.is_not_distinct_from(company),
+                                  P.target_at >= since, P.target_at < until)
     if after is not None:
         # Step 2: Start after the last row of the previous page by position, because many
         # predictions share one target instant and an offset would re-read or skip some of them.
@@ -180,10 +191,11 @@ async def write_scores(db: AsyncSession, scores: Sequence[tuple[uuid.UUID, Decim
     return len(scores)
 
 
-async def upsert_series(db: AsyncSession, cc: str, rows: Sequence[SeriesRow], *, updated_at: datetime) -> int:
+async def upsert_series(db: AsyncSession, cc: str, rows: Sequence[SeriesRow], *, updated_at: datetime,
+                        company: str | None = None) -> int:
     for chunk in _chunks(list(rows), BATCH):
         stmt = pg_insert(AnalyticsForecastSeries).values([{
-            "id": uuid.uuid4(), "customer_code": cc, "metric": r.metric, "grain": r.grain,
+            "id": uuid.uuid4(), "customer_code": cc, "company": company, "metric": r.metric, "grain": r.grain,
             "subject_kind": r.subject_kind, "subject": r.subject, "classification": r.classification,
             "model": r.model, "backtest_wape": r.backtest_wape, "history_days": r.history_days,
             "active_days_28d": r.active_days_28d, "volume_28d": r.volume_28d, "last_run_id": r.last_run_id,

@@ -87,8 +87,11 @@ class AnalyticsPrediction(Base):
         # not a conflict - which is the whole point of keeping a model version. The demand forecast
         # (chunk 138) widened the key with what it measures and at what grain: lines and units for the
         # same item on the same day are two predictions, and so are a day and the week holding it.
-        UniqueConstraint("customer_code", "metric", "grain", "subject_kind", "subject", "horizon",
-                         "model_version", "target_at", name="uq_analytics_predictions_key"),
+        # Chunk 284: and with the company it was forecast for, so two companies of one data space
+        # keep their own prediction for the same subject and instant.
+        UniqueConstraint("customer_code", "company", "metric", "grain", "subject_kind", "subject", "horizon",
+                         "model_version", "target_at", name="uq_analytics_predictions_key",
+                         postgresql_nulls_not_distinct=True),
         # The read: newest prediction per target for one series over a window (DISTINCT ON target_at
         # ... ORDER BY target_at, predicted_at DESC) walks this index with no sort.
         Index("ix_analytics_predictions_read", "customer_code", "metric", "grain", "subject_kind", "subject",
@@ -99,6 +102,8 @@ class AnalyticsPrediction(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     customer_code: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    #: The WMS company the prediction was made for (chunk 284); None for a whole data space.
+    company: Mapped[str | None] = mapped_column(String(16), nullable=True)
 
     #: What is measured (`lines`, `units`, `pickers`) and at what time grain (`hour`, `day`, `week`,
     #: `month`). Defaults keep the M1 rows and tests meaningful: a bare prediction is lines per day.

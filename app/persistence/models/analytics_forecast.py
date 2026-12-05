@@ -11,6 +11,11 @@ the metric, grain, quantiles and the actual that scores them. These tables sit a
 
 All three are tenant-scoped by `customer_code` (soft reference, as everywhere in analytics) and
 reference each other by UUID without foreign keys, matching Subsystem 8.
+
+Chunk 284: a forecast is made per company. Every row here, and every forecast prediction, names
+the WMS `company` it was forecast for; NULL is the forecast of a whole data space, made before
+that chunk or for a space with no company recorded. The unique keys hold the company, so two
+companies of one space keep their own row for the same subject.
 """
 
 import uuid
@@ -41,6 +46,8 @@ class AnalyticsForecastRun(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     customer_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    #: The company this run forecast (chunk 284); None for a whole data space.
+    company: Mapped[str | None] = mapped_column(String(16), nullable=True)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="queued")
     trigger: Mapped[str] = mapped_column(String(16), nullable=False, default="nightly")
     #: The last tenant-local day whose rows the run learned from. Daily targets start the day after.
@@ -61,8 +68,8 @@ class AnalyticsForecastSeries(Base):
 
     __tablename__ = "analytics_forecast_series"
     __table_args__ = (
-        UniqueConstraint("customer_code", "metric", "grain", "subject_kind", "subject",
-                         name="uq_analytics_forecast_series_key"),
+        UniqueConstraint("customer_code", "company", "metric", "grain", "subject_kind", "subject",
+                         name="uq_analytics_forecast_series_key", postgresql_nulls_not_distinct=True),
         # The items page: "top N by recent volume" for one (metric, grain, kind) is an index walk.
         Index("ix_analytics_forecast_series_volume", "customer_code", "metric", "grain", "subject_kind",
               "volume_28d", "subject"),
@@ -70,6 +77,8 @@ class AnalyticsForecastSeries(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     customer_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    #: The company the series belongs to (chunk 284); None for a whole data space.
+    company: Mapped[str | None] = mapped_column(String(16), nullable=True)
     metric: Mapped[str] = mapped_column(String(32), nullable=False)
     grain: Mapped[str] = mapped_column(String(8), nullable=False)
     subject_kind: Mapped[str] = mapped_column(String(32), nullable=False)
@@ -90,12 +99,15 @@ class AnalyticsForecastAccuracy(Base):
 
     __tablename__ = "analytics_forecast_accuracy"
     __table_args__ = (
-        UniqueConstraint("customer_code", "metric", "grain", "subject_kind", "subject", "horizon", "model_version",
-                         name="uq_analytics_forecast_accuracy_key"),
+        UniqueConstraint("customer_code", "company", "metric", "grain", "subject_kind", "subject", "horizon",
+                         "model_version", name="uq_analytics_forecast_accuracy_key",
+                         postgresql_nulls_not_distinct=True),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     customer_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    #: The company the series belongs to (chunk 284); None for a whole data space.
+    company: Mapped[str | None] = mapped_column(String(16), nullable=True)
     metric: Mapped[str] = mapped_column(String(32), nullable=False)
     grain: Mapped[str] = mapped_column(String(8), nullable=False)
     subject_kind: Mapped[str] = mapped_column(String(32), nullable=False)

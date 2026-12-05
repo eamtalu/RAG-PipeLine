@@ -1106,6 +1106,7 @@ erDiagram
     analytics_predictions {
         uuid id PK
         string customer_code "soft tenant key"
+        string company "the WMS company forecast for; null for a whole data space"
         string metric "lines | units | pickers"
         string grain "hour | day | week | month"
         string subject_kind "total | warehouse | transaction_name | item_number"
@@ -1129,6 +1130,7 @@ erDiagram
     analytics_forecast_runs {
         uuid id PK
         string customer_code "soft tenant key"
+        string company "the WMS company forecast for; null for a whole data space"
         string status "queued | running | completed | skipped | failed"
         string trigger "nightly | manual"
         date as_of_date "last day learned from"
@@ -1145,6 +1147,7 @@ erDiagram
     analytics_forecast_series {
         uuid id PK
         string customer_code "soft tenant key"
+        string company "the WMS company forecast for; null for a whole data space"
         string metric
         string grain
         string subject_kind
@@ -1162,6 +1165,7 @@ erDiagram
     analytics_forecast_accuracy {
         uuid id PK
         string customer_code "soft tenant key"
+        string company "the WMS company forecast for; null for a whole data space"
         string metric
         string grain
         string subject_kind
@@ -1186,7 +1190,8 @@ erDiagram
     analytics_predictions ||..o{ analytics_forecast_accuracy : "recomputed from scored rows (soft)"
 ```
 
-Unique keys: `analytics_predictions (customer_code, metric, grain, subject_kind, subject, horizon, model_version, target_at)`, `analytics_forecast_series (customer_code, metric, grain, subject_kind, subject)`, `analytics_forecast_accuracy (… , horizon, model_version)`.
+Unique keys: `analytics_predictions (customer_code, company, metric, grain, subject_kind, subject, horizon, model_version, target_at)`, `analytics_forecast_series (customer_code, company, metric, grain, subject_kind, subject)`, `analytics_forecast_accuracy (… , horizon, model_version)`, each NULLS NOT DISTINCT.
+Since `e7a3c5d9b1f4` a forecast is made per company: all four tables carry `company`, and two companies of one data space keep their own row for the same subject.
 Read indexes: `ix_analytics_predictions_read (customer_code, metric, grain, subject_kind, subject, target_at, predicted_at DESC)` serves the newest-per-target read; `ix_analytics_predictions_score (customer_code, target_at)` the nightly re-score; `ix_analytics_forecast_series_volume` the items page.
 
 ### Deliveries at risk

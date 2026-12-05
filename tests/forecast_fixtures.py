@@ -58,14 +58,15 @@ async def seed_tenant(cc: str, *, timezone_name: str = "Europe/London") -> None:
 
 
 def settled(cc: str, when: datetime, *, item="104568", tx="Brighton Stock Pick", user="BCHAM",
-            picked="3", warehouse="BRI", duration_s="120") -> AnalyticsSettledRow:
-    """One pick line settled at `when` (an aware instant)."""
+            picked="3", warehouse="BRI", duration_s="120", company: str | None = None) -> AnalyticsSettledRow:
+    """One pick line settled at `when` (an aware instant); `company` is its WMS company, if any."""
     local = when.astimezone(LONDON)
     key = uuid.uuid4().hex[:10]
     return AnalyticsSettledRow(
         id=uuid.uuid4(), customer_code=cc, settlement=SETTLEMENT, key=key, key_parts=[key],
         event_time=when, business_date=local.date(), method="ConfirmPickLine", transaction_name=tx,
-        warehouse=warehouse, item_number=item, delivery_number="27907", lot_number=None, user_name=user,
+        company=company, warehouse=warehouse, item_number=item, delivery_number="27907", lot_number=None,
+        user_name=user,
         attributes={"expected": picked, "picked": picked, "calls": "1", "duration_s": duration_s, "shortfall": "0", "is_short": "0",
                     "item_number": item, "user_name": user, "warehouse": warehouse, "transaction_name": tx},
         calls=1, settled_at=when)
@@ -79,7 +80,7 @@ async def plant(rows) -> None:
 
 
 def shift_rows(cc: str, day_local: datetime, *, lines: int, pickers: int, items=("104568", "100944"),
-               tx="Brighton Stock Pick", warehouse="BRI") -> list[AnalyticsSettledRow]:
+               tx="Brighton Stock Pick", warehouse="BRI", company: str | None = None) -> list[AnalyticsSettledRow]:
     """`lines` pick lines spread over a 14:00 -> 08:00 shift starting on `day_local` (a naive local
     date at midnight), by `pickers` people round-robin, items alternating."""
     users = [f"P{n:02d}" for n in range(pickers)]
@@ -88,7 +89,7 @@ def shift_rows(cc: str, day_local: datetime, *, lines: int, pickers: int, items=
         hour = 14 + (i * 18) // max(lines, 1)  # 14..31 -> wraps past midnight
         when_local = day_local.replace(tzinfo=LONDON) + timedelta(hours=hour, minutes=(i * 7) % 60)
         out.append(settled(cc, when_local.astimezone(timezone.utc), item=items[i % len(items)],
-                           user=users[i % pickers], tx=tx, warehouse=warehouse))
+                           user=users[i % pickers], tx=tx, warehouse=warehouse, company=company))
     return out
 
 
