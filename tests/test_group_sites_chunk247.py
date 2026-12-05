@@ -28,6 +28,7 @@ from app.config.database import async_session
 from app.persistence.models.access import AuditEvent
 from app.persistence.models.advisory import Advisory
 from app.persistence.models.customer import Customer
+from tests.company_fixtures import enabled_company
 from app.persistence.models.notification import CustomerNotificationChannel
 from app.persistence.models.notification_group import NotificationGroup
 from app.persistence.models.tenant_site import TenantSite, TenantSitePlace
@@ -61,6 +62,9 @@ async def _customer():
     await _wipe()
     async with async_session() as s:
         s.add(Customer(customer_code=CC, display_name="C247", timezone="Europe/London"))
+        await s.flush()
+        # a space is read by nobody until it has one enabled company (chunk 279)
+        s.add(enabled_company(CC, "915"))
         s.add_all([TenantSite(customer_code=CC, site_id="BRI", name="Brighton", sort_order=1),
                    TenantSite(customer_code=CC, site_id="BIC", name="Bicester", sort_order=2),
                    TenantSite(customer_code=CC, site_id="LON", name="London", sort_order=3),
@@ -136,19 +140,20 @@ async def test_an_advisory_reaches_only_the_groups_of_its_place():
     assert await _takers(await _advisory("LON", "915")) == ["All sites · Everything"]
     assert await _takers(await _advisory("BRI", "915")) == [
         "All sites · Everything", "BIC, BRI · South", "BRI · Stock"]
-    assert await _takers(await _advisory("BIC")) == ["All sites · Everything", "BIC, BRI · South"]
+    assert await _takers(await _advisory("BIC", "915")) == [
+        "All sites · Everything", "BIC, BRI · South"]
 
 
 async def test_the_place_is_decided_as_a_persons_reading_is():
     await _make("Stock", GroupSites(False, ("BRI",)))
     # Brighton is 915/BRI: the same warehouse code under another company is another place
     assert await _takers(await _advisory("BRI", "920")) == []
-    # an advisory written before it had a company still follows its site
-    assert await _takers(await _advisory("BRI", None)) == ["BRI · Stock"]
+    # an advisory that names no company is no company's, so no site's group takes it (chunk 279)
+    assert await _takers(await _advisory("BRI", None)) == []
     # one that names no site belongs to the whole customer, so only an all-sites group takes it
-    assert await _takers(await _advisory(None)) == []
+    assert await _takers(await _advisory(None, "915")) == []
     await _make("Everything", GroupSites(True, ()))
-    assert await _takers(await _advisory(None)) == ["All sites · Everything"]
+    assert await _takers(await _advisory(None, "915")) == ["All sites · Everything"]
 
 
 async def test_a_lookup_without_an_advisory_keeps_working_as_before():

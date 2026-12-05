@@ -21,9 +21,14 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from app.persistence.models.log_transaction import LogTransaction, LogTransactionStatus
 from app.persistence.repositories.customer_repository import get_customer_timezone
+from app.services import scoped_data
 from app.services.analytics_agent import activity_grid
 
 WMS_ACTIVITY = "wms_activity"
+#: Said instead of a zero when sign-ins cannot be counted for one company.
+SIGN_INS_UNAVAILABLE = ("login counts are not available: a sign-in names no company and this data holds "
+                        "more than one company, so the logins here are not counted; say that, do not "
+                        "report zero logins")
 ACTIVITY_TOOL_NAMES = frozenset({WMS_ACTIVITY})
 GRAINS = ("hour", "day", "week")
 CUTS = ("none", "user", "device", "warehouse", "method")
@@ -378,4 +383,11 @@ async def run_activity_tool(db: AsyncSession, customer_code: str, name: str, arg
     """
     if name != WMS_ACTIVITY:
         return json.dumps({"problems": [f"unknown activity tool {name!r}"]})
-    return json.dumps(await activity_rows(db, customer_code, args, now=datetime.now(timezone.utc)), default=str)
+    # A sign-in names no company. Until stage 2c gives it one, this tool alone still counts the
+    # sign-ins for a person who could see them before, and says so when it may not (chunk 279).
+    with scoped_data.sign_ins_included(db):
+        out = await activity_rows(db, customer_code, args, now=datetime.now(timezone.utc))
+    if scoped_data.sign_ins_unavailable(db):
+        out["logins"] = "unavailable"
+        out.setdefault("notes", []).append(SIGN_INS_UNAVAILABLE)
+    return json.dumps(out, default=str)

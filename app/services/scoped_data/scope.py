@@ -28,17 +28,47 @@ class DataScope:
     categories: tuple[str, ...] = DEFAULT_CATEGORIES
     #: The pairs the sites stand for (chunk 223); empty means each site is its own warehouse.
     places: tuple[Place, ...] = ()
+    #: The one enabled company of the data space (chunk 279). Every table that carries a company
+    #: is read by it. None is a caller with no person behind it, which reads as before.
+    company: str | None = None
+    #: Why nothing may be read, in words for the person; empty when the scope is open.
+    closed_reason: str = ""
+    #: Whether a tool that asks by name may count the sign-ins that name no company (until
+    #: stage 2c gives them one): only a person with every site, in a space that has only ever
+    #: shown this one company, so the count cannot hold another company's sign-ins.
+    may_count_unassigned_sign_ins: bool = False
+    #: Set by the session while such a tool reads; never set by a caller.
+    counts_sign_ins: bool = False
 
     @property
     def site_places(self) -> tuple[Place, ...]:
         """The company and warehouse pairs this scope reads; a site with none is its own warehouse.
+        With a company, only the pairs of that company, and a pair with none takes it.
 
         >>> DataScope("c", site_ids=("BRI", "LON")).site_places
         (Place(company=None, warehouse='BRI'), Place(company=None, warehouse='LON'))
         >>> DataScope("c", site_ids=("B",), places=(Place("911", "BRI"),)).site_places
         (Place(company='911', warehouse='BRI'),)
+        >>> DataScope("c", site_ids=("B",), company="701",
+        ...           places=(Place("701", "AAA"), Place("702", "AAA"))).site_places
+        (Place(company='701', warehouse='AAA'),)
+        >>> DataScope("c", site_ids=("AAA",), company="701").site_places
+        (Place(company='701', warehouse='AAA'),)
         """
-        return self.places or tuple(Place(None, site) for site in self.site_ids)
+        places = self.places or tuple(Place(None, site) for site in self.site_ids)
+        if self.company is None:
+            return places
+        return tuple(Place(self.company, place.warehouse) for place in places
+                     if place.company in (None, self.company))
+
+    @property
+    def is_closed(self) -> bool:
+        """Whether nothing may be read, because the data space has no one company to read by.
+
+        >>> DataScope("c", closed_reason="no company is enabled").is_closed, DataScope("c").is_closed
+        (True, False)
+        """
+        return bool(self.closed_reason)
 
     @classmethod
     def from_record(cls, record: access.AccessRecord | None, *,
@@ -102,6 +132,9 @@ they ask about another site, say that it is outside their sites.)'
         >>> DataScope("c", all_sites=True).note
         ''
         """
+        if self.is_closed:
+            return (f"(No data can be read for this person now: {self.closed_reason}. Say so "
+                    "plainly; do not say that there is no data.)")
         if self.all_sites:
             return ""
         return (f"(This person may see data for: {self.sites_text}. Data of any other site is "

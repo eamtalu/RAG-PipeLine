@@ -24,6 +24,7 @@ from app.persistence.models.analytics_at_risk import AnalyticsAtRiskDelivery
 from app.persistence.models.analytics_fact import AnalyticsFact
 from app.persistence.models.analytics_lookup import AnalyticsLookupValue
 from app.persistence.models.customer import Customer
+from tests.company_fixtures import COMPANY, enabled_company
 from app.persistence.models.tenant_site import TenantSite
 from app.services.access import admin_commands as access_commands
 from app.services.access.people import users
@@ -55,6 +56,8 @@ async def _customer():
     await _wipe()
     async with async_session() as s:
         s.add(Customer(customer_code=CC, display_name="C188", timezone="Europe/London"))
+        await s.flush()
+        s.add(enabled_company(CC))  # a space is read by nobody until it has one (chunk 279)
         s.add_all([TenantSite(customer_code=CC, site_id="BRI", name="Brighton", sort_order=1),
                    TenantSite(customer_code=CC, site_id="LON", name="London", sort_order=2)])
         await s.commit()
@@ -84,6 +87,7 @@ def _command(sender: str, payload: dict, name: str = "Someone") -> QuestionJob:
 
 def _finding(key: str, site: str = "BRI", kind: str = "count_gap", severity: str = "high") -> Finding:
     return Finding(dedup_key=key, severity=severity, title=f"Finding {key}", site_id=site, kind=kind,
+                   company=COMPANY,
                    about=kinds.about_item(key.split(":")[-1], where="M02C"))
 
 
@@ -201,3 +205,26 @@ async def test_a_batch_acts_on_each_advisory_within_reach_and_counts_the_rest():
     outcome = await actions.run(_command("u-sup", {"advisory_ids": [ids["count:1"]], "action": "snooze", "minutes": 30}, "Sam"),
                                 mirror=mirror, now=NOW)
     assert outcome.text == "snoozed until 09:30 UTC · Finding count:1" and outcome.blocks[0]["reference"] == ids["count:1"]
+
+
+# ==================================================== 4. inside the actor's company (chunk 279)
+async def test_an_advisory_of_another_company_or_of_none_is_not_theirs_to_change():
+    mirror = InMemoryMirrorWriter()
+    other = Finding(dedup_key="count:other", severity="high", title="Another company's finding", site_id="BRI",
+                    kind="count_gap", company="702", about=kinds.about_item("9", where="M02C"))
+    none = Finding(dedup_key="count:none", severity="high", title="A finding with no company", site_id="BRI",
+                   kind="count_gap", about=kinds.about_item("8", where="M02C"))
+    async with async_session() as db:
+        await store.reconcile(db, CC, "stock", [_finding("count:1"), other, none], now=NOW)
+        await db.commit()
+        ids = {r.dedup_key: str(r.id) for r in (await db.execute(select(Advisory).where(Advisory.customer_code == CC))).scalars()}
+    # Sam holds Brighton, and all three are Brighton's: the site alone no longer decides
+    with pytest.raises(access_commands.Refused, match="outside the data you may see"):
+        await actions.run(_command("u-sup", {"advisory_id": ids["count:other"], "action": "acknowledge"}, "Sam"),
+                          mirror=mirror, now=NOW)
+    outcome = await actions.run(_command("u-sup", {"advisory_ids": list(ids.values()), "action": "acknowledge"}, "Sam"),
+                                mirror=mirror, now=NOW)
+    assert outcome.text == "acknowledged 1 · 2 not yours to change"
+    async with async_session() as db:
+        rows = {r.dedup_key: r.status for r in (await db.execute(select(Advisory).where(Advisory.customer_code == CC))).scalars()}
+    assert rows == {"count:1": "acknowledged", "count:other": "open", "count:none": "open"}
