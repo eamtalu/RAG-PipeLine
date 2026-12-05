@@ -159,3 +159,29 @@ class TeamsTaskRun(Base):
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
     #: The agent run that answered this run's question (chunk 221); null for a run with no question.
     trace_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
+class TeamsTaskTemplate(Base):
+    """A routine an Admin published for others to adopt (chunk 299). It is not a routine: it
+    never runs, and it names no owner, no destination and none of its publisher's sites."""
+
+    __tablename__ = "teams_task_templates"
+    __table_args__ = (
+        Index("ix_teams_task_templates_company", "customer_code", "company", "retired_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    customer_code: Mapped[str] = mapped_column(
+        String(64), ForeignKey("customers.customer_code", ondelete="CASCADE"), nullable=False)
+    #: The WMS company it was published for: the one in use at that moment.
+    company: Mapped[str] = mapped_column(String(16), nullable=False)
+    #: The sites it is for, sorted; NULL means every site of the company.
+    site_ids: Mapped[list | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
+    #: The routine as published: kind, title, when (a suggested time), query_text, note, show_as.
+    fields: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    published_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    published_by_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
+    #: When an Admin took it out of the list; the routines made from it stay as they are.
+    retired_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    retired_by: Mapped[str | None] = mapped_column(String(128), nullable=True)

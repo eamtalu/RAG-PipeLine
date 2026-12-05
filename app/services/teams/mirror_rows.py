@@ -48,6 +48,10 @@ Row types so far:
   last_seen_at}; `live_company` and `proposed_live`; `test_spaces`, each {code, name, companies};
   and `not_assigned` {calls, by_method, days}, the calls of the last 30 days that name no company.
   Rewritten after every company command and by the sweep. Nobody's reads depend on it yet.
+- routine_templates (step 85, 3.43): one company's live templates, {company, as_of, templates:
+  [{id, title, kind, query_text, note, show_as, when, when_text, company, site_ids (null = every
+  site), scope_label, published_by_name, published_at}]}. Rewritten after every template command
+  and by the sweep. A template is not a routine: nothing in the row runs.
 - user_inbox (chunk 273, 3.39): one person's in-app bell, {items: [{id, kind, title, line, at,
   opens}]}, newest first, at most 20: requests waiting for someone who may create users, and the
   outcome of the person's own requests for 14 days. Empty items for a person with nothing there.
@@ -112,7 +116,10 @@ class KeySpec(BaseModel):
 
 KEY_LAYOUT: dict[str, KeySpec] = {
     "site_home": KeySpec(
-        pk=f"{KEY_PREFIX}#{{customer_code}}", sk="SITE#{site_id}#HOME", ttl_seconds=3600, is_company_keyed=True
+        pk=f"{KEY_PREFIX}#{{customer_code}}",
+        sk="SITE#{site_id}#HOME",
+        ttl_seconds=3600,
+        is_company_keyed=True,
     ),
     "sites": KeySpec(pk=f"{KEY_PREFIX}#{{customer_code}}", sk="SITES", ttl_seconds=None),
     "user_history": KeySpec(
@@ -142,12 +149,30 @@ KEY_LAYOUT: dict[str, KeySpec] = {
     "access_request": KeySpec(
         pk=f"{KEY_PREFIX}#{{customer_code}}", sk="REQUEST#{user_id}", ttl_seconds=14 * 86400
     ),
-    "exec_home": KeySpec(pk=f"{KEY_PREFIX}#{{customer_code}}", sk="EXEC#HOME", ttl_seconds=7200, is_company_keyed=True),
-    "advisories": KeySpec(pk=f"{KEY_PREFIX}#{{customer_code}}", sk="ADVISORIES", ttl_seconds=None, is_company_keyed=True),
+    "exec_home": KeySpec(
+        pk=f"{KEY_PREFIX}#{{customer_code}}",
+        sk="EXEC#HOME",
+        ttl_seconds=7200,
+        is_company_keyed=True,
+    ),
+    "advisories": KeySpec(
+        pk=f"{KEY_PREFIX}#{{customer_code}}",
+        sk="ADVISORIES",
+        ttl_seconds=None,
+        is_company_keyed=True,
+    ),
     #: step 18: the Ask catalogue (topics, starters, actions, slash commands), unfiltered; the edge
     #: filters it per record. Written with the access rows.
     "ask_catalogue": KeySpec(
         pk=f"{KEY_PREFIX}#{{customer_code}}", sk="ASK_CATALOGUE", ttl_seconds=None
+    ),
+    #: step 85: the templates an Admin published for one company, every site's and each site's own;
+    #: the edge shows a person the ones about a site they have
+    "routine_templates": KeySpec(
+        pk=f"{KEY_PREFIX}#{{customer_code}}",
+        sk="ROUTINE_TEMPLATES",
+        ttl_seconds=None,
+        is_company_keyed=True,
     ),
     #: step 10: one row per person with their reminders, schedules, what is coming up and the suggestions
     "user_tasks": KeySpec(
@@ -180,25 +205,42 @@ KEY_LAYOUT: dict[str, KeySpec] = {
     "site_admin": KeySpec(pk=f"{KEY_PREFIX}#{{customer_code}}", sk="SITES#ADMIN", ttl_seconds=None),
     #: chunk 278: what the Admin tab's Companies section draws
     "companies": KeySpec(pk=f"{KEY_PREFIX}#{{customer_code}}", sk="COMPANIES", ttl_seconds=None),
-    "watchables": KeySpec(pk=f"{KEY_PREFIX}#{{customer_code}}", sk="WATCHABLES", ttl_seconds=600, is_company_keyed=True),
+    "watchables": KeySpec(
+        pk=f"{KEY_PREFIX}#{{customer_code}}",
+        sk="WATCHABLES",
+        ttl_seconds=600,
+        is_company_keyed=True,
+    ),
     #: step 30: the Forecast page opened from Overview, per site and for "all", rewritten every five minutes
     "site_forecast": KeySpec(
-        pk=f"{KEY_PREFIX}#{{customer_code}}", sk="SITE#{site_id}#FORECAST", ttl_seconds=3600, is_company_keyed=True
+        pk=f"{KEY_PREFIX}#{{customer_code}}",
+        sk="SITE#{site_id}#FORECAST",
+        ttl_seconds=3600,
+        is_company_keyed=True,
     ),
     #: step 31: the Pick releases page opened from Overview, per site and for "all", three fixed
     #: windows, rewritten every five minutes
     "site_releases": KeySpec(
-        pk=f"{KEY_PREFIX}#{{customer_code}}", sk="SITE#{site_id}#RELEASES", ttl_seconds=3600, is_company_keyed=True
+        pk=f"{KEY_PREFIX}#{{customer_code}}",
+        sk="SITE#{site_id}#RELEASES",
+        ttl_seconds=3600,
+        is_company_keyed=True,
     ),
     #: step 34: Overview's all-sites view (every site side by side, fill rate by site by day, the last
     #: 8 weeks against the target, what changed since last week), rewritten every five minutes
     #: step 38: the routine library's reports per site and for "all" (what happened, why, what to do),
     #: rewritten every five minutes
     "site_reports": KeySpec(
-        pk=f"{KEY_PREFIX}#{{customer_code}}", sk="SITE#{site_id}#REPORTS", ttl_seconds=3600, is_company_keyed=True
+        pk=f"{KEY_PREFIX}#{{customer_code}}",
+        sk="SITE#{site_id}#REPORTS",
+        ttl_seconds=3600,
+        is_company_keyed=True,
     ),
     "all_sites": KeySpec(
-        pk=f"{KEY_PREFIX}#{{customer_code}}", sk="SITE#all#SITES", ttl_seconds=3600, is_company_keyed=True
+        pk=f"{KEY_PREFIX}#{{customer_code}}",
+        sk="SITE#all#SITES",
+        ttl_seconds=3600,
+        is_company_keyed=True,
     ),
 }
 

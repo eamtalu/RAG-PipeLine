@@ -24,6 +24,7 @@ from app.persistence.repositories.teams_repository import TeamsConversationRepos
 from app.services import preferences, scoped_data
 from app.services import access
 from app.services.tasks import delivery, inbox_items, proposals, store
+from app.services.tasks import templates
 from app.services.teams import scope_label, signal_release
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, envelope, write_if_changed
 from app.settings import settings
@@ -252,6 +253,9 @@ async def sweep_once(mirror: MirrorWriter, *, only: list[str] | None = None, tra
                 count = 0
                 for owner in await owners_with_tasks(db, code):
                     count += int(await mirror_user(db, mirror, code, owner, tracker=tracker, now=now))
+                # chunk 299: the company's templates travel with the routines, so a change of the
+                # company in use empties the list at the next sweep instead of offering the old one
+                await templates.mirror_company(db, mirror, code, tracker=tracker, now=now)
                 written[code] = count
             except Exception:
                 logger.exception("task rows for %s not mirrored", code)

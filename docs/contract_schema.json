@@ -78,6 +78,12 @@
       "sk": "ROLES",
       "ttl_seconds": null
     },
+    "routine_templates": {
+      "is_company_keyed": true,
+      "pk": "EYE#{customer_code}",
+      "sk": "ROUTINE_TEMPLATES",
+      "ttl_seconds": null
+    },
     "site_admin": {
       "is_company_keyed": false,
       "pk": "EYE#{customer_code}",
@@ -1701,6 +1707,8 @@
                 "task_propose",
                 "task_proposal_answer",
                 "task_proposal_withdraw",
+                "template_publish",
+                "template_retire",
                 "group_set",
                 "group_delete",
                 "group_join",
@@ -1881,5 +1889,5 @@
       "type": "object"
     }
   },
-  "revision": "3.42"
+  "revision": "3.43"
 }

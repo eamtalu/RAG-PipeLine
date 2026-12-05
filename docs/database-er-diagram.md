@@ -1411,6 +1411,10 @@ The group's name is shown and posted with its sites in front ("BRI · Stock aler
 Since chunk 298 (5 Dec 2026, migration `f0c6e8a2d4b7`) a group is also approved for one WMS company (`notification_groups.company`, the company in use when the group was made or last saved).
 A routine's result is posted to a group only when it is that company's and inside the group's sites, and this is checked again at the moment of posting.
 A result that was made and then not delivered, because its owner or its destination lost the scope meanwhile, is discarded and its owner is told with a `teams_notifications` row of kind `routine_not_delivered`, which carries the scope label and no figure.
+Since chunk 299 (5 Dec 2026, migration `a2c8e0f4b6d9`) an Admin publishes a routine as a template: a row in `teams_task_templates` for one company, for every site (`site_ids` NULL) or for the sites listed.
+A template is not a routine: no row of it is claimed by the routine clock, and it names no owner, no destination and no site of its publisher.
+A person adopts one, which makes an ordinary `teams_tasks` row they own, saved with their own sites kept inside the template's, with `created_via` "template" and the template named in `source.template_id`.
+Retiring a template (`retired_at`) takes it out of the list and leaves the routines made from it as they are.
 Since chunks 249 and 250 (28 Nov 2026, migrations `d6a1b9c3e5f0` and `e7b2c0d4f6a1`) a group and a channel belong to who made them (`notification_groups.created_by`, `customer_notification_channels.created_by`) and to Admins: whoever holds the capability `manage_groups` makes groups and connects channels and manages their own, the Admin role manages all of them, and a group posts only to channels its maker connected.
 Since chunk 251 (28 Nov 2026, migration `f8c3d1e5a7b2`, program step 3) a routine set up for a colleague is a row in `teams_task_proposals` until the colleague answers.
 Accepting makes a `teams_tasks` row the colleague owns, marked with `proposed_by`, so a run always reads with the access of the person it is for.
@@ -1808,6 +1812,19 @@ erDiagram
         datetime answered_at
     }
 
+    teams_task_templates {
+        uuid id PK
+        string customer_code FK "customers; indexed with company and retired_at"
+        string company "WMS company it was published for"
+        jsonb site_ids "the sites it is for, sorted; NULL = every site of the company"
+        jsonb fields "the routine as published: kind, title, when (suggested), query_text, note, show_as"
+        string published_by
+        string published_by_name
+        datetime created_at
+        datetime retired_at "taken out of the list; routines made from it stay"
+        string retired_by
+    }
+
     teams_task_runs {
         uuid id PK
         uuid task_id FK "teams_tasks; unique with planned_at"
@@ -1953,6 +1970,8 @@ erDiagram
     customers ||--o{ teams_task_runs : "task firings of"
     teams_tasks ||--o{ teams_task_runs : "fired as"
     customers ||--o{ teams_task_proposals : "proposals of"
+    customers ||--o{ teams_task_templates : "templates of"
+    teams_task_templates ||..o{ teams_tasks : "adopted as (source.template_id)"
     customers ||--o{ teams_notifications : "bell ledger of"
     teams_users |o--o{ teams_notifications : "welcomed by (CASCADE)"
     teams_task_runs ||..o| teams_notifications : "told about (subject_id)"
@@ -2093,6 +2112,7 @@ No table or column changed.
 | `teams_tasks.id` | `teams_task_runs.task_id` | CASCADE |
 | `teams_tasks.id` | `teams_task_proposals.task_id` | SET NULL |
 | `customers.customer_code` | `teams_task_proposals.customer_code` | CASCADE |
+| `customers.customer_code` | `teams_task_templates.customer_code` | CASCADE |
 | `customers.customer_code` | `teams_notifications.customer_code` | CASCADE |
 | `teams_users.id` | `teams_notifications.user_id` | CASCADE |
 | `customers.customer_code` | `notification_groups.customer_code` | CASCADE |
@@ -2120,6 +2140,7 @@ The nine `analytics_*` tables add **no rows to this table**. They have no enforc
 | `customers.customer_code` | `customer_code` on jobs, log_entries, log_transactions, log_regroup_pending, log_regroup_runs, log_ssh_sources, log_ssh_file_checkpoints, log_ssh_fetch_runs, log_source_objects, saved_views, idempotency_keys, teams_conversation_turns, agent_runs, agent_traces, quota_windows, agent_in_flight, usage_daily, tenant_secrets, the notification tables, and every `analytics_*` table including the ML and forecast ones | tenant partition key |
 | `tenant_sites.site_id` | `notification_group_sites.site_id` | a site a notification group is about; no FK, as on the access tables' site lists |
 | `teams_task_runs.id` | `teams_notifications.subject_id` | the run a bell notification is about; a string, no FK, so other kinds can point elsewhere later |
+| `teams_task_templates.id` | `teams_tasks.source` (`template_id`) | the template a routine was adopted from; inside a JSON field, no FK, so retiring or removing a template never touches the routine |
 | `analytics_metrics.id` | `definition_id` on the three rollup tables | which definition a rollup row belongs to; no FK because a FK from a partitioned child made the log partitions undroppable once already |
 | `analytics_feature_sets.id` | `analytics_predictions.feature_set_id` | which training set the model behind a prediction was built from; nullable |
 | `analytics_forecast_runs.id` | `analytics_predictions.run_id`, `analytics_forecast_series.last_run_id` | which forecast pass wrote the row; nullable, no FK |
