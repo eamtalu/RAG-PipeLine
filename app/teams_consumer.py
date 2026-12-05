@@ -55,6 +55,7 @@ from app.services.tasks import mirror as tasks_mirror
 from app.services.tasks import scope as routine_scope
 from app.services.tasks import runner as tasks_runner
 from app.services.teams import all_sites, exec_home, forecast_detail, history, releases_detail, routine_reports
+from app.services.checks import site_checks
 from app.services.teams.memory import ConversationMemory
 from app.services.teams.progress import ProgressReporter
 from app.settings import settings
@@ -524,6 +525,14 @@ async def _detail_loop(stop: asyncio.Event) -> None:
             logger.debug("teams.detail_written page=%s customers=%s", routine_reports.ROW_TYPE, written)
         except Exception:
             logger.exception("teams.detail_sweep_failed page=%s", routine_reports.ROW_TYPE)
+        # chunk 302: the checks of the Health check page, per site and for all, beside the pages
+        try:
+            written = await site_checks.sweep_once(mirror, tracker=tracker, max_sites=settings.teams_max_sites_per_customer,
+                                                   target=settings.teams_fill_rate_target,
+                                                   share_limit=settings.teams_provisional_share)
+            logger.debug("teams.detail_written page=%s customers=%s", site_checks.ROW_TYPE, written)
+        except Exception:
+            logger.exception("teams.detail_sweep_failed page=%s", site_checks.ROW_TYPE)
         try:
             await asyncio.wait_for(stop.wait(), timeout=settings.teams_detail_seconds)
         except asyncio.TimeoutError:
