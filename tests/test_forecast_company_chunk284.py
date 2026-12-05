@@ -232,6 +232,47 @@ async def test_the_nightly_loop_is_due_per_company():
     assert due == [(CC, AS_OF, "702"), (PLAIN, AS_OF, None)]
 
 
+async def test_the_nightly_pass_makes_a_fresh_forecast_per_company_and_keeps_a_shared_warehouse_apart(monkeypatch):
+    """The whole path on 28 days of made-up picks: the loop finds two enabled companies, runs
+    each once, and warehouse AAA, which both use, gets one forecast under each company."""
+    await _plant_mixed()
+    async with async_session() as db:
+        db.add_all([enabled_company(CC, "701"), enabled_company(CC, "702")])
+        await db.commit()
+
+    async def only_mine():
+        return [CC]
+
+    monkeypatch.setattr(worker, "_candidates", only_mine)
+    monkeypatch.setattr(runner, "config_from_settings", lambda cc: CFG)
+    night = datetime(2026, 10, 5, 2, 0, tzinfo=UTC)  # 03:00 in London, the morning after AS_OF
+    assert await worker.forecast_once(night) == {"due": 2, "completed": 2, "skipped": 0, "failed": 0}
+    # each company's total is its own: 72 lines a day for 701, 20 for 702, never the space's 98
+    assert all(60 <= v <= 85 for _h, v in await _values("701"))
+    assert all(15 <= v <= 26 for _h, v in await _values("702"))
+    # the shared warehouse code: 60 lines a day under 701, 20 under 702, at every grain
+    for grain, days in (("day", 1), ("week", 7)):
+        big = await _values("701", subject_kind="warehouse", subject="AAA", grain=grain)
+        small = await _values("702", subject_kind="warehouse", subject="AAA", grain=grain)
+        assert big and len(big) == len(small)
+        assert all(b > 2 * s for (_hb, b), (_hs, s) in zip(big, small)), (grain, big, small)
+    # the hours of the shared warehouse are cut per company too, and add up to that company's day
+    hours_701 = await _values("701", subject_kind="warehouse", subject="AAA", grain="hour")
+    hours_702 = await _values("702", subject_kind="warehouse", subject="AAA", grain="hour")
+    assert len(hours_701) == len(hours_702) == 8 * 24
+    assert sum(v for _h, v in hours_701) > 2 * sum(v for _h, v in hours_702) > 0
+    # nothing was forecast for the space as a whole, and nothing for the rows that name no company
+    assert await _values(None) == [] and await _values(None, subject_kind="warehouse", subject="AAA") == []
+    P = AnalyticsPrediction
+    async with async_session() as db:
+        companies = {c for (c,) in (await db.execute(select(P.company).where(P.customer_code == CC).distinct())).all()}
+        runs = sorted((await db.execute(select(AnalyticsForecastRun.company, AnalyticsForecastRun.status).where(
+            AnalyticsForecastRun.customer_code == CC))).all())
+    assert companies == {"701", "702"} and runs == [("701", "completed"), ("702", "completed")]
+    # the same night again: both are done, nothing is due
+    assert (await worker.forecast_once(night))["due"] == 0
+
+
 # ==================================================== 4. the rows written before
 
 async def _untag() -> None:
