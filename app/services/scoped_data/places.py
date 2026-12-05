@@ -26,7 +26,7 @@ async def scope_for(db: AsyncSession, record: access.AccessRecord | None, *,
     scope = DataScope.from_record(record, customer_code=customer_code)
     if record is None:
         return scope
-    return await _with_places(db, await _within_company(db, scope, is_person=True))
+    return await _with_places(db, await _within_company(db, scope))
 
 
 async def sites_scope(db: AsyncSession, customer_code: str, *, all_sites: bool,
@@ -38,7 +38,7 @@ async def sites_scope(db: AsyncSession, customer_code: str, *, all_sites: bool,
     """
     scope = (DataScope.for_system(customer_code) if all_sites
              else DataScope(customer_code=customer_code, site_ids=tuple(sorted(set(site_ids)))))
-    return await _with_places(db, await _within_company(db, scope, is_person=False))
+    return await _with_places(db, await _within_company(db, scope))
 
 
 async def narrow(db: AsyncSession, scope: DataScope, *, all_sites: bool,
@@ -55,9 +55,7 @@ async def narrow(db: AsyncSession, scope: DataScope, *, all_sites: bool,
     # a dropped site must not stay readable
     wanted = sorted(set(site_ids))
     kept = wanted if scope.all_sites else [site for site in wanted if site in scope.site_ids]
-    # The sign-in exception is for a person who reads every site, so a cut-down scope loses it
-    return await _with_places(db, replace(scope, all_sites=False, site_ids=tuple(kept), places=(),
-                                          may_count_unassigned_sign_ins=False))
+    return await _with_places(db, replace(scope, all_sites=False, site_ids=tuple(kept), places=()))
 
 
 async def can_read(db: AsyncSession, scope: DataScope, model, row_id) -> bool:
@@ -79,22 +77,16 @@ NO_COMPANY = ("no company is enabled for this data yet; an Admin enables it unde
 SEVERAL_COMPANIES = "more than one company is enabled for this data and none has been chosen"
 
 
-async def _within_company(db: AsyncSession, scope: DataScope, *, is_person: bool) -> DataScope:
+async def _within_company(db: AsyncSession, scope: DataScope) -> DataScope:
     """The scope inside the one enabled company of its data space, or closed when there is not
     exactly one, because a scope is never widened to make a read work (chunk 279).
 
-    (701 enabled, nothing else ever seen, a person with every site) -> company 701, may count
-    the sign-ins that name no company ; (701 enabled, 702 seen) -> company 701, may not ;
-    (none enabled, or two) -> closed, with the reason
+    (701 enabled) -> company 701 ; (none enabled, or two) -> closed, with the reason
     """
-    enabled, recorded = await access.company_census(db, scope.customer_code)
+    enabled, _recorded = await access.company_census(db, scope.customer_code)
     if len(enabled) != 1:
         return replace(scope, closed_reason=SEVERAL_COMPANIES if enabled else NO_COMPANY)
-    # With a second company seen in the space, a sign-in without a company could be that
-    # company's, so the count is no longer safe to show.
-    is_only_company = recorded == enabled
-    return replace(scope, company=enabled[0],
-                   may_count_unassigned_sign_ins=is_person and scope.all_sites and is_only_company)
+    return replace(scope, company=enabled[0])
 
 
 async def _with_places(db: AsyncSession, scope: DataScope) -> DataScope:

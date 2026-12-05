@@ -203,7 +203,11 @@ def _derivation_digest() -> str:
 #: `_DERIVE_VERSION` IS bumped (4 -> 5): every new-format transaction changes shape (it gains its
 #: request and response), while old-format rows derive identically (the end-to-end comparison in
 #: chunk 128 pins that on a real June log: same ids, same statuses).
-_EXPECTED_DERIVATION = "b6650ebd192acd94"
+#:
+#: Changed again by chunk 281 (2026-12-04): a sign-in takes its company and warehouse from the
+#: WMS reply, with `place_source` saying so. `_DERIVE_VERSION` IS bumped (5 -> 6): every good
+#: sign-in gains its place; every other call derives as before.
+_EXPECTED_DERIVATION = "da654abc53d774d7"
 
 
 def test_the_derivation_is_pinned_to_the_derive_version():

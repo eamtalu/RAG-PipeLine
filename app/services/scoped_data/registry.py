@@ -100,8 +100,6 @@ class SiteLimited:
     company_column: str | None = None
     holds_site_id: bool = False
     person_column: str | None = None
-    #: (column, value) that marks a person's sign-in, which names no company and no warehouse.
-    sign_in: tuple[str, str] | None = None
 
     def condition(self, scope: DataScope) -> ColumnElement[bool]:
         mine = self.model.customer_code == scope.customer_code
@@ -149,17 +147,11 @@ class SiteLimited:
         company's, so it is not read, whatever the person's sites.
 
         (every site, 701) -> mine AND company = '701' ; (site AAA, 701) -> the same AND
-        warehouse IN ('AAA') ; (a tool counting sign-ins, where allowed) -> also the sign-ins
+        warehouse IN ('AAA')
         """
         company = getattr(self.model, self.company_column)
         in_company = company == scope.company
         if scope.all_sites:
-            if self.sign_in is not None and scope.counts_sign_ins \
-                    and scope.may_count_unassigned_sign_ins:
-                # Until sign-ins carry a company (stage 2c): counted, not given to the company
-                column, value = self.sign_in
-                is_sign_in = and_(company.is_(None), getattr(self.model, column) == value)
-                return and_(mine, or_(in_company, is_sign_in))
             return and_(mine, in_company)
         places = scope.site_places
         if not places:
@@ -297,7 +289,7 @@ _LONGEST_SQL = literal_column("INTERVAL '1 day'")
 
 #: How a transaction is limited; its log lines follow it (`ThroughTransaction`).
 TRANSACTION_RULE = SiteLimited(LogTransaction, "warehouse", company_column="company",
-                               person_column="user_name", sign_in=("method", "CheckOperator"))
+                               person_column="user_name")
 
 RULES: tuple[Rule, ...] = (
     # the WMS activity and what is derived from it, each row with its warehouse

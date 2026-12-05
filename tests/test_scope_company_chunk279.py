@@ -12,9 +12,8 @@ Pinned here
                 warehouse under the scope's company only
     no company  rows that name no company (old advisories, server checks, sign-ins) are not
                 read through a company scope
-    sign-ins    one exception, until sign-ins get a company (stage 2c): a person with every site
-                in a space that has only ever shown one company keeps their sign-in count, and
-                only where a tool asks for it by name
+    sign-ins    a sign-in tagged from the WMS reply (chunk 281) is its company's row like any
+                other; one without a tag is read by nobody, with no exception
     closed      a space with no enabled company, or more than one, is read by nobody
     spaces      the same company number in two data spaces stays two things
     as before   a scope without a company (a system caller) reads as it did
@@ -164,26 +163,16 @@ async def test_the_same_company_number_in_another_space_is_never_read(db):
 
 
 @pytest.mark.asyncio
-async def test_sign_ins_are_counted_only_where_a_tool_asks_and_the_scope_allows(db):
+async def test_a_tagged_sign_in_is_its_companys_row_and_an_untagged_one_is_nobodys(db):
     await _plant(db)
-    allowed = DataScope(CC, all_sites=True, company="701", may_count_unassigned_sign_ins=True)
-    scoped_data.limit_session(db, allowed)
-    # a general read never sees a row without a company
-    assert await _calls(db) == {"t-701"}
-    with scoped_data.sign_ins_included(db):
-        # the sign-in only: not the token refresh, not the server check, not another company
-        assert await _calls(db) == {"t-701", "t-signin"}
-        assert await _facts(db) == {"f-701"}
-    assert await _calls(db) == {"t-701"}
-
-
-@pytest.mark.asyncio
-async def test_sign_ins_stay_out_when_the_scope_does_not_allow_them(db):
-    await _plant(db)
+    db.add(LogTransaction(customer_code=CC, job_id=(await db.scalar(select(Job.id).where(Job.customer_code == CC))),
+                          reqid="t-signin-tagged", method="CheckOperator", company="701",
+                          warehouse="AAA", place_source="wms_reply", user_name="UA", started_at=AT,
+                          ended_at=AT, date=AT.date(), status=LogTransactionStatus.success))
+    await db.flush()
     scoped_data.limit_session(db, DataScope(CC, all_sites=True, company="701"))
-    with scoped_data.sign_ins_included(db):
-        assert await _calls(db) == {"t-701"}
-    assert scoped_data.counts_sign_ins(db) is False
+    assert await _calls(db) == {"t-701", "t-signin-tagged"}
+    assert not hasattr(scoped_data, "sign_ins_included")
 
 
 # --- building the scope ------------------------------------------------------------------------
@@ -218,23 +207,7 @@ async def test_a_person_scope_names_the_one_enabled_company(space):
     await space(("701", ENABLED))
     async with async_session() as db:
         scope = await scoped_data.scope_for(db, _record(all_sites=True), customer_code=CC)
-    assert (scope.company, scope.is_closed, scope.may_count_unassigned_sign_ins) == ("701", False, True)
-
-
-@pytest.mark.asyncio
-async def test_a_second_company_seen_in_the_space_ends_the_sign_in_exception(space):
-    await space(("701", ENABLED), ("702", NOT_CONFIGURED))
-    async with async_session() as db:
-        scope = await scoped_data.scope_for(db, _record(all_sites=True), customer_code=CC)
-    assert (scope.company, scope.may_count_unassigned_sign_ins) == ("701", False)
-
-
-@pytest.mark.asyncio
-async def test_a_person_limited_to_sites_never_gets_the_sign_in_exception(space):
-    await space(("701", ENABLED))
-    async with async_session() as db:
-        scope = await scoped_data.scope_for(db, _record("AAA"), customer_code=CC)
-    assert (scope.company, scope.may_count_unassigned_sign_ins) == ("701", False)
+    assert (scope.company, scope.is_closed) == ("701", False)
 
 
 @pytest.mark.asyncio
@@ -260,54 +233,15 @@ async def test_a_group_of_sites_reads_within_the_enabled_company_too(space):
     async with async_session() as db:
         every = await scoped_data.sites_scope(db, CC, all_sites=True, site_ids=())
         one = await scoped_data.sites_scope(db, CC, all_sites=False, site_ids=["AAA"])
-    assert (every.company, every.all_sites, every.may_count_unassigned_sign_ins) == ("701", True, False)
+    assert (every.company, every.all_sites) == ("701", True)
     assert (one.company, one.site_ids) == ("701", ("AAA",))
 
 
 @pytest.mark.asyncio
-async def test_narrowing_keeps_the_company_and_drops_the_sign_in_exception(space):
+async def test_narrowing_keeps_the_company(space):
     await space(("701", ENABLED))
     async with async_session() as db:
         scope = await scoped_data.scope_for(db, _record(all_sites=True), customer_code=CC)
         cut = await scoped_data.narrow(db, scope, all_sites=False, site_ids=["AAA"])
-    assert (cut.company, cut.site_ids, cut.may_count_unassigned_sign_ins) == ("701", ("AAA",), False)
+    assert (cut.company, cut.site_ids) == ("701", ("AAA",))
 
-
-# --- the activity tool: the one place sign-ins are still counted --------------------------------
-
-async def _activity(db, scope: DataScope) -> dict:
-    import json
-    from app.services.analytics_agent import activity_tools
-    scoped_data.limit_session(db, scope)
-    args = {"start": "2026-09-10T00:00:00+00:00", "end": "2026-09-11T00:00:00+00:00",
-            "by": "method"}
-    return json.loads(await activity_tools.run_activity_tool(db, CC, "wms_activity", args))
-
-
-@pytest.mark.asyncio
-async def test_the_activity_tool_keeps_the_sign_in_count_for_who_could_see_it(db):
-    await _plant(db)
-    out = await _activity(db, DataScope(CC, all_sites=True, company="701",
-                                        may_count_unassigned_sign_ins=True))
-    methods = {row["dimensions"][0]: row["calls"] for row in out["rows"]}
-    # the company's own call and the sign-in; not the token refresh, not another company's call
-    assert methods == {"Pick": 1, "CheckOperator": 1}
-    assert "logins" not in out
-
-
-@pytest.mark.asyncio
-async def test_the_activity_tool_says_unavailable_when_a_second_company_was_seen(db):
-    await _plant(db)
-    out = await _activity(db, DataScope(CC, all_sites=True, company="701"))
-    methods = {row["dimensions"][0]: row["calls"] for row in out["rows"]}
-    assert methods == {"Pick": 1}
-    assert out["logins"] == "unavailable"
-    assert any("not available" in note for note in out["notes"])
-
-
-@pytest.mark.asyncio
-async def test_the_activity_tool_is_unchanged_for_a_person_limited_to_sites(db):
-    await _plant(db)
-    out = await _activity(db, DataScope(CC, site_ids=("AAA",), company="701"))
-    methods = {row["dimensions"][0]: row["calls"] for row in out["rows"]}
-    assert methods == {"Pick": 1} and "logins" not in out

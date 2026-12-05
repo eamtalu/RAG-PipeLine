@@ -232,7 +232,9 @@ erDiagram
         date date
         int duration_ms
         string user_name
+        string company "nullable; the WMS company (M3 CONO) of the call"
         string warehouse
+        string place_source "nullable; wms_reply = a sign-in tagged from the WMS reply, conflict = reply and next call disagreed (chunk 281)"
         string reqid
         string method
         string transaction_name

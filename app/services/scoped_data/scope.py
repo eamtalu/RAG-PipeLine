@@ -33,12 +33,6 @@ class DataScope:
     company: str | None = None
     #: Why nothing may be read, in words for the person; empty when the scope is open.
     closed_reason: str = ""
-    #: Whether a tool that asks by name may count the sign-ins that name no company (until
-    #: stage 2c gives them one): only a person with every site, in a space that has only ever
-    #: shown this one company, so the count cannot hold another company's sign-ins.
-    may_count_unassigned_sign_ins: bool = False
-    #: Set by the session while such a tool reads; never set by a caller.
-    counts_sign_ins: bool = False
 
     @property
     def site_places(self) -> tuple[Place, ...]:

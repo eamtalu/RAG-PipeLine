@@ -97,6 +97,10 @@ class LogTransaction(Base):
     company: Mapped[str | None] = mapped_column(String(16), nullable=True)
     warehouse: Mapped[str | None] = mapped_column(String(16), nullable=True, index=True)
     warehouse_id: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # Where company and warehouse came from when the call's own request did not carry them
+    # (chunk 281): "wms_reply" = a sign-in tagged from the WMS's reply; "conflict" = that reply
+    # and the next call disagreed, so the row is left without a place. NULL = the request itself.
+    place_source: Mapped[str | None] = mapped_column(String(16), nullable=True)
     division: Mapped[str | None] = mapped_column(String(16), nullable=True)
     facility: Mapped[str | None] = mapped_column(String(16), nullable=True)
 

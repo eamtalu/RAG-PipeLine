@@ -28,6 +28,7 @@ pending table answers the question directly and is tiny and indexed.
 
 import asyncio
 import logging
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import distinct, func, select
 
@@ -38,6 +39,7 @@ from app.persistence.models.log_regroup_pending import LogRegroupPending
 from app.services.mnp_log_ingestion.pipeline.derive_transactions import finalize_pending
 from app.services.mnp_log_ingestion.pipeline import maintenance
 from app.services.mnp_log_ingestion.pipeline import sealer
+from app.services.mnp_log_ingestion.pipeline import sign_in_place
 from app.services.mnp_log_ingestion.pipeline import stream_state
 
 logger = logging.getLogger(__name__)
@@ -101,7 +103,32 @@ async def _stitch_customer(cc: str) -> dict:
     """Stitch one tenant. Its own short-lived session, so one tenant never holds a connection open
     across another's work."""
     async with async_session() as db:
-        return await finalize_pending(db, cc)
+        result = await finalize_pending(db, cc)
+    await _cross_check_sign_ins(cc)
+    return result
+
+
+#: How far back each cycle compares tagged sign-ins with their next call. Longer than the seal
+#: window, so a sign-in is checked at least once while its next call can still arrive late.
+SIGN_IN_CHECK_BACK = timedelta(minutes=30)
+
+
+async def _cross_check_sign_ins(cc: str) -> None:
+    """Take the tag away from a recent sign-in whose next call names another place (chunk 281).
+
+    Its own session and its own failure: a problem here must never stop the stitching it follows.
+    """
+    now = datetime.now(timezone.utc)
+    try:
+        async with async_session() as db:
+            flagged = await sign_in_place.cross_check(
+                db, cc, since=now - SIGN_IN_CHECK_BACK,
+                until=now - sign_in_place.NEXT_CALL_WITHIN)
+            await db.commit()
+        if flagged:
+            logger.warning("sign_ins.conflict customer=%s flagged=%s", cc, flagged)
+    except Exception:
+        logger.exception("sign_ins.cross_check_failed customer=%s", cc)
 
 
 async def drain_once() -> dict:
