@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.persistence.models.watch import Watch
 from app.persistence.repositories.customer_repository import get_customer_timezone
 from app.services import access
-from app.services.teams import signal_release
+from app.services.teams import scope_label, signal_release
 from app.services import scoped_data
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, envelope, write_if_changed, write_company_row
 from app.services.teams.sites import company_reader
@@ -50,10 +50,17 @@ def ends_text(watch: Watch, tz: ZoneInfo) -> str:
     return ""
 
 
-def card(watch: Watch, tz: ZoneInfo) -> dict:
-    """One watch as the Watchlist tab draws it."""
+def card(watch: Watch, tz: ZoneInfo, *, names: dict[str, str] | None = None) -> dict:
+    """One watch as the Watchlist tab draws it, with the label of what it is about (chunk 297):
+    its company, and its site when it has one.
+
+    (a watch on a Brighton delivery of 915) -> {..., "scope_label": "Company 915 · Brighton"}
+    """
     status = watch.last_status
     return {
+        "company": watch.company,
+        "scope_label": scope_label.text(watch.company, [watch.site_id] if watch.site_id else None,
+                                        names=names or {}),
         "id": str(watch.id), "kind": watch.kind, "kind_label": registry.LABELS.get(watch.kind, watch.kind),
         "entity_id": watch.entity_id, "label": watch.label, "site_id": watch.site_id,
         "status": status, "status_text": registry.status_text(status), "level": registry.level_of(status),
@@ -77,7 +84,8 @@ async def user_payload(db: AsyncSession, customer_code: str, owner_object_id: st
     now = now or datetime.now(timezone.utc)
     tz = tz or ZoneInfo(await get_customer_timezone(db, customer_code))
     watches = await store.active_for_owner(db, customer_code, owner_object_id)
-    cards = sorted((card(w, tz) for w in watches), key=sort_key)
+    names = await scope_label.site_names(db, customer_code)
+    cards = sorted((card(w, tz, names=names) for w in watches), key=sort_key)
     since = registry.day_start(now, tz)
     events = await store.events_since(db, customer_code, owner_object_id, since)
     labels = {w.id: w for w in watches}

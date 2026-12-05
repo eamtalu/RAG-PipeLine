@@ -21,9 +21,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.persistence.models.task import TeamsTask, TeamsTaskProposal
 from app.persistence.repositories.customer_repository import get_customer_timezone
 from app.persistence.repositories.teams_repository import TeamsConversationRepository
-from app.services import preferences
+from app.services import preferences, scoped_data
 from app.services.tasks import proposals, store
-from app.services.teams import signal_release
+from app.services.teams import scope_label, signal_release
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, envelope, write_if_changed
 from app.settings import settings
 
@@ -85,8 +85,13 @@ def suggestions(exchanges: list[tuple[str, datetime]], *, tz: ZoneInfo, schedule
 async def user_payload(db: AsyncSession, customer_code: str, owner_object_id: str, *, now: datetime) -> dict:
     """The whole row for one person."""
     tz = ZoneInfo(await get_customer_timezone(db, customer_code))
-    tasks = await store.list_for_owner(db, customer_code, owner_object_id)
-    rows = [store.task_payload(t, tz) for t in tasks]
+    # Step 0: Only the routines of the company in use, and the ones saved before routines had a
+    # company (chunk 297): another company's routine is not this view's to list
+    company = await scoped_data.company_for(db, customer_code)
+    names = await scope_label.site_names(db, customer_code)
+    tasks = [t for t in await store.list_for_owner(db, customer_code, owner_object_id)
+             if t.company is None or t.company == company]
+    rows = [store.task_payload(t, tz, names=names) for t in tasks]
     reminders = [r for r in rows if r["kind"] == "reminder"]
     schedules = [r for r in rows if r["kind"] == "schedule"]
     local_today = now.astimezone(tz).date()
@@ -173,11 +178,12 @@ async def runs_payload(db: AsyncSession, customer_code: str, owner_object_id: st
     tz = ZoneInfo(await get_customer_timezone(db, customer_code))
     since = now - timedelta(days=settings.teams_task_runs_retention_days)
     pairs = await store.list_runs(db, customer_code, owner_object_id, since=since, limit=RUNS_LIMIT)
+    names = await scope_label.site_names(db, customer_code)
     return {
         "owner_object_id": owner_object_id,
         "as_of": now.isoformat(),
         "retention_days": settings.teams_task_runs_retention_days,
-        "runs": fit_run_blocks([store.run_payload(run, task, tz, with_blocks=i < RUNS_WITH_BLOCKS)
+        "runs": fit_run_blocks([store.run_payload(run, task, tz, with_blocks=i < RUNS_WITH_BLOCKS, names=names)
                                 for i, (run, task) in enumerate(pairs)],
                                budget_bytes=RUN_BLOCKS_BUDGET_BYTES, max_runs=RUNS_WITH_BLOCKS),
     }

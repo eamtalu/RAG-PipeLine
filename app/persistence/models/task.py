@@ -146,6 +146,12 @@ class TeamsTaskRun(Base):
     text: Mapped[str | None] = mapped_column(Text, nullable=True)
     blocks: Mapped[list | None] = mapped_column(JSONB, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #: The scope the run was allowed to read, decided once when it started (chunk 297): the
+    #: company, and the saved sites its owner had at that moment (cut down to the view for a run
+    #: by hand). The result is labelled and its delivery checked with these, never with what the
+    #: dashboard shows later. NULL on a run made before that.
+    company: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    site_ids: Mapped[list | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
     # step 15: how the run was triggered, by whom, and the person's own note
     trigger: Mapped[str] = mapped_column(String(8), nullable=False, default="time", server_default="time")
     by_object_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
