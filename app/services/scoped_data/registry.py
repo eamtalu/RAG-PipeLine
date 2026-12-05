@@ -350,7 +350,9 @@ RULES: tuple[Rule, ...] = (
     CustomerWide(AnalyticsFieldMeaning),
     CustomerWide(AnalyticsFieldRegistry),
     CustomerWide(AnalyticsLookup),
-    CustomerWide(AnalyticsLookupValue),
+    # a lookup value is told by a call of one company, and its key is that company's own number
+    # (chunk 292), so a company reads its own values and a value with no company is nobody's
+    CompanyWide(AnalyticsLookupValue),
     CustomerWide(AnalyticsMetric),
     CustomerWide(AnalyticsSettlement),
     CustomerWide(AnalyticsTenantState),

@@ -887,19 +887,20 @@ erDiagram
         datetime created_at
         datetime updated_at
     }
-    %% one row per distinct key of one settlement; recompute-and-replace whenever a call for the key
+    %% one row per company and distinct key of one settlement (chunk 292: a key is a WMS company's
+    %% own number); recompute-and-replace whenever a call for the key
     %% arrives. Shaped like a fact row so the existing group-by and lookups read it unchanged.
     analytics_settled_rows {
         uuid id PK
         string customer_code "soft tenant key"
         string settlement "the settlement's name"
-        string key "key parts joined by a unit separator; UNIQUE with settlement"
+        string key "key parts joined by a unit separator; UNIQUE with settlement and company, NULLS NOT DISTINCT"
         jsonb key_parts
         datetime event_time "when the key was first seen: a release counts in the hour it began"
         date business_date
         string method
         string transaction_name
-        string company "nullable; the WMS company of the calls behind the row, chunk 228"
+        string company "nullable; the WMS company of the calls behind the row (chunk 228), part of the unique key since chunk 292"
         string warehouse
         string item_number
         string delivery_number
@@ -1200,6 +1201,7 @@ Five more tables, still without a foreign key, from migration `e9a4c7d21f36` (ch
 The board of deliveries behind their route's rhythm before the van leaves: `analytics_at_risk_deliveries` is one row per delivery per departure date, written by the at-risk worker every minute (progress, tier, history, the van clock, outcome) except the five `check*` columns, which the API writes when a person marks the delivery as checked.
 `analytics_at_risk_checks` is the acknowledgement ledger, append-only; `analytics_at_risk_route_profiles` is what each route's closed deliveries taught on one day; `analytics_at_risk_settings` is the tenant's floors (no row means the defaults); `analytics_at_risk_tenant_state` is one read for `/status`.
 The board is assembled from the `delivery_route` settled rows (departure, route, customer), the `pick_release` settled rows grouped by delivery, the `pick line` lookup read from a delivery number to its lines, and the facts of three package methods.
+Since chunk 292 `analytics_lookup_values` carries `company` (nullable; the WMS company of the call that told the value) and is unique on `(customer_code, company, lookup, key, attribute, valid_from)`, NULLS NOT DISTINCT.
 Two indexes on existing tables serve those reads: `ix_analytics_lookup_values_lookup_attr_value (customer_code, lookup, attribute, value)` and `ix_analytics_facts_customer_method_event (customer_code, method, event_time)`.
 A tenant purge deletes from all five explicitly (`logspace_cleanup.py`).
 

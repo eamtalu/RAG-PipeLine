@@ -64,7 +64,10 @@ class AnalyticsSettledRow(Base):
 
     __tablename__ = "analytics_settled_rows"
     __table_args__ = (
-        UniqueConstraint("customer_code", "settlement", "key", name="uq_analytics_settled_rows_key"),
+        # One row per company and key (chunk 292): a delivery number or a pick line's reporting
+        # number is a WMS company's own. NULLS NOT DISTINCT keeps rows without a company unique.
+        UniqueConstraint("customer_code", "settlement", "company", "key", name="uq_analytics_settled_rows_key",
+                         postgresql_nulls_not_distinct=True),
         # The two things a reader groups and windows by.
         Index("ix_analytics_settled_rows_when", "customer_code", "settlement", "event_time"),
         Index("ix_analytics_settled_rows_delivery", "customer_code", "settlement", "delivery_number"),

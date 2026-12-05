@@ -66,8 +66,10 @@ class AnalyticsLookupValue(Base):
 
     __tablename__ = "analytics_lookup_values"
     __table_args__ = (
-        UniqueConstraint("customer_code", "lookup", "key", "attribute", "valid_from",
-                         name="uq_analytics_lookup_values_key"),
+        # One value per company, key and attribute (chunk 292): the key is a WMS company's own
+        # number. NULLS NOT DISTINCT keeps values without a company unique among themselves.
+        UniqueConstraint("customer_code", "company", "lookup", "key", "attribute", "valid_from",
+                         name="uq_analytics_lookup_values_key", postgresql_nulls_not_distinct=True),
         #: The read path asks for a handful of keys of one lookup at a time, never for a scan.
         Index("ix_analytics_lookup_values_lookup_key", "customer_code", "lookup", "key"),
     )
@@ -75,6 +77,9 @@ class AnalyticsLookupValue(Base):
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
     customer_code: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
 
+    #: The WMS company (M3 CONO) of the call that told this value (chunk 292). NULL on a value
+    #: stored before that, and on one told by a call that named no company.
+    company: Mapped[str | None] = mapped_column(String(16), nullable=True)
     lookup: Mapped[str] = mapped_column(String(64), nullable=False)
     key: Mapped[str] = mapped_column(String(128), nullable=False)
     attribute: Mapped[str] = mapped_column(String(64), nullable=False)
