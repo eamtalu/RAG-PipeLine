@@ -23,7 +23,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.v1 import analytics_forecast as web
 from app.services.analytics_forecast import run_store
 from app.services.teams.home_forecast import NO_RUN_NOTE
-from app.services.teams.mirror import ChangeTracker, MirrorWriter, envelope, write_if_changed
+from app.services import scoped_data
+from app.services.teams.mirror import ChangeTracker, MirrorWriter, write_company_row
 from app.services.teams.sites import ALL_SITES_ID, Site, company_reader, list_sites
 
 logger = logging.getLogger(__name__)
@@ -41,8 +42,9 @@ POINT_FIELDS = ("target", "actual", "actual_to_date", "partial", "p10", "p50", "
 MAX_ROW_BYTES = 350_000
 #: What `fit` gives up first when a row is too big, and what it leaves in its place.
 TRIM_ORDER: tuple[tuple[str, Any], ...] = (("items", []), ("by_transaction", {}))
-#: The panels read for the whole customer even on a site's row.
-ALL_SITES_PANELS = ["accuracy", "hourly_pickers", "heatmap", "by_transaction", "items"]
+#: The panels the forecast keeps only for the whole company. A site's row leaves them out and
+#: names them (chunk 289), so a person of one site never sees a company-wide forecast section.
+COMPANY_ONLY_PANELS = ["by_transaction", "items"]
 
 
 def slim(point: dict) -> dict:
@@ -98,7 +100,8 @@ async def compute(db: AsyncSession, customer_code: str, site: Site | None = None
     """The Forecast page's row for the whole customer or one site, or the "no run yet" row.
 
     (customer with a run) -> {"available": True, "series": {...}, "heatmap": {...}, ...} ;
-    (Site BRI) -> its warehouse's series, the rest for all sites ; (no run) -> {"available": False, ...}
+    (Site BRI) -> its warehouse's series, accuracy, pickers and heat map, and no items or
+    transactions, which exist for the whole company only ; (no run) -> {"available": False, ...}
     """
     # Step 1: Say plainly that there is nothing yet, because a page of empty charts reads as zero demand
     stamp = (now or datetime.now(timezone.utc)).isoformat()
@@ -110,29 +113,36 @@ async def compute(db: AsyncSession, customer_code: str, site: Site | None = None
     main = {m: await _series(db, customer_code, m, kind, subject) for m in METRICS}
     lines = main["lines"]
     history = lines["grains"]["day"]
-    # Step 3: The panels that exist for the whole customer, read as the web page reads them
-    hourly = await web.read_series(metric="pickers", subject_kind="total", subject="total", grains="hour",
+    # Step 3: The panels the forecast keeps per warehouse too, read for the page's own subject,
+    # so a site's accuracy, pickers and heat map are that site's and not the company's
+    hourly = await web.read_series(metric="pickers", subject_kind=kind, subject=subject, grains="hour",
                                    days_back=DAYS_BACK, weeks_back=WEEKS_BACK, months_back=MONTHS_BACK,
                                    hours_back=HOURS_BACK, horizon="latest", customer=customer_code, db=db)
-    accuracy = await web.read_accuracy(metric="lines", subject_kind="total", subject="total", grain="day",
+    accuracy = await web.read_accuracy(metric="lines", subject_kind=kind, subject=subject, grain="day",
                                        customer=customer_code, db=db)
-    heatmap = await web.read_heatmap(week="next", customer=customer_code, db=db)
+    heatmap = await web.read_heatmap(week="next", subject_kind=kind, subject=subject, customer=customer_code, db=db)
     status = await web.read_status(customer=customer_code, db=db)
-    items = await web.list_items(metric="units", horizon="1w", sort="volume", limit=ITEMS_LIMIT, after=None, q=None,
-                                 customer=customer_code, db=db)
-    by_transaction: dict[str, list[dict]] = {}
-    for metric in METRICS:
-        subjects = await web.list_subjects(subject_kind="transaction_name", metric=metric, limit=web.ITEMS_MAX,
-                                           customer=customer_code, db=db)
-        by_transaction[metric] = [
-            {"key": s["subject"], "series": _grains(await _series(db, customer_code, metric, "transaction_name", s["subject"]))}
-            for s in subjects["subjects"]]
-    # Step 4: One row, trimmed only if it would not fit, so DynamoDB never refuses the write
+    # Step 4: The items and the transactions exist for the whole company only, so a site's row
+    # leaves them out rather than show a site's people the company's
+    items: dict = {"items": []}
+    by_transaction: dict[str, list[dict]] = {metric: [] for metric in METRICS}
+    if site is None:
+        items = await web.list_items(metric="units", horizon="1w", sort="volume", limit=ITEMS_LIMIT, after=None,
+                                     q=None, customer=customer_code, db=db)
+        for metric in METRICS:
+            subjects = await web.list_subjects(subject_kind="transaction_name", metric=metric, limit=web.ITEMS_MAX,
+                                               customer=customer_code, db=db)
+            by_transaction[metric] = [
+                {"key": s["subject"],
+                 "series": _grains(await _series(db, customer_code, metric, "transaction_name", s["subject"]))}
+                for s in subjects["subjects"]]
+    # Step 5: One row, trimmed only if it would not fit, so DynamoDB never refuses the write
     latest = status.get("latest_run") or {}
     row = {
         "available": True, "as_of": stamp,
         "site_id": site.site_id if site else ALL_SITES_ID, "scope": site.name if site else "all sites",
-        "all_sites_panels": ALL_SITES_PANELS if site else [],
+        # no panel of a site's row is read for all sites any more; the field stays for the page
+        "all_sites_panels": [], "withheld_panels": COMPANY_ONLY_PANELS if site else [],
         "timezone": lines["timezone"], "today": lines["today"], "as_of_date": lines["as_of_date"],
         "history_from": history.get("history_from"), "steady_from": history.get("steady_from"),
         "latest_run": lines["latest_run"],
@@ -171,13 +181,14 @@ async def sweep_once(mirror: MirrorWriter, *, only: list[str] | None = None, tra
                 # every site costs a full set of forecast reads
                 targets: list[Site | None] = [None, *(await list_sites(db, code))[:max_sites]]
                 # the rows are read inside the data space's enabled company (chunk 286), never across companies
-                async with company_reader(db, code, session_factory=factory) as reader:
-                    for site in targets:
+                for site in targets:
+                    # a site's row is read inside that site's own scope (chunk 289)
+                    async with company_reader(db, code, site=site, session_factory=factory) as reader:
                         row = await compute(reader, code, site)
                         stamp = datetime.now(timezone.utc).timestamp()
-                        env = envelope(ROW_TYPE, code, site_id=row["site_id"], payload=row, as_of=row["as_of"],
-                                       now=stamp)
-                        await write_if_changed(mirror, tracker, env, now=stamp)
+                        await write_company_row(mirror, tracker, ROW_TYPE, code, site_id=row["site_id"],
+                                                company=scoped_data.company_of(reader), payload=row,
+                                                as_of=row["as_of"], now=stamp)
                 written.append(code)
             except Exception:
                 logger.exception("teams.forecast_detail_failed customer=%s", code)

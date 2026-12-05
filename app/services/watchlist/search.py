@@ -94,7 +94,7 @@ async def resolve(db: AsyncSession, customer_code: str, record: AccessRecord, ki
             name = sites[site_id]
         else:
             raise NotFound(f"no site {site_id}")
-        latest = readers.fill_rate(customer_code, site_id)
+        latest = readers.fill_rate(customer_code, site_id, company=await readers.company_for(db, customer_code))
         return Resolved("measure", f"{MEASURE_PREFIX}{site_id}", f"Fill rate · {name}", None if site_id == ALL_SITES_ID else site_id,
                         {"metric": "fill_rate", "site_id": site_id},
                         detail=f"{registry.pct(latest['fill_rate']) if latest else '–'} today so far")
@@ -168,9 +168,10 @@ async def find(db: AsyncSession, customer_code: str, record: AccessRecord, text:
                 out.append(Candidate("route", route, f"Route {route}", f"{registry.route_words(agg['open'], agg['by_tier'])} · {registry.lines_words(agg['lines_picked'], agg['lines_total'], None, short=agg['lines_short'])}",
                                      agg["warehouses"][0] if len(agg["warehouses"]) == 1 else None))
     if "measure" in kinds and ("fill" in words or "rate" in words):
+        company = await readers.company_for(db, customer_code)
         for site in await list_sites(db, customer_code):
             if record.may_see(site.site_id):
-                latest = readers.fill_rate(customer_code, site.site_id)
+                latest = readers.fill_rate(customer_code, site.site_id, company=company)
                 out.append(Candidate("measure", f"{MEASURE_PREFIX}{site.site_id}", f"Fill rate · {site.name}",
                                      f"{registry.pct(latest['fill_rate']) if latest else '–'} today so far", site.site_id))
     if "product" in kinds:

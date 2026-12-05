@@ -38,7 +38,8 @@ from app.services.analytics.settle_reads import ReadProblem, UnknownSettlement
 from app.services.analytics_agent.tools import aggregate_releases, list_releases
 from app.services.teams import freshness as freshness_rules
 from app.services.teams import home_at_risk, home_forecast, home_shape
-from app.services.teams.mirror import ChangeTracker, MirrorWriter, envelope, write_if_changed
+from app.services import scoped_data
+from app.services.teams.mirror import ChangeTracker, envelope, MirrorWriter, write_company_row, write_if_changed
 from app.services.teams.sites import ALL_SITES_ID, Site, company_reader, list_sites, with_site
 from app.settings import settings
 
@@ -51,15 +52,20 @@ SPARK_POINTS = 9
 # ============================================================== compute
 #: The latest fill rate per (customer, site id) this process computed, for the measure watches
 #: (step 14): the snapshot loop fills it every minute, so a watch never recomputes a snapshot
-_LATEST_FILL_RATES: dict[tuple[str, str], dict] = {}
+_LATEST_FILL_RATES: dict[tuple[str, str, str], dict] = {}
 
 
-def latest_fill_rate(customer_code: str, site_id: str | None) -> dict | None:
-    """The last fill rate computed for a site (or the whole customer with None / "all"), or None.
+def latest_fill_rate(customer_code: str, site_id: str | None, *, company: str | None) -> dict | None:
+    """The last fill rate computed for a site of one company (or the whole company with None /
+    "all"), or None. Kept per company (chunk 288), so a warehouse code two companies use is two
+    figures; with no company there is none.
 
-    (after compute for BRI) -> {"fill_rate": 0.976, "as_of": iso, "provisional": False} ; (never) -> None
+    (after compute for BRI inside company 701, asked for 701) -> {"fill_rate": 0.976, "as_of": iso,
+    "provisional": False} ; (asked for 702, or for no company, or never computed) -> None
     """
-    return _LATEST_FILL_RATES.get((customer_code, site_id or ALL_SITES_ID))
+    if not company:
+        return None
+    return _LATEST_FILL_RATES.get((customer_code, company, site_id or ALL_SITES_ID))
 
 
 async def compute(db: AsyncSession, customer_code: str, site: Site | None = None) -> dict | None:
@@ -121,9 +127,12 @@ async def compute(db: AsyncSession, customer_code: str, site: Site | None = None
     fresh = await freshness_rules.freshness_for(db, customer_code,
                                                 threshold=Decimal(str(settings.teams_provisional_share)))
     site_name = site.name if site is not None else await _site(db, customer_code)
-    _LATEST_FILL_RATES[(customer_code, site.site_id if site is not None else ALL_SITES_ID)] = {
-        "fill_rate": float(fill) if fill is not None else None, "as_of": now.isoformat(),
-        "provisional": bool(fresh.as_dict().get("provisional")), "expected": int(expected)}
+    # remembered for the watches only when the figures are one company's (chunk 288)
+    company = scoped_data.company_of(db)
+    if company:
+        _LATEST_FILL_RATES[(customer_code, company, site.site_id if site is not None else ALL_SITES_ID)] = {
+            "fill_rate": float(fill) if fill is not None else None, "as_of": now.isoformat(),
+            "provisional": bool(fresh.as_dict().get("provisional")), "expected": int(expected)}
     return {
         "customer_code": customer_code,
         "site": site_name,
@@ -317,14 +326,15 @@ async def sweep_once(writer: HomeSnapshotWriter, *, only: list[str] | None = Non
                     await writer.put(code, snapshot)
                     written.append(code)
                     if mirror is not None:
-                        await _mirror_customer(reader, code, snapshot, mirror, tracker, max_sites=max_sites)
+                        await _mirror_customer(db, code, snapshot, mirror, tracker, max_sites=max_sites,
+                                               company=scoped_data.company_of(reader))
             except Exception:
                 logger.exception("home snapshot for %s failed", code)
     return written
 
 
 async def _mirror_customer(db: AsyncSession, code: str, whole: dict, mirror: MirrorWriter,
-                           tracker: ChangeTracker | None, *, max_sites: int) -> None:
+                           tracker: ChangeTracker | None, *, max_sites: int, company: str | None = None) -> None:
     """The new page's rows for one customer: the whole-customer Home under the site id "all", one
     Home per active site (at most `max_sites`, in switcher order), and the site list.
 
@@ -334,15 +344,16 @@ async def _mirror_customer(db: AsyncSession, code: str, whole: dict, mirror: Mir
     # the budget is the consumer's, not the customer's
     sites = (await list_sites(db, code))[:max_sites]
     now = time.time()
-    await write_if_changed(mirror, tracker, envelope("site_home", code, site_id=ALL_SITES_ID, payload=whole,
-                                                     as_of=whole["as_of"], now=now), now=now)
+    await write_company_row(mirror, tracker, "site_home", code, site_id=ALL_SITES_ID, company=company,
+                            payload=whole, as_of=whole["as_of"], now=now)
     for site in sites:
-        snapshot = await compute(db, code, site)
+        # a site's row is read inside that site's own scope (chunk 289)
+        async with company_reader(db, code, site=site) as reader:
+            snapshot = await compute(reader, code, site)
         if snapshot is None:
             continue
-        await write_if_changed(mirror, tracker, envelope("site_home", code, site_id=site.site_id,
-                                                         payload=snapshot, as_of=snapshot["as_of"], now=now),
-                               now=now)
+        await write_company_row(mirror, tracker, "site_home", code, site_id=site.site_id, company=company,
+                                payload=snapshot, as_of=snapshot["as_of"], now=now)
     # Step 2: Write the list last, so a switcher that reads it finds every site's row already there
     listing = {"customer_code": code, "customer_name": whole["site"],
                "default_site_id": sites[0].site_id if sites else ALL_SITES_ID,

@@ -120,7 +120,9 @@ async def test_each_page_sweep_hands_its_builder_a_session_of_the_enabled_compan
 async def _release_rows() -> dict[str, int]:
     mirror = InMemoryMirrorWriter()
     assert await releases_detail.sweep_once(mirror, only=[CC]) == [CC]
-    return {sk: json.loads(env.payload_json).get("rows_read") for (_pk, sk), env in mirror.items.items()}
+    # the rows under the key without a company; chunk 288 pins the company keys beside them
+    return {sk: json.loads(env.payload_json).get("rows_read") for (_pk, sk), env in mirror.items.items()
+            if not sk.startswith("CO#")}
 
 
 async def test_the_pick_releases_rows_hold_the_enabled_companys_lines_only():

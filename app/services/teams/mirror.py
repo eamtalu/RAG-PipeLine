@@ -29,14 +29,16 @@ class MirrorWriter(Protocol):
 
 def envelope(row_type: str, customer_code: str, *, payload: dict, as_of: str, now: float,
              site_id: str | None = None, user_id: str | None = None, job_id: str | None = None,
-             source_version: int = 0) -> MirrorEnvelope:
-    """One row ready to write, keyed and timed from the shared layout.
+             source_version: int = 0, company_id: str | None = None) -> MirrorEnvelope:
+    """One row ready to write, keyed and timed from the shared layout. A company goes into the
+    key of a row that holds company figures (chunk 288) and is ignored by every other row.
 
     ("site_home", "acme", site_id="BRI", payload={...}, as_of="...", now=1000) -> MirrorEnvelope(
-    pk="EYE#acme", sk="SITE#BRI#HOME", ttl=4600, ...) ; ("sites", ...) -> ttl None
+    pk="EYE#acme", sk="SITE#BRI#HOME", ttl=4600, ...) ; ("sites", ...) -> ttl None ;
+    ("site_home", "acme", site_id="BRI", company_id="701", ...) -> sk="CO#701#SITE#BRI#HOME"
     """
     spec = KEY_LAYOUT[row_type]
-    pk, sk = spec.key(customer_code, site_id=site_id, user_id=user_id, job_id=job_id)
+    pk, sk = spec.key(customer_code, site_id=site_id, user_id=user_id, job_id=job_id, company_id=company_id)
     stamp = int(now)
     return MirrorEnvelope(pk=pk, sk=sk, row_type=row_type, as_of=as_of, written_at=stamp,
                           source_version=source_version,
@@ -131,3 +133,22 @@ def build_mirror_writer_from_settings() -> MirrorWriter | None:
         return None
     return DynamoMirrorWriter(settings.teams_edge_dynamodb_table, region_name=settings.teams_aws_region,
                               endpoint_url=settings.teams_aws_endpoint_url or None)
+
+
+async def write_company_row(writer: MirrorWriter, tracker: ChangeTracker | None, row_type: str, customer_code: str,
+                            *, company: str | None, payload: dict, as_of: str, now: float,
+                            site_id: str | None = None) -> bool:
+    """Write a row that holds one company's figures: under the company's key, which the edge
+    reads, and under the key without a company, which stays as the way back until the edge has
+    switched. With no company (no enabled company in the data space) only the old key is
+    written. Whether the old key's row was written.
+
+    ("site_home", "acme", company="701", site_id="BRI") -> CO#701#SITE#BRI#HOME and SITE#BRI#HOME ;
+    (company=None) -> SITE#BRI#HOME only
+    """
+    if company:
+        keyed = envelope(row_type, customer_code, site_id=site_id, company_id=company, payload=payload,
+                         as_of=as_of, now=now)
+        await write_if_changed(writer, tracker, keyed, now=now)
+    plain = envelope(row_type, customer_code, site_id=site_id, payload=payload, as_of=as_of, now=now)
+    return await write_if_changed(writer, tracker, plain, now=now)

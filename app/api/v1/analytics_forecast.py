@@ -148,8 +148,10 @@ def _hour_points(first_local: datetime, count: int, actual: dict[datetime, float
 
 
 async def _hour_grain(db: AsyncSession, customer: str, *, metric: str, hours_back: int, as_of: date, today: date,
-                      now_local: datetime, tz: ZoneInfo, settlement: str, horizon: str) -> dict:
-    """The hour grain: `hours_back` hours before today, then every hour the heatmap forecasts ahead."""
+                      now_local: datetime, tz: ZoneInfo, settlement: str, horizon: str,
+                      subject_kind: str = "total", subject: str = "total") -> dict:
+    """The hour grain: `hours_back` hours before today, then every hour the heatmap forecasts
+    ahead; for the whole customer, or for one warehouse with its own hours (chunk 289)."""
     first_local = datetime.combine(today, datetime.min.time()) - timedelta(hours=hours_back)
     last_day = as_of + timedelta(days=settings.analytics_forecast_heatmap_days)
     end_local = datetime.combine(last_day + timedelta(days=1), datetime.min.time())
@@ -157,10 +159,11 @@ async def _hour_grain(db: AsyncSession, customer: str, *, metric: str, hours_bac
     since = first_local.replace(tzinfo=tz).astimezone(timezone.utc)
     until = end_local.replace(tzinfo=tz).astimezone(timezone.utc)
     rows = await history_store.read_hourly(db, customer, settlement, since=since,
-                                           until=min(until, now_local.astimezone(timezone.utc) + timedelta(hours=1)), tz=tz)
+                                           until=min(until, now_local.astimezone(timezone.utc) + timedelta(hours=1)), tz=tz,
+                                           warehouse=subject if subject_kind == "warehouse" else None)
     actual = {r.start: (r.lines if metric == "lines" else float(r.pickers)) for r in rows}
     preds = {p.target_at: p for p in await prediction_store.latest_per_target(
-        db, customer, metric=metric, grain="hour", subject_kind="total", subject="total", start=since, end=until,
+        db, customer, metric=metric, grain="hour", subject_kind=subject_kind, subject=subject, start=since, end=until,
         horizon=None if horizon == "latest" else horizon)}
     return {"points": _hour_points(first_local, count, actual, now_local, preds, tz)}
 
@@ -182,8 +185,9 @@ async def read_series(metric: str = "lines", subject_kind: str = "total", subjec
     wanted = tuple(g.strip() for g in grains.split(",") if g.strip())
     for g in wanted:
         _check("grains", g, GRAINS + ("hour",))
-    if "hour" in wanted and (subject_kind != "total" or metric not in HOUR_METRICS):
-        raise HTTPException(422, detail="the hour grain exists for the total only, for lines and pickers")
+    if "hour" in wanted and (subject_kind not in ("total", "warehouse") or metric not in HOUR_METRICS):
+        raise HTTPException(422, detail="the hour grain exists for the total and for a warehouse only, "
+                                        "for lines and pickers")
     back = {"day": min(max(days_back, 1), MAX_BACK["day"]), "week": min(max(weeks_back, 1), MAX_BACK["week"]),
             "month": min(max(months_back, 1), MAX_BACK["month"])}
     horizon_n = {"day": settings.analytics_forecast_horizon_days, "week": settings.analytics_forecast_horizon_weeks,
@@ -208,7 +212,8 @@ async def read_series(metric: str = "lines", subject_kind: str = "total", subjec
         if "hour" in wanted:
             out_grains["hour"] = await _hour_grain(
                 db, customer, metric=metric, hours_back=min(max(hours_back, 1), MAX_BACK["hour"]), as_of=as_of,
-                today=today, now_local=now_local, tz=tz, settlement=cfg.settlement, horizon=horizon)
+                today=today, now_local=now_local, tz=tz, settlement=cfg.settlement, horizon=horizon,
+                subject_kind=subject_kind, subject=subject)
     except UnknownSettlement as exc:
         raise HTTPException(404, detail=str(exc))
     for g in calendar_grains:
@@ -265,11 +270,17 @@ async def read_accuracy(metric: str = "lines", subject_kind: str = "total", subj
 # ============================================================== heatmap
 
 @router.get("/heatmap")
-async def read_heatmap(week: str = "next", customer: str = Depends(get_current_customer),
-                       db: AsyncSession = Depends(get_session)):
-    """Eight days by twenty-four hours of forecast lines and pickers needed. `week=next` starts
-    tomorrow; `week=last` covers the eight days ending yesterday and overlays what happened."""
+async def read_heatmap(week: str = "next", subject_kind: str = "total", subject: str = "total",
+                       customer: str = Depends(get_current_customer), db: AsyncSession = Depends(get_session)):
+    """Eight days by twenty-four hours of forecast lines and pickers needed, for the whole
+    customer or for one warehouse (chunk 289). `week=next` starts tomorrow; `week=last` covers
+    the eight days ending yesterday and overlays what happened.
+
+    (week=next) -> the customer's hours ; (subject_kind=warehouse, subject=BRI) -> Brighton's hours
+    """
     _check("week", week, ("next", "last"))
+    _check("subject_kind", subject_kind, ("total", "warehouse"))
+    warehouse = subject if subject_kind == "warehouse" else None
     tz = await _tz(db, customer)
     as_of, run = await _as_of(db, customer, tz)
     days = settings.analytics_forecast_heatmap_days
@@ -277,14 +288,16 @@ async def read_heatmap(week: str = "next", customer: str = Depends(get_current_c
     last = first + timedelta(days=days - 1)
     start, end = series.local_midnight(first, tz), series.local_midnight(last + timedelta(days=1), tz)
     lines = {p.target_at: p for p in await prediction_store.latest_per_target(
-        db, customer, metric="lines", grain="hour", subject_kind="total", subject="total", start=start, end=end)}
+        db, customer, metric="lines", grain="hour", subject_kind=subject_kind, subject=subject, start=start, end=end)}
     pickers = {p.target_at: p for p in await prediction_store.latest_per_target(
-        db, customer, metric="pickers", grain="hour", subject_kind="total", subject="total", start=start, end=end)}
+        db, customer, metric="pickers", grain="hour", subject_kind=subject_kind, subject=subject, start=start,
+        end=end)}
     actual = {}
     if week == "last":
         cfg = runner.config_from_settings(customer)
         try:
-            for r in await history_store.read_hourly(db, customer, cfg.settlement, since=start, until=end, tz=tz):
+            for r in await history_store.read_hourly(db, customer, cfg.settlement, since=start, until=end, tz=tz,
+                                                     warehouse=warehouse):
                 actual[r.start] = r
         except UnknownSettlement:
             actual = {}

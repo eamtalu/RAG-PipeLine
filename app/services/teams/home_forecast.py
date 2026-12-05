@@ -196,12 +196,13 @@ async def compute(db: AsyncSession, customer_code: str, now: datetime, tz: ZoneI
         hour_rows[local] = (int(p.value or 0), lines_by_hour.get(p.target_at, 0.0))
     shifts = build_shifts(today, hour_rows)
 
-    acc = await accuracy_store.read_series(db, customer_code, metric="lines", grain="day", subject_kind="total",
-                                           subject="total", model_version=MODEL_VERSION)
+    # the card's accuracy and model are its own subject's: a site's card reads the site's (chunk 289)
+    acc = await accuracy_store.read_series(db, customer_code, metric="lines", grain="day", subject_kind=kind,
+                                           subject=subject, model_version=MODEL_VERSION)
     live = next((a for a in acc if a.horizon == "1d"), None)
     scored = live.n if live is not None else 0
-    summary = await prediction_store.series_one(db, customer_code, metric="lines", grain="day", subject_kind="total",
-                                                subject="total")
+    summary = await prediction_store.series_one(db, customer_code, metric="lines", grain="day", subject_kind=kind,
+                                                subject=subject)
     history_days = ((run.detail or {}).get("history") or {}).get("days") or (summary.history_days if summary else None)
     peak = max([d["p90"] or 0 for d in days] + [d["actual"] or 0 for d in days] + [d["actual_to_date"] or 0 for d in days], default=0)
     return {

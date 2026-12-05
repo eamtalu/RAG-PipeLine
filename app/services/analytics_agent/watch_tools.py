@@ -154,7 +154,9 @@ async def watch_now(db: AsyncSession, customer_code: str, actor_object_id: str, 
     target = exact[0] if exact else candidates[0]
     # Step 2: A rule needs its level; without one the question offers levels around the figure
     if rule in ("above", "below") and level is None:
-        current = (readers.fill_rate(customer_code, target.entity_id.split(":")[-1]) or {}).get("fill_rate") if target.kind == "measure" else None
+        current = ((readers.fill_rate(customer_code, target.entity_id.split(":")[-1],
+                                      company=await readers.company_for(db, customer_code)) or {}).get("fill_rate")
+                   if target.kind == "measure" else None)
         base = round(current * 100) if current is not None else 95
         levels = sorted({max(1, min(100, base - 5)), max(1, min(100, base)), max(1, min(100, base + 3))})
         options = [{"id": f"level:{lv}", "label": f"{lv}%", "detail": f"now {registry.pct(current)}" if current is not None and lv == base else "",

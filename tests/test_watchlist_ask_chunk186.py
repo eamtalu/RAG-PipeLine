@@ -31,6 +31,7 @@ from app.services.teams.mirror import InMemoryMirrorWriter
 from app.services.watchlist import ask_hooks, forms, store
 from app.services.watchlist import commands as watch_commands
 from app.teams_consumer import framed_question
+from tests.company_fixtures import COMPANY
 from tests.test_watchlist_chunk185 import CC, NOW, _at_risk, _command, _customer, _record  # noqa: F401
 
 pytestmark = pytest.mark.usefixtures("_customer")
@@ -150,7 +151,7 @@ async def test_watch_now_adds_a_plain_watch_asks_one_question_or_hands_back_the_
         assert [o["command"]["payload"]["entity_id"] for o in out["block"]["options"]] == ["D-1", "D-2"]
         assert out["block"]["options"][0]["suggested"] is True and out["block"]["options"][0]["command"]["kind"] == "watch_add"
         # a rule without its level: levels around the live figure
-        home_snapshot._LATEST_FILL_RATES[(CC, "BRI")] = {"fill_rate": 0.964, "as_of": NOW.isoformat(), "provisional": False, "expected": 100}
+        home_snapshot._LATEST_FILL_RATES[(CC, COMPANY, "BRI")] = {"fill_rate": 0.964, "as_of": NOW.isoformat(), "provisional": False, "expected": 100}
         out = json.loads(await run_action_tool(s, CC, "u-sup", "BRI", "watch_now", {"what": "fill rate", "rule": "below"}))
         assert out["shown"] == "choice" and out["block"]["question"].startswith("At what level?")
         assert [o["label"] for o in out["block"]["options"]] == ["91%", "96%", "99%"]
@@ -168,7 +169,7 @@ async def test_watch_now_adds_a_plain_watch_asks_one_question_or_hands_back_the_
 
 async def test_a_confirmed_form_becomes_the_watch_and_stop_watching_finds_it_by_its_words():
     await _seed_rows()
-    home_snapshot._LATEST_FILL_RATES[(CC, "BRI")] = {"fill_rate": 0.964, "as_of": NOW.isoformat(), "provisional": False, "expected": 100}
+    home_snapshot._LATEST_FILL_RATES[(CC, COMPANY, "BRI")] = {"fill_rate": 0.964, "as_of": NOW.isoformat(), "provisional": False, "expected": 100}
     values = {"what": "Fill rate · Brighton", "kind": "Measure", "tell_me_when": "Drops below this level", "level": "95",
               "until": "7 days from now"}
     text = (await run_command(_command("u-sup", "watch_add", {"form_id": forms.FORM_ID, "values": values, "via": "ask"}))).text

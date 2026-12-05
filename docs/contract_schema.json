@@ -1,146 +1,175 @@
 {
   "key_layout": {
     "access_request": {
+      "is_company_keyed": false,
       "pk": "EYE#{customer_code}",
       "sk": "REQUEST#{user_id}",
       "ttl_seconds": 1209600
     },
     "advisories": {
+      "is_company_keyed": true,
       "pk": "EYE#{customer_code}",
       "sk": "ADVISORIES",
       "ttl_seconds": null
     },
     "all_sites": {
+      "is_company_keyed": true,
       "pk": "EYE#{customer_code}",
       "sk": "SITE#all#SITES",
       "ttl_seconds": 3600
     },
     "approvals": {
+      "is_company_keyed": false,
       "pk": "EYE#{customer_code}",
       "sk": "APPROVALS",
       "ttl_seconds": null
     },
     "ask_catalogue": {
+      "is_company_keyed": false,
       "pk": "EYE#{customer_code}",
       "sk": "ASK_CATALOGUE",
       "ttl_seconds": null
     },
     "audit": {
+      "is_company_keyed": false,
       "pk": "EYE#{customer_code}",
       "sk": "AUDIT",
       "ttl_seconds": null
     },
     "companies": {
+      "is_company_keyed": false,
       "pk": "EYE#{customer_code}",
       "sk": "COMPANIES",
       "ttl_seconds": null
     },
     "exec_home": {
+      "is_company_keyed": true,
       "pk": "EYE#{customer_code}",
       "sk": "EXEC#HOME",
       "ttl_seconds": 7200
     },
     "groups": {
+      "is_company_keyed": false,
       "pk": "EYE#{customer_code}",
       "sk": "GROUPS",
       "ttl_seconds": null
     },
     "history_turn": {
+      "is_company_keyed": false,
       "pk": "EYE#{customer_code}",
       "sk": "USER#{user_id}#TURN#{job_id}",
       "ttl_seconds": 2678400
     },
     "invite_access": {
+      "is_company_keyed": false,
       "pk": "EYE#{customer_code}",
       "sk": "INVITE#{user_id}",
       "ttl_seconds": null
     },
     "job_progress": {
+      "is_company_keyed": false,
       "pk": "EYE#{customer_code}",
       "sk": "JOB#{job_id}#PROGRESS",
       "ttl_seconds": 3600
     },
     "roles": {
+      "is_company_keyed": false,
       "pk": "EYE#{customer_code}",
       "sk": "ROLES",
       "ttl_seconds": null
     },
     "site_admin": {
+      "is_company_keyed": false,
       "pk": "EYE#{customer_code}",
       "sk": "SITES#ADMIN",
       "ttl_seconds": null
     },
     "site_forecast": {
+      "is_company_keyed": true,
       "pk": "EYE#{customer_code}",
       "sk": "SITE#{site_id}#FORECAST",
       "ttl_seconds": 3600
     },
     "site_home": {
+      "is_company_keyed": true,
       "pk": "EYE#{customer_code}",
       "sk": "SITE#{site_id}#HOME",
       "ttl_seconds": 3600
     },
     "site_releases": {
+      "is_company_keyed": true,
       "pk": "EYE#{customer_code}",
       "sk": "SITE#{site_id}#RELEASES",
       "ttl_seconds": 3600
     },
     "site_reports": {
+      "is_company_keyed": true,
       "pk": "EYE#{customer_code}",
       "sk": "SITE#{site_id}#REPORTS",
       "ttl_seconds": 3600
     },
     "sites": {
+      "is_company_keyed": false,
       "pk": "EYE#{customer_code}",
       "sk": "SITES",
       "ttl_seconds": null
     },
     "user_access": {
+      "is_company_keyed": false,
       "pk": "EYE#{customer_code}",
       "sk": "USER#{user_id}#ACCESS",
       "ttl_seconds": null
     },
     "user_groups": {
+      "is_company_keyed": false,
       "pk": "EYE#{customer_code}",
       "sk": "USER#{user_id}#GROUPS",
       "ttl_seconds": null
     },
     "user_history": {
+      "is_company_keyed": false,
       "pk": "EYE#{customer_code}",
       "sk": "USER#{user_id}#HISTORY",
       "ttl_seconds": 2678400
     },
     "user_inbox": {
+      "is_company_keyed": false,
       "pk": "EYE#{customer_code}",
       "sk": "USER#{user_id}#INBOX",
       "ttl_seconds": null
     },
     "user_prefs": {
+      "is_company_keyed": false,
       "pk": "EYE#{customer_code}",
       "sk": "USER#{user_id}#PREFS",
       "ttl_seconds": null
     },
     "user_task_runs": {
+      "is_company_keyed": false,
       "pk": "EYE#{customer_code}",
       "sk": "USER#{user_id}#TASK_RUNS",
       "ttl_seconds": null
     },
     "user_tasks": {
+      "is_company_keyed": false,
       "pk": "EYE#{customer_code}",
       "sk": "USER#{user_id}#TASKS",
       "ttl_seconds": null
     },
     "user_watches": {
+      "is_company_keyed": false,
       "pk": "EYE#{customer_code}",
       "sk": "USER#{user_id}#WATCHES",
       "ttl_seconds": null
     },
     "users": {
+      "is_company_keyed": false,
       "pk": "EYE#{customer_code}",
       "sk": "USERS",
       "ttl_seconds": null
     },
     "watchables": {
+      "is_company_keyed": true,
       "pk": "EYE#{customer_code}",
       "sk": "WATCHABLES",
       "ttl_seconds": 600
