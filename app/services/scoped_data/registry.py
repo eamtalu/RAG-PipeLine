@@ -9,6 +9,7 @@ A table is classified once, here, with one of these rules:
 - `AllSitesOnly`: operational rows that carry no site, so only a person who may see every site
   reads them. No table uses it today; a new table without a site starts here.
 - `CustomerWide`: settings and reference data, the same for every site of a customer.
+- `CompanyWide`: rows of one company with no site of their own (a forecast run).
 - `OwnedBy`: a child table with no customer column, limited through the row that owns it.
 - `Shared`: a list that is the same for every customer and names no one.
 The data category of a rule is carried for step 4; step 1 opens only `operations`, which every
@@ -163,7 +164,11 @@ class SiteLimited:
 
 @dataclass(frozen=True, slots=True)
 class SubjectLimited:
-    """A forecast table: a site-limited person reads their sites' subjects, never the total."""
+    """A forecast table: a site-limited person reads their sites' subjects, never the total.
+
+    A forecast is made per company (chunk 284), so a scope with a company reads the rows of that
+    company only; a row forecast for a whole data space names no company and is no company's.
+    """
 
     model: Any
     category: str = "operations"
@@ -172,6 +177,8 @@ class SubjectLimited:
         mine = self.model.customer_code == scope.customer_code
         if scope.category_is_closed(self.category) or scope.is_closed:
             return false()
+        if scope.company is not None:
+            mine = and_(mine, self.model.company == scope.company)
         if scope.all_sites:
             return mine
         site_subjects = and_(mine, self.model.subject_kind == SITE_SUBJECT)
@@ -256,6 +263,26 @@ class CustomerWide:
 
 
 @dataclass(frozen=True, slots=True)
+class CompanyWide:
+    """Rows of one company with no site of their own, such as a forecast run: everyone with a
+    site in the company reads them, and a scope with no company reads every row of the customer.
+
+    (701, any site) -> mine AND company = '701' ; (a system caller) -> mine ; (closed) -> false
+    """
+
+    model: Any
+    category: str = "operations"
+
+    def condition(self, scope: DataScope) -> ColumnElement[bool]:
+        mine = self.model.customer_code == scope.customer_code
+        if scope.category_is_closed(self.category) or scope.is_closed:
+            return false()
+        if scope.company is None:
+            return mine
+        return and_(mine, self.model.company == scope.company)
+
+
+@dataclass(frozen=True, slots=True)
 class OwnedBy:
     """A child table without a customer column: its rows follow the customer of their owner."""
 
@@ -331,7 +358,7 @@ RULES: tuple[Rule, ...] = (
     CustomerWide(AnalyticsFeatureSet),
     CustomerWide(at_risk.AnalyticsAtRiskSettings),
     CustomerWide(at_risk.AnalyticsAtRiskTenantState),
-    CustomerWide(forecast.AnalyticsForecastRun),
+    CompanyWide(forecast.AnalyticsForecastRun),
     CustomerWide(Preference),
     CustomerWide(AdvisoryAgent),
     CustomerWide(AdvisoryAgentRun),

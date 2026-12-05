@@ -50,7 +50,9 @@ def test_local_as_of_is_yesterday_once_the_local_clock_passes_the_run_hour():
 # ==================================================== 2. who
 
 async def _due(now, run_hour=3):
-    """Only this chunk's tenants: the shared database may hold a real one with the settlement."""
+    """Only this chunk's tenants: the shared database may hold a real one with the settlement.
+    Each entry is (tenant, as-of day, company); these tenants have no company recorded, so the
+    company is None (chunk 284 pins the per-company case)."""
     return [t for t in await w.due_tenants(now, run_hour=run_hour) if t[0] in (CC, CC2)]
 
 async def test_due_tenants_skips_one_already_done_today_and_one_mid_run():
@@ -61,7 +63,7 @@ async def test_due_tenants_skips_one_already_done_today_and_one_mid_run():
         await run_store.claim(db, done.id)
         await run_store.finish(db, done.id, status="completed")
         await db.commit()
-    assert await _due(now) == [(CC2, date(2026, 10, 4))]
+    assert await _due(now) == [(CC2, date(2026, 10, 4), None)]
 
     async with async_session() as db:
         busy = await run_store.create(db, CC2, as_of_date=date(2026, 10, 4), trigger="manual", model_version=MODEL_VERSION)
@@ -76,7 +78,7 @@ async def test_due_tenants_skips_one_already_done_today_and_one_mid_run():
         await db.commit()
     assert await _due(now) == []
     # but the next day both are due again
-    assert sorted(await _due(now + timedelta(days=1))) == [(CC, date(2026, 10, 5)), (CC2, date(2026, 10, 5))]
+    assert sorted(await _due(now + timedelta(days=1))) == [(CC, date(2026, 10, 5), None), (CC2, date(2026, 10, 5), None)]
 
 
 async def test_a_tenant_without_the_settlement_is_never_due():
@@ -85,13 +87,14 @@ async def test_a_tenant_without_the_settlement_is_never_due():
         from app.persistence.models.analytics_settlement import AnalyticsSettlement
         await db.execute(delete(AnalyticsSettlement).where(AnalyticsSettlement.customer_code == CC2))
         await db.commit()
-    assert await _due(datetime(2026, 10, 5, 2, 0, tzinfo=UTC)) == [(CC, date(2026, 10, 4))]
+    assert await _due(datetime(2026, 10, 5, 2, 0, tzinfo=UTC)) == [(CC, date(2026, 10, 4), None)]
 
 
 async def test_forecast_once_runs_each_due_tenant_and_isolates_failures(monkeypatch):
     calls = []
 
-    async def fake_run(cc, *, as_of_date, trigger):
+    async def fake_run(cc, *, as_of_date, trigger, company):
+        assert company is None  # no company is recorded for these tenants (chunk 284)
         calls.append((cc, as_of_date, trigger))
         if cc == CC2:
             raise RuntimeError("boom")
@@ -175,7 +178,7 @@ async def test_a_run_left_running_by_a_dead_process_is_swept_and_the_tenant_is_d
         got = await run_store.get(db, CC, run.id)
     assert swept >= 1
     assert got.status == "failed" and "orphan" in (got.error or "").lower() and got.finished_at is not None
-    assert (CC, date(2026, 10, 4)) in await _due(now)
+    assert (CC, date(2026, 10, 4), None) in await _due(now)
     assert run_store.STALE_AFTER <= timedelta(minutes=15)
 
 

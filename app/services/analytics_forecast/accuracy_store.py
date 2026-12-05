@@ -24,9 +24,12 @@ BATCH = 1000
 
 
 async def recompute(db: AsyncSession, cc: str, *, window_start: date, window_end: date, model_version: str,
-                    tz=timezone.utc) -> int:
-    """Score every (metric, grain, kind, subject, horizon) with scored rows whose target starts in
-    the window. Returns how many accuracy rows were written."""
+                    tz=timezone.utc, company: str | None = None) -> int:
+    """Score every (metric, grain, kind, subject, horizon) of one company with scored rows whose
+    target starts in the window. Returns how many accuracy rows were written.
+
+    (company "701") -> 701's accuracy from 701's scored predictions ; (None) -> a whole space's
+    """
     P = AnalyticsPrediction
     since = series.local_midnight(window_start, tz)
     until = series.local_midnight(window_end, tz)
@@ -40,7 +43,8 @@ async def recompute(db: AsyncSession, cc: str, *, window_start: date, window_end
         func.avg(case((nonzero, P.abs_error / func.abs(P.actual)), else_=None)).label("mape"),
         func.count(case((nonzero, 1), else_=None)).label("mape_n"),
         func.avg(P.value - P.actual).label("bias"),
-    ).where(P.customer_code == cc, P.model_version == model_version, P.scored_at.isnot(None),
+    ).where(P.customer_code == cc, P.company.is_not_distinct_from(company),
+            P.model_version == model_version, P.scored_at.isnot(None),
             P.target_at >= since, P.target_at <= until,
     ).group_by(P.metric, P.grain, P.subject_kind, P.subject, P.horizon)
     rows = (await db.execute(q)).mappings().all()
@@ -49,7 +53,8 @@ async def recompute(db: AsyncSession, cc: str, *, window_start: date, window_end
     for r in rows:
         actual_sum = Decimal(r["actual_sum"] or 0)
         values.append({
-            "id": uuid.uuid4(), "customer_code": cc, "metric": r["metric"], "grain": r["grain"],
+            "id": uuid.uuid4(), "customer_code": cc, "company": company, "metric": r["metric"],
+            "grain": r["grain"],
             "subject_kind": r["subject_kind"], "subject": r["subject"], "horizon": r["horizon"],
             "model_version": model_version, "window_start": window_start, "window_end": window_end,
             "n": int(r["n"]), "mae": Decimal(r["mae"] or 0),

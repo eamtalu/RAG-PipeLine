@@ -173,7 +173,7 @@ async def _run_agent_traced(job: QuestionJob, history: list[dict],
     # Step 0: Two kinds of message never need the model (step 18): "what can I ask" is answered from
     # the catalogue for the asker's record, and a slash command is turned into the words the model
     # reads, or answered with the commands the asker may use
-    text, direct = await _before_the_model(job)
+    text, direct = await _before_the_model(job, within)
     if direct is not None:
         return direct, None
     # Step 1: Build the request from the job, so that who asked and where is fixed before any
@@ -212,9 +212,10 @@ def _direct_answer(text: str, blocks: list[dict]) -> dict:
             "model": "catalogue", "evidence": None, "evidence_data": None, "withheld_figures": [], "blocks": blocks}
 
 
-async def _before_the_model(job: QuestionJob) -> tuple[str, dict | None]:
+async def _before_the_model(job: QuestionJob, within=None) -> tuple[str, dict | None]:
     """The words the model reads, or a direct answer: the catalogue for "what can I ask", the
-    commands for a slash the asker may not use, the framed words for a slash they may.
+    commands for a slash the asker may not use, the framed words for a slash they may. `within`
+    (a group's sites) keeps a report command inside the channel it is posted to (chunk 285).
 
     ("What can I ask you about?") -> ("…", the topics answer) ; ("/graph fill rate") -> ("Show fill rate as a chart", None) ;
     ("How many deliveries?") -> (the framed question, None)
@@ -234,13 +235,15 @@ async def _before_the_model(job: QuestionJob) -> tuple[str, dict | None]:
         # step 39: /brief and /review are the routine library's reports, answered without the model
         from app.services.ask import briefs
         # The report reads inside the asker's own scope (chunk 279), as every Ask tool does, so
-        # it holds one company's rows and none that name no company.
-        scope = await _data_scope(job)
+        # it holds one company's rows and none that name no company; a routine sent to a
+        # group's channel reads inside the group's sites as well (chunk 285)
+        _, scope = await _asker(job, within)
         if scope.is_closed:
             return question, _direct_answer(f"No figures to report: {scope.closed_reason}.", [])
         # the consumer's own database user, as before this chunk; only the scope is added
         async with scoped_data.open_session(async_session, scope) as db:
-            text, blocks = await briefs.answer(db, resolved.report_command, job.customer_code, job.site_id, record)
+            text, blocks = await briefs.answer(db, resolved.report_command, job.customer_code, job.site_id,
+                                               record, scope=scope)
         return question, _direct_answer(text, blocks)
     if resolved is not None and resolved.answer is not None:
         return question, _direct_answer(resolved.answer, [])

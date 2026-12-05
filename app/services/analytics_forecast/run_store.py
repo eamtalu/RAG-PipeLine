@@ -1,4 +1,9 @@
-"""The run ledger: one row per forecasting pass, claimed by exactly one worker."""
+"""The run ledger: one row per forecasting pass, claimed by exactly one worker.
+
+A pass is for one company of a data space (chunk 284), or for a whole space that has no company
+recorded. The worker asks about one company at a time; the page reads ask about none, because a
+person's session is limited to their company by the data scope.
+"""
 
 from __future__ import annotations
 
@@ -20,9 +25,10 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-async def create(db: AsyncSession, cc: str, *, as_of_date: date, trigger: str, model_version: str) -> AnalyticsForecastRun:
-    run = AnalyticsForecastRun(customer_code=cc, status="queued", trigger=trigger, as_of_date=as_of_date,
-                               model_version=model_version)
+async def create(db: AsyncSession, cc: str, *, as_of_date: date, trigger: str, model_version: str,
+                 company: str | None = None) -> AnalyticsForecastRun:
+    run = AnalyticsForecastRun(customer_code=cc, company=company, status="queued", trigger=trigger,
+                               as_of_date=as_of_date, model_version=model_version)
     db.add(run)
     await db.flush()
     return run
@@ -61,10 +67,16 @@ async def get(db: AsyncSession, cc: str, run_id: uuid.UUID) -> AnalyticsForecast
         AnalyticsForecastRun.id == run_id, AnalyticsForecastRun.customer_code == cc))
 
 
-async def running(db: AsyncSession, cc: str, *, stale_after: timedelta = STALE_AFTER) -> AnalyticsForecastRun | None:
-    """The run in progress for this tenant, ignoring one that has been `running` for too long."""
+async def running(db: AsyncSession, cc: str, *, stale_after: timedelta = STALE_AFTER,
+                  company: str | None = None) -> AnalyticsForecastRun | None:
+    """The run in progress for one company of this tenant, ignoring one that has been `running`
+    for too long.
+
+    (701 mid-run, asked about 701) -> that run ; (asked about 702) -> None
+    """
     return await db.scalar(select(AnalyticsForecastRun).where(
-        AnalyticsForecastRun.customer_code == cc, AnalyticsForecastRun.status.in_(("queued", "running")),
+        AnalyticsForecastRun.customer_code == cc, AnalyticsForecastRun.company.is_not_distinct_from(company),
+        AnalyticsForecastRun.status.in_(("queued", "running")),
         AnalyticsForecastRun.created_at >= _now() - stale_after,
     ).order_by(AnalyticsForecastRun.created_at.desc()).limit(1))
 
@@ -80,10 +92,14 @@ async def latest_completed(db: AsyncSession, cc: str) -> AnalyticsForecastRun | 
     ).order_by(AnalyticsForecastRun.created_at.desc()).limit(1))
 
 
-async def done_for(db: AsyncSession, cc: str, as_of_date: date) -> bool:
-    """Whether a completed or skipped run already exists for this as-of day."""
+async def done_for(db: AsyncSession, cc: str, as_of_date: date, *, company: str | None = None) -> bool:
+    """Whether a completed or skipped run already exists for this company and as-of day.
+
+    (701 done for 4 Oct, asked about 701) -> True ; (asked about 702) -> False
+    """
     row = await db.scalar(select(AnalyticsForecastRun.id).where(
-        AnalyticsForecastRun.customer_code == cc, AnalyticsForecastRun.as_of_date == as_of_date,
+        AnalyticsForecastRun.customer_code == cc, AnalyticsForecastRun.company.is_not_distinct_from(company),
+        AnalyticsForecastRun.as_of_date == as_of_date,
         AnalyticsForecastRun.status.in_(("completed", "skipped"))).limit(1))
     return row is not None
 
