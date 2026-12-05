@@ -323,6 +323,25 @@ CONSUMPTION = MetricDefinition(
 )
 
 
+#: The statuses of a sign-in that did not fail. A good sign-in is stored as `soft` (M3 adds a
+#: location warning to it) or `success`; `incomplete` is one whose reply has not been read yet.
+#: The same rule as the people-by-day grid of Ask: every status but `error`.
+_SIGNED_IN = frozenset({"success", "soft", "incomplete"})
+
+#: The second seed (chunk 282): how often each person signed in to a handheld. One count per
+#: person, per hour and per day; the company and the warehouse are on every roll-up row already,
+#: so they are not dimensions. A failed sign-in names no person's place and is not a login.
+LOGINS = MetricDefinition(
+    name="logins",
+    dimensions=("user_name",),
+    measures=(Measure("logins", Aggregation.count, statuses=_SIGNED_IN),),
+    grains=("hourly", "daily", "monthly"),
+    method_filter=("CheckOperator",),
+)
+
+#: Every definition a data space is given without anybody defining it.
+SEEDS: tuple[MetricDefinition, ...] = (CONSUMPTION, LOGINS)
+
 # ============================================================== validation (what N4 enforces)
 #: Every value `log_transactions.status` can hold. Named here rather than imported from the model so
 #: this module keeps its "no database" property; a test asserts the two agree.

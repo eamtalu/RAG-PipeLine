@@ -15,9 +15,8 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import Integer, and_, case, cast, func, or_, select
+from sqlalchemy import Integer, case, cast, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.sql.elements import ColumnElement
 
 from app.persistence.models.log_transaction import LogTransaction, LogTransactionStatus
 from app.persistence.repositories.customer_repository import get_customer_timezone
@@ -32,8 +31,6 @@ MAX_MATRIX_DAYS = 62
 DEFAULT_DAYS = 14
 PEOPLE_LIMIT = 50
 GROUP_LIMIT = 200
-#: A bound on the people one company filter carries; a site has tens, a whole customer hundreds.
-MAX_COMPANY_WORKERS = 2000
 GRAIN_NOTE = "a user counts as active in an hour or a day when they completed at least one transaction in it"
 HOURS = [f"{h:02d}" for h in range(24)]
 
@@ -211,29 +208,6 @@ def matrix_of(cells: list[tuple[date, int, int]], start: datetime, end: datetime
     }
 
 
-async def company_workers(db: AsyncSession, company: str, where: list[ColumnElement[bool]]) -> list[str]:
-    """The people who did work tagged with the company under the same `where`, read once as a
-    list, because a sub-select in the filter is planned again for every daily partition of
-    `log_transactions` and a month then costs about 31 passes instead of one (19 Nov 2026).
-
-    ("920", [tenant, window]) -> ["CPRICE", "RBENJAMIN", ...] ; (no tagged work) -> []
-    """
-    T = LogTransaction
-    q = select(T.user_name).where(*where, T.company == company).distinct().limit(MAX_COMPANY_WORKERS)
-    return sorted(u for u in (await db.execute(q)).scalars() if u)
-
-
-def company_filter(company: str, workers: list[str]) -> ColumnElement[bool]:
-    """The condition that keeps one company's calls: tagged with it, or untagged (a login carries
-    no company) and made by one of its workers.
-
-    >>> print(company_filter("920", ["UA"]).compile(compile_kwargs={"literal_binds": True}))
-    log_transactions.company = '920' OR log_transactions.company IS NULL AND log_transactions.user_name IN ('UA')
-    """
-    T = LogTransaction
-    return or_(T.company == company, and_(T.company.is_(None), T.user_name.in_(workers)))
-
-
 async def activity_rows(db: AsyncSession, customer_code: str, args: Mapping[str, Any], *, now: datetime) -> dict[str, Any]:
     """The counts for the window and the cut: rows per bucket or group, the day-by-hour matrix
     for an hour grain, the people for a user cut or a short window, and the totals.
@@ -258,9 +232,9 @@ async def activity_rows(db: AsyncSession, customer_code: str, args: Mapping[str,
             where.append(column == str(args[key]))
     company = str(args.get("company") or "").strip()
     if company:
-        where.append(company_filter(company, await company_workers(db, company, list(where))))
-        notes.append(f"company {company}: an untagged call, such as a login, counts when its user did "
-                     f"company {company} work in the window")
+        # only the calls that name the company: a good sign-in carries it from the WMS reply
+        # (chunk 281), and a call that names none is given to no company (chunk 282)
+        where.append(T.company == company)
     errors = func.sum(case((T.status == LogTransactionStatus.error, 1), else_=0))
     measures = (
         func.count(func.distinct(T.user_name)).label("users"),

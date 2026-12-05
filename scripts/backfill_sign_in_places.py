@@ -38,11 +38,16 @@ async def run(args: argparse.Namespace) -> int:
         flagged = 0
         if not args.dry_run:
             flagged = await sign_in_place.cross_check(
-                db, args.customer_code, since=since, until=now - sign_in_place.NEXT_CALL_WITHIN)
+                db, args.customer_code, since=since, until=now - sign_in_place.NEXT_CALL_WITHIN,
+                should_request_refold=False)
             await db.commit()
     word = "would tag" if args.dry_run else "tagged"
     print(f"{args.customer_code}: {word} {tagged} sign-ins from their WMS reply; "
           f"{flagged} lost the tag because the next call disagreed")
+    if not args.dry_run:
+        # the "logins" metric counts these sign-ins by place, so its roll-ups must be folded again
+        print(f"next: PYTHONPATH=. venv/bin/python scripts/refold_rollups_by_day.py "
+              f"{args.customer_code} {since.date().isoformat()} {now.date().isoformat()}")
     return 0
 
 

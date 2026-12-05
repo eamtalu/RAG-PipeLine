@@ -17,7 +17,6 @@ the chart would be confidently wrong.
 import logging
 import uuid
 from datetime import datetime, timedelta
-from typing import Any
 
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -173,21 +172,30 @@ async def advance_backfilled_through(db: AsyncSession, customer_code: str, *,
 
 
 async def ensure_seed(db: AsyncSession, customer_code: str) -> uuid.UUID:
-    """Make sure this tenant has the consumption definition, and return its id. Does not commit.
+    """Make sure this tenant has every seed definition; the consumption one's id. Does not commit.
+
+    (a new data space) -> "consumption" and "logins" are added ; (run again) -> nothing is added
 
     Seeded as ACTIVE, which is a deliberate exception to N4's "a definition cannot go active until its
     backfill has run". That rule protects a USER-created definition, whose chart would otherwise show a
-    false start date. This is the seed definition that the Phase 4 backfill itself targets, so there is
-    nothing for it to wait on. `backfilled_through` stays NULL, which is what the interface reads to say
-    "no history before now" -- so the honest signal is preserved without blocking the fold.
+    false start date. A seed is what the backfill itself targets, so there is nothing for it to wait
+    on. `backfilled_through` stays NULL, which is what the interface reads to say "no history before
+    now" -- so the honest signal is preserved without blocking the fold.
     """
-    existing = await db.scalar(
-        select(AnalyticsMetric.id).where(AnalyticsMetric.customer_code == customer_code,
-                                         AnalyticsMetric.name == d.CONSUMPTION.name))
-    if existing is not None:
-        return existing
-    seed = d.MetricDefinition(**{**d.CONSUMPTION.__dict__, "status": d.Status.active})
-    row = AnalyticsMetric(**to_row(seed, customer_code=customer_code, created_by="system:seed"))
-    db.add(row)
-    await db.flush()
-    return row.id
+    # Step 1: Read which seeds the tenant already has, so a name somebody defined by hand is
+    # left exactly as they made it
+    names = [seed.name for seed in d.SEEDS]
+    existing = {name: row_id for name, row_id in (await db.execute(
+        select(AnalyticsMetric.name, AnalyticsMetric.id).where(
+            AnalyticsMetric.customer_code == customer_code, AnalyticsMetric.name.in_(names)))).all()}
+    # Step 2: Add the missing ones, because the fold is driven by rows and a seed that is only a
+    # constant in code would never be folded
+    for seed in d.SEEDS:
+        if seed.name in existing:
+            continue
+        active = d.MetricDefinition(**{**seed.__dict__, "status": d.Status.active})
+        row = AnalyticsMetric(**to_row(active, customer_code=customer_code, created_by="system:seed"))
+        db.add(row)
+        await db.flush()
+        existing[seed.name] = row.id
+    return existing[d.CONSUMPTION.name]

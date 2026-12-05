@@ -1,7 +1,9 @@
 """Step 38 (chunk 214): the routine library's reports, each answering what happened, why, and what to do.
 
 Twelve routines in six categories, one for the supervisor and one for the manager in each; four are
-ready (the data supports them today), eight are planned. A ready routine is one builder returning one
+ready (the data supports them today), eight are planned. Chunk 283 adds a thirteenth, Handheld
+sign-ins, read from the roll-ups of the "logins" metric and only through a session limited to
+one company (`scoped_data.company_of`), so it never adds two companies together. A ready routine is one builder returning one
 shape: a headline, tiles (what happened), findings with their evidence (why), numbered actions (what
 to do) and placeholders for figures no transaction supplies yet (shown as "not available yet", never
 a number). Findings and actions come from fixed rules over the figures and from the advisories' own
@@ -17,8 +19,13 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+from datetime import date
+
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.services import scoped_data
+from app.services.analytics import logins
 
 from app.persistence.models.log_transaction import LogTransaction, LogTransactionStatus
 from app.persistence.repositories.customer_repository import get_customer_timezone
@@ -38,6 +45,8 @@ READY, PLANNED, ALL_SITES_ONLY = "ready", "planned", "all_sites_only"
 #: A release longer than this is "long-running" in the exceptions report (the histogram's last band).
 LONG_RELEASE_S = 900
 TOP_FINDINGS = 5
+#: The sign-ins report looks back this many days, today included.
+SIGN_IN_DAYS = 7
 NO_SETTLEMENT_NOTE = "no pick releases yet · this logspace has no pick_release settlement"
 
 
@@ -79,11 +88,13 @@ LIBRARY: tuple[RoutineSpec, ...] = (
                 "Lines per person, time per line and how the work is spread.", PLANNED),
     RoutineSpec("labour_utilisation", "Workforce", MANAGER, "Labour utilisation",
                 "Whether the available labour is used well, by site and period.", PLANNED),
+    RoutineSpec("sign_ins", "Workforce", SUPERVISOR, "Handheld sign-ins",
+                "Who signed in to the handhelds today, and how often over the last seven days.", READY),
 )
 
 
 def library(*, site: Site | None = None) -> list[dict]:
-    """The twelve routines as the Library lists them; on a site's row the all-sites routine says so.
+    """The routines as the Library lists them; on a site's row the all-sites routine says so.
 
     >>> [r["status"] for r in library()][:3]
     ['ready', 'ready', 'planned']
@@ -385,16 +396,74 @@ async def site_performance(db: AsyncSession, cc: str, sites: list[Site], now: da
                    actions=actions, placeholders=[])
 
 
+def _times(count: int) -> str:
+    return "once" if count == 1 else f"{count} times"
+
+
+def sign_ins(counts: dict[tuple[str, date], int], scope: str, now: datetime, *, today: date) -> dict:
+    """Handheld sign-ins: today, yesterday and the last seven days, and today's people, the one
+    who signed in most first. Counts only, with no judgement about what a number means.
+
+    ({("UA", today): 3, ("UB", today): 1}) -> headline "2 people signed in today, 4 sign-ins",
+    findings "UA signed in 3 times today", "UB signed in once today" ; ({}) -> "No sign-ins today"
+    """
+    # Step 1: Keep the seven days only, so a wider read can never inflate the week's figure
+    first = today - timedelta(days=SIGN_IN_DAYS - 1)
+    week = {key: n for key, n in counts.items() if first <= key[1] <= today}
+
+    def on(day: date) -> dict[str, int]:
+        return {user: n for (user, d), n in week.items() if d == day}
+
+    now_day, before = on(today), on(today - timedelta(days=1))
+    per_person: dict[str, int] = {}
+    for (user, _day), n in week.items():
+        per_person[user] = per_person.get(user, 0) + n
+    # Step 2: The three figures, each with how many different people it covers
+    tiles = [
+        _tile("Sign-ins today", f"{sum(now_day.values()):,}", _n(len(now_day), "person", "people")),
+        _tile("Sign-ins yesterday", f"{sum(before.values()):,}", _n(len(before), "person", "people")),
+        _tile(f"Last {SIGN_IN_DAYS} days", f"{sum(week.values()):,}", _n(len(per_person), "person", "people")),
+    ]
+    # Step 3: Today's people, most sign-ins first, so the report names who is on the handhelds
+    order = sorted(now_day, key=lambda user: (-now_day[user], user))
+    findings = [{"title": f"{user} signed in {_times(now_day[user])} today",
+                 "detail": f"{_n(per_person[user], 'sign-in', 'sign-ins')} over the last {SIGN_IN_DAYS} days",
+                 "tone": "neutral"} for user in order[:TOP_FINDINGS]]
+    headline = (f"{_n(len(now_day), 'person', 'people')} signed in today, "
+                f"{_n(sum(now_day.values()), 'sign-in', 'sign-ins')}" if now_day else "No sign-ins today")
+    return _report("sign_ins", scope, now, headline=headline, tiles=tiles, findings=findings,
+                   actions=["Nothing needs action: this report counts sign-ins and judges nothing."],
+                   placeholders=[_placeholder("Failed sign-ins", "A refused sign-in names no company and no site, "
+                                                                 "so it is counted for none.")])
+
+
+async def _sign_ins_report(db: AsyncSession, customer_code: str, site: Site | None, scope: str,
+                           now: datetime) -> dict | None:
+    """The sign-ins report read through `db`, or None when `db` is not limited to one company.
+
+    (a session of company 701, site BBB) -> the report of 701's sign-ins at BBB ;
+    (an open session, as the other reports' sweep uses) -> None, because it would add companies together
+    """
+    if scoped_data.company_of(db) is None:
+        return None
+    today = now.date()
+    counts = await logins.by_person_and_day(db, customer_code, first=today - timedelta(days=SIGN_IN_DAYS - 1),
+                                            last=today, warehouse=site.site_id if site else None)
+    return sign_ins(counts, scope, now, today=today)
+
+
 # ============================================================== the row
 
 
 async def compute(db: AsyncSession, customer_code: str, site: Site | None, *, now: datetime | None = None,
-                  target: float = 0.98, max_sites: int = 3) -> dict:
+                  target: float = 0.98, max_sites: int = 3, company_db: AsyncSession | None = None) -> dict:
     """The library and its ready reports for one site, or for the whole customer (which adds the
-    manager's site performance).
+    manager's site performance). The sign-ins report is read through `company_db`, or through `db`
+    when none is given, and only when that session is limited to one company.
 
     (Site BRI) -> {"site_id": "BRI", "reports": {health_check, dispatch_readiness, outstanding_exceptions}} ;
-    (None) -> the same plus site_performance ; (no settlement) -> {"available": False, ...}
+    (None) -> the same plus site_performance ; (no settlement) -> {"available": False, ...} ;
+    (a session of one company) -> also sign_ins, with or without a settlement
     """
     # Step 1: The warehouse's clock, so "today" is its day
     tz = ZoneInfo(await get_customer_timezone(db, customer_code))
@@ -403,7 +472,13 @@ async def compute(db: AsyncSession, customer_code: str, site: Site | None, *, no
     scope = site.name if site else "all sites"
     head = {"customer_code": customer_code, "site_id": site.site_id if site else ALL_SITES_ID, "scope": scope,
             "as_of": now.isoformat(), "timezone": tz.key, "library": library(site=site)}
-    # Step 2: The day's facts once, every supervisor report from them, so the reports cannot disagree
+    # Step 2: The sign-ins first and on their own, because they need no pick release and a data
+    # space without that settlement still has people signing in
+    extra = {}
+    sign_in_report = await _sign_ins_report(company_db or db, customer_code, site, scope, now)
+    if sign_in_report is not None:
+        extra["sign_ins"] = sign_in_report
+    # Step 3: The day's facts once, every supervisor report from them, so the reports cannot disagree
     try:
         facts = await day_facts(db, customer_code, site, midnight, now)
         reports = {
@@ -415,11 +490,11 @@ async def compute(db: AsyncSession, customer_code: str, site: Site | None, *, no
             sites = (await list_sites(db, customer_code))[:max_sites]
             reports["site_performance"] = await site_performance(db, customer_code, sites, now, target=target)
     except UnknownSettlement:
-        return {"available": False, "note": NO_SETTLEMENT_NOTE, "reports": {}, **head}
+        return {"available": False, "note": NO_SETTLEMENT_NOTE, "reports": extra, **head}
     except ReadProblem as exc:
         logger.warning("teams.routine_reports_unreadable customer=%s problems=%s", customer_code, exc.problems)
-        return {"available": False, "note": "the figures could not be read", "reports": {}, **head}
-    return {"available": True, **head, "reports": reports}
+        return {"available": False, "note": "the figures could not be read", "reports": extra, **head}
+    return {"available": True, **head, "reports": {**reports, **extra}}
 
 
 async def sweep_once(mirror: MirrorWriter, *, only: list[str] | None = None, tracker: ChangeTracker | None = None,
@@ -441,7 +516,13 @@ async def sweep_once(mirror: MirrorWriter, *, only: list[str] | None = None, tra
             try:
                 targets: list[Site | None] = [None, *(await list_sites(db, code))[:max_sites]]
                 for site in targets:
-                    row = await compute(db, code, site, target=target, max_sites=max_sites)
+                    # the sign-ins are read inside the site's own scope and company (chunk 283);
+                    # the other reports read as they did, until the sweeps take the scope too
+                    scope = await scoped_data.sites_scope(db, code, all_sites=site is None,
+                                                          site_ids=() if site is None else (site.site_id,))
+                    async with scoped_data.open_session(factory, scope) as company_db:
+                        row = await compute(db, code, site, target=target, max_sites=max_sites,
+                                            company_db=company_db)
                     stamp = datetime.now(timezone.utc).timestamp()
                     env = envelope(ROW_TYPE, code, site_id=row["site_id"], payload=row, as_of=row["as_of"], now=stamp)
                     await write_if_changed(mirror, tracker, env, now=stamp)

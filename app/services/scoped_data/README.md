@@ -34,6 +34,9 @@ It answers one question: which rows may this run read.
 - A sign-in is tagged with its company and warehouse from the WMS reply when it is written (chunk 281), so it is its company's row like any other.
   One that could not be tagged is read by nobody; there is no exception for it.
 - A scope with no company (`DataScope.for_system`, the web's service caller) reads as before.
+- A read that must never add two companies together asks the session first: `scoped_data.company_of(db)` names the one company the session reads within, or nothing (chunk 283).
+  Example: the library's sweep builds the Handheld sign-ins report through a session of the site's scope, so Brighton's row holds company 701's Brighton sign-ins.
+  Example: the same builder given an open session returns no sign-ins report at all, instead of a figure that mixes companies.
 - Tables with no company column (the forecast, the fact ledger, conversations) are not limited by company yet; the forecast gains it in stage 2d.
 
 ## Adding a table

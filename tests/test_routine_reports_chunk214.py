@@ -45,10 +45,11 @@ def _advisory(title, *, severity="high", agent="stock", site="BRI", recommended=
 
 def test_the_library_lists_twelve_routines_in_six_categories_with_four_ready():
     lib = rr.library()
-    assert len(lib) == 12
+    assert len(lib) == 13  # the twelve of step 38 and Handheld sign-ins (chunk 283)
     assert {r["category"] for r in lib} == {"Daily operations", "Picking", "Inventory", "Dispatch", "Exceptions", "Workforce"}
     assert sorted(r["id"] for r in lib if r["status"] == "ready") == ["dispatch_readiness", "health_check",
-                                                                       "outstanding_exceptions", "site_performance"]
+                                                                       "outstanding_exceptions", "sign_ins",
+                                                                       "site_performance"]
     assert all({"id", "category", "role", "title", "answers", "status", "scope"} <= set(r) for r in lib)
     assert {r["role"] for r in lib} == {"Supervisor", "Manager"}
 
