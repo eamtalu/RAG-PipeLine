@@ -29,6 +29,9 @@ from sqlalchemy import delete
 from app.config.database import async_session
 from app.persistence.models.advisory import Advisory, AdvisoryAgent
 from app.persistence.models.analytics_at_risk import AnalyticsAtRiskDelivery
+from app.persistence.models.analytics_tenant_state import AnalyticsTenantState
+from app.persistence.models.job import Job
+from app.persistence.models.log_transaction import LogTransaction
 from app.persistence.repositories.site_repository import SiteRepository
 from app.services.checks import registry, site_checks
 from app.services.checks.registry import Facts, IssueFact
@@ -47,7 +50,7 @@ def _issue(kind: str, severity: str = "high", status: str = "open", title: str =
 
 def _facts(**over) -> Facts:
     base = dict(issues=(), has_counts=True, lines_today=120, lines_week=900, deliveries_today=12, fill_rate=0.991,
-                fill_target=0.98, unsealed_share=0.05, has_freshness=True, share_limit=0.20)
+                fill_target=0.98, unsealed_share=0.05, calls_last_day=400, share_limit=0.20)
     return Facts(**{**base, **over})
 
 
@@ -114,7 +117,7 @@ def test_a_snoozed_issue_neither_fails_its_check_nor_lets_it_look_healthy():
 
 
 def test_nothing_to_judge_is_no_data_not_passing():
-    empty = _facts(has_counts=False, lines_today=0, lines_week=0, deliveries_today=0, fill_rate=None, has_freshness=False,
+    empty = _facts(has_counts=False, lines_today=0, lines_week=0, deliveries_today=0, fill_rate=None, calls_last_day=0,
                    unsealed_share=None)
     checks = _by_id(registry.judge_all(empty))
     assert {c["status"] for c in checks.values()} == {"no_data", "not_set_up"}
@@ -210,3 +213,69 @@ def test_a_check_names_the_issue_kind_it_reads_so_the_page_can_open_issues_on_it
     assert checks["counts_match"]["kind"] == "count_gap"
     assert checks["leave_complete"]["kind"] == "delivery_at_risk"
     assert checks["picked_in_full"]["kind"] is None and checks["enough_pickers"]["kind"] is None
+
+
+# ==================================================== 4. "Data is arriving" reads the calls themselves
+
+#: 5 Dec 2026, found on the live server before merging: the stored unsealed share covers only the
+#: analytics worker's LAST round (the last calls of a quiet Saturday, all still arriving then), so it
+#: said 100% while 26 of 15,660 calls of the last two days were unsealed. The check counts the calls.
+
+
+async def _calls(site: str, sealed: int, unsealed: int, *, hours_ago: int = 2) -> None:
+    async with async_session() as db:
+        job = Job(customer_code=CC, filename="calls.log", storage_key="k")
+        db.add(job)
+        await db.flush()
+        for i in range(sealed + unsealed):
+            when = NOW - timedelta(hours=hours_ago, minutes=i)
+            db.add(LogTransaction(customer_code=CC, job_id=job.id, started_at=when, ended_at=when, date=when.date(),
+                                  warehouse=site, method="GetPickList", reqid=f"{site}-{hours_ago}-{i}",
+                                  sealed=i >= unsealed))
+        await db.commit()
+
+
+@pytest.fixture
+async def stale_state(planted):
+    # the worker's last round saw only unsealed calls: the stored share is 1.0
+    async with async_session() as db:
+        db.add(AnalyticsTenantState(id=uuid.uuid4(), customer_code=CC, unsealed_share=1, analytics_watermark=NOW,
+                                    updated_at=NOW))
+        await db.commit()
+    yield
+    async with async_session() as db:
+        await db.execute(delete(AnalyticsTenantState).where(AnalyticsTenantState.customer_code == CC))
+        await db.commit()
+
+
+async def test_data_arriving_counts_the_calls_of_the_last_day_not_the_workers_last_round(stale_state):
+    # with the planted ones: 1 + 5 open of 100 + 5 calls, under a fifth, while the stored share says 1.0
+    await _calls("BRI", sealed=99, unsealed=1)
+    async with async_session() as db:
+        row = await site_checks.compute(db, CC, Site("BRI", "Brighton"), now=NOW)
+    arriving = _by_id(row["checks"])["data_arriving"]
+    assert (arriving["status"], arriving["result"]) == ("passing", "Up to date")
+
+
+#: The shared plant (plant_analytics) already puts 5 open Brighton calls in the last day.
+PLANTED_OPEN = 5
+
+
+async def test_data_arriving_is_keep_an_eye_while_more_than_a_fifth_of_the_days_calls_are_open(stale_state):
+    # with the planted ones: 4 + 5 open of 11 + 4 + 5 calls = 9 of 20
+    await _calls("BRI", sealed=11, unsealed=4)
+    # calls older than a day do not count, whatever their state
+    await _calls("BRI", sealed=50, unsealed=0, hours_ago=30)
+    async with async_session() as db:
+        row = await site_checks.compute(db, CC, Site("BRI", "Brighton"), now=NOW)
+    arriving = _by_id(row["checks"])["data_arriving"]
+    assert (arriving["status"], arriving["result"]) == ("watch", "45% of calls still arriving")
+
+
+async def test_data_arriving_reads_only_the_sites_own_calls_and_says_no_data_without_any(stale_state):
+    await _calls("BRI", sealed=11, unsealed=4)
+    async with async_session() as db:
+        london = await site_checks.compute(db, CC, Site("LON", "London"), now=NOW)
+        everything = await site_checks.compute(db, CC, None, now=NOW)
+    assert _by_id(london["checks"])["data_arriving"]["status"] == "no_data"
+    assert _by_id(everything["checks"])["data_arriving"]["result"] == "45% of calls still arriving"

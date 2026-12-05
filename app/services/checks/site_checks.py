@@ -1,7 +1,7 @@
 """The checks of one site, and the row the Health check page reads (chunk 302).
 
 For a site, or for all sites, the facts are gathered once (the live advisories, today's and the
-week's lines, today's deliveries, the stock counts of the last day, the freshness of the data)
+week's lines, today's deliveries, the stock counts of the last day, the calls of the last day still arriving)
 and every check of registry.py is judged from them. The row is mirrored per site and for all
 sites under the company's key, beside the other detail pages, by app/teams_consumer.py.
 """
@@ -10,13 +10,13 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.persistence.models.advisory import AdvisoryAgent
+from app.persistence.models.log_transaction import LogTransaction
 from app.persistence.repositories.customer_repository import get_customer_timezone
 from app.services import scoped_data
 from app.services.advisories import registry as agents
@@ -26,7 +26,6 @@ from app.services.analytics.settle_reads import ReadProblem, UnknownSettlement
 from app.services.analytics_at_risk import delivery_store
 from app.services.checks import registry
 from app.services.teams import exec_home
-from app.services.teams.freshness import freshness_for
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, write_company_row
 from app.services.teams.sites import ALL_SITES_ID, Site, company_reader, list_sites
 
@@ -35,6 +34,24 @@ logger = logging.getLogger(__name__)
 ROW_TYPE = "site_checks"
 #: How far back a stock count still says something about "now": the stock agent's own window.
 COUNT_WINDOW = timedelta(hours=24)
+#: The calls "Data is arriving" looks at: the last day's, so a quiet evening still has a day to judge.
+CALLS_WINDOW = timedelta(hours=24)
+
+
+async def calls_arriving(db: AsyncSession, cc: str, site: Site | None, *, now: datetime) -> tuple[int, int]:
+    """The handheld calls of the last 24 hours and how many are still arriving (not sealed).
+
+    (BRI, 100 calls of which 1 open) -> (100, 1) ; (a site with no calls) -> (0, 0)
+    """
+    # One indexed range over the partitioned table: the stored share covers only the analytics
+    # worker's last round, which on a quiet day is a handful of calls that were all still open
+    query = (select(func.count(), func.count().filter(LogTransaction.sealed.is_(False)))
+             .where(LogTransaction.customer_code == cc, LogTransaction.started_at >= now - CALLS_WINDOW,
+                    LogTransaction.started_at < now))
+    if site is not None:
+        query = query.where(LogTransaction.warehouse == site.site_id)
+    total, still_open = (await db.execute(query)).one()
+    return int(total), int(still_open)
 
 
 async def gather(db: AsyncSession, cc: str, site: Site | None, *, now: datetime, midnight: datetime,
@@ -62,12 +79,12 @@ async def gather(db: AsyncSession, cc: str, site: Site | None, *, now: datetime,
                                                  warehouse=site.site_id if site else None)
     counts = [c for c in await stock.latest_counts(db, cc, now - COUNT_WINDOW)
               if site is None or c["warehouse"] == site.site_id]
-    fresh = await freshness_for(db, cc, threshold=Decimal(str(share_limit)))
+    # Step 3: The calls themselves for "Data is arriving", read within the site like every figure
+    calls, still_open = await calls_arriving(db, cc, site, now=now)
     return registry.Facts(
         issues=issues, has_counts=bool(counts), lines_today=lines_today, lines_week=lines_week,
         deliveries_today=len(deliveries), fill_rate=fill_rate, fill_target=target,
-        unsealed_share=float(fresh.unsealed_share) if fresh.unsealed_share is not None else None,
-        has_freshness=fresh.data_as_of is not None, share_limit=share_limit)
+        unsealed_share=still_open / calls if calls else None, calls_last_day=calls, share_limit=share_limit)
 
 
 async def last_runs(db: AsyncSession, cc: str) -> dict[str, datetime | None]:

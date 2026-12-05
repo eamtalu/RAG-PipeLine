@@ -46,9 +46,10 @@ class Facts:
     deliveries_today: int
     fill_rate: float | None
     fill_target: float
-    #: The share of handheld calls still arriving, and above which the figures are provisional.
+    #: Of the handheld calls of the last 24 hours, the share still arriving (not sealed), and above
+    #: which the figures can still move.
     unsealed_share: float | None
-    has_freshness: bool
+    calls_last_day: int
     share_limit: float
 
 
@@ -156,9 +157,10 @@ CHECKS: tuple[Check, ...] = (
         empty="No deliveries today"),
     Check(
         id="data_arriving", area="Planning", name="Data is arriving",
-        what="Watches how much of the handheld traffic has arrived and been settled. While more than a "
-             "fifth is still arriving, the figures can move, so it is one to keep an eye on.",
-        has_data=lambda f: f.has_freshness and (f.lines_week > 0 or f.lines_today > 0),
+        what="Watches the handheld calls of the last 24 hours: how many have arrived in full and been "
+             "settled. While more than a fifth are still arriving, the figures can move, so it is one to "
+             "keep an eye on.",
+        has_data=lambda f: f.calls_last_day > 0,
         clear=lambda f: "Up to date", empty="No data yet", off_target=_arriving_words),
 )
 
