@@ -27,12 +27,12 @@ from fastapi import APIRouter, Body, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_current_customer
-from app.config.database import get_session
+from app.api.deps import get_company_session, get_current_customer
 from app.persistence.models.analytics_at_risk import AnalyticsAtRiskDelivery, OUTCOMES, TIERS
 from app.persistence.models.analytics_field_registry import AnalyticsFieldRegistry
 from app.persistence.models.analytics_settlement import AnalyticsSettlement
 from app.persistence.repositories.customer_repository import get_customer_timezone
+from app.services import scoped_data
 from app.services.analytics import lookup_store
 from app.services.analytics_at_risk import (RULE_VERSION, check_store, delivery_store, model, profile_store, runner,
                                             settings_store, state_store)
@@ -131,7 +131,7 @@ def _row_json(row: AnalyticsAtRiskDelivery, now: datetime, held_after: timedelta
 
 @router.get("/board")
 async def read_board(window: str = "both", tier: str | None = None, include_closed: bool = False, limit: int = 500,
-                     customer: str = Depends(get_current_customer), db: AsyncSession = Depends(get_session)):
+                     customer: str = Depends(get_current_customer), db: AsyncSession = Depends(get_company_session)):
     """The open deliveries departing today, tomorrow or both, worst tier first then nearest departure.
     `stale` says the worker has stopped writing, so a quiet board is not mistaken for a calm one."""
     _check("window", window, WINDOWS)
@@ -154,7 +154,9 @@ async def read_board(window: str = "both", tier: str | None = None, include_clos
               "checked": sum(r.checked_at is not None for r in open_rows)}
     return {"timezone": tz.key, "now": now.isoformat(), "evaluated_at": _iso(evaluated_at), "stale": stale,
             "settings": {"warn_before_min": cfg.warn_before_min, "gone_after_min": cfg.gone_after_min},
-            "counts": counts, "deliveries": [_row_json(r, now, timedelta(minutes=cfg.held_after_min)) for r in rows]}
+            "counts": counts, "deliveries": [_row_json(r, now, timedelta(minutes=cfg.held_after_min)) for r in rows],
+            # why the board is empty when the data space has no one company to read by (chunk 291)
+            "scope_note": scoped_data.closed_note(db), "company": scoped_data.company_of(db)}
 
 
 # ============================================================== checks
@@ -185,7 +187,7 @@ async def _acknowledge(db: AsyncSession, cc: str, delivery_number: str, body: di
 
 @router.post("/deliveries/{delivery_number}/check")
 async def check_delivery(delivery_number: str, body: dict = Body(default={}), customer: str = Depends(get_current_customer),
-                         db: AsyncSession = Depends(get_session)):
+                         db: AsyncSession = Depends(get_company_session)):
     """Mark the delivery as checked. Body: `checked_by` (defaults to "api"), `note`, and `departure_date`
     when the delivery has more than one row. Returns the delivery in the board shape."""
     return await _acknowledge(db, customer, delivery_number, body, undo=False)
@@ -193,13 +195,13 @@ async def check_delivery(delivery_number: str, body: dict = Body(default={}), cu
 
 @router.delete("/deliveries/{delivery_number}/check")
 async def uncheck_delivery(delivery_number: str, body: dict = Body(default={}), customer: str = Depends(get_current_customer),
-                           db: AsyncSession = Depends(get_session)):
+                           db: AsyncSession = Depends(get_company_session)):
     return await _acknowledge(db, customer, delivery_number, body, undo=True)
 
 
 @router.get("/checks")
 async def read_checks(start: str | None = None, end: str | None = None, limit: int = 200, after: str | None = None,
-                      customer: str = Depends(get_current_customer), db: AsyncSession = Depends(get_session)):
+                      customer: str = Depends(get_current_customer), db: AsyncSession = Depends(get_company_session)):
     """The acknowledgement ledger, newest first. `start` and `end` are tenant-local dates over the
     action time; `after` is the previous page's `next_after`."""
     tz = await _tz(db, customer)
@@ -227,7 +229,7 @@ async def read_checks(start: str | None = None, end: str | None = None, limit: i
 async def read_history(start: str, end: str, tier: str | None = None, checked: bool | None = None, route: str | None = None,
                        outcome: str | None = None, category: str | None = None, transaction: str | None = None,
                        delivery: str | None = None, limit: int = 200, after: str | None = None,
-                       customer: str = Depends(get_current_customer), db: AsyncSession = Depends(get_session)):
+                       customer: str = Depends(get_current_customer), db: AsyncSession = Depends(get_company_session)):
     """Closed rows departing between `start` and `end` (tenant-local dates, at most 180 days apart),
     newest first, keyset paged. `tier` filters on the highest tier the row reached; `category` is a
     comma list of the plain words (missed, held, fine, unknown); `transaction` a picking screen the
@@ -264,7 +266,7 @@ async def read_history(start: str, end: str, tier: str | None = None, checked: b
 
 
 @router.get("/vans")
-async def read_vans(start: str, end: str, customer: str = Depends(get_current_customer), db: AsyncSession = Depends(get_session)):
+async def read_vans(start: str, end: str, customer: str = Depends(get_current_customer), db: AsyncSession = Depends(get_company_session)):
     """One row per route per departure day over the closed rows: when the van's loading started, when it
     was ready, when it is usually ready, how late it ran (minutes, negative when early) and how many
     deliveries it carried, held or went without. One SQL aggregate, bounded."""
@@ -296,7 +298,7 @@ def _scored(counts: dict) -> dict:
 
 
 @router.get("/accuracy")
-async def read_accuracy(days: int = 28, customer: str = Depends(get_current_customer), db: AsyncSession = Depends(get_session)):
+async def read_accuracy(days: int = 28, customer: str = Depends(get_current_customer), db: AsyncSession = Depends(get_company_session)):
     """Flags scored against outcomes over the last `days` of closed departures, per route and in total.
     Precision is the share of flagged deliveries that really ended late; recall is the share of late
     deliveries that had been flagged. Both are null, not zero, when nothing is scorable."""
@@ -321,12 +323,12 @@ def _settings_json(s: settings_store.Settings) -> dict:
 
 
 @router.get("/settings")
-async def read_settings(customer: str = Depends(get_current_customer), db: AsyncSession = Depends(get_session)):
+async def read_settings(customer: str = Depends(get_current_customer), db: AsyncSession = Depends(get_company_session)):
     return _settings_json(await settings_store.effective(db, customer))
 
 
 @router.put("/settings")
-async def put_settings(body: dict = Body(...), customer: str = Depends(get_current_customer), db: AsyncSession = Depends(get_session)):
+async def put_settings(body: dict = Body(...), customer: str = Depends(get_current_customer), db: AsyncSession = Depends(get_company_session)):
     """Change any of the windows and knobs. Ranges are checked and every problem is reported at once."""
     changes = {k: v for k, v in (body or {}).items()}
     problems = settings_store.validate(changes)
@@ -346,7 +348,7 @@ def _hhmm(minutes) -> str | None:
 
 
 @router.get("/routes")
-async def read_routes(customer: str = Depends(get_current_customer), db: AsyncSession = Depends(get_session)):
+async def read_routes(customer: str = Depends(get_current_customer), db: AsyncSession = Depends(get_company_session)):
     """The latest profile per route: when its van is usually ready (nine days in ten), the median and
     the latest, when loading usually starts, and the same for the last pick on a route without a loading
     step. A route below `min_days` has no `usual` yet and runs on the WMS departure."""
@@ -383,7 +385,7 @@ async def _readiness(db: AsyncSession, cc: str) -> dict:
 
 
 @router.get("/status")
-async def read_status(customer: str = Depends(get_current_customer), db: AsyncSession = Depends(get_session)):
+async def read_status(customer: str = Depends(get_current_customer), db: AsyncSession = Depends(get_company_session)):
     """One cheap row for a page header: how the loop is configured, when it last wrote, and whether the
     tenant's configuration is complete."""
     state = await state_store.get(db, customer)
@@ -397,7 +399,7 @@ async def read_status(customer: str = Depends(get_current_customer), db: AsyncSe
 
 
 @router.post("/evaluate")
-async def evaluate_now(customer: str = Depends(get_current_customer), db: AsyncSession = Depends(get_session)):
+async def evaluate_now(customer: str = Depends(get_current_customer), db: AsyncSession = Depends(get_company_session)):
     """One pass for this tenant, inline. A pass is a few bounded reads and sub-second on the live volume,
     so there is no run to poll; the result is the pass's counts."""
     return await runner.evaluate_tenant(customer, now=_now())

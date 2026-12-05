@@ -29,6 +29,7 @@ from app.api.deps import (
 )
 from app.api.service_auth import ANONYMOUS, current_caller
 from app.config.database import get_session
+from app.services import scoped_data
 
 router = APIRouter(prefix="/analytics/agent", tags=["analytics-agent"])
 
@@ -75,6 +76,7 @@ async def ask(
     """
     # Step 1: End the transaction the tenant lookup began on the request session, so that its
     # pooled connection is free for the whole model wait; the tools open their own short sessions.
+    data_scope = await scoped_data.space_scope(db, customer)
     await db.commit()
     # Step 2: Build the request with the bound request id, so the response's X-Request-ID and the
     # run's log lines name the same run; snapshot settings here so the 503 can name the model.
@@ -85,6 +87,9 @@ async def ask(
         profile="analytics",
         text=body.question,
         conversation_id=None,
+        # the enabled company of the data space, every site (chunk 291): the web has no
+        # signed-in person, so the run cannot be limited to anyone's sites
+        data_scope=data_scope,
     )
     run_settings = snapshot_settings()
     # Step 3: Run through the gateway and turn a provider failure into a clear 503 rather than a

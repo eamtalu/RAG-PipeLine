@@ -24,7 +24,7 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Body, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_current_customer
+from app.api.deps import get_company_session, get_current_customer
 from app.config.database import get_session
 from app.persistence.repositories.customer_repository import get_customer_timezone
 from app.services.analytics.settle_reads import UnknownSettlement
@@ -172,7 +172,7 @@ async def _hour_grain(db: AsyncSession, customer: str, *, metric: str, hours_bac
 async def read_series(metric: str = "lines", subject_kind: str = "total", subject: str = "total",
                       grains: str = "day,week,month", days_back: int = 28, weeks_back: int = 8, months_back: int = 6,
                       hours_back: int = 72, horizon: str = "latest", customer: str = Depends(get_current_customer),
-                      db: AsyncSession = Depends(get_session)):
+                      db: AsyncSession = Depends(get_company_session)):
     """Actuals and forecast for one series at up to four grains, in one call.
 
     Actuals come from the settled rows through the forecast's own history read. A bucket that is
@@ -240,7 +240,7 @@ async def read_series(metric: str = "lines", subject_kind: str = "total", subjec
 
 @router.get("/accuracy")
 async def read_accuracy(metric: str = "lines", subject_kind: str = "total", subject: str = "total", grain: str = "day",
-                        customer: str = Depends(get_current_customer), db: AsyncSession = Depends(get_session)):
+                        customer: str = Depends(get_current_customer), db: AsyncSession = Depends(get_company_session)):
     """Rolling out-of-sample scores for one series, per horizon. Says plainly when nothing has been
     scorable yet, and when the first bucket will be; the backtest score is reported separately so
     a screen never shows it as if it were live accuracy."""
@@ -271,7 +271,7 @@ async def read_accuracy(metric: str = "lines", subject_kind: str = "total", subj
 
 @router.get("/heatmap")
 async def read_heatmap(week: str = "next", subject_kind: str = "total", subject: str = "total",
-                       customer: str = Depends(get_current_customer), db: AsyncSession = Depends(get_session)):
+                       customer: str = Depends(get_current_customer), db: AsyncSession = Depends(get_company_session)):
     """Eight days by twenty-four hours of forecast lines and pickers needed, for the whole
     customer or for one warehouse (chunk 289). `week=next` starts tomorrow; `week=last` covers
     the eight days ending yesterday and overlays what happened.
@@ -348,7 +348,7 @@ def _grain_of(horizon: str) -> str:
 @router.get("/items")
 async def list_items(metric: str = "units", horizon: str = "1w", sort: str = "volume", limit: int = 50,
                      after: str | None = None, q: str | None = None, customer: str = Depends(get_current_customer),
-                     db: AsyncSession = Depends(get_session)):
+                     db: AsyncSession = Depends(get_company_session)):
     """Items by recent volume, biggest first, keyset paged. Each carries its demand class, the model
     it got, its backtest score, its live accuracy at `horizon` when scored, and its next bucket."""
     _check("metric", metric, ("lines", "units"))
@@ -394,7 +394,7 @@ async def list_items(metric: str = "units", horizon: str = "1w", sort: str = "vo
 
 @router.get("/subjects")
 async def list_subjects(subject_kind: str = "transaction_name", metric: str = "lines", limit: int = 100,
-                        customer: str = Depends(get_current_customer), db: AsyncSession = Depends(get_session)):
+                        customer: str = Depends(get_current_customer), db: AsyncSession = Depends(get_company_session)):
     """What has been forecast for one subject kind: the warehouses or transaction names a screen can
     ask `/series` about, with the model each got. Item numbers have `/items`."""
     _check("subject_kind", subject_kind, ("total", "warehouse", "transaction_name"))

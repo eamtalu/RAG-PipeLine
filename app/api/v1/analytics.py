@@ -35,7 +35,7 @@ from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.settings import settings
-from app.api.deps import get_current_customer
+from app.api.deps import get_company_session, get_current_customer
 from app.persistence.repositories.customer_repository import get_customer_timezone
 from app.config.database import get_session
 from app.persistence.models.analytics_metric import AnalyticsMetric
@@ -363,7 +363,7 @@ def _definition_from_payload(payload: dict) -> d.MetricDefinition:
 async def preview_metric(payload: dict = Body(...),
                          window_hours: int = Query(default=None, ge=1, le=24 * 60),
                          customer: str = Depends(get_current_customer),
-                         db: AsyncSession = Depends(get_session)):
+                         db: AsyncSession = Depends(get_company_session)):
     """A dry run of a definition over the last `window_hours` of real facts (chunk 85). Writes nothing.
 
     Same body as create. Returns every finding at once: the shape problems `validate` would raise,
@@ -468,7 +468,7 @@ async def _refuse_unapproved_ad_hoc_attrs(db, customer: str, definition, dims: t
 
 @router.get("/series")
 async def analytics_series(customer: str = Depends(get_current_customer),
-                          db: AsyncSession = Depends(get_session),
+                          db: AsyncSession = Depends(get_company_session),
                           metric: str = Query(default="consumption"),
                           measure: str = Query(default="quantity"),
                           start: datetime | None = Query(default=None),
@@ -526,7 +526,7 @@ def _measure_reads_a_level(measure: d.Measure, kinds: dict[str, str]) -> bool:
 
 @router.get("/breakdown")
 async def analytics_breakdown(customer: str = Depends(get_current_customer),
-                             db: AsyncSession = Depends(get_session),
+                             db: AsyncSession = Depends(get_company_session),
                              metric: str = Query(default="consumption"),
                              measure: str = Query(default="quantity"),
                              dimension: str = Query(...),
@@ -1721,7 +1721,7 @@ async def update_settlement(name: str, body: dict = Body(...),
 @router.get("/settlements/{name}/preview")
 async def preview_settlement_key(name: str, key: list[str] = Query(...),
                                  customer: str = Depends(get_current_customer),
-                                 db: AsyncSession = Depends(get_session)):
+                                 db: AsyncSession = Depends(get_company_session)):
     """One key: its calls on one side and the row they settle to on the other, computed live from
     the calls so it is right before any fold has run. This is how somebody checks a rule."""
     try:
@@ -1743,7 +1743,7 @@ async def list_settlement_rows(name: str,
                                limit: int = Query(100, ge=1, le=1000),
                                offset: int = Query(0, ge=0),
                                customer: str = Depends(get_current_customer),
-                               db: AsyncSession = Depends(get_session)):
+                               db: AsyncSession = Depends(get_company_session)):
     """The settled rows themselves, newest first. A grouped read answers "how much"; this answers
     "show me the rows", which is the other half of seeing the data.
 
@@ -1780,7 +1780,7 @@ async def read_settlement_rows(name: str,
                                dir: str = Query("desc", pattern="^(asc|desc)$"),
                                limit: int = Query(500, ge=1, le=50000),
                                customer: str = Depends(get_current_customer),
-                               db: AsyncSession = Depends(get_session)):
+                               db: AsyncSession = Depends(get_company_session)):
     """Settled rows grouped and summed on request, with `lookup:` paths resolved exactly as they are
     for a metric: the rows are grouped by the lookup's KEY and re-labelled afterwards. No roll-up
     stands between the reader and the rows; one row per release is already the aggregation.
