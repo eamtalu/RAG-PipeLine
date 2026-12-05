@@ -41,6 +41,10 @@ class App(_Area):
     #: chunk 273: when they last opened the in-app bell (ISO time); the bell counts the items
     #: newer than this. None until the first opening.
     inbox_seen_at: Annotated[str, StringConstraints(max_length=40)] | None = None
+    #: chunk 301 (v2 side menu): how much every page shows, the person's own choice. None until
+    #: they choose, so the page can use their role's starting view. A display choice only: it
+    #: changes nothing a person may see, and it is not one of a page's saved views.
+    view: Literal["simple", "detailed"] | None = None
 
 
 #: The most days an Admin may set for a line search. A week of lines limited to a site took
