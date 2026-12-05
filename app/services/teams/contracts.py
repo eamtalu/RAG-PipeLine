@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, model_validator
 #: Logged by both sides at start-up, so an operator can see which revision each runs. The
 #: schema_version fields below stay: every addition since v2 is optional, so an older side
 #: ignores what it does not know and a newer side fills in defaults.
-CONTRACT_REVISION = "3.43"
+CONTRACT_REVISION = "3.44"
 
 
 def _now() -> datetime:
@@ -106,6 +106,8 @@ def _now() -> datetime:
 #:   3.33: area `notify` holds a person's own quiet hours for the Teams bell,
 #:   {quiet_from: "HH:MM" | null, quiet_to: "HH:MM" | null} in the customer's time zone, both or
 #:   neither; never set for a role or the customer.
+#:   3.44, v2 phase 1: area `app` takes view (simple | detailed), the person's own choice of how
+#:   much every page shows; unset until they choose. And area `notify` is accepted by the edge.
 #:   3.39, chunk 273: area `app` takes inbox_seen_at (ISO time), when the person last opened the
 #:   in-app bell; the bell counts the items newer than it.
 #: site_set {site_id, name?, active?, sort_order?} ; site_places_set {site_id, places: [{company?,
