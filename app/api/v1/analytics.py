@@ -102,7 +102,10 @@ async def analytics_status(response: Response,
     actions for an operator.
 
     The ETag is the tenant revision (A5), which the worker bumps in the same commit as the work it
-    describes. Keying it off anything computed here would let a 304 be served over changed data.
+    describes, with the stored unsealed share beside it: since chunk 303 the sealer rewrites the share
+    without bumping the revision (so the charts do not reload as calls settle), and a revision alone
+    would serve a 304 over a share that moved. Both are read from the same one row; nothing is
+    computed here.
     """
     state = await _state(db, customer)
     if state is None:
@@ -119,7 +122,7 @@ async def analytics_status(response: Response,
                             source_watermark=state.source_watermark,
                             unsealed_share=state.unsealed_share,
                             oldest_unsealed_at=state.oldest_unsealed_at)
-    response.headers["ETag"] = f'"{state.revision}"'
+    response.headers["ETag"] = f'"{state.revision}-{state.unsealed_share}"'
     return {
         "customer_code": customer,
         "configured": True,

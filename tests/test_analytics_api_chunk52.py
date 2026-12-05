@@ -149,15 +149,17 @@ async def test_status_reads_exactly_one_row():
 
 
 async def test_the_etag_is_the_tenant_revision():
-    """A5: one authoritative revision, bumped in the same commit as the work. Keying the ETag off
-    anything computed in the request would let a 304 be served over changed data."""
+    """A5: one authoritative revision, bumped in the same commit as the work, with the stored share
+    beside it (chunk 303: the sealer rewrites the share without a revision). Both come from the one
+    state row; keying the ETag off anything computed in the request would let a 304 be served over
+    changed data."""
     await _plant_and_fold([{"at": T0, "qty": "10.0"}])
     resp = Response()
     async with async_session() as db:
         await api.analytics_status(resp, customer=CC, db=db)
         state = (await db.execute(select(AnalyticsTenantState).where(
             AnalyticsTenantState.customer_code == CC))).scalar_one()
-    assert resp.headers["ETag"] == f'"{state.revision}"'
+    assert resp.headers["ETag"] == f'"{state.revision}-{state.unsealed_share}"'
 
 
 async def test_status_says_history_is_not_backfilled():

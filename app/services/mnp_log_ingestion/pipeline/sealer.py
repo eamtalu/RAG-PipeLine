@@ -55,6 +55,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config.database import async_session
 from app.persistence.models.log_transaction import LogTransaction, LogTransactionStatus
+from app.services.analytics import settledness
 from app.services.mnp_log_ingestion.pipeline.derive_transactions import _cutoffs
 from app.settings import settings
 
@@ -167,11 +168,19 @@ async def seal_due(limit: int | None = None) -> dict:
                 await db.commit()
             stats["customers"] += 1
             stats["sealed"] += sealed
+            # chunk 303: the stored share follows the sealing, after the commit, so a refresh that
+            # fails can never undo the sealing
+            if sealed:
+                settledness.mark_for_refresh(cc)
         except Exception:
             stats["failed"] += 1
             logger.exception(
                 "Sealer: failed for %s - its rows stay unsealed and are retried next tick; "
                 "other tenants are unaffected", cc)
+    try:
+        await settledness.refresh_due()
+    except Exception:
+        logger.exception("Sealer: the settled-share refresh failed; it is retried next tick")
     return stats
 
 

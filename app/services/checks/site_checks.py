@@ -12,16 +12,16 @@ import logging
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.persistence.models.advisory import AdvisoryAgent
-from app.persistence.models.log_transaction import LogTransaction
 from app.persistence.repositories.customer_repository import get_customer_timezone
 from app.services import scoped_data
 from app.services.advisories import registry as agents
 from app.services.advisories import store as advisories_store
 from app.services.advisories.agents import stock
+from app.services.analytics import settledness
 from app.services.analytics.settle_reads import ReadProblem, UnknownSettlement
 from app.services.analytics_at_risk import delivery_store
 from app.services.checks import registry
@@ -43,15 +43,10 @@ async def calls_arriving(db: AsyncSession, cc: str, site: Site | None, *, now: d
 
     (BRI, 100 calls of which 1 open) -> (100, 1) ; (a site with no calls) -> (0, 0)
     """
-    # One indexed range over the partitioned table: the stored share covers only the analytics
-    # worker's last round, which on a quiet day is a handful of calls that were all still open
-    query = (select(func.count(), func.count().filter(LogTransaction.sealed.is_(False)))
-             .where(LogTransaction.customer_code == cc, LogTransaction.started_at >= now - CALLS_WINDOW,
-                    LogTransaction.started_at < now))
-    if site is not None:
-        query = query.where(LogTransaction.warehouse == site.site_id)
-    total, still_open = (await db.execute(query)).one()
-    return int(total), int(still_open)
+    # The site's own calls, by the shared count (chunk 303); the stored share is per customer
+    total, still_open, _ = await settledness.counts(db, cc, since=now - CALLS_WINDOW, until=now,
+                                                    warehouse=site.site_id if site else None)
+    return total, still_open
 
 
 async def gather(db: AsyncSession, cc: str, site: Site | None, *, now: datetime, midnight: datetime,

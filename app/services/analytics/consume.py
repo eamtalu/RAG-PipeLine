@@ -78,6 +78,7 @@ from app.services.analytics import normalizer as n2
 from app.services.analytics import lookup as lk
 from app.services.analytics import lookup_store
 from app.services.analytics import settle_store
+from app.services.analytics import settledness as settledness_now
 from app.services.analytics import registry
 from app.services.analytics import rollups as n5
 from app.services.mnp_log_ingestion.pipeline.time_bounds import UtcWindow
@@ -779,21 +780,6 @@ async def _roll_up(db: AsyncSession, customer_code: str, outcomes: Sequence[dd.O
         raise
 
 
-def _settledness(source: Sequence[Mapping[str, Any]]) -> tuple[Decimal | None, datetime | None]:
-    """F4: the share of this range's contributors still unsealed, and the oldest one's instant.
-
-    Computed from rows already in hand rather than re-queried. A window with unsealed contributors is
-    PROVISIONAL, not stale, and those are different words for the user -- so both numbers are stored
-    instead of one being derived from the other.
-    """
-    if not source:
-        return None, None
-    unsealed = [r for r in source if not r.get("sealed")]
-    share = (Decimal(len(unsealed)) / Decimal(len(source))).quantize(Decimal("0.00001"))
-    oldest = min((r["started_at"] for r in unsealed if r.get("started_at")), default=None)
-    return share, oldest
-
-
 async def _source_watermark(db: AsyncSession, customer_code: str) -> datetime | None:
     """The newest `started_at` the PROJECTION holds for this tenant.
 
@@ -827,6 +813,7 @@ async def _update_state(db: AsyncSession, customer_code: str, *, folded: dict, q
     late backfill produces exactly that -- and letting it drag the watermark back would make the card
     report a regression that never happened, and the frontier claim less than had truly been read.
     """
+    # chunk 303: the day's share up to the newest call, not this round's calls alone
     share, oldest_unsealed = settledness
     net_facts = folded["inserted"] - folded["reversed"]
 
@@ -1104,7 +1091,7 @@ async def _consume_run(customer_code: str, lo: datetime, hi: datetime,
         # calls, not just this window's - and that is exactly why it is a separate row keyed by the
         # release rather than a value stamped onto each fact. The fact rows stay independent and
         # the source-fingerprint skip survives; the settled row absorbs the dependency instead.
-        settled = await settle_store.settle_touched(db, customer_code, facts)
+        await settle_store.settle_touched(db, customer_code, facts)
 
         # R4. After the facts, because it is driven by their diff verdicts, and inside the same
         # transaction so a record set can never describe a fact that was rolled back. (`expanded`
@@ -1129,7 +1116,7 @@ async def _consume_run(customer_code: str, lo: datetime, hi: datetime,
             source_watermark=await _source_watermark(db, customer_code),
             frontier=max((r[_FRONTIER_COLUMN.key] for r in source_rows
                           if r.get(_FRONTIER_COLUMN.key)), default=None),
-            settledness=_settledness(source_rows), now=now)
+            settledness=await settledness_now.of_last_day(db, customer_code), now=now)
         # Chunk 87: the metric builder's progress marker. In this transaction, so a run that rolls
         # back cannot claim history it did not build.
         await registry.advance_backfilled_through(db, customer_code, range_end=hi)
@@ -1202,7 +1189,6 @@ async def consume_tenant(customer_code: str) -> dict:
 
     # The same gap Stage 2 uses, for the same reason: two windows less than a pad apart describe
     # overlapping rebuilds, so diffing them separately would do the seam twice.
-    from app.services.mnp_log_ingestion.pipeline.derive_transactions import _regroup_pad
     # Merge only tickets that GENUINELY OVERLAP - gap zero, not `2 * pad`.
     #
     # The old `2 * pad` gap merged merely-ADJACENT tickets, which is what Stage 2 does and what this
