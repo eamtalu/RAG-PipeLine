@@ -30,7 +30,11 @@ def _now() -> datetime:
 class Advisory(Base):
     __tablename__ = "advisories"
     __table_args__ = (
-        UniqueConstraint("customer_code", "dedup_key", name="uq_advisories_dedup"),
+        # One row per company and finding (chunk 290): two companies of a data space can share an
+        # item, a location and a delivery number. NULLS NOT DISTINCT keeps rows without a company
+        # unique among themselves.
+        UniqueConstraint("customer_code", "company", "dedup_key", name="uq_advisories_dedup",
+                         postgresql_nulls_not_distinct=True),
         Index("ix_advisories_customer_status", "customer_code", "status", "opened_at"),
     )
 

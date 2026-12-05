@@ -10,11 +10,12 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select, text, update
+from sqlalchemy import func, or_, select, text, true, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.persistence.models.watch import KINDS, Watch, WatchEvent, WatchNotNow
+from app.services import access
 from app.services.watchlist import registry
 from app.settings import settings
 
@@ -36,16 +37,35 @@ def _key(raw) -> uuid.UUID | None:
         return None
 
 
+async def _company(db: AsyncSession, customer_code: str) -> tuple[str | None, Any]:
+    """The company a new watch is stamped with, and the condition that keeps a person's list
+    inside it (chunk 290). A watch stored without a company is always the person's.
+
+    (701 the one enabled company) -> ("701", company is 701 or none) ; (no company recorded for
+    the space) -> (None, every watch) ; (recorded, but none or two enabled) -> (None, those
+    without a company only)
+    """
+    enabled, recorded = await access.company_census(db, customer_code)
+    if not recorded:
+        return None, true()
+    if len(enabled) == 1:
+        return enabled[0], or_(Watch.company.is_(None), Watch.company == enabled[0])
+    return None, Watch.company.is_(None)
+
+
 async def active_for_owner(db: AsyncSession, customer_code: str, owner_object_id: str) -> list[Watch]:
-    """The person's active watches, newest first."""
+    """The person's active watches within the enabled company, newest first."""
+    _, in_company = await _company(db, customer_code)
     return list((await db.execute(select(Watch).where(
-        Watch.customer_code == customer_code, Watch.owner_object_id == owner_object_id, Watch.status == "active")
-        .order_by(Watch.created_at.desc()))).scalars())
+        Watch.customer_code == customer_code, Watch.owner_object_id == owner_object_id, Watch.status == "active",
+        in_company).order_by(Watch.created_at.desc()))).scalars())
 
 
 async def count_active(db: AsyncSession, customer_code: str, owner_object_id: str) -> int:
+    _, in_company = await _company(db, customer_code)
     return int(await db.scalar(select(func.count()).select_from(Watch).where(
-        Watch.customer_code == customer_code, Watch.owner_object_id == owner_object_id, Watch.status == "active")) or 0)
+        Watch.customer_code == customer_code, Watch.owner_object_id == owner_object_id, Watch.status == "active",
+        in_company)) or 0)
 
 
 async def get(db: AsyncSession, customer_code: str, watch_id) -> Watch | None:
@@ -56,21 +76,29 @@ async def get(db: AsyncSession, customer_code: str, watch_id) -> Watch | None:
 
 
 async def find_active(db: AsyncSession, customer_code: str, owner_object_id: str, kind: str, entity_id: str) -> Watch | None:
+    """The person's active watch on this thing within the enabled company, or None.
+
+    (a watch on D-100 added under 701, 702 enabled now) -> None ; (701 enabled) -> that watch
+    """
+    _, in_company = await _company(db, customer_code)
     return await db.scalar(select(Watch).where(
         Watch.customer_code == customer_code, Watch.owner_object_id == owner_object_id, Watch.kind == kind,
-        Watch.entity_id == entity_id, Watch.status == "active"))
+        Watch.entity_id == entity_id, Watch.status == "active", in_company)
+        .order_by(Watch.company.asc().nulls_last()).limit(1))
 
 
 async def quietest_first(db: AsyncSession, customer_code: str, owner_object_id: str, *, now: datetime) -> list[Watch]:
     """The person's active watches with the least to say first: fewest events in the last week,
     then the one that changed longest ago (never changed first), then the oldest."""
     week = now - timedelta(days=7)
+    _, in_company = await _company(db, customer_code)
     recent = (select(WatchEvent.watch_id, func.count().label("n"))
               .where(WatchEvent.customer_code == customer_code, WatchEvent.owner_object_id == owner_object_id,
                      WatchEvent.at >= week).group_by(WatchEvent.watch_id).subquery())
     rows = (await db.execute(
         select(Watch, func.coalesce(recent.c.n, 0)).outerjoin(recent, recent.c.watch_id == Watch.id)
-        .where(Watch.customer_code == customer_code, Watch.owner_object_id == owner_object_id, Watch.status == "active")
+        .where(Watch.customer_code == customer_code, Watch.owner_object_id == owner_object_id, Watch.status == "active",
+               in_company)
         .order_by(func.coalesce(recent.c.n, 0), Watch.last_changed_at.asc().nulls_first(), Watch.created_at))).all()
     return [row[0] for row in rows]
 
@@ -97,12 +125,15 @@ async def add(db: AsyncSession, customer_code: str, *, owner_object_id: str, own
         raise Full(await quietest_first(db, customer_code, owner_object_id, now=now), limit)
     # Step 2: Insert under the partial unique index, so even a second process adding the same
     # thing at the same moment ends with one row, which both then read back
+    # The watch is stamped with the enabled company, because the thing it names is that company's
+    company, _ = await _company(db, customer_code)
     values = dict(id=uuid.uuid4(), customer_code=customer_code, owner_object_id=owner_object_id, owner_name=owner_name,
-                  kind=kind, entity_id=entity_id, entity_ref=dict(entity_ref or {}), label=label[:200], site_id=site_id,
+                  company=company, kind=kind, entity_id=entity_id, entity_ref=dict(entity_ref or {}), label=label[:200], site_id=site_id,
                   alert=dict(alert), notify_bell=bool(notify_bell), status="active", until=until, next_check_at=now, change_count=0,
                   created_via=via, created_at=now, updated_at=now)
     stmt = insert(Watch).values(**values).on_conflict_do_nothing(
-        index_elements=["customer_code", "owner_object_id", "kind", "entity_id"], index_where=text("status = 'active'"))
+        index_elements=["customer_code", "owner_object_id", "company", "kind", "entity_id"],
+        index_where=text("status = 'active'"))
     await db.execute(stmt)
     watch = await find_active(db, customer_code, owner_object_id, kind, entity_id)
     if watch is None:

@@ -19,6 +19,7 @@ from sqlalchemy import text
 
 from app.config.database import async_session
 from app.persistence.repositories.customer_repository import get_customer_timezone
+from app.services import access, scoped_data
 from app.services.analytics_at_risk import (RULE_VERSION, board_store, delivery_store, profile_store, settings_store,
                                             state_store)
 from app.settings import settings
@@ -43,43 +44,84 @@ async def _fail(cc: str, exc: Exception) -> dict:
     return {"status": "failed", "error": message}
 
 
+async def companies_to_evaluate(db, cc: str) -> list[str | None]:
+    """The companies of a data space whose board is evaluated, each on its own (chunk 290).
+
+    (701 enabled) -> ["701"] ; (no company recorded for the space) -> [None], its one board
+    without a company ; (companies recorded, none enabled) -> [], because nobody could read it
+    """
+    enabled, recorded = await access.company_census(db, cc)
+    if enabled:
+        return list(enabled)
+    return [] if recorded else [None]
+
+
+def _board_session(cc: str, company: str | None):
+    """The session a pass reads its board through: limited to the company, or open for a space
+    that has none.
+
+    ("acme", "701") -> a session that returns 701's settled rows only ; ("acme", None) -> a plain one
+    """
+    if company is None:
+        return async_session()
+    return scoped_data.open_session(async_session, scoped_data.DataScope(cc, all_sites=True, company=company))
+
+
 async def evaluate_tenant(cc: str, *, now: datetime | None = None) -> dict:
-    """Evaluate one tenant's board as of `now`. Returns the pass's counts, or `skipped` when the tenant
-    has switched the feature off, or `failed` with the error also written to the state row."""
+    """Evaluate one tenant's board as of `now`, one enabled company at a time. Returns the pass's
+    counts, or `skipped` when the tenant has switched the feature off, or `failed` with the error
+    also written to the state row.
+
+    ("acme", 701 enabled) -> 701's deliveries judged, another company's left alone
+    """
     now = now or datetime.now(timezone.utc)
     try:
+        # Step 1: Read the settings, the norms and the companies once, because they are the
+        # same for every company's pass and none of them is a table a limited session may read
         async with async_session() as db:
             tz = ZoneInfo(await get_customer_timezone(db, cc))
             cfg = await settings_store.effective(db, cc)
             if not cfg.enabled:
                 return {"status": "skipped", "reason": "disabled in settings"}
             profiles = await profile_store.latest(db, cc)
-            # A route whose history holds any loaded delivery has a loading step, whatever the last 36 hours show.
-            routes_that_load = {route for route, p in profiles.items() if (p.loaded_sample or 0) > 0}
-            board = await board_store.read_states(
-                db, cc, now=now, tz=tz, settlement_name=settings.analytics_at_risk_settlement,
-                pick_settlement=settings.analytics_at_risk_pick_settlement,
-                lookup_name=settings.analytics_at_risk_pick_line_lookup,
-                lookback_hours=settings.analytics_at_risk_board_lookback_hours, facts_cap=settings.analytics_at_risk_facts_cap,
-                routes_that_load=routes_that_load)
+            companies = await companies_to_evaluate(db, cc)
+        # A route whose history holds any loaded delivery has a loading step, whatever the last 36 hours show.
+        routes_that_load = {route for route, p in profiles.items() if (p.loaded_sample or 0) > 0}
         clock_for = profile_store.clock_for(profiles, cfg, tz)
-        by_number = {s.delivery_number: s for s in board.states}
+        # Step 2: Read each company's board through a session limited to it, so a delivery
+        # number two companies share becomes two states and never one blended delivery
+        boards: list[tuple[str | None, board_store.BoardRead]] = []
+        for company in companies:
+            async with _board_session(cc, company) as db:
+                boards.append((company, await board_store.read_states(
+                    db, cc, now=now, tz=tz, settlement_name=settings.analytics_at_risk_settlement,
+                    pick_settlement=settings.analytics_at_risk_pick_settlement,
+                    lookup_name=settings.analytics_at_risk_pick_line_lookup,
+                    lookback_hours=settings.analytics_at_risk_board_lookback_hours,
+                    facts_cap=settings.analytics_at_risk_facts_cap, routes_that_load=routes_that_load)))
+        # Step 3: Write every company's rows under one lock, then close what has departed for
+        # all of them, because a row left open by a company no longer enabled must still close
+        stats = delivery_store.ApplyStats()
+        latest = {(s.company, s.delivery_number): s for _, board in boards for s in board.states}
         async with async_session() as db:
             await _lock(db, cc)
-            stats = await delivery_store.apply(db, cc, board.states, now=now, tz=tz, clock_for=clock_for,
-                                               rule_version=RULE_VERSION)
-            closed = await delivery_store.close_due(db, cc, by_number, now=now, grace=timedelta(minutes=cfg.close_grace_min), tz=tz,
+            for company, board in boards:
+                stats = stats + await delivery_store.apply(db, cc, board.states, now=now, tz=tz, clock_for=clock_for,
+                                                           rule_version=RULE_VERSION, company=company)
+            closed = await delivery_store.close_due(db, cc, latest, now=now, grace=timedelta(minutes=cfg.close_grace_min), tz=tz,
                                                     warn_before=timedelta(minutes=cfg.warn_before_min),
                                                     gone_after=timedelta(minutes=cfg.gone_after_min))
             swept = await delivery_store.sweep(db, cc, now=now)
             open_rows = len(await delivery_store.open_rows(db, cc))
             await state_store.touch(db, cc, last_evaluated_at=now, open_rows=open_rows, last_error=None)
             await db.commit()
-        if board.overflow:
+        overflow = any(board.overflow for _, board in boards)
+        if overflow:
             logger.warning("At-risk %s: the facts read hit its cap of %d rows; packages or loads may be missing",
                            cc, settings.analytics_at_risk_facts_cap)
         return {"status": "completed", **stats.as_dict(), "closed": closed, "swept": swept, "open_rows": open_rows,
-                "overflow": board.overflow, "unreadable_departures": board.unreadable_departures}
+                "overflow": overflow,
+                "unreadable_departures": sum(board.unreadable_departures for _, board in boards)}
     except Exception as exc:
         logger.exception("At-risk evaluation for %s failed", cc)
         return await _fail(cc, exc)

@@ -24,6 +24,7 @@ from app.services.groups import store as groups_store
 from app.services.groups.store import Route
 from app.services.notifications.events import NotificationEvent
 from app.services.teams.mirror import ChangeTracker, MirrorWriter
+from app.services import scoped_data
 from app.services.teams.sites import company_reader
 from app.settings import settings
 
@@ -68,7 +69,8 @@ async def run_agent(db: AsyncSession, customer_code: str, switch: AdvisoryAgent,
         findings = await spec.run(reader or db, customer_code, now, tz)
         run.opened, run.resolved = await store.reconcile(
             db, customer_code, spec.name, findings, now=now,
-            reannounce_after=timedelta(hours=settings.teams_advisories_reannounce_hours))
+            reannounce_after=timedelta(hours=settings.teams_advisories_reannounce_hours),
+            company=None if reader is None else scoped_data.company_of(reader))
         switch.last_result = {"opened": run.opened, "resolved": run.resolved, "found": len(findings), "error": None}
     except Exception as exc:  # noqa: BLE001 - the ledger keeps the reason
         logger.exception("advisory agent %s failed for %s", spec.name, customer_code)

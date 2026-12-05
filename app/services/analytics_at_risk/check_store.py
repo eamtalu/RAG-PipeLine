@@ -40,10 +40,17 @@ async def record(db: AsyncSession, row: AnalyticsAtRiskDelivery, *, action: str,
 
 
 async def find(db: AsyncSession, cc: str, delivery_number: str, *,
-               departure_date: date | None = None) -> AnalyticsAtRiskDelivery:
-    """The row a check names: the one for `departure_date` when given, else the single OPEN row."""
+               departure_date: date | None = None, company: str | None = None) -> AnalyticsAtRiskDelivery:
+    """The row a check names: the one for `departure_date` when given, else the single OPEN row.
+    `company` names whose delivery it is (chunk 290), because two companies of a data space can
+    use the same delivery number; without one the number alone is matched, as before.
+
+    ("D-1", company="702") -> 702's open row of D-1 ; (no such row) -> raises NoOpenDelivery
+    """
     stmt = select(AnalyticsAtRiskDelivery).where(AnalyticsAtRiskDelivery.customer_code == cc,
                                                  AnalyticsAtRiskDelivery.delivery_number == delivery_number)
+    if company is not None:
+        stmt = stmt.where(AnalyticsAtRiskDelivery.company == company)
     if departure_date is not None:
         row = await db.scalar(stmt.where(AnalyticsAtRiskDelivery.departure_date == departure_date))
         if row is None:
@@ -58,11 +65,12 @@ async def find(db: AsyncSession, cc: str, delivery_number: str, *,
 
 
 async def check(db: AsyncSession, cc: str, delivery_number: str, *, actor: str | None, note: str | None,
-                now: datetime | None = None, departure_date: date | None = None) -> AnalyticsAtRiskDelivery:
+                now: datetime | None = None, departure_date: date | None = None,
+                company: str | None = None) -> AnalyticsAtRiskDelivery:
     """Mark the delivery as checked by `actor`. Checking again replaces the earlier check and is logged
     again, so a second person's word is not lost. Does NOT commit."""
     at = now or datetime.now(timezone.utc)
-    row = await find(db, cc, delivery_number, departure_date=departure_date)
+    row = await find(db, cc, delivery_number, departure_date=departure_date, company=company)
     row.checked_at, row.checked_by = at, (actor or DEFAULT_ACTOR)[:128]
     row.check_note = (note or None) and note[:MAX_NOTE]
     row.checked_tier = row.tier
@@ -73,9 +81,10 @@ async def check(db: AsyncSession, cc: str, delivery_number: str, *, actor: str |
 
 
 async def uncheck(db: AsyncSession, cc: str, delivery_number: str, *, actor: str | None,
-                  now: datetime | None = None, departure_date: date | None = None) -> AnalyticsAtRiskDelivery:
+                  now: datetime | None = None, departure_date: date | None = None,
+                  company: str | None = None) -> AnalyticsAtRiskDelivery:
     at = now or datetime.now(timezone.utc)
-    row = await find(db, cc, delivery_number, departure_date=departure_date)
+    row = await find(db, cc, delivery_number, departure_date=departure_date, company=company)
     row.checked_at = row.checked_by = row.check_note = row.checked_tier = None
     await db.flush()
     await record(db, row, action="unchecked", actor=actor or DEFAULT_ACTOR, note=None, at=at)

@@ -222,7 +222,7 @@ async def test_closing_writes_the_three_outcomes_and_the_lead_of_the_last_load()
     now = DEP + timedelta(hours=3)  # exactly the grace
     async with async_session() as db:
         # the latest state is passed in, so a load that landed after the last evaluation still counts
-        states = {"B": _state(delivery_number="B", lines_picked=5, packages_created=2, packages_loaded=2,
+        states = {(None, "B"): _state(delivery_number="B", lines_picked=5, packages_created=2, packages_loaded=2,
                               last_load_at=DEP + timedelta(minutes=5))}
         closed = await delivery_store.close_due(db, CC, states, now=now, grace=timedelta(hours=3), tz=LONDON)
         await db.commit()

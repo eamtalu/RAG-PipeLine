@@ -31,8 +31,11 @@ def _now() -> datetime:
 class Watch(Base):
     __tablename__ = "watches"
     __table_args__ = (
-        Index("uq_watches_active", "customer_code", "owner_object_id", "kind", "entity_id", unique=True,
-              postgresql_where=text("status = 'active'")),
+        # One active watch per person, company and thing (chunk 290): a delivery number or a
+        # location code is a WMS company's own. NULLS NOT DISTINCT keeps the watches stored
+        # before they carried a company unique among themselves.
+        Index("uq_watches_active", "customer_code", "owner_object_id", "company", "kind", "entity_id", unique=True,
+              postgresql_where=text("status = 'active'"), postgresql_nulls_not_distinct=True),
         Index("ix_watches_due", "status", "next_check_at"),
         Index("ix_watches_owner", "customer_code", "owner_object_id", "status"),
     )
@@ -42,6 +45,10 @@ class Watch(Base):
         String(64), ForeignKey("customers.customer_code", ondelete="CASCADE"), nullable=False)
     owner_object_id: Mapped[str] = mapped_column(String(128), nullable=False)
     owner_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    #: The WMS company that was the data space's enabled one when the watch was added (chunk
+    #: 290), so the thing it names is that company's. NULL on a watch stored before that, and in
+    #: a data space with no company recorded.
+    company: Mapped[str | None] = mapped_column(String(16), nullable=True)
     kind: Mapped[str] = mapped_column(String(16), nullable=False)
     entity_id: Mapped[str] = mapped_column(String(128), nullable=False)
     #: What the kind needs to find the thing again: a delivery's row id, a zone's locations, a

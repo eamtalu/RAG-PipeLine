@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.persistence.models.watch import Watch
 from app.persistence.repositories.customer_repository import get_customer_timezone
-from app.services import access
+from app.services import access, scoped_data
 from app.services.watchlist import readers, registry, store
 from app.services.watchlist import mirror as watch_mirror
 from app.services.teams import bell
@@ -205,6 +205,17 @@ async def apply(db: AsyncSession, watch: Watch, found: Assessment, *, now: datet
     return wrote
 
 
+def of_company(watches: list[Watch], company: str | None) -> list[Watch]:
+    """The watches a tick made inside `company` may check: that company's and the ones stored
+    before watches carried a company; every watch when the tick has no company (chunk 290).
+
+    ([w of 701, w of 702, w of none], "702") -> [w of 702, w of none] ; (same, None) -> all three
+    """
+    if company is None:
+        return list(watches)
+    return [w for w in watches if w.company is None or w.company == company]
+
+
 async def evaluate_customer(db: AsyncSession, customer_code: str, watches: list[Watch], *, now: datetime,
                             tz: ZoneInfo, settle: timedelta,
                             reader: AsyncSession | None = None) -> tuple[set[str], int]:
@@ -213,6 +224,10 @@ async def evaluate_customer(db: AsyncSession, customer_code: str, watches: list[
     chunk 288), so a delivery, route or location of another company never moves a watch; the
     people and the events are read and written through `db`."""
     reads = reader or db
+    # A watch added under another company names that company's delivery, route or location, so
+    # this tick leaves it as it is rather than judge it on the enabled company's rows
+    if reader is not None and scoped_data.company_of(reader) is not None:
+        watches = of_company(watches, scoped_data.company_of(reader))
     owners: set[str] = set()
     events = 0
     # Step 1: A watch whose owner lost the site (or the record) ends quietly, so a watch never

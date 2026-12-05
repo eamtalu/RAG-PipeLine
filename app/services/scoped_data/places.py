@@ -13,6 +13,7 @@ from app.persistence.repositories.site_repository import SiteRepository
 from app.services import access
 from app.services.scoped_data import registry
 from app.services.scoped_data.scope import DataScope, Place
+from app.services.scoped_data.session import company_of, is_limited
 
 
 async def scope_for(db: AsyncSession, record: access.AccessRecord | None, *,
@@ -104,3 +105,33 @@ async def _with_places(db: AsyncSession, scope: DataScope) -> DataScope:
         for place in ([Place(company, warehouse) for company, warehouse in listed[site]]
                       if site in listed else [Place(None, site)]))
     return replace(scope, places=places)
+
+
+async def company_for(db: AsyncSession, customer_code: str) -> str | None:
+    """The company a read or a lookup by key is about: the one the session is limited to, else
+    the data space's one enabled company; None when there is not exactly one.
+
+    (a session of 701) -> "701" ; (an open session, 701 the only enabled company) -> "701" ;
+    (no company enabled, or two, or a session whose scope is closed) -> None
+    """
+    # Step 1: A limited session already says which company it reads, or that it reads none;
+    # it must not be asked for the company list, which is not a table a data scope may read
+    if is_limited(db):
+        return company_of(db)
+    enabled, _recorded = await access.company_census(db, customer_code)
+    return enabled[0] if len(enabled) == 1 else None
+
+
+async def space_scope(db: AsyncSession, customer_code: str) -> DataScope | None:
+    """The scope of a caller who names a data space and nobody in it, such as the standalone web
+    app, which has no sign-in: the one enabled company, every site. Sites cannot be limited for
+    such a caller, because the server does not know who is asking.
+
+    (701 the one enabled company) -> company 701, every site ; (no company recorded for the
+    space) -> None, the caller reads the space as before ; (companies recorded, none enabled or
+    two) -> a closed scope, because the whole space would add companies together
+    """
+    enabled, recorded = await access.company_census(db, customer_code)
+    if not recorded:
+        return None
+    return await _within_company(db, DataScope.for_system(customer_code))
