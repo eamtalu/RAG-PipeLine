@@ -49,6 +49,8 @@ class PredictionRow:
     p90: Decimal | None
     detail: dict = field(default_factory=dict)
     run_id: uuid.UUID | None = None
+    #: The warehouse of a site's own row (chunk 295); None on a company-wide row.
+    warehouse: str | None = None
 
 
 @dataclass(frozen=True)
@@ -64,6 +66,8 @@ class SeriesRow:
     active_days_28d: int
     volume_28d: Decimal
     last_run_id: uuid.UUID | None
+    #: The warehouse of a site's own series (chunk 295); None on a company-wide one.
+    warehouse: str | None = None
 
 
 def _chunks(rows: Sequence, size: int):
@@ -78,7 +82,8 @@ async def upsert(db: AsyncSession, cc: str, rows: Sequence[PredictionRow], *, co
     """
     for chunk in _chunks(list(rows), BATCH):
         stmt = pg_insert(AnalyticsPrediction).values([{
-            "id": uuid.uuid4(), "customer_code": cc, "company": company, "metric": r.metric, "grain": r.grain,
+            "id": uuid.uuid4(), "customer_code": cc, "company": company, "warehouse": r.warehouse,
+            "metric": r.metric, "grain": r.grain,
             "subject_kind": r.subject_kind, "subject": r.subject, "horizon": r.horizon,
             "model_version": r.model_version, "target_at": r.target_at, "predicted_at": r.predicted_at,
             "value": r.value, "p10": r.p10, "p90": r.p90, "detail": r.detail, "run_id": r.run_id,
@@ -96,10 +101,12 @@ async def upsert(db: AsyncSession, cc: str, rows: Sequence[PredictionRow], *, co
 
 async def latest_per_target(db: AsyncSession, cc: str, *, metric: str, grain: str, subject_kind: str, subject: str,
                             start: datetime, end: datetime, horizon: str | None = None,
-                            limit: int = READ_CAP) -> list[AnalyticsPrediction]:
+                            limit: int = READ_CAP, warehouse: str | None = None) -> list[AnalyticsPrediction]:
     """One row per target in `[start, end)`: the most recently made prediction, or the one made at
-    `horizon` when pinned. Walks `ix_analytics_predictions_read`; no sort over the table."""
+    `horizon` when pinned. Walks `ix_analytics_predictions_read`; no sort over the table. With a
+    `warehouse` the rows are that site's own; without one, the company-wide ones (chunk 295)."""
     q = select(AnalyticsPrediction).where(
+        AnalyticsPrediction.warehouse.is_not_distinct_from(warehouse),
         AnalyticsPrediction.customer_code == cc, AnalyticsPrediction.metric == metric,
         AnalyticsPrediction.grain == grain, AnalyticsPrediction.subject_kind == subject_kind,
         AnalyticsPrediction.subject == subject, AnalyticsPrediction.target_at >= start,
@@ -113,11 +120,12 @@ async def latest_per_target(db: AsyncSession, cc: str, *, metric: str, grain: st
 
 async def latest_for_subjects(db: AsyncSession, cc: str, *, metric: str, grain: str, subject_kind: str,
                               subjects: Sequence[str], start: datetime, end: datetime, horizon: str | None = None,
-                              limit: int = READ_CAP) -> list[AnalyticsPrediction]:
+                              limit: int = READ_CAP, warehouse: str | None = None) -> list[AnalyticsPrediction]:
     """`latest_per_target` for a page of subjects at once (the items list's "next bucket" column)."""
     if not subjects:
         return []
     q = select(AnalyticsPrediction).where(
+        AnalyticsPrediction.warehouse.is_not_distinct_from(warehouse),
         AnalyticsPrediction.customer_code == cc, AnalyticsPrediction.metric == metric,
         AnalyticsPrediction.grain == grain, AnalyticsPrediction.subject_kind == subject_kind,
         AnalyticsPrediction.subject.in_(list(subjects)), AnalyticsPrediction.target_at >= start,
@@ -130,9 +138,10 @@ async def latest_for_subjects(db: AsyncSession, cc: str, *, metric: str, grain: 
 
 
 async def first_target(db: AsyncSession, cc: str, *, metric: str, grain: str, subject_kind: str,
-                       subject: str) -> datetime | None:
+                       subject: str, warehouse: str | None = None) -> datetime | None:
     """The earliest instant this series has ever been predicted for: when scoring can first happen."""
     return await db.scalar(select(func.min(AnalyticsPrediction.target_at)).where(
+        AnalyticsPrediction.warehouse.is_not_distinct_from(warehouse),
         AnalyticsPrediction.customer_code == cc, AnalyticsPrediction.metric == metric,
         AnalyticsPrediction.grain == grain, AnalyticsPrediction.subject_kind == subject_kind,
         AnalyticsPrediction.subject == subject))
@@ -160,7 +169,7 @@ async def scorable_page(db: AsyncSession, cc: str, *, since: datetime, until: da
     # small in memory and the walk along `ix_analytics_predictions_score` never sorts the window.
     P = AnalyticsPrediction
     q = select(P.id, P.metric, P.grain, P.subject_kind, P.subject, P.target_at, P.actual,
-               P.scored_at).where(P.customer_code == cc, P.company.is_not_distinct_from(company),
+               P.scored_at, P.warehouse).where(P.customer_code == cc, P.company.is_not_distinct_from(company),
                                   P.target_at >= since, P.target_at < until)
     if after is not None:
         # Step 2: Start after the last row of the previous page by position, because many
@@ -195,7 +204,8 @@ async def upsert_series(db: AsyncSession, cc: str, rows: Sequence[SeriesRow], *,
                         company: str | None = None) -> int:
     for chunk in _chunks(list(rows), BATCH):
         stmt = pg_insert(AnalyticsForecastSeries).values([{
-            "id": uuid.uuid4(), "customer_code": cc, "company": company, "metric": r.metric, "grain": r.grain,
+            "id": uuid.uuid4(), "customer_code": cc, "company": company, "warehouse": r.warehouse,
+            "metric": r.metric, "grain": r.grain,
             "subject_kind": r.subject_kind, "subject": r.subject, "classification": r.classification,
             "model": r.model, "backtest_wape": r.backtest_wape, "history_days": r.history_days,
             "active_days_28d": r.active_days_28d, "volume_28d": r.volume_28d, "last_run_id": r.last_run_id,
@@ -209,10 +219,13 @@ async def upsert_series(db: AsyncSession, cc: str, rows: Sequence[SeriesRow], *,
 
 
 async def series_page(db: AsyncSession, cc: str, *, metric: str, grain: str, subject_kind: str,
-                      after: tuple[Decimal, str] | None, limit: int, q: str | None = None) -> list[AnalyticsForecastSeries]:
+                      after: tuple[Decimal, str] | None, limit: int, q: str | None = None,
+                      warehouse: str | None = None) -> list[AnalyticsForecastSeries]:
     """A page of series by recent volume, biggest first, keyset on `(volume_28d DESC, subject)`.
-    `limit + 1` rows are returned when more exist, so the caller can say so."""
+    `limit + 1` rows are returned when more exist, so the caller can say so. With a `warehouse`
+    the series are that site's own; without one, the company-wide ones (chunk 295)."""
     stmt = select(AnalyticsForecastSeries).where(
+        AnalyticsForecastSeries.warehouse.is_not_distinct_from(warehouse),
         AnalyticsForecastSeries.customer_code == cc, AnalyticsForecastSeries.metric == metric,
         AnalyticsForecastSeries.grain == grain, AnalyticsForecastSeries.subject_kind == subject_kind)
     if q:
@@ -226,8 +239,9 @@ async def series_page(db: AsyncSession, cc: str, *, metric: str, grain: str, sub
 
 
 async def series_one(db: AsyncSession, cc: str, *, metric: str, grain: str, subject_kind: str,
-                     subject: str) -> AnalyticsForecastSeries | None:
+                     subject: str, warehouse: str | None = None) -> AnalyticsForecastSeries | None:
     return await db.scalar(select(AnalyticsForecastSeries).where(
+        AnalyticsForecastSeries.warehouse.is_not_distinct_from(warehouse),
         AnalyticsForecastSeries.customer_code == cc, AnalyticsForecastSeries.metric == metric,
         AnalyticsForecastSeries.grain == grain, AnalyticsForecastSeries.subject_kind == subject_kind,
         AnalyticsForecastSeries.subject == subject))

@@ -1108,9 +1108,10 @@ erDiagram
         uuid id PK
         string customer_code "soft tenant key"
         string company "the WMS company forecast for; null for a whole data space"
+        string warehouse "nullable; the warehouse of a site's own item or transaction forecast (chunk 295), part of the unique key"
         string metric "lines | units | pickers"
         string grain "hour | day | week | month"
-        string subject_kind "total | warehouse | transaction_name | item_number"
+        string subject_kind "total | warehouse | transaction_name | item_number | site_item_number | site_transaction_name"
         string subject
         string horizon "label: 1d, 0w, 2m"
         string model_version
@@ -1149,6 +1150,7 @@ erDiagram
         uuid id PK
         string customer_code "soft tenant key"
         string company "the WMS company forecast for; null for a whole data space"
+        string warehouse "nullable; the warehouse of a site's own item or transaction forecast (chunk 295), part of the unique key"
         string metric
         string grain
         string subject_kind
@@ -1167,6 +1169,7 @@ erDiagram
         uuid id PK
         string customer_code "soft tenant key"
         string company "the WMS company forecast for; null for a whole data space"
+        string warehouse "nullable; the warehouse of a site's own item or transaction forecast (chunk 295), part of the unique key"
         string metric
         string grain
         string subject_kind
@@ -1191,7 +1194,8 @@ erDiagram
     analytics_predictions ||..o{ analytics_forecast_accuracy : "recomputed from scored rows (soft)"
 ```
 
-Unique keys: `analytics_predictions (customer_code, company, metric, grain, subject_kind, subject, horizon, model_version, target_at)`, `analytics_forecast_series (customer_code, company, metric, grain, subject_kind, subject)`, `analytics_forecast_accuracy (… , horizon, model_version)`, each NULLS NOT DISTINCT.
+Unique keys: `analytics_predictions (customer_code, company, warehouse, metric, grain, subject_kind, subject, horizon, model_version, target_at)`, `analytics_forecast_series (customer_code, company, warehouse, metric, grain, subject_kind, subject)`, `analytics_forecast_accuracy (… , horizon, model_version)`, each NULLS NOT DISTINCT.
+Since chunk 295 the three keys also hold `warehouse` (NULLS NOT DISTINCT): a row with a warehouse is that site's own forecast of an item or a transaction type, a row without one is company-wide.
 Since `e7a3c5d9b1f4` a forecast is made per company: all four tables carry `company`, and two companies of one data space keep their own row for the same subject.
 Read indexes: `ix_analytics_predictions_read (customer_code, metric, grain, subject_kind, subject, target_at, predicted_at DESC)` serves the newest-per-target read; `ix_analytics_predictions_score (customer_code, target_at)` the nightly re-score; `ix_analytics_forecast_series_volume` the items page.
 

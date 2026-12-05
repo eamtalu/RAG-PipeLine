@@ -28,7 +28,7 @@ from app.api.deps import get_company_session, get_current_customer
 from app.config.database import get_session
 from app.persistence.repositories.customer_repository import get_customer_timezone
 from app.services.analytics.settle_reads import UnknownSettlement
-from app.services.analytics_forecast import (MODEL_VERSION, accuracy_store, history_store, prediction_store,
+from app.services.analytics_forecast import (MODEL_VERSION, accuracy_store, history_store, plan, prediction_store,
                                              run_store, runner, series)
 from app.settings import settings
 
@@ -59,6 +59,17 @@ def _check(name: str, value: str, allowed: tuple[str, ...]) -> str:
     if value not in allowed:
         raise HTTPException(422, detail=f"{name} must be one of {', '.join(allowed)}, not {value!r}")
     return value
+
+
+def _site_series(subject_kind: str, warehouse: str | None) -> tuple[str, str | None]:
+    """The stored kind and warehouse of a series a caller names with an optional warehouse. Only an
+    item or a transaction type has a form of its own per warehouse; anything else ignores it.
+
+    >>> _site_series("item_number", "BRI"), _site_series("item_number", None), _site_series("total", "BRI")
+    (('site_item_number', 'BRI'), ('item_number', None), ('total', None))
+    """
+    kind = plan.kind_for(subject_kind, warehouse)
+    return kind, (warehouse if kind != subject_kind else None)
 
 
 async def _tz(db: AsyncSession, cc: str) -> ZoneInfo:
@@ -171,7 +182,8 @@ async def _hour_grain(db: AsyncSession, customer: str, *, metric: str, hours_bac
 @router.get("/series")
 async def read_series(metric: str = "lines", subject_kind: str = "total", subject: str = "total",
                       grains: str = "day,week,month", days_back: int = 28, weeks_back: int = 8, months_back: int = 6,
-                      hours_back: int = 72, horizon: str = "latest", customer: str = Depends(get_current_customer),
+                      hours_back: int = 72, horizon: str = "latest", warehouse: str | None = None,
+                      customer: str = Depends(get_current_customer),
                       db: AsyncSession = Depends(get_company_session)):
     """Actuals and forecast for one series at up to four grains, in one call.
 
@@ -179,7 +191,9 @@ async def read_series(metric: str = "lines", subject_kind: str = "total", subjec
     still running (this hour, today, this week, this month) carries `actual_to_date` and
     `partial: true`; a closed one carries `actual`. Forecast points are the newest prediction per
     target, or the one made at `horizon` when pinned ("what did we say a week out"). The `hour`
-    grain exists for the total only, for lines and pickers: it is what the heatmap is made of."""
+    grain exists for the total only, for lines and pickers: it is what the heatmap is made of.
+    With `warehouse`, an item's or a transaction type's series is that warehouse's own (chunk 295)."""
+    kind, site = _site_series(subject_kind, warehouse)
     _check("metric", metric, METRICS)
     _check("subject_kind", subject_kind, SUBJECT_KINDS)
     wanted = tuple(g.strip() for g in grains.split(",") if g.strip())
@@ -207,7 +221,7 @@ async def read_series(metric: str = "lines", subject_kind: str = "total", subjec
             rows = await history_store.read_daily_for(
                 db, customer, cfg.settlement, since=series.local_midnight(first_day, tz),
                 until=series.local_midnight(today + timedelta(days=1), tz), tz=tz, units_value=cfg.units_value,
-                subject_kind=subject_kind, subject=subject)
+                subject_kind=subject_kind, subject=subject, warehouse=site)
             daily = {d: float(lines if metric == "lines" else units) for d, lines, units in rows}
         if "hour" in wanted:
             out_grains["hour"] = await _hour_grain(
@@ -219,7 +233,7 @@ async def read_series(metric: str = "lines", subject_kind: str = "total", subjec
     for g in calendar_grains:
         first, last = windows[g]
         preds = {p.target_at: p for p in await prediction_store.latest_per_target(
-            db, customer, metric=metric, grain=g, subject_kind=subject_kind, subject=subject,
+            db, customer, metric=metric, grain=g, subject_kind=kind, subject=subject, warehouse=site,
             start=series.local_midnight(first, tz), end=series.local_midnight(last + timedelta(days=1), tz),
             horizon=None if horizon == "latest" else horizon)}
         out_grains[g] = {"points": _bucket_points(g, first, last, daily, as_of, today, preds, tz)}
@@ -240,6 +254,7 @@ async def read_series(metric: str = "lines", subject_kind: str = "total", subjec
 
 @router.get("/accuracy")
 async def read_accuracy(metric: str = "lines", subject_kind: str = "total", subject: str = "total", grain: str = "day",
+                        warehouse: str | None = None,
                         customer: str = Depends(get_current_customer), db: AsyncSession = Depends(get_company_session)):
     """Rolling out-of-sample scores for one series, per horizon. Says plainly when nothing has been
     scorable yet, and when the first bucket will be; the backtest score is reported separately so
@@ -249,12 +264,13 @@ async def read_accuracy(metric: str = "lines", subject_kind: str = "total", subj
     _check("grain", grain, GRAINS)
     tz = await _tz(db, customer)
     as_of, _run = await _as_of(db, customer, tz)
-    rows = await accuracy_store.read_series(db, customer, metric=metric, grain=grain, subject_kind=subject_kind,
-                                            subject=subject, model_version=MODEL_VERSION)
-    summary = await prediction_store.series_one(db, customer, metric=metric, grain="day", subject_kind=subject_kind,
-                                                subject=subject)
-    first = await prediction_store.first_target(db, customer, metric=metric, grain=grain, subject_kind=subject_kind,
-                                                subject=subject)
+    kind, site = _site_series(subject_kind, warehouse)
+    rows = await accuracy_store.read_series(db, customer, metric=metric, grain=grain, subject_kind=kind,
+                                            subject=subject, model_version=MODEL_VERSION, warehouse=site)
+    summary = await prediction_store.series_one(db, customer, metric=metric, grain="day", subject_kind=kind,
+                                                subject=subject, warehouse=site)
+    first = await prediction_store.first_target(db, customer, metric=metric, grain=grain, subject_kind=kind,
+                                                subject=subject, warehouse=site)
     window_days = settings.analytics_forecast_accuracy_window_days
     return {
         "metric": metric, "grain": grain, "subject_kind": subject_kind, "subject": subject, "model_version": MODEL_VERSION,
@@ -347,26 +363,30 @@ def _grain_of(horizon: str) -> str:
 
 @router.get("/items")
 async def list_items(metric: str = "units", horizon: str = "1w", sort: str = "volume", limit: int = 50,
-                     after: str | None = None, q: str | None = None, customer: str = Depends(get_current_customer),
+                     after: str | None = None, q: str | None = None, warehouse: str | None = None,
+                     customer: str = Depends(get_current_customer),
                      db: AsyncSession = Depends(get_company_session)):
     """Items by recent volume, biggest first, keyset paged. Each carries its demand class, the model
-    it got, its backtest score, its live accuracy at `horizon` when scored, and its next bucket."""
+    it got, its backtest score, its live accuracy at `horizon` when scored, and its next bucket.
+    With `warehouse`, the items that warehouse picks, with its own forecast of each (chunk 295)."""
+    kind, site = _site_series("item_number", warehouse)
     _check("metric", metric, ("lines", "units"))
     _check("sort", sort, ("volume", "wape"))
     grain = _grain_of(horizon)
     limit = min(max(limit, 1), ITEMS_MAX)
     tz = await _tz(db, customer)
     as_of, _run = await _as_of(db, customer, tz)
-    page = await prediction_store.series_page(db, customer, metric=metric, grain="day", subject_kind="item_number",
-                                              after=_parse_after(after), limit=limit, q=q)
+    page = await prediction_store.series_page(db, customer, metric=metric, grain="day", subject_kind=kind,
+                                              after=_parse_after(after), limit=limit, q=q, warehouse=site)
     truncated = len(page) > limit
     page = page[:limit]
     subjects = [s.subject for s in page]
-    acc = await accuracy_store.read_for_subjects(db, customer, metric=metric, grain=grain, subject_kind="item_number",
-                                                 horizon=horizon, subjects=subjects, model_version=MODEL_VERSION)
+    acc = await accuracy_store.read_for_subjects(db, customer, metric=metric, grain=grain, subject_kind=kind,
+                                                 horizon=horizon, subjects=subjects, model_version=MODEL_VERSION,
+                                                 warehouse=site)
     nxt = {}
     for p in await prediction_store.latest_for_subjects(
-            db, customer, metric=metric, grain=grain, subject_kind="item_number", subjects=subjects,
+            db, customer, metric=metric, grain=grain, subject_kind=kind, subjects=subjects, warehouse=site,
             start=series.local_midnight(as_of - timedelta(days=31), tz),
             end=series.local_midnight(as_of + timedelta(days=130), tz), horizon=horizon):
         nxt.setdefault(p.subject, p)  # ordered by target: the first is the soonest
@@ -394,13 +414,16 @@ async def list_items(metric: str = "units", horizon: str = "1w", sort: str = "vo
 
 @router.get("/subjects")
 async def list_subjects(subject_kind: str = "transaction_name", metric: str = "lines", limit: int = 100,
+                        warehouse: str | None = None,
                         customer: str = Depends(get_current_customer), db: AsyncSession = Depends(get_company_session)):
     """What has been forecast for one subject kind: the warehouses or transaction names a screen can
-    ask `/series` about, with the model each got. Item numbers have `/items`."""
+    ask `/series` about, with the model each got. Item numbers have `/items`. With `warehouse`, the
+    transaction types that warehouse has a forecast of its own for (chunk 295)."""
     _check("subject_kind", subject_kind, ("total", "warehouse", "transaction_name"))
     _check("metric", metric, METRICS)
-    page = await prediction_store.series_page(db, customer, metric=metric, grain="day", subject_kind=subject_kind,
-                                              after=None, limit=min(max(limit, 1), ITEMS_MAX))
+    kind, site = _site_series(subject_kind, warehouse)
+    page = await prediction_store.series_page(db, customer, metric=metric, grain="day", subject_kind=kind,
+                                              after=None, limit=min(max(limit, 1), ITEMS_MAX), warehouse=site)
     return {"subject_kind": subject_kind, "metric": metric,
             "subjects": [{"subject": s.subject, "model": s.model, "classification": s.classification,
                           "volume_28d": _s(s.volume_28d)} for s in page]}

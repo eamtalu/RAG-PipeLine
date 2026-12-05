@@ -188,7 +188,9 @@ async def test_a_company_session_reads_its_own_companys_forecast_and_a_site_its_
     other = await _counts(DataScope(CC, all_sites=True, company="702"))
     assert all(other[m.__tablename__] == {"702"} for m in SCORED_LATER) and other["warehouses"] == {"AAA"}
     site = await _counts(DataScope(CC, site_ids=("BBB",), company="701"))
-    assert site["analytics_predictions"] == {"701"} and site["kinds"] == {"warehouse"} and site["warehouses"] == {"BBB"}
+    # its own warehouse's total, and since chunk 295 its own items and transaction types
+    assert site["analytics_predictions"] == {"701"} and site["warehouses"] == {"BBB"}
+    assert site["kinds"] == {"warehouse", "site_item_number", "site_transaction_name"}
     # a system caller (the web's service token) reads as before: every row of the space
     system = await _counts(DataScope.for_system(CC))
     assert system["analytics_predictions"] == {"701", "702"}

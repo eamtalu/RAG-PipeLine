@@ -89,8 +89,9 @@ class AnalyticsPrediction(Base):
         # same item on the same day are two predictions, and so are a day and the week holding it.
         # Chunk 284: and with the company it was forecast for, so two companies of one data space
         # keep their own prediction for the same subject and instant.
-        UniqueConstraint("customer_code", "company", "metric", "grain", "subject_kind", "subject", "horizon",
-                         "model_version", "target_at", name="uq_analytics_predictions_key",
+        # Chunk 295: and with the warehouse, so one item at two warehouses of a company is two rows.
+        UniqueConstraint("customer_code", "company", "warehouse", "metric", "grain", "subject_kind", "subject",
+                         "horizon", "model_version", "target_at", name="uq_analytics_predictions_key",
                          postgresql_nulls_not_distinct=True),
         # The read: newest prediction per target for one series over a window (DISTINCT ON target_at
         # ... ORDER BY target_at, predicted_at DESC) walks this index with no sort.
@@ -104,6 +105,9 @@ class AnalyticsPrediction(Base):
     customer_code: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     #: The WMS company the prediction was made for (chunk 284); None for a whole data space.
     company: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    #: The warehouse the row was forecast for, on a row that is one site's own forecast of an item
+    #: or a transaction type (chunk 295); None on every company-wide row.
+    warehouse: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     #: What is measured (`lines`, `units`, `pickers`) and at what time grain (`hour`, `day`, `week`,
     #: `month`). Defaults keep the M1 rows and tests meaningful: a bare prediction is lines per day.

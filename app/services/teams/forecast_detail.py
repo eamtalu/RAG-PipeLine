@@ -26,6 +26,7 @@ from app.services.teams.home_forecast import NO_RUN_NOTE
 from app.services import scoped_data
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, write_company_row
 from app.services.teams.sites import ALL_SITES_ID, Site, company_reader, list_sites
+from app.settings import settings
 
 logger = logging.getLogger(__name__)
 
@@ -42,9 +43,28 @@ POINT_FIELDS = ("target", "actual", "actual_to_date", "partial", "p10", "p50", "
 MAX_ROW_BYTES = 350_000
 #: What `fit` gives up first when a row is too big, and what it leaves in its place.
 TRIM_ORDER: tuple[tuple[str, Any], ...] = (("items", []), ("by_transaction", {}))
-#: The panels the forecast keeps only for the whole company. A site's row leaves them out and
-#: names them (chunk 289), so a person of one site never sees a company-wide forecast section.
-COMPANY_ONLY_PANELS = ["by_transaction", "items"]
+#: The two panels a site's row holds from the site's own forecast (chunk 295), and names instead
+#: when the site has no forecast of its own yet. A site's row never holds the company-wide ones
+#: (chunk 289), so a person of one site never sees a company-wide forecast section.
+SITE_PANELS = ["by_transaction", "items"]
+
+
+#: What a site's row says in the hours between the rollout of site forecasts and the first run.
+NEXT_RUN_REASON = "This site's forecast by item and by transaction is made by the next nightly run."
+
+
+def withheld_reason(days: int, needed: int) -> str:
+    """Why a site's row has no forecast by item and by transaction, in words for the page.
+
+    >>> withheld_reason(6, 14)
+    'This site has 6 days of picking so far; a forecast by item and by transaction needs 14.'
+    >>> withheld_reason(0, 14)
+    'This site has no picking yet; a forecast by item and by transaction needs 14 days.'
+    """
+    if days <= 0:
+        return f"This site has no picking yet; a forecast by item and by transaction needs {needed} days."
+    return (f"This site has {days} day{'s' if days != 1 else ''} of picking so far; a forecast by item and by "
+            f"transaction needs {needed}.")
 
 
 def slim(point: dict) -> dict:
@@ -85,10 +105,11 @@ def fit(row: dict, *, max_bytes: int = MAX_ROW_BYTES) -> dict:
     return out
 
 
-async def _series(db: AsyncSession, cc: str, metric: str, kind: str, subject: str) -> dict:
+async def _series(db: AsyncSession, cc: str, metric: str, kind: str, subject: str, *,
+                  warehouse: str | None = None) -> dict:
     return await web.read_series(metric=metric, subject_kind=kind, subject=subject, grains=",".join(GRAINS),
                                  days_back=DAYS_BACK, weeks_back=WEEKS_BACK, months_back=MONTHS_BACK,
-                                 hours_back=HOURS_BACK, horizon="latest", customer=cc, db=db)
+                                 hours_back=HOURS_BACK, horizon="latest", warehouse=warehouse, customer=cc, db=db)
 
 
 def _grains(series: dict) -> dict[str, list[dict]]:
@@ -100,8 +121,8 @@ async def compute(db: AsyncSession, customer_code: str, site: Site | None = None
     """The Forecast page's row for the whole customer or one site, or the "no run yet" row.
 
     (customer with a run) -> {"available": True, "series": {...}, "heatmap": {...}, ...} ;
-    (Site BRI) -> its warehouse's series, accuracy, pickers and heat map, and no items or
-    transactions, which exist for the whole company only ; (no run) -> {"available": False, ...}
+    (Site BRI) -> its warehouse's series, accuracy, pickers and heat map, and its own items and
+    transaction types (chunk 295), or the reason it has none yet ; (no run) -> {"available": False, ...}
     """
     # Step 1: Say plainly that there is nothing yet, because a page of empty charts reads as zero demand
     stamp = (now or datetime.now(timezone.utc)).isoformat()
@@ -122,27 +143,36 @@ async def compute(db: AsyncSession, customer_code: str, site: Site | None = None
                                        customer=customer_code, db=db)
     heatmap = await web.read_heatmap(week="next", subject_kind=kind, subject=subject, customer=customer_code, db=db)
     status = await web.read_status(customer=customer_code, db=db)
-    # Step 4: The items and the transactions exist for the whole company only, so a site's row
-    # leaves them out rather than show a site's people the company's
-    items: dict = {"items": []}
-    by_transaction: dict[str, list[dict]] = {metric: [] for metric in METRICS}
-    if site is None:
-        items = await web.list_items(metric="units", horizon="1w", sort="volume", limit=ITEMS_LIMIT, after=None,
-                                     q=None, customer=customer_code, db=db)
-        for metric in METRICS:
-            subjects = await web.list_subjects(subject_kind="transaction_name", metric=metric, limit=web.ITEMS_MAX,
-                                               customer=customer_code, db=db)
-            by_transaction[metric] = [
-                {"key": s["subject"],
-                 "series": _grains(await _series(db, customer_code, metric, "transaction_name", s["subject"]))}
-                for s in subjects["subjects"]]
-    # Step 5: One row, trimmed only if it would not fit, so DynamoDB never refuses the write
+    # Step 4: The items and the transaction types: the company's for the whole customer, the
+    # site's own for a site. A site whose own history is too short has none, and the row says
+    # why instead of showing the company's, which a person of one site must not see
+    warehouse = site.site_id if site is not None else None
     latest = status.get("latest_run") or {}
+    short = ((latest.get("detail") or {}).get("history") or {}).get("sites_without_history")
+    items = await web.list_items(metric="units", horizon="1w", sort="volume", limit=ITEMS_LIMIT, after=None,
+                                 q=None, warehouse=warehouse, customer=customer_code, db=db)
+    by_transaction: dict[str, list[dict]] = {metric: [] for metric in METRICS}
+    for metric in METRICS:
+        subjects = await web.list_subjects(subject_kind="transaction_name", metric=metric, limit=web.ITEMS_MAX,
+                                           warehouse=warehouse, customer=customer_code, db=db)
+        by_transaction[metric] = [
+            {"key": s["subject"],
+             "series": _grains(await _series(db, customer_code, metric, "transaction_name", s["subject"],
+                                             warehouse=warehouse))}
+            for s in subjects["subjects"]]
+    has_own = bool(items["items"]) or any(by_transaction.values())
+    withheld = SITE_PANELS if site is not None and not has_own else []
+    reason = None
+    if withheld:
+        # a run made before site forecasts existed says nothing about the sites: the next one will
+        reason = (NEXT_RUN_REASON if short is None else
+                  withheld_reason(int(short.get(site.site_id, 0)), settings.analytics_forecast_min_history_days))
+    # Step 5: One row, trimmed only if it would not fit, so DynamoDB never refuses the write
     row = {
         "available": True, "as_of": stamp,
         "site_id": site.site_id if site else ALL_SITES_ID, "scope": site.name if site else "all sites",
         # no panel of a site's row is read for all sites any more; the field stays for the page
-        "all_sites_panels": [], "withheld_panels": COMPANY_ONLY_PANELS if site else [],
+        "all_sites_panels": [], "withheld_panels": withheld, "withheld_reason": reason,
         "timezone": lines["timezone"], "today": lines["today"], "as_of_date": lines["as_of_date"],
         "history_from": history.get("history_from"), "steady_from": history.get("steady_from"),
         "latest_run": lines["latest_run"],
