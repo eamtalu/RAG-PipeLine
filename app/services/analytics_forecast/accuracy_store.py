@@ -35,7 +35,7 @@ async def recompute(db: AsyncSession, cc: str, *, window_start: date, window_end
     until = series.local_midnight(window_end, tz)
     nonzero = P.actual != 0
     q = select(
-        P.metric, P.grain, P.subject_kind, P.subject, P.horizon,
+        P.warehouse, P.metric, P.grain, P.subject_kind, P.subject, P.horizon,
         func.count().label("n"),
         func.avg(P.abs_error).label("mae"),
         func.sum(P.abs_error).label("abs_sum"),
@@ -46,14 +46,15 @@ async def recompute(db: AsyncSession, cc: str, *, window_start: date, window_end
     ).where(P.customer_code == cc, P.company.is_not_distinct_from(company),
             P.model_version == model_version, P.scored_at.isnot(None),
             P.target_at >= since, P.target_at <= until,
-    ).group_by(P.metric, P.grain, P.subject_kind, P.subject, P.horizon)
+    ).group_by(P.warehouse, P.metric, P.grain, P.subject_kind, P.subject, P.horizon)
     rows = (await db.execute(q)).mappings().all()
     now = datetime.now(timezone.utc)
     values = []
     for r in rows:
         actual_sum = Decimal(r["actual_sum"] or 0)
         values.append({
-            "id": uuid.uuid4(), "customer_code": cc, "company": company, "metric": r["metric"],
+            "id": uuid.uuid4(), "customer_code": cc, "company": company, "warehouse": r["warehouse"],
+            "metric": r["metric"],
             "grain": r["grain"],
             "subject_kind": r["subject_kind"], "subject": r["subject"], "horizon": r["horizon"],
             "model_version": model_version, "window_start": window_start, "window_end": window_end,
@@ -72,10 +73,12 @@ async def recompute(db: AsyncSession, cc: str, *, window_start: date, window_end
 
 
 async def read_series(db: AsyncSession, cc: str, *, metric: str, grain: str, subject_kind: str,
-                      subject: str, model_version: str | None = None, limit: int = 100) -> list[AnalyticsForecastAccuracy]:
-    """Every horizon's score for one series, shortest horizon first."""
+                      subject: str, model_version: str | None = None, limit: int = 100,
+                      warehouse: str | None = None) -> list[AnalyticsForecastAccuracy]:
+    """Every horizon's score for one series, shortest horizon first; a site's own series when a
+    `warehouse` is given (chunk 295)."""
     A = AnalyticsForecastAccuracy
-    q = select(A).where(A.customer_code == cc, A.metric == metric, A.grain == grain,
+    q = select(A).where(A.warehouse.is_not_distinct_from(warehouse), A.customer_code == cc, A.metric == metric, A.grain == grain,
                         A.subject_kind == subject_kind, A.subject == subject)
     if model_version is not None:
         q = q.where(A.model_version == model_version)
@@ -85,12 +88,14 @@ async def read_series(db: AsyncSession, cc: str, *, metric: str, grain: str, sub
 
 
 async def read_for_subjects(db: AsyncSession, cc: str, *, metric: str, grain: str, subject_kind: str,
-                            horizon: str, subjects: Sequence[str], model_version: str) -> dict[str, AnalyticsForecastAccuracy]:
+                            horizon: str, subjects: Sequence[str], model_version: str,
+                            warehouse: str | None = None) -> dict[str, AnalyticsForecastAccuracy]:
     """One horizon's score for a page of subjects, by subject."""
     if not subjects:
         return {}
     A = AnalyticsForecastAccuracy
     rows = (await db.execute(select(A).where(
+        A.warehouse.is_not_distinct_from(warehouse),
         A.customer_code == cc, A.metric == metric, A.grain == grain, A.subject_kind == subject_kind,
         A.horizon == horizon, A.model_version == model_version, A.subject.in_(list(subjects))))).scalars().all()
     return {a.subject: a for a in rows}

@@ -41,6 +41,8 @@ class ItemDayRow:
     item_number: str
     lines: int
     units: float
+    #: The warehouse the item was picked at (chunk 295), so a site's items can be forecast apart.
+    warehouse: str | None = None
 
 
 @dataclass(frozen=True)
@@ -83,11 +85,15 @@ async def read_daily(db: AsyncSession, cc: str, settlement: str, *, since: datet
 
 
 async def read_daily_for(db: AsyncSession, cc: str, settlement: str, *, since: datetime, until: datetime, tz: tzinfo,
-                         units_value: str, subject_kind: str, subject: str, limit: int = 1000) -> series.DailySeries | None:
+                         units_value: str, subject_kind: str, subject: str, limit: int = 1000,
+                         warehouse: str | None = None) -> series.DailySeries | None:
     """Lines and units per day for ONE series (the total, a warehouse, a transaction name or an item),
-    for the screens: the same grouped read with a filter, so a chart's actuals are the model's."""
+    for the screens: the same grouped read with a filter, so a chart's actuals are the model's.
+    With a `warehouse`, the item's or transaction's actuals at that warehouse only (chunk 295)."""
     declared = await _settlement(db, cc, settlement)
     filters = () if subject_kind == "total" else (sq.Filter(subject_kind, "==", subject),)
+    if warehouse is not None:
+        filters = (*filters, sq.Filter("warehouse", "==", warehouse))
     rows = await settle_store.read_grouped(db, cc, declared, group_by=("day",), since=since, until=until, tz=tz,
                                            limit=limit, filters=filters)
     return [(_day(r["dimensions"][0]), r["rows"], _num(r.get(units_value))) for r in rows]
@@ -95,13 +101,14 @@ async def read_daily_for(db: AsyncSession, cc: str, settlement: str, *, since: d
 
 async def read_daily_items(db: AsyncSession, cc: str, settlement: str, *, since: datetime, until: datetime,
                            tz: tzinfo, units_value: str, cap: int) -> tuple[list[ItemDayRow], bool]:
-    """Lines and units per day and item. `cap + 1` rows are asked for so hitting the cap is
-    reported rather than silently dropping the quietest items."""
+    """Lines and units per day, warehouse and item. `cap + 1` rows are asked for so hitting the cap
+    is reported rather than silently dropping the quietest items."""
     declared = await _settlement(db, cc, settlement)
-    rows = await settle_store.read_grouped(db, cc, declared, group_by=("day", "item_number"),
+    rows = await settle_store.read_grouped(db, cc, declared, group_by=("day", "warehouse", "item_number"),
                                            since=since, until=until, tz=tz, limit=cap + 1)
     truncated = len(rows) > cap
-    return ([ItemDayRow(day=_day(r["dimensions"][0]), item_number=r["dimensions"][1] or "",
+    return ([ItemDayRow(day=_day(r["dimensions"][0]), warehouse=r["dimensions"][1] or None,
+                        item_number=r["dimensions"][2] or "",
                         lines=r["rows"], units=_num(r.get(units_value))) for r in rows[:cap]], truncated)
 
 

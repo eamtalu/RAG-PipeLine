@@ -94,9 +94,10 @@ async def test_a_site_row_holds_the_sites_own_panels_and_leaves_the_company_wide
     # of this October fixture may be empty; none may be the company's six pickers)
     assert max((p.get("p50") or 0 for p in row["hourly_pickers"]), default=0) <= 3
     assert row["accuracy"]["subject_kind"] == "warehouse" and row["accuracy"]["subject"] == "BBB"
-    # items and transactions exist only for the whole company: not shown, and said so
-    assert row["items"] == [] and row["by_transaction"] == {"lines": [], "units": []}
-    assert row["withheld_panels"] == ["by_transaction", "items"] and row["all_sites_panels"] == []
+    # since chunk 295 the site's own items and transaction types are on its row; the company's
+    # are still not (BBB picks two items here, the company's list would be the same two at 72 a day)
+    assert row["items"] and row["by_transaction"]["lines"]
+    assert row["withheld_panels"] == [] and row["all_sites_panels"] == []
 
 
 async def test_the_whole_companys_row_keeps_every_panel():

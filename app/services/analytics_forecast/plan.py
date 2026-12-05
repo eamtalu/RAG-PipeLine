@@ -8,6 +8,7 @@ on a handful of rows, and neither test needs the other to be right.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, tzinfo
 from decimal import Decimal
@@ -21,6 +22,23 @@ from app.services.analytics_forecast.prediction_store import PredictionRow, Seri
 
 TOTAL = "total"
 RECENT_DAYS = 28
+#: The kinds of a site's own series (chunk 295): an item and a transaction type at one warehouse.
+#: Kinds of their own, so no read of the company-wide `item_number` and `transaction_name` kinds
+#: can pick a site's row up by accident.
+SITE_ITEM = "site_item_number"
+SITE_TRANSACTION = "site_transaction_name"
+#: The company-wide kind each site kind is the one-warehouse form of.
+SITE_KIND_OF = {"item_number": SITE_ITEM, "transaction_name": SITE_TRANSACTION}
+
+
+def kind_for(subject_kind: str, warehouse: str | None) -> str:
+    """The stored kind of a series: the site kind when a warehouse is named for an item or a
+    transaction type, else the kind as it is.
+
+    >>> kind_for("item_number", "BRI"), kind_for("item_number", None), kind_for("total", "BRI")
+    ('site_item_number', 'item_number', 'total')
+    """
+    return SITE_KIND_OF.get(subject_kind, subject_kind) if warehouse else subject_kind
 
 
 class InsufficientHistory(Exception):
@@ -61,6 +79,8 @@ class Spec:
     subject: str
     daily: series.DailySeries
     grains: tuple[str, ...]
+    #: The warehouse of a site's own series (chunk 295); None for a company-wide one.
+    warehouse: str | None = None
 
 
 @dataclass
@@ -82,6 +102,15 @@ def _dense(rows, start: date, end: date, pick) -> series.DailySeries:
     return series.dense_daily(((r.day, pick(r)) for r in rows), start=start, end=end)
 
 
+def _item_spec(kind: str, item: str, rows, start: date, end: date, cfg: ForecastConfig,
+               warehouse: str | None = None) -> Spec:
+    """Units per day of one item, with daily targets only when it moves often enough."""
+    daily = _dense(rows, start, end, lambda r: r.units)
+    active = sum(1 for v in daily.values[-RECENT_DAYS:] if v > 0)
+    grains = tuple(series.GRAINS) if active >= cfg.item_daily_min_active_days else ("week", "month")
+    return Spec("units", kind, item, daily, grains, warehouse)
+
+
 def build_specs(bundle: hs.HistoryBundle, *, as_of: date, cfg: ForecastConfig) -> list[Spec]:
     """Headline series for lines and units: the total, each warehouse, each transaction name. Then
     units per item; an item's grains depend on how often it moves."""
@@ -99,10 +128,46 @@ def build_specs(bundle: hs.HistoryBundle, *, as_of: date, cfg: ForecastConfig) -
         if r.item_number:
             by_item.setdefault(r.item_number, []).append(r)
     for item in sorted(by_item)[:cfg.max_items]:
-        daily = _dense(by_item[item], start, end, lambda r: r.units)
-        active = sum(1 for v in daily.values[-RECENT_DAYS:] if v > 0)
-        grains = all_grains if active >= cfg.item_daily_min_active_days else ("week", "month")
-        specs.append(Spec("units", "item_number", item, daily, grains))
+        specs.append(_item_spec("item_number", item, by_item[item], start, end, cfg))
+    return specs
+
+
+def site_days(bundle: hs.HistoryBundle, *, since: date, as_of: date) -> dict[str, int]:
+    """How many days of picking each warehouse has from `since` on, counted from its own first day.
+
+    (AAA picking since the start, BBB since six days ago) -> {"AAA": 28, "BBB": 6}
+    """
+    first: dict[str, date] = {}
+    for r in bundle.daily:
+        if r.warehouse and r.lines and r.day >= since:
+            first[r.warehouse] = min(first.get(r.warehouse, r.day), r.day)
+    return {wh: (as_of - day).days + 1 for wh, day in sorted(first.items())}
+
+
+def build_site_specs(bundle: hs.HistoryBundle, *, as_of: date, cfg: ForecastConfig,
+                     warehouses: Iterable[str] | None = None) -> list[Spec]:
+    """One warehouse's own series (chunk 295): lines and units per transaction type, and units per
+    item, each from the rows of that warehouse only. `warehouses` names the ones to build for;
+    None builds for every warehouse the history names, which is what scoring needs.
+
+    (AAA picks I-1 and I-2, BBB picks I-2 and I-3) -> I-1@AAA, I-2@AAA, I-2@BBB, I-3@BBB, ...
+    """
+    start, end = bundle.start, as_of
+    all_grains = tuple(series.GRAINS)
+    wanted = sorted({r.warehouse for r in bundle.daily if r.warehouse} if warehouses is None else set(warehouses))
+    specs: list[Spec] = []
+    for wh in wanted:
+        own = [r for r in bundle.daily if r.warehouse == wh]
+        for metric, pick in (("lines", lambda r: r.lines), ("units", lambda r: r.units)):
+            for tx in sorted({r.transaction_name for r in own if r.transaction_name}):
+                rows = [r for r in own if r.transaction_name == tx]
+                specs.append(Spec(metric, SITE_TRANSACTION, tx, _dense(rows, start, end, pick), all_grains, wh))
+        by_item: dict[str, list[hs.ItemDayRow]] = {}
+        for r in bundle.items:
+            if r.item_number and r.warehouse == wh:
+                by_item.setdefault(r.item_number, []).append(r)
+        for item in sorted(by_item)[:cfg.max_items]:
+            specs.append(_item_spec(SITE_ITEM, item, by_item[item], start, end, cfg, wh))
     return specs
 
 
@@ -175,7 +240,7 @@ def _point(spec: Spec, target: series.Target, grain: str, as_of: date, fitted: F
         metric=spec.metric, grain=grain, subject_kind=spec.subject_kind, subject=spec.subject, horizon=target.label,
         model_version=model_version, target_at=target.target_at, predicted_at=predicted_at,
         value=_dec(actual_to_date + p50), p10=_dec(actual_to_date + p10), p90=_dec(actual_to_date + p90),
-        detail=detail, run_id=run_id)
+        detail=detail, run_id=run_id, warehouse=spec.warehouse)
 
 
 def _series_row(spec: Spec, *, classification: str, fitted: Fitted | None, n: int, run_id) -> SeriesRow:
@@ -185,7 +250,8 @@ def _series_row(spec: Spec, *, classification: str, fitted: Fitted | None, n: in
         metric=spec.metric, grain="day", subject_kind=spec.subject_kind, subject=spec.subject,
         classification=classification, model=fitted.model if fitted else None,
         backtest_wape=_dec(best.wape) if best and best.wape is not None else None, history_days=n,
-        active_days_28d=sum(1 for v in recent if v > 0), volume_28d=_dec(sum(recent)), last_run_id=run_id)
+        active_days_28d=sum(1 for v in recent if v > 0), volume_28d=_dec(sum(recent)), last_run_id=run_id,
+        warehouse=spec.warehouse)
 
 
 # ============================================================== the run
@@ -248,19 +314,31 @@ def run_all(bundle: hs.HistoryBundle, *, as_of: date, tz: tzinfo, cfg: ForecastC
     if bundle.items_truncated:
         out.warnings.append(f"items truncated at the {cfg.max_items} busiest; raise analytics_forecast_max_items")
 
+    # Chunk 295: a warehouse with enough days of its own also gets its items and transaction types
+    # forecast from its own rows. One with too few gets none, and the run says how many it has,
+    # so the page can give the reason instead of an empty panel.
+    days_by_site = site_days(bundle, since=steady, as_of=as_of)
+    ready = [wh for wh, days in days_by_site.items() if days >= cfg.min_history_days]
+    specs = specs + build_site_specs(bundle, as_of=as_of, cfg=cfg, warehouses=ready)
+    out.history["sites_without_history"] = {wh: days for wh, days in days_by_site.items() if wh not in ready}
+
     targets = _targets(as_of, tz, cfg)
     steps = (targets["month"][-1].end - as_of).days
     headline_total: list[PredictionRow] = []
     #: chunk 213: each warehouse's daily lines, cut into hours like the total's
     headline_warehouse: dict[str, list[PredictionRow]] = {}
-    counts = {"headline": 0, "items": 0, "items_daily": 0, "unforecast": 0}
+    # a site's own series are counted apart (chunk 295), so "items" stays the company's item count
+    counts = {"headline": 0, "items": 0, "items_daily": 0, "unforecast": 0, "site_headline": 0, "site_items": 0}
     for spec in specs:
         y = np.asarray(spec.daily.since(steady).values, dtype=float)
         classification = series.classify(y)
         fitted = None if classification == "insufficient" else fit(y, classification=classification, steps=steps, cfg=cfg)
         out.series.append(_series_row(spec, classification=classification, fitted=fitted, n=y.size, run_id=run_id))
         is_item = spec.subject_kind == "item_number"
-        counts["items" if is_item else "headline"] += 1
+        if spec.warehouse is not None:
+            counts["site_items" if spec.subject_kind == SITE_ITEM else "site_headline"] += 1
+        else:
+            counts["items" if is_item else "headline"] += 1
         if fitted is None:
             counts["unforecast"] += 1
             continue
@@ -310,7 +388,9 @@ class Actuals:
     """What really happened, from the same bundle the run learned from, keyed the way a prediction is."""
 
     def __init__(self, bundle: hs.HistoryBundle, *, as_of: date, cfg: ForecastConfig):
-        self._daily = {(s.metric, s.subject_kind, s.subject): s.daily for s in build_specs(bundle, as_of=as_of, cfg=cfg)}
+        # a site's own series is scored against that site's own days (chunk 295)
+        specs = build_specs(bundle, as_of=as_of, cfg=cfg) + build_site_specs(bundle, as_of=as_of, cfg=cfg)
+        self._daily = {(s.metric, s.subject_kind, s.subject, s.warehouse): s.daily for s in specs}
         # chunk 213: an hour is scored against its own subject's hours: the customer's, or a warehouse's
         self._hours = {(TOTAL, TOTAL): {r.start: r for r in bundle.hourly}}
         for wh, rows in (getattr(bundle, "hourly_by_warehouse", None) or {}).items():
@@ -319,7 +399,7 @@ class Actuals:
         self.start, self.end = bundle.start, as_of
 
     def value(self, *, metric: str, grain: str, subject_kind: str, subject: str, target_at: datetime,
-              tz: tzinfo) -> Decimal | None:
+              tz: tzinfo, warehouse: str | None = None) -> Decimal | None:
         """The actual for one prediction, or None when the history read did not cover its bucket."""
         local = target_at.astimezone(tz)
         if grain == "hour":
@@ -331,7 +411,7 @@ class Actuals:
             if metric == "pickers":
                 return Decimal(row.pickers if row else 0)
             return _dec(row.lines if row else 0.0)
-        daily = self._daily.get((metric, subject_kind, subject))
+        daily = self._daily.get((metric, subject_kind, subject, warehouse))
         if daily is None:
             return None
         start, end = series.bucket_bounds(local.date(), grain)

@@ -168,6 +168,10 @@ class SubjectLimited:
 
     A forecast is made per company (chunk 284), so a scope with a company reads the rows of that
     company only; a row forecast for a whole data space names no company and is no company's.
+    A row can also be one warehouse's own forecast of an item or a transaction type (chunk 295):
+    it names the warehouse in a column, and a site-limited person reads the ones of their sites.
+
+    (BRI of 701) -> 701's rows whose subject is the warehouse BRI, or whose warehouse is BRI
     """
 
     model: Any
@@ -181,8 +185,10 @@ class SubjectLimited:
             mine = and_(mine, self.model.company == scope.company)
         if scope.all_sites:
             return mine
-        site_subjects = and_(mine, self.model.subject_kind == SITE_SUBJECT)
-        return _in_sites(scope, site_subjects, self.model.subject)
+        if not scope.site_ids:
+            return false()
+        site_total = and_(self.model.subject_kind == SITE_SUBJECT, self.model.subject.in_(scope.site_ids))
+        return and_(mine, or_(site_total, self.model.warehouse.in_(scope.site_ids)))
 
 
 @dataclass(frozen=True, slots=True)

@@ -68,7 +68,7 @@ class AnalyticsForecastSeries(Base):
 
     __tablename__ = "analytics_forecast_series"
     __table_args__ = (
-        UniqueConstraint("customer_code", "company", "metric", "grain", "subject_kind", "subject",
+        UniqueConstraint("customer_code", "company", "warehouse", "metric", "grain", "subject_kind", "subject",
                          name="uq_analytics_forecast_series_key", postgresql_nulls_not_distinct=True),
         # The items page: "top N by recent volume" for one (metric, grain, kind) is an index walk.
         Index("ix_analytics_forecast_series_volume", "customer_code", "metric", "grain", "subject_kind",
@@ -79,6 +79,8 @@ class AnalyticsForecastSeries(Base):
     customer_code: Mapped[str] = mapped_column(String(64), nullable=False)
     #: The company the series belongs to (chunk 284); None for a whole data space.
     company: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    #: The warehouse a site's own row was forecast for (chunk 295); None on a company-wide row.
+    warehouse: Mapped[str | None] = mapped_column(String(64), nullable=True)
     metric: Mapped[str] = mapped_column(String(32), nullable=False)
     grain: Mapped[str] = mapped_column(String(8), nullable=False)
     subject_kind: Mapped[str] = mapped_column(String(32), nullable=False)
@@ -99,8 +101,8 @@ class AnalyticsForecastAccuracy(Base):
 
     __tablename__ = "analytics_forecast_accuracy"
     __table_args__ = (
-        UniqueConstraint("customer_code", "company", "metric", "grain", "subject_kind", "subject", "horizon",
-                         "model_version", name="uq_analytics_forecast_accuracy_key",
+        UniqueConstraint("customer_code", "company", "warehouse", "metric", "grain", "subject_kind", "subject",
+                         "horizon", "model_version", name="uq_analytics_forecast_accuracy_key",
                          postgresql_nulls_not_distinct=True),
     )
 
@@ -108,6 +110,8 @@ class AnalyticsForecastAccuracy(Base):
     customer_code: Mapped[str] = mapped_column(String(64), nullable=False)
     #: The company the series belongs to (chunk 284); None for a whole data space.
     company: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    #: The warehouse a site's own row was forecast for (chunk 295); None on a company-wide row.
+    warehouse: Mapped[str | None] = mapped_column(String(64), nullable=True)
     metric: Mapped[str] = mapped_column(String(32), nullable=False)
     grain: Mapped[str] = mapped_column(String(8), nullable=False)
     subject_kind: Mapped[str] = mapped_column(String(32), nullable=False)

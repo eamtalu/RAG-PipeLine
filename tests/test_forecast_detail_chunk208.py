@@ -125,8 +125,9 @@ async def test_a_sites_row_reads_that_warehouses_series_and_names_what_is_for_al
     # chunk 289: a site's row no longer shows any panel read for all sites. Its accuracy, pickers
     # and shifts are the site's own; the transactions and the items exist for the whole company
     # only, so they are left out and named
-    assert row["all_sites_panels"] == [] and row["withheld_panels"] == ["by_transaction", "items"]
-    assert row["items"] == [] and row["by_transaction"] == {"lines": [], "units": []}
+    # since chunk 295 the site has its own items and transaction types, so nothing is withheld
+    assert row["all_sites_panels"] == [] and row["withheld_panels"] == [] and row["withheld_reason"] is None
+    assert row["items"] and row["by_transaction"]["lines"]
     assert row["accuracy"]["subject_kind"] == "warehouse" and row["accuracy"]["subject"] == "BRI"
 
 

@@ -117,7 +117,8 @@ def _changed_scores(rows, actuals: plan.Actuals, tz) -> list[tuple[uuid.UUID, ob
     scores = []
     for r in rows:
         actual = actuals.value(metric=r.metric, grain=r.grain, subject_kind=r.subject_kind,
-                               subject=r.subject, target_at=r.target_at, tz=tz)
+                               subject=r.subject, target_at=r.target_at, tz=tz,
+                               warehouse=getattr(r, "warehouse", None))
         if actual is not None and (r.scored_at is None or r.actual != actual):
             scores.append((r.id, actual))
     return scores
