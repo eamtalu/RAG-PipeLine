@@ -3,9 +3,9 @@
     PYTHONPATH=. venv/bin/python scripts/backfill_watch_company.py tmp-live --dry-run
     PYTHONPATH=. venv/bin/python scripts/backfill_watch_company.py tmp-live
 
-A watch stored before watches carried a company takes the data space's enabled company only when
-that is the single company every stored call of the space names. Otherwise nothing is changed
-and the script says so. One short transaction. Safe to run again.
+An active watch stored before watches carried a company takes the data space's enabled company
+only when that is the single company every stored call of the space names. Ended watches are
+left as they are. Otherwise nothing is changed and the script says so. One short transaction. Safe to run again.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ async def run(customer_code: str, dry_run: bool) -> int:
         print(f"{customer_code}: nothing changed, the space does not have one enabled company that is "
               "the only company its calls name")
         return 0
-    print(f"{customer_code}: {'would give' if dry_run else 'gave'} company {company} to {count} watches")
+    print(f"{customer_code}: {'would give' if dry_run else 'gave'} company {company} to {count} active watches")
     return 0
 
 
