@@ -179,6 +179,8 @@ async def set_group(db: AsyncSession, customer_code: str, *, group_id: str | Non
                                   enabled=True, all_sites=True, created_by=actor_object_id, created_at=now, updated_at=now)
         db.add(group)
         await db.flush()
+    # the group is approved for the company in use when it is made or changed (chunk 298)
+    group.company = await scoped_data.company_for(db, customer_code) or group.company
     if sites is not None:
         group.all_sites = sites.all_sites
         await db.execute(delete(NotificationGroupSite).where(NotificationGroupSite.group_id == group.id))

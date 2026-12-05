@@ -23,7 +23,7 @@ from app.config.database import async_session
 from app.persistence.repositories.customer_repository import get_customer_timezone
 from app.services import access, preferences
 from app.services.teams.command_outcome import CommandOutcome, Refused, receipt
-from app.services.tasks import forms, proposals, runner, specs, store
+from app.services.tasks import delivery, forms, proposals, runner, specs, store
 from app.services.tasks import mirror as tasks_mirror
 from app.services.tasks import scope as routine_scope
 from app.services.teams.contracts import QuestionJob
@@ -216,6 +216,13 @@ async def _create(db: AsyncSession, job: QuestionJob, record: access.AccessRecor
     # Step 3: Save the scope with the routine: the company in use and the sites of the view, so
     # every later run reads what it was made for and nothing the owner was given since
     company, site_ids = await routine_scope.saved_for(db, record, job.customer_code, site_id)
+    # Step 4: A destination is checked apart from the owner and the scope: the group must be
+    # approved for this company and cover every site the routine reads, or it is not saved
+    if str(payload.get("target") or "me") == "channel":
+        refusal = await delivery.check_destination(db, job.customer_code, company=company, site_ids=site_ids,
+                                                   group_id=payload.get("target_group_id"))
+        if refusal:
+            raise Refused(f"this routine cannot post there: {refusal}")
     try:
         task = await store.create(
             db, job.customer_code, owner_object_id=actor.object_id, owner_name=actor.name, kind=kind,

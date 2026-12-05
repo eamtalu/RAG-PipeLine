@@ -30,7 +30,10 @@ from app.config.database import Base
 #: user_welcome: the person was created, approved or activated and has the app (chunks 262,
 #: 268). access_restored: a deactivated or dormant person is active again.
 KINDS = ("routine_ran", "routine_paused", "reminder_due", "watch_alert", "user_welcome",
-         "access_restored")
+         "access_restored",
+         # chunk 298: a result was made and then not delivered, because access or the channel's
+         # scope changed in between; the notice carries the scope's label and no figures
+         "routine_not_delivered")
 #: The kinds People shows as a person's welcome.
 WELCOME_KINDS = ("user_welcome", "access_restored")
 #: queued: waiting to be handed to the edge; sent: Microsoft took it; refused: it said no (not

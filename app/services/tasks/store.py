@@ -236,22 +236,27 @@ async def purge_runs_before(db: AsyncSession, cutoff: datetime) -> int:
 
 
 def run_payload(run: TeamsTaskRun, task: TeamsTask, tz: ZoneInfo, *, with_blocks: bool,
-                names: Mapping[str, str] | None = None) -> dict:
+                names: Mapping[str, str] | None = None, withheld_reason: str | None = None) -> dict:
     """One run as the History view draws it (step 15), with the scope it read and its label
     (chunk 297). `names` are the data space's sites, id to name.
 
     (a run of 915 for Brighton) -> {..., "company": "915", "site_ids": ["BRI"],
     "scope_label": "Company 915 · Brighton"}
     """
-    text = (run.text or "").strip()
+    # a result its owner may no longer open is listed with its scope and the reason, and
+    # without a word or a figure of the answer (chunk 298)
+    text = "" if withheld_reason else (run.text or "").strip()
+    with_blocks = with_blocks and not withheld_reason
     return {
+        "withheld_reason": withheld_reason,
         "company": run.company, "site_ids": list(run.site_ids) if run.site_ids is not None else None,
         "scope_label": scope_label.text(run.company, run.site_ids, names=names or {}),
         "id": str(run.id), "task_id": str(task.id), "title": task.title, "kind": task.kind, "shape": shape_of(task),
         "trigger": run.trigger, "by_name": run.by_name, "by_object_id": run.by_object_id,
         "outcome": run.outcome, "text": text[:500], "note": run.note, "error": run.error,
         "planned_at": _iso(run.planned_at), "started_at": _iso(run.started_at), "finished_at": _iso(run.finished_at),
-        "has_blocks": bool(run.blocks), **({"blocks": list(run.blocks or [])[:4]} if with_blocks else {}),
+        "has_blocks": bool(run.blocks) and not withheld_reason,
+        **({"blocks": list(run.blocks or [])[:4]} if with_blocks else {}),
     }
 
 

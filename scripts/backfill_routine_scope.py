@@ -22,9 +22,13 @@ async def run(args: argparse.Namespace) -> int:
     async with async_session() as db:
         count = await scope_backfill.fill(db, args.customer_code, company=args.company, site_id=args.site,
                                           dry_run=args.dry_run)
+        groups = (await scope_backfill.fill_groups(db, args.customer_code, company=args.company,
+                                                   dry_run=args.dry_run) if args.groups else None)
         await db.commit()
     word = "would tag" if args.dry_run else "tagged"
     print(f"{args.customer_code}: {word} {count} routines with company {args.company}, site {args.site}")
+    if groups is not None:
+        print(f"{args.customer_code}: {word} {groups} groups made before groups had a company with {args.company}")
     return 0
 
 
@@ -33,5 +37,7 @@ if __name__ == "__main__":
     parser.add_argument("customer_code")
     parser.add_argument("--company", required=True)
     parser.add_argument("--site", required=True)
+    parser.add_argument("--groups", action="store_true",
+                        help="also approve the groups that name no company for this company")
     parser.add_argument("--dry-run", action="store_true", help="count, write nothing")
     sys.exit(asyncio.run(run(parser.parse_args())))

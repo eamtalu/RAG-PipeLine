@@ -22,7 +22,8 @@ from app.persistence.models.task import TeamsTask, TeamsTaskProposal
 from app.persistence.repositories.customer_repository import get_customer_timezone
 from app.persistence.repositories.teams_repository import TeamsConversationRepository
 from app.services import preferences, scoped_data
-from app.services.tasks import proposals, store
+from app.services import access
+from app.services.tasks import delivery, inbox_items, proposals, store
 from app.services.teams import scope_label, signal_release
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, envelope, write_if_changed
 from app.settings import settings
@@ -80,6 +81,10 @@ def suggestions(exchanges: list[tuple[str, datetime]], *, tz: ZoneInfo, schedule
             out.append({"question": wording[key], "time": f"{anchor.hour:02d}:{anchor.minute:02d}",
                         "days": len(days), "weekdays": True})
     return out
+
+
+# the person's in-app bell also lists their routine results and watch changes (chunk 298)
+access.register_inbox_source(inbox_items.for_person)
 
 
 async def user_payload(db: AsyncSession, customer_code: str, owner_object_id: str, *, now: datetime) -> dict:
@@ -183,7 +188,8 @@ async def runs_payload(db: AsyncSession, customer_code: str, owner_object_id: st
         "owner_object_id": owner_object_id,
         "as_of": now.isoformat(),
         "retention_days": settings.teams_task_runs_retention_days,
-        "runs": fit_run_blocks([store.run_payload(run, task, tz, with_blocks=i < RUNS_WITH_BLOCKS, names=names)
+        "runs": fit_run_blocks([store.run_payload(run, task, tz, with_blocks=i < RUNS_WITH_BLOCKS, names=names,
+                                                  withheld_reason=await delivery.withheld_reason(db, run, task, names))
                                 for i, (run, task) in enumerate(pairs)],
                                budget_bytes=RUN_BLOCKS_BUDGET_BYTES, max_runs=RUNS_WITH_BLOCKS),
     }
@@ -202,6 +208,11 @@ async def mirror_user(db: AsyncSession, mirror: MirrorWriter, customer_code: str
     runs_env = envelope("user_task_runs", customer_code, payload=runs, as_of=runs["as_of"], now=now.timestamp(),
                         user_id=owner_object_id)
     await write_if_changed(mirror, tracker, runs_env, now=now.timestamp())
+    # the in-app bell lists these runs too (chunk 298); written now, not at the next access sweep
+    try:
+        await access.mirror_inbox(db, mirror, customer_code, owner_object_id, now=now, tracker=tracker)
+    except Exception:  # noqa: BLE001 - the bell list is rewritten by the access sweep anyway
+        logger.warning("in-app bell of %s not rewritten after its routines row", owner_object_id, exc_info=True)
     # chunk 275: the row now holds these runs (written, or unchanged since a write that held them),
     # so their alerts and channel cards may go out
     run_ids = [run["id"] for run in runs["runs"]]

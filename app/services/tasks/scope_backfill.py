@@ -8,6 +8,7 @@ from __future__ import annotations
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.persistence.models.notification_group import NotificationGroup
 from app.persistence.models.task import TeamsTask
 from app.persistence.repositories.site_repository import SiteRepository
 
@@ -33,4 +34,19 @@ async def fill(db: AsyncSession, customer_code: str, *, company: str, site_id: s
     for task in rows:
         task.company, task.site_ids, task.site_id = company, [site_id], site_id
     await db.flush()
+    return len(rows)
+
+
+async def fill_groups(db: AsyncSession, customer_code: str, *, company: str, dry_run: bool = False) -> int:
+    """Approve the data space's groups that name no company for `company`; how many. Their sites,
+    channels and members are left as they are. Does NOT commit.
+
+    (1 group made before groups had a company, "915") -> 1, now approved for 915
+    """
+    rows = list((await db.execute(select(NotificationGroup).where(
+        NotificationGroup.customer_code == customer_code, NotificationGroup.company.is_(None)))).scalars())
+    if not dry_run:
+        for group in rows:
+            group.company = company
+        await db.flush()
     return len(rows)
