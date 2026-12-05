@@ -9,7 +9,9 @@ and the share stayed at 1.00 for the rest of the day (reproduced on live, 5 Dec 
 Now the share is the calls of the 24 hours up to the customer's newest call, the newest call being
 "now" as the sealer measures it, so uploaded old logs behave. The analytics round writes it, and the
 sealer asks for a refresh after it seals; the refresh runs at most once a minute per customer, and
-still runs after the last sealing of a quiet day. Used by consume.py, the sealer and site_checks.py.
+still runs after the last sealing of a quiet day. The first pass after a restart refreshes every
+customer once, because the last calls of a quiet day are not due to seal until new logs arrive.
+Used by consume.py, the sealer and site_checks.py.
 """
 
 from __future__ import annotations
@@ -35,6 +37,8 @@ REFRESH_EVERY_SECONDS = 60.0
 
 _last_refresh_at: dict[str, float] = {}
 _needs_refresh: set[str] = set()
+#: Whether this process has marked every known customer once since it started.
+_is_started = False
 
 
 async def counts(db: AsyncSession, customer_code: str, *, since: datetime, until: datetime,
@@ -103,7 +107,15 @@ async def refresh_due(session_factory=None, *, clock=time.monotonic) -> list[str
     """
     from app.config.database import async_session
 
+    global _is_started
     factory = session_factory or async_session
+    # Step 0: Once per process, every customer analytics knows, so a restart corrects a stale share
+    # even on a day whose last calls will not seal until new logs arrive
+    if not _is_started:
+        async with factory() as db:
+            known = (await db.execute(select(AnalyticsTenantState.customer_code))).scalars().all()
+        _needs_refresh.update(known)
+        _is_started = True
     done: list[str] = []
     for code in sorted(_needs_refresh):
         # Step 1: Wait out the minute, but keep the mark, so the last sealing of a quiet day is

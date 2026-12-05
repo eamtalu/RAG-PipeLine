@@ -54,9 +54,11 @@ async def _wipe():
 
 @pytest.fixture(autouse=True)
 async def clean():
-    # the once-a-minute memory is per process; each test starts with none
+    # the once-a-minute memory is per process; each test starts with none, and as if past the first
+    # pass after a restart, which would refresh every customer of the shared test database
     settledness._last_refresh_at.clear()
     settledness._needs_refresh.clear()
+    settledness._is_started = True
     await _wipe()
     yield
     await _wipe()
@@ -260,3 +262,26 @@ async def test_a_busy_sealer_refreshes_once_a_minute_and_the_last_sealing_is_sti
     assert await settledness.refresh_due(clock=lambda: 161.0) == [CC]
     assert Decimal((await _state()).unsealed_share) == Decimal("0")
     assert CC not in settledness._needs_refresh
+
+
+async def test_the_first_sealer_pass_after_a_restart_refreshes_every_customer_once(monkeypatch):
+    # 5 Dec 2026, found before the restart: the last calls of a quiet day are never due to seal (the
+    # sealer waits 15 minutes past the newest log line), so without new logs nothing would be sealed,
+    # nothing marked, and the stale 1.00 would stay until the next working day
+    await _stale_state()
+    await _plant(_day(sealed=99, still_open=1))
+
+    async def nothing_due(db, limit=None):
+        return []
+
+    monkeypatch.setattr(sealer, "customers_needing_seal", nothing_due)
+    monkeypatch.setattr(settledness, "_is_started", False)
+    await sealer.seal_due()
+    assert Decimal((await _state()).unsealed_share) == Decimal("0.01000")
+    # later passes with nothing sealed leave it alone
+    async with async_session() as db:
+        await db.execute(update(AnalyticsTenantState).where(AnalyticsTenantState.customer_code == CC)
+                         .values(unsealed_share=Decimal("0.5")))
+        await db.commit()
+    await sealer.seal_due()
+    assert Decimal((await _state()).unsealed_share) == Decimal("0.5")
