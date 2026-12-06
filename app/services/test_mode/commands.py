@@ -59,17 +59,22 @@ async def run(job: QuestionJob, *, session_factory=None, mirror: MirrorWriter | 
             subject_id=row.test_space if row else None, request_id=job.job_id,
             text=f"{job.sender_name or job.sender_object_id}: {text}", at=now)
         await db.commit()
-        # Step 3: Build the test company's pages first, then mirror the person's row, so the page
-        # finds the pages the moment it shows the Test strip; the minute sweep keeps them fresh
+        # Step 3: The pages the person lands on, then their row, so the page finds them the moment it
+        # shows the Test strip; the rest is built right after without holding the answer (chunk 307:
+        # waiting for all 13 pages made a switch take about 30 s)
         writer = mirror or build_mirror_writer_from_settings()
         if writer is not None:
+            sizes = {"max_sites": app_settings.teams_max_sites_per_customer,
+                     "target": app_settings.teams_fill_rate_target, "share_limit": app_settings.teams_provisional_share}
             try:
+                landed_on = None
                 if row is not None:
-                    await test_pages.build_view(TestView(row.test_space, row.company), writer,
-                                                max_sites=app_settings.teams_max_sites_per_customer,
-                                                target=app_settings.teams_fill_rate_target,
-                                                share_limit=app_settings.teams_provisional_share)
+                    view = TestView(row.test_space, row.company)
+                    landed_on = await test_pages.build_landing(view, writer, site_id=job.site_id,
+                                                               session_factory=session_factory, **sizes)
                 await test_mirror.mirror_person(db, writer, job.customer_code, job.sender_object_id, row, now=now)
+                if landed_on is not None:
+                    test_pages.start_rest(view, writer, landed_on=landed_on, session_factory=session_factory, **sizes)
             except Exception:
                 logging.getLogger(__name__).exception("test_mode.mirror_failed user=%s", job.sender_object_id)
     return CommandOutcome(text=text)
