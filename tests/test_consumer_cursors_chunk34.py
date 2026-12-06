@@ -165,7 +165,9 @@ async def test_a_stale_consumer_is_excluded_from_the_minimum(db, caplog):
 
 
 async def test_an_empty_registry_returns_no_position(db):
-    await _cleanup(db)
+    # the registry as a whole must be empty, so every cursor goes, not only this file's: another
+    # consumer test that ran first may have left its own (it did, run in a different order)
+    await db.execute(delete(ConsumerCursor))
     assert await cc.min_live_position(db) is None
 
 
