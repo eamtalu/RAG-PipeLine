@@ -106,15 +106,25 @@ async def spaces():
     await _wipe()
 
 
-def _job(sender: str, kind: str, payload: dict | None = None) -> QuestionJob:
+def _job(sender: str, kind: str, payload: dict | None = None, site_id: str | None = None) -> QuestionJob:
     return QuestionJob(job_id=f"j-{uuid.uuid4()}", tenant_id="t", customer_code=LIVE, conversation_id="c",
                        sender_object_id=sender, sender_name=sender, question=f"admin: {kind}", source="tab",
-                       command=Command(kind=kind, by=sender, payload=payload or {}))
+                       site_id=site_id, command=Command(kind=kind, by=sender, payload=payload or {}))
 
 
-async def _switch(company: str = "802", sender: str = "u-adm", mirror=None):
-    return await test_commands.run(_job(sender, "test_mode_set", {"company": company}),
+async def _switch(company: str = "802", sender: str = "u-adm", mirror=None, site_id: str | None = None):
+    return await test_commands.run(_job(sender, "test_mode_set", {"company": company}, site_id=site_id),
                                    mirror=mirror or InMemoryMirrorWriter())
+
+
+@pytest.fixture(autouse=True)
+async def _no_build_left_over():
+    """Chunk 307: each test starts with no page build running and nothing remembered as built."""
+    await test_pages.wait_for_builds()
+    test_pages.forget_builds()
+    yield
+    await test_pages.wait_for_builds()
+    test_pages.forget_builds()
 
 
 def _row(mirror: InMemoryMirrorWriter, sk: str) -> dict | None:
@@ -235,6 +245,8 @@ async def test_pages_are_built_only_for_the_test_company_under_the_test_spaces_c
     mirror = InMemoryMirrorWriter()
     assert await test_pages.sweep_once(mirror) == []
     await _switch("802")
+    await test_pages.wait_for_builds()
+    test_pages.forget_builds()       # as if the last build were older than the sweep's 5 minutes
     assert await test_pages.sweep_once(mirror) == [(TEST, "802")]
     keys = sorted(sk for pk, sk in mirror.items)
     assert {pk for pk, _ in mirror.items} == {f"EYE#{TEST}"}
@@ -331,9 +343,59 @@ async def test_the_companies_row_says_when_each_test_company_was_last_used():
     assert tested["802"] is not None and tested["803"] is None
 
 
-async def test_a_switch_builds_the_test_companys_pages_before_it_answers():
-    # the page shows the Test strip as soon as the switch answers; its pages must already be there
+async def test_a_switch_answers_with_the_landing_pages_and_builds_the_rest_right_after():
+    # chunk 307: the switch used to wait for all 13 pages (about 30 s live); now it answers with the
+    # site list and the page the person lands on, and the rest follows without holding the answer
+    mirror = InMemoryMirrorWriter()
+    await _switch("802", mirror=mirror, site_id="AAA")
+    keys = {sk for pk, sk in mirror.items if pk == f"EYE#{TEST}"}
+    assert {"CO#802#SITE#AAA#CHECKS", "SITES"} <= keys
+    assert not {"CO#802#SITE#BBB#CHECKS", "CO#802#SITE#all#RELEASES", "CO#802#SITE#all#SITES"} & keys
+    await test_pages.wait_for_builds()
+    keys = {sk for pk, sk in mirror.items if pk == f"EYE#{TEST}"}
+    assert {"CO#802#SITE#all#CHECKS", "CO#802#SITE#BBB#CHECKS", "CO#802#SITE#all#RELEASES",
+            "CO#802#SITE#AAA#RELEASES", "CO#802#SITE#all#SITES"} <= keys
+
+
+async def test_a_switch_from_a_site_the_test_company_has_not_lands_on_all_sites():
+    mirror = InMemoryMirrorWriter()
+    await _switch("802", mirror=mirror, site_id="ZZZ")
+    keys = {sk for pk, sk in mirror.items if pk == f"EYE#{TEST}"}
+    assert "CO#802#SITE#all#CHECKS" in keys and "CO#802#SITE#AAA#CHECKS" not in keys
+
+
+async def test_the_sweep_never_builds_a_company_a_switch_is_building_or_built_in_the_last_5_minutes():
     mirror = InMemoryMirrorWriter()
     await _switch("802", mirror=mirror)
-    keys = {sk for pk, sk in mirror.items if pk == f"EYE#{TEST}"}
-    assert {"CO#802#SITE#all#CHECKS", "CO#802#SITE#AAA#CHECKS", "SITES"} <= keys
+    # the rest of the switch's build is still under way: the sweep leaves the company alone
+    assert await test_pages.sweep_once(mirror) == []
+    await test_pages.wait_for_builds()
+    # built a moment ago: still left alone
+    assert await test_pages.sweep_once(mirror) == []
+    test_pages.forget_builds()
+    assert await test_pages.sweep_once(mirror) == [(TEST, "802")]
+
+
+async def test_a_failed_rest_of_the_build_lets_the_sweep_try_again(monkeypatch):
+    mirror = InMemoryMirrorWriter()
+
+    async def broken(*args, **kwargs):
+        raise RuntimeError("database went away")
+    monkeypatch.setattr(test_pages, "_build", broken)
+    await _switch("802", mirror=mirror)
+    await test_pages.wait_for_builds()
+    monkeypatch.undo()
+    assert await test_pages.sweep_once(mirror) == [(TEST, "802")]
+
+
+async def test_a_failed_landing_build_does_not_keep_the_company_from_the_sweep(monkeypatch):
+    mirror = InMemoryMirrorWriter()
+
+    async def broken(*args, **kwargs):
+        raise RuntimeError("database went away")
+    monkeypatch.setattr(test_pages.site_checks, "compute", broken)
+    outcome = await _switch("802", mirror=mirror)
+    assert "802" in outcome.text          # the switch itself is saved and answered
+    monkeypatch.undo()
+    await test_pages.wait_for_builds()
+    assert await test_pages.sweep_once(mirror) == [(TEST, "802")]
