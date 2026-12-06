@@ -458,3 +458,46 @@ async def test_the_row_lists_only_channels_the_person_may_post_to_and_what_fired
     async with async_session() as db:
         nobody = await triggers_mirror.person_payload(db, CC, "u-nobody", now=MONDAY)
     assert nobody["channels"] == [] and nobody["can_post"] is False
+
+
+# ==================================================== 10. the routine dialog picks a channel (chunk 306d)
+
+
+async def _routine_form(sender: str, values: dict, *, kind="task_create", task_id=None):
+    from app.services.tasks import commands as task_commands
+    payload = ({"form_id": "new_schedule", "values": values} if kind == "task_create"
+               else {"task_id": task_id, "action": "edit", "fields": {"form_id": "new_schedule", "values": values}})
+    job = QuestionJob(job_id=f"j-{uuid.uuid4()}", tenant_id="t", customer_code=CC, conversation_id="c",
+                      sender_object_id=sender, sender_name=sender, question="task", source="tab", site_id="BRI",
+                      command=Command(kind=kind, by=sender, payload=payload))
+    return await task_commands.run(job, mirror=InMemoryMirrorWriter())
+
+
+FORM = {"what": "short picks today", "how_often": "Every weekday", "time": "07:30", "send_to": "Me, in the app",
+        "show_as": "A table"}
+
+
+async def test_the_routine_dialog_saves_the_channel_it_picked_and_refuses_one_not_open_to_its_owner():
+    await _routine_form("u-sam", {**FORM, "post_channel_id": str(BRI_CH)})
+    async with async_session() as db:
+        task = await db.scalar(select(TeamsTask).where(TeamsTask.customer_code == CC))
+    assert (task.target_channel_id, task.target, task.target_group_id) == (BRI_CH, "me", None)
+    with pytest.raises(Refused, match="cannot post there"):
+        await _routine_form("u-sam", {**FORM, "post_channel_id": str(WEB)})
+
+
+async def test_editing_in_the_dialog_changes_or_clears_the_channel_and_a_blank_one_means_off():
+    await _routine_form("u-amin", {**FORM, "post_channel_id": str(STOCK)})
+    async with async_session() as db:
+        task = await db.scalar(select(TeamsTask).where(TeamsTask.customer_code == CC))
+    await _routine_form("u-amin", {**FORM, "post_channel_id": ""}, kind="task_update", task_id=str(task.id))
+    async with async_session() as db:
+        assert (await db.get(TeamsTask, task.id)).target_channel_id is None
+    # a form that does not carry the field leaves the channel as it is
+    await _routine_form("u-amin", {**FORM, "post_channel_id": str(STOCK)}, kind="task_update", task_id=str(task.id))
+    await _routine_form("u-amin", FORM, kind="task_update", task_id=str(task.id))
+    async with async_session() as db:
+        assert (await db.get(TeamsTask, task.id)).target_channel_id == STOCK
+    # and a channel the owner is not on the list of is refused on edit too (Amin is not on #bri's)
+    with pytest.raises(Refused, match="no longer allowed to post to bri"):
+        await _routine_form("u-amin", {**FORM, "post_channel_id": str(BRI_CH)}, kind="task_update", task_id=str(task.id))

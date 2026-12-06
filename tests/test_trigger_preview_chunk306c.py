@@ -55,9 +55,31 @@ def test_the_comparison_shows_medium_repeated_shorts_the_group_never_sent():
     assert [o.issue.id for o in diff["now_sent"]] == ["2"]
 
 
+def test_an_issue_the_channel_already_had_is_skipped_and_uses_no_slot():
+    issues = [_issue(i, minutes=i) for i in range(7)]
+    specs = [preview.TriggerSpec("counts_match", "high", company="915")]
+    outcomes = preview.simulate(issues, specs, weekday_of=lambda i: 0, already={"0", "1"})
+    assert [o.post for o in outcomes] == ["already", "already", "sent", "sent", "sent", "sent", "sent"]
+
+
 def test_web_alerts_wait_only_when_they_alone_pass_the_channel_budget():
     minute = T0
     web = [("stock-info", minute)] * 3
     cards = [minute] * 30
     stats = preview.busiest_minutes(web, cards, channel="stock-info")
     assert stats == {"max_web": 3, "max_cards": 30, "max_both": 13, "web_delayed_minutes": 0}
+
+
+def test_the_reconciliation_counts_every_issue_once_and_the_groups_others_apart():
+    issues = [_issue(1), _issue(2, minutes=1), _issue(3, kind="chronic_short", severity="medium", minutes=2),
+              _issue(4, severity="medium", minutes=3)]
+    specs = [preview.TriggerSpec("counts_match", "high", company="915"),
+             preview.TriggerSpec("short_again", "medium", company="915")]
+    outcomes = preview.simulate(issues, specs, weekday_of=lambda i: 0)
+    group = {"1": "sent", "2": "held", "99": "sent"}      # 99: an issue outside the window
+    table = preview.crosstab(outcomes, group)
+    assert sum(table.values()) == len(issues)
+    assert (table[("sent", "sent")], table[("held", "sent")], table[("none", "sent")], table[("none", "none")]) == (1, 1, 1, 1)
+    assert preview.outside(group, outcomes) == {"sent": 1}
+    # the group's own totals: its cells plus what lies outside
+    assert sum(n for (g, _t), n in table.items() if g == "sent") + preview.outside(group, outcomes)["sent"] == 2
