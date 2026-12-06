@@ -39,6 +39,8 @@ from app.persistence.models.saved_view import SavedView
 from app.persistence.models.idempotency_key import IdempotencyKey
 from app.persistence.models.notification import (
     CustomerNotificationChannel,
+    NotificationChannelPoster,
+    NotificationChannelSite,
     NotificationRule,
     NotificationEvent,
     NotificationDelivery,
@@ -116,6 +118,8 @@ __all__ = [
     "SavedView",
     "IdempotencyKey",
     "CustomerNotificationChannel",
+    "NotificationChannelPoster",
+    "NotificationChannelSite",
     "NotificationRule",
     "NotificationEvent",
     "NotificationDelivery",

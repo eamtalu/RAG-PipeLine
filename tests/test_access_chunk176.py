@@ -71,7 +71,8 @@ async def test_the_matrix_is_seeded_from_the_file_once_and_a_cell_can_be_changed
     assert m.default("supervisor", "export") == NO and m.default("picker", "ask") == NO
     async with async_session() as db:
         # six roles by nine capabilities (manage_groups arrived with chunk 249)
-        assert await records.ensure_matrix(db, CC) == 54
+        # 6 roles x 10 capabilities (chunk 306a added post_to_teams_channels)
+        assert await records.ensure_matrix(db, CC) == 60
         assert await records.ensure_matrix(db, CC) == 0
         await records.set_matrix_cell(db, CC, "supervisor", "export", ALLOWED, actor=SUPER)
         await db.commit()

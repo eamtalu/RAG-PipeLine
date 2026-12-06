@@ -27,7 +27,7 @@ from app.persistence.models.notification import CustomerNotificationChannel
 from app.persistence.models.tenant_site import TenantSite
 from app.services import access
 from app.services.teams.command_outcome import CommandOutcome, Refused, receipt
-from app.services.groups import routing, store
+from app.services.groups import channel_scope, routing, store
 from app.services.groups import mirror as groups_mirror
 from app.services.notifications import channel_secrets
 from app.services.notifications.channels import get_channel
@@ -92,6 +92,9 @@ async def run(job: QuestionJob, *, session_factory=None, mirror: MirrorWriter | 
             if command.kind == "group_set":
                 # resolved here, because which sites a group may get depends on who asks
                 payload["_sites"] = await _wanted_sites(db, record, payload)
+            if command.kind == "channel_set":
+                # chunk 306a: so are a channel's sites, for the same reason
+                payload["_sites"] = await _wanted_channel_sites(db, record, payload)
             text, subject_kind, subject_id, detail = await handler(db, job, actor, payload, now)
         except ValueError as exc:
             raise Refused(str(exc))
@@ -195,6 +198,20 @@ async def _check_reach(db: AsyncSession, record: access.AccessRecord, group_id: 
     if beyond:
         raise ValueError(f"this group is about {', '.join(beyond)}, which you may not see; "
                          "someone who may see it changes it")
+
+
+async def _wanted_channel_sites(db: AsyncSession, record: access.AccessRecord,
+                                payload: dict) -> channel_scope.ChannelSites | None:
+    """The sites a channel_set asks for, checked against what the channel already covers."""
+    current = None
+    if payload.get("channel_id"):
+        try:
+            row = await db.get(CustomerNotificationChannel, uuid.UUID(str(payload["channel_id"])))
+        except ValueError:
+            row = None
+        if row is not None and row.customer_code == record.customer_code:
+            current = await channel_scope.sites_of(db, row)
+    return await channel_scope.wanted_sites(db, record, payload, current)
 
 
 async def _wanted_sites(db: AsyncSession, record: access.AccessRecord, payload: dict) -> store.GroupSites | None:
@@ -313,18 +330,40 @@ async def _channel_set(db: AsyncSession, job: QuestionJob, actor: access.Actor, 
             raise ValueError("that channel no longer exists")
     if existing is None and not webhook.startswith("https://"):
         raise ValueError("a new channel needs its webhook URL (https://…)")
+    # Step 1: A channel the web app uses keeps running: Teams may manage who posts there, but not
+    # turn it off, otherwise a trigger manager could silence the web app's error alerts
+    is_enabled = bool(payload.get("enabled", existing.enabled if existing is not None else True))
+    if existing is not None and existing.gets_web_alerts and not is_enabled:
+        raise ValueError(f"{existing.name} also gets web app alerts; it is managed in the web app "
+                         "and cannot be turned off from Teams")
+    company = (await channel_scope.check_company(db, job.customer_code, payload["company"])
+               if "company" in payload else (existing.company if existing is not None else None))
+    posters = await channel_scope.wanted_posters(db, job.customer_code, payload.get("posters"))
+    sites = payload.get("_sites")
     channel_id = existing.id if existing is not None else uuid.uuid4()
     config = await channel_secrets.seal_config(
         db, customer_code=job.customer_code, channel_id=channel_id,
         config={"webhook_url": webhook} if webhook else {"webhook_url_set": True},
         previous=existing.config if existing is not None else None)
+    # Step 2: Write the row; a channel connected from Teams starts without web app alerts, so it
+    # never begins receiving every error the moment it is connected
     if existing is None:
-        db.add(CustomerNotificationChannel(id=channel_id, customer_code=job.customer_code, channel_type=channel_type,
-                                           name=name, config=config, enabled=True, created_by=actor.object_id))
+        db.add(CustomerNotificationChannel(
+            id=channel_id, customer_code=job.customer_code, channel_type=channel_type, name=name, config=config,
+            enabled=True, created_by=actor.object_id, company=company,
+            all_sites=bool(sites.all_sites) if sites is not None else False,
+            gets_web_alerts=bool(payload.get("gets_web_alerts", False))))
     else:
-        existing.name, existing.config, existing.enabled = name, config, bool(payload.get("enabled", existing.enabled))
+        existing.name, existing.config, existing.enabled, existing.company = name, config, is_enabled, company
+        if sites is not None:
+            existing.all_sites = sites.all_sites
+        if "gets_web_alerts" in payload:
+            existing.gets_web_alerts = bool(payload["gets_web_alerts"])
     await db.flush()
-    return f"channel {name} saved", "channel", str(channel_id), {"channel_type": channel_type}
+    # Step 3: Its sites and posters, replaced only where the command named them
+    await channel_scope.store_scope(db, channel_id, sites=sites, posters=posters)
+    await db.flush()
+    return f"channel {name} saved", "channel", str(channel_id), {"channel_type": channel_type, "company": company}
 
 
 async def _channel_delete(db: AsyncSession, job: QuestionJob, actor: access.Actor, payload: dict, now: datetime):
@@ -335,6 +374,13 @@ async def _channel_delete(db: AsyncSession, job: QuestionJob, actor: access.Acto
     row = await db.get(CustomerNotificationChannel, key)
     if row is None or row.customer_code != job.customer_code:
         raise ValueError("that channel no longer exists")
+    # chunk 306a: a connection still in use stays; the actual Teams channel is never touched
+    used = await channel_scope.dependencies(db, row)
+    if channel_scope.WEB_APP_USE in used:
+        raise ValueError(f"{row.name} also gets web app alerts; it is managed in the web app "
+                         "and cannot be removed from Teams")
+    if used:
+        raise ValueError(f"{row.name} is still used by {', '.join(used)}; change those first")
     await channel_secrets.delete_for_channel(db, row)
     await db.delete(row)
     await db.flush()

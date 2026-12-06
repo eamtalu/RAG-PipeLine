@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.services.teams import scope_label
 from app.services import access
 from app.services.groups import caps, routing, store
+from app.services.groups import channel_scope
 from app.services.notifications import channel_secrets
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, envelope, write_if_changed
 
@@ -37,10 +38,7 @@ async def groups_payload(db: AsyncSession, customer_code: str, *, now: datetime 
         "as_of": now.isoformat(),
         "topics": ["advisory:delivery", "advisory:stock", "advisory:location", "schedule"],
         "window_start": window.isoformat(),
-        "channels": [{"id": str(c.id), "name": c.name, "channel_type": c.channel_type, "enabled": c.enabled,
-                      "config": channel_secrets.public_config(c.config),
-                      "created_by": c.created_by, "created_by_name": names_of.get(c.created_by)}
-                     for c in channels],
+        "channels": [await _channel_payload(db, c, names_of, site_names) for c in channels],
         "people": [{"object_id": u.object_id, "name": u.display_name or u.object_id}
                    for u in people if u.status == "active"],
         # chunk 300: the company a group is approved for, and the label of its scope, to show
@@ -52,6 +50,24 @@ async def groups_payload(db: AsyncSession, customer_code: str, *, now: datetime 
                         v.group.company, None if v.sites.all_sites else list(v.sites.site_ids), names=site_names)}
                    for v in views],
     }
+
+
+async def _channel_payload(db: AsyncSession, channel, names_of: dict, site_names: dict) -> dict:
+    """One channel as the Admin tab draws it: its scope, posters, web app alerts and what uses it.
+
+    `used_by` is for whoever manages channels, shown when they turn one off or remove it (chunk 306a).
+    """
+    sites = await channel_scope.sites_of(db, channel)
+    return {"id": str(channel.id), "name": channel.name, "channel_type": channel.channel_type,
+            "enabled": channel.enabled, "config": channel_secrets.public_config(channel.config),
+            "created_by": channel.created_by, "created_by_name": names_of.get(channel.created_by),
+            "company": channel.company, "all_sites": sites.all_sites, "site_ids": list(sites.site_ids),
+            "scope_label": scope_label.text(channel.company, None if sites.all_sites else list(sites.site_ids),
+                                            names=site_names) if (sites.all_sites or sites.site_ids) else None,
+            "posters": [{"kind": k, "value": v, "name": names_of.get(v, v) if k == "person" else v}
+                        for k, v in await channel_scope.posters_of(db, channel.id)],
+            "gets_web_alerts": channel.gets_web_alerts,
+            "used_by": await channel_scope.dependencies(db, channel)}
 
 
 async def mirror_customer(db: AsyncSession, mirror: MirrorWriter, customer_code: str, *,

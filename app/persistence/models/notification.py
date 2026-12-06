@@ -75,11 +75,42 @@ class CustomerNotificationChannel(Base):
     # who connected it from the Teams app (program step 3): a channel belongs to that person and
     # to Admins. None for one made before this or by the ops API, which only an Admin manages.
     created_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # chunk 306a (Phase 4 Triggers): the company and sites a channel may receive results about, set
+    # by whoever manages channels; None / not all sites with no site rows = not scoped yet, so no
+    # trigger or routine may choose it. Read only for the Teams app's own posts.
+    company: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    all_sites: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
+    # chunk 306a: whether the web app's alerts (rules, Notify team, rollups) come here. True for every
+    # channel made before and for one the web app makes; a channel connected from Teams starts false.
+    # Edited only from Teams by whoever manages channels; the web app shows it read only.
+    gets_web_alerts: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc),
         onupdate=lambda: datetime.now(timezone.utc),
     )
+
+
+class NotificationChannelSite(Base):
+    """One site a channel may receive results about; read only while its `all_sites` is false."""
+
+    __tablename__ = "notification_channel_sites"
+
+    channel_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("customer_notification_channels.id", ondelete="CASCADE"), primary_key=True)
+    site_id: Mapped[str] = mapped_column(String(16), primary_key=True)
+
+
+class NotificationChannelPoster(Base):
+    """Who may choose a channel as a destination: one person (`person`, an Entra object id) or every
+    person of one role (`role`, a role code). Holding "Post to Teams channels" is needed as well."""
+
+    __tablename__ = "notification_channel_posters"
+
+    channel_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("customer_notification_channels.id", ondelete="CASCADE"), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(8), primary_key=True)
+    value: Mapped[str] = mapped_column(String(128), primary_key=True)
 
 
 # ---------------------------------------------------------------------------------------------------
