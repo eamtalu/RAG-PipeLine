@@ -161,6 +161,10 @@ def schedule_from_form(values: Mapping[str, Any], *, tz: ZoneInfo, groups: list[
     >>> schedule_from_form({"what": "x", "send_to": "Group: Stock"}, tz=ZoneInfo("Europe/London"),
     ...                    groups=[("g-1", "Stock")])["target_group_id"]
     'g-1'
+    >>> schedule_from_form({"what": "x", "post_channel_id": "c-1"}, tz=ZoneInfo("Europe/London"))["target_channel_id"]
+    'c-1'
+    >>> schedule_from_form({"what": "x", "post_channel_id": ""}, tz=ZoneInfo("Europe/London"))["target_channel_id"] is None
+    True
 
     A group is offered with its sites in front (program step 3); a page that still sends the
     plain name is understood too:
@@ -199,4 +203,8 @@ def schedule_from_form(values: Mapping[str, Any], *, tz: ZoneInfo, groups: list[
     # the dialog's "ring my Teams bell" tick; a form that does not carry it changes nothing
     if "ring_bell" in values:
         fields["notify_bell"] = is_ticked(values.get("ring_bell"))
+    # chunk 306d: Post to Teams, the one channel the dialog picked; blank means off, and a form that
+    # does not carry it changes nothing. Whether the owner may post there is checked by the command
+    if "post_channel_id" in values:
+        fields["target_channel_id"] = str(values.get("post_channel_id") or "").strip() or None
     return fields

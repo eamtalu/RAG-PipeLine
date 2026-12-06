@@ -52,7 +52,7 @@ class Outcome:
 
     issue: Issue
     by: list[str] = field(default_factory=list)
-    post: str = "none"         # sent | held | none
+    post: str = "none"         # sent | held | already (the channel had its card before) | none
 
 
 def matches(spec: TriggerSpec, issue: Issue, *, local_weekday: int) -> bool:
@@ -73,16 +73,20 @@ def matches(spec: TriggerSpec, issue: Issue, *, local_weekday: int) -> bool:
     return spec.all_sites or (issue.site_id is not None and issue.site_id in spec.site_ids)
 
 
-def simulate(issues: list[Issue], specs: list[TriggerSpec], *, weekday_of) -> list[Outcome]:
+def simulate(issues: list[Issue], specs: list[TriggerSpec], *, weekday_of,
+             already: frozenset[str] | set[str] = frozenset()) -> list[Outcome]:
     """Every issue under one owner's triggers on one channel, with their shared cap of five an hour.
 
-    Issues are taken in the order they were announced; an issue two triggers take is one card.
+    Issues are taken in the order they were announced; an issue two triggers take is one card; an issue
+    whose card the channel already had is skipped as "already" and uses no slot, as firing does.
     """
     outcomes: list[Outcome] = []
     sent_per_hour: Counter = Counter()
     for issue in sorted(issues, key=lambda i: (i.notified_at, i.opened_at or i.notified_at, i.id)):
         outcome = Outcome(issue, by=[s.check_id for s in specs if matches(s, issue, local_weekday=weekday_of(issue))])
-        if outcome.by:
+        if outcome.by and issue.id in already:
+            outcome.post = "already"
+        elif outcome.by:
             hour = issue.notified_at.replace(minute=0, second=0, microsecond=0)
             if sent_per_hour[hour] < CAP_PER_HOUR:
                 sent_per_hour[hour] += 1
@@ -135,3 +139,35 @@ def busiest_minutes(web: list[tuple[str, datetime]], cards: list[datetime], *, c
     return {"max_web": max(web_per_minute.values(), default=0), "max_cards": max(card_per_minute.values(), default=0),
             "max_both": max(both.values(), default=0),
             "web_delayed_minutes": sum(1 for m in web_per_minute if web_per_minute[m] > CHANNEL_PER_MINUTE)}
+
+
+OUTCOME_ORDER = ("sent", "held", "none")
+#: The triggers' outcomes: also "already", an issue the channel had a card about before.
+TRIGGER_ORDER = ("sent", "held", "already", "none")
+
+
+def crosstab(outcomes: list[Outcome], group_status: dict[str, str]) -> dict[tuple[str, str], int]:
+    """Every issue counted once by (what the group did, what the triggers would do); the cells add up to the issues.
+
+    >>> i = lambda n: Issue(str(n), "count_gap", "high", "915", "BRI", "t", datetime(2026, 12, 7))
+    >>> out = [Outcome(i(1), ["counts_match"], "sent"), Outcome(i(2), [], "none")]
+    >>> table = crosstab(out, {"1": "held"})
+    >>> table[("held", "sent")], table[("none", "none")], sum(table.values())
+    (1, 1, 2)
+    """
+    table = {(g, t): 0 for g in OUTCOME_ORDER for t in TRIGGER_ORDER}
+    for o in outcomes:
+        table[(group_status.get(o.issue.id, "none"), o.post)] += 1
+    return table
+
+
+def outside(group_status: dict[str, str], outcomes: list[Outcome]) -> Counter:
+    """What the group did with issues the preview does not cover (another kind, or announced before the
+    window), by outcome, so the group's own totals reconcile.
+
+    >>> i = Issue("1", "count_gap", "high", "915", "BRI", "t", datetime(2026, 12, 7))
+    >>> outside({"1": "sent", "9": "held"}, [Outcome(i, [], "none")])
+    Counter({'held': 1})
+    """
+    covered = {o.issue.id for o in outcomes}
+    return Counter(status for issue_id, status in group_status.items() if issue_id not in covered)

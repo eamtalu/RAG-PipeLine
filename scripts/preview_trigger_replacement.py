@@ -45,8 +45,11 @@ async def main() -> None:
     parser.add_argument("--channel", default="stock-info")
     parser.add_argument("--owner", default="Amin Talukder")
     parser.add_argument("--days", type=int, default=5)
+    parser.add_argument("--until", help="end of the window, a UTC date (YYYY-MM-DD); default now. Whole days make "
+                                        "two runs give the same counts")
     args = parser.parse_args()
-    now = datetime.now(timezone.utc)
+    now = (datetime.fromisoformat(args.until).replace(tzinfo=timezone.utc) if args.until
+           else datetime.now(timezone.utc))
     since = now - timedelta(days=args.days)
     async with async_session() as db:
         # Step 1: The group, its channels and what its ledger says it did with each issue
@@ -61,33 +64,44 @@ async def main() -> None:
         delivered = {k.split(":", 1)[1] for (k,) in await _rows(
             db, "select distinct e.dedup_key from notification_events e join notification_deliveries d on "
                 "d.event_id = e.id join customer_notification_channels c on c.id = d.channel_id where "
-                "e.customer_code = :c and e.event_type = 'advisory' and c.name = :ch and e.created_at >= :s",
-            c=args.customer, ch=args.channel, s=since)}
+                "e.customer_code = :c and e.event_type = 'advisory' and c.name = :ch and e.created_at >= :s and e.created_at < :u",
+            c=args.customer, ch=args.channel, s=since, u=now)}
         held = {str(a) for (a,) in await _rows(
             db, "select distinct advisory_id from advisory_announcements where group_id = :g and advisory_id "
-                "is not null and at >= :s and status = 'held'", g=group.id, s=since)}
+                "is not null and at >= :s and at < :u and status = 'held'", g=group.id, s=since, u=now)}
         repeats = (await _rows(db, "select count(*) from (select advisory_id from advisory_announcements where "
-                                   "group_id = :g and advisory_id is not null and at >= :s group by 1 having "
-                                   "count(*) > 1) t", g=group.id, s=since))[0][0]
+                                   "group_id = :g and advisory_id is not null and at >= :s and at < :u group by 1 having "
+                                   "count(*) > 1) t", g=group.id, s=since, u=now))[0][0]
         ledger = {a: "held" for a in held - delivered} | {a: "sent" for a in delivered}
+        # the raw ledger, for the reconciliation: lines and distinct issues per status
+        raw = {st: (n, d) for st, n, d in await _rows(
+            db, "select status, count(*), count(distinct advisory_id) from advisory_announcements where group_id = :g "
+                "and advisory_id is not null and at >= :s and at < :u group by 1", g=group.id, s=since, u=now)}
         tz = ZoneInfo((await _rows(db, "select timezone from customers where customer_code = :c",
                                    c=args.customer))[0][0] or "UTC")
         issues = [preview.Issue(str(i), k, sev, co, site, title, at, opened) for i, k, sev, co, site, title, at, opened
                   in await _rows(
             db, "select id, kind, severity, company, site_id, title, notified_at, opened_at from advisories where "
-                "customer_code = :c and notified_at >= :s and kind in ('count_gap', 'chronic_short') "
-                "order by notified_at", c=args.customer, s=since)]
+                "customer_code = :c and notified_at >= :s and notified_at < :u and kind in ('count_gap', 'chronic_short') "
+                "order by notified_at", c=args.customer, s=since, u=now)]
         # Step 2: The two triggers, simulated with their shared cap
         specs = [preview.TriggerSpec("counts_match", "high", company=group.company),
                  preview.TriggerSpec("short_again", "medium", company=group.company)]
-        outcomes = preview.simulate(issues, specs, weekday_of=lambda i: i.notified_at.astimezone(tz).weekday())
+        # issues whose card reached the channel before the window: firing skips them as "already posted"
+        earlier = {k.split(":", 1)[1] for (k,) in await _rows(
+            db, "select distinct e.dedup_key from notification_events e join notification_deliveries d on "
+                "d.event_id = e.id join customer_notification_channels c on c.id = d.channel_id where "
+                "e.customer_code = :c and e.event_type = 'advisory' and c.name = :ch and e.created_at < :s",
+            c=args.customer, ch=args.channel, s=since)}
+        outcomes = preview.simulate(issues, specs, weekday_of=lambda i: i.notified_at.astimezone(tz).weekday(),
+                                    already={i.id for i in issues} & earlier)
         diff = preview.compare(outcomes, ledger)
         # Step 3: Web app alerts per channel and minute, with the trigger cards added on the channel
         web = [(name, at) for name, at in await _rows(
             db, "select c.name, coalesce(d.delivered_at, e.created_at) from notification_deliveries d join "
                 "notification_events e on e.id = d.event_id join customer_notification_channels c on c.id = "
-                "d.channel_id where e.customer_code = :c and e.created_at >= :s and e.event_type <> all(:app)",
-            c=args.customer, s=since, app=list(APP_EVENT_TYPES))]
+                "d.channel_id where e.customer_code = :c and e.created_at >= :s and e.created_at < :u and e.event_type <> all(:app)",
+            c=args.customer, s=since, u=now, app=list(APP_EVENT_TYPES))]
         enabled = [r[0] for r in await _rows(db, "select name from customer_notification_channels where "
                                                  "customer_code = :c and enabled order by 1", c=args.customer)]
         owner = await _rows(db, "select object_id, role_code, status, all_sites from teams_users where customer_code"
@@ -122,6 +136,7 @@ async def main() -> None:
             print(f"    ... {len(rows) - 12} more")
     print(f"  identical: {len(diff.get('same', []))} ; taken by neither: {len(diff.get('neither', []))}")
     print("  note: severity is today's; a group card about an issue that is Medium now was High when sent")
+    _reconcile(issues, outcomes, ledger, raw, delivered, held)
     print("\nWeb app alerts (Error Alert, Notify team, rollups) per channel, with trigger cards added:")
     print(f"  enabled channels now: {enabled} (all keep web app alerts after the migration)")
     for name in sorted({n for n, _ in web}):
@@ -132,6 +147,32 @@ async def main() -> None:
     print(f"\nOwner {args.owner}: " + (f"role {owner[0][1]}, {owner[0][2]}, all sites {owner[0][3]}" if owner else "NOT FOUND"))
     print("  needed before cutover: the role's 'Post to Teams channels' on; on stock-info's posters; stock-info set "
           f"to company {group.company}, all sites" + ("" if has_posters else " (Phase 4 migration not applied yet)"))
+
+
+def _reconcile(issues: list, outcomes: list, ledger: dict, raw: dict, delivered: set, held: set) -> None:
+    """Every count tied back to its source: the ledger's lines, the cards delivered, and one cell per issue."""
+    print("\nReconciliation")
+    sent_lines, sent_issues = raw.get("sent", (0, 0))
+    held_lines, held_issues = raw.get("held", (0, 0))
+    print(f"  group ledger: {sent_lines} 'sent' lines for {sent_issues} issues, {held_lines} 'held' lines for {held_issues} issues")
+    print(f"  cards that reached the channel: {len(delivered)} issues (one card each; a repeat's card is dropped by the outbox)")
+    print(f"  'sent' issues with no card: {sent_issues - len(delivered & {a for a in ledger if ledger[a] == 'sent'} ) if sent_issues else 0} "
+          f"(their card was sent before the window, so the repeat was dropped)")
+    print(f"  held and later delivered in the window, counted as sent: {len(held & delivered)}")
+    by_kind = Counter((i.kind, i.severity) for i in issues)
+    print(f"  issues in the window: {len(issues)} = " + ", ".join(f"{k} {sev} {n}" for (k, sev), n in sorted(by_kind.items())))
+    table = preview.crosstab(outcomes, ledger)
+    print("                    triggers: sent   held  already   none   total")
+    for g in preview.OUTCOME_ORDER:
+        row = [table[(g, t)] for t in preview.TRIGGER_ORDER]
+        print(f"    group {g:<5}            {row[0]:>6} {row[1]:>6} {row[2]:>8} {row[3]:>6} {sum(row):>7}")
+    cols = [sum(table[(g, t)] for g in preview.OUTCOME_ORDER) for t in preview.TRIGGER_ORDER]
+    print(f"    total                  {cols[0]:>6} {cols[1]:>6} {cols[2]:>8} {cols[3]:>6} {sum(cols):>7}")
+    beyond = preview.outside(ledger, outcomes)
+    print(f"  the group's issues outside this list (another kind or announced before the window): "
+          f"sent {beyond.get('sent', 0)}, held {beyond.get('held', 0)}")
+    assert sum(cols) == len(issues), "every issue is in exactly one cell"
+    assert sum(table[("sent", t)] for t in preview.TRIGGER_ORDER) + beyond.get("sent", 0) == len(delivered)
 
 
 def _busiest(ledger: dict[str, str], issues: list) -> int:
