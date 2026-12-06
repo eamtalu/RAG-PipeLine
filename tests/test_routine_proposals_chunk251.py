@@ -18,6 +18,10 @@ Pinned here
     failures       three failed runs in a row pause a routine, with the reason on its card
     leavers        a deactivated person's routines are paused, not left firing refusals
     the row        the person's row carries what waits for them and what they proposed
+    the view       (chunk 312) Accept and Run now use the site selected in the context bar, sent
+                   in the payload: a routine accepted on Brighton is about Brighton, a Run now
+                   from Brighton reads Brighton (old routines too), a site the person may not
+                   see is refused, and no site sent behaves as before
 """
 import json
 import uuid
@@ -33,7 +37,7 @@ from app.persistence.models.customer import Customer
 from app.persistence.models.preference import Preference
 from app.persistence.models.task import TeamsTask, TeamsTaskProposal, TeamsTaskRun
 from app.persistence.models.tenant_site import TenantSite
-from app.services import access, preferences
+from app.services import preferences
 from app.services.access.people import users
 from app.services.tasks import commands, proposals, runner, store
 from app.services.tasks import mirror as tasks_mirror
@@ -79,7 +83,7 @@ async def _customer():
     await _wipe()
 
 
-def _job(sender: str, kind: str, payload: dict, site: str = "BRI") -> QuestionJob:
+def _job(sender: str, kind: str, payload: dict, site: str | None = "BRI") -> QuestionJob:
     names = {"u-adm": "Ada Admin", "u-sam": "Sam Super", "u-pat": "Pat Picker",
              "u-lee": "Lee London"}
     return QuestionJob(job_id=f"j-{uuid.uuid4()}", tenant_id="t", customer_code=CC,
@@ -89,9 +93,9 @@ def _job(sender: str, kind: str, payload: dict, site: str = "BRI") -> QuestionJo
                        command=Command(kind=kind, by=sender, payload=payload))
 
 
-async def _run(sender: str, kind: str, payload: dict, mirror=None, site: str = "BRI"):
+async def _run(sender: str, kind: str, payload: dict, mirror=None, site: str | None = "BRI", run_query=None):
     return await commands.run(_job(sender, kind, payload, site),
-                              mirror=mirror or InMemoryMirrorWriter(), now=NOW)
+                              mirror=mirror or InMemoryMirrorWriter(), now=NOW, run_query=run_query)
 
 
 async def _proposals(**where) -> list[TeamsTaskProposal]:
@@ -421,3 +425,111 @@ async def test_the_shape_of_a_proposal_in_the_row():
     assert {k: waiting[k] for k in ("title", "from_name", "when_text", "query_text", "kind")} == {
         "title": "Open picks", "from_name": "Ada Admin", "when_text": "Every weekday at 14:00",
         "query_text": "how many picks are open", "kind": "schedule"}
+
+
+# ==================================================== 6. the view (chunk 312)
+# The page sends the context bar's site in the payload and the job itself names none, as the
+# Teams tab does; "All sites" sends no site at all.
+
+
+async def _accept_from(receiver: str, sender: str, view: dict) -> TeamsTask:
+    await _run(sender, "task_propose", {**ROUTINE, "to": [receiver]}, site=None)
+    proposal = (await _proposals(receiver_object_id=receiver))[0]
+    await _run(receiver, "task_proposal_answer",
+               {"proposal_id": str(proposal.id), "accept": True, **view}, site=None)
+    return (await _tasks(receiver))[0]
+
+
+def _asking(seen: list):
+    async def run_query(task, site_ids=None):
+        seen.append(site_ids)
+        return {"answer": "42 open", "blocks": []}
+    return run_query
+
+
+async def _legacy(owner: str, name: str, site_id: str | None = None) -> TeamsTask:
+    """A routine saved before routines had a scope: no company and no saved sites."""
+    async with async_session() as db:
+        task = await store.create(db, CC, owner_object_id=owner, owner_name=name, kind="schedule",
+                                  title="Old picks", when=dict(WEEKDAYS_14), tz=TZ, now=NOW,
+                                  query_text="how many picks are open", site_id=site_id)
+        await db.commit()
+    return task
+
+
+async def _run_now(owner: str, task: TeamsTask, view: dict, seen: list):
+    return await _run(owner, "task_update", {"task_id": str(task.id), "action": "run_now", **view},
+                      site=None, run_query=_asking(seen))
+
+
+async def test_accepting_on_london_makes_a_london_routine():
+    task = await _accept_from("u-adm", "u-sam", {"site_id": "LON"})
+    assert (task.site_id, task.site_ids) == ("LON", ["LON"])
+
+
+async def test_accepting_on_all_sites_keeps_the_receivers_own_sites_as_before():
+    task = await _accept_from("u-adm", "u-sam", {})
+    assert (task.site_id, task.site_ids) == (None, ["BRI", "LON"])
+
+
+async def test_accepting_on_a_site_the_receiver_may_not_see_is_refused_and_saves_nothing():
+    with pytest.raises(Refused):
+        await _accept_from("u-sam", "u-adm", {"site_id": "LON"})
+    assert await _tasks("u-sam") == []
+    assert (await _proposals(receiver_object_id="u-sam"))[0].status == "waiting"
+
+
+async def test_run_now_from_brighton_reads_brighton_only():
+    task = await _accept_from("u-adm", "u-sam", {})
+    seen: list = []
+    out = await _run_now("u-adm", task, {"site_id": "BRI"}, seen)
+    assert out.text.startswith("ran · Open picks")
+    assert seen == [("BRI",)]
+
+
+async def test_run_now_from_all_sites_reads_the_saved_sites_as_before():
+    task = await _accept_from("u-adm", "u-sam", {})
+    seen: list = []
+    await _run_now("u-adm", task, {}, seen)
+    assert seen == [("BRI", "LON")]
+
+
+async def test_run_now_from_a_site_the_routine_is_not_about_is_refused():
+    task = await _accept_from("u-adm", "u-sam", {"site_id": "LON"})
+    seen: list = []
+    with pytest.raises(Refused) as refused:
+        await _run_now("u-adm", task, {"site_id": "BRI"}, seen)
+    assert "not about Brighton" in str(refused.value)
+    assert seen == []
+
+
+async def test_run_now_of_an_old_routine_from_brighton_reads_brighton_only():
+    task = await _legacy("u-adm", "Ada Admin")
+    seen: list = []
+    await _run_now("u-adm", task, {"site_id": "BRI"}, seen)
+    assert seen == [("BRI",)]
+
+
+async def test_run_now_of_an_old_routine_from_all_sites_reads_as_its_owner_as_before():
+    task = await _legacy("u-adm", "Ada Admin")
+    seen: list = []
+    await _run_now("u-adm", task, {}, seen)
+    assert seen == [None]
+
+
+async def test_run_now_of_an_old_routine_made_on_brighton_is_refused_from_london():
+    # old and new routines behave the same: one made on Brighton is not about London
+    task = await _legacy("u-adm", "Ada Admin", site_id="BRI")
+    seen: list = []
+    with pytest.raises(Refused) as refused:
+        await _run_now("u-adm", task, {"site_id": "LON"}, seen)
+    assert "not about London" in str(refused.value)
+    assert seen == []
+
+
+async def test_run_now_from_a_site_the_owner_may_not_see_is_refused():
+    task = await _legacy("u-sam", "Sam Super")
+    seen: list = []
+    with pytest.raises(Refused):
+        await _run_now("u-sam", task, {"site_id": "LON"}, seen)
+    assert seen == []

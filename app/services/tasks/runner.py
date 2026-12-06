@@ -91,7 +91,8 @@ async def freeze_scope(db: AsyncSession, task: TeamsTask, *, view_site_id: str |
 
     (saved Brighton + Bicester, owner lost Bicester) -> Frozen("915", ("BRI",)) ;
     (by hand from the Brighton view) -> Frozen("915", ("BRI",)) ; (by hand from London) -> ValueError ;
-    (owner lost every saved site) -> Frozen(reason="its owner no longer has access to ...")
+    (owner lost every saved site) -> Frozen(reason="its owner no longer has access to ...") ;
+    (saved before scopes, by hand from Brighton) -> Frozen("915", ("BRI",))
     """
     owner = await access.access_record_for(db, task.customer_code, task.owner_object_id)
     if owner is None or not owner.is_active:
@@ -102,18 +103,34 @@ async def freeze_scope(db: AsyncSession, task: TeamsTask, *, view_site_id: str |
     # Step 1: A routine saved before routines had a scope reads as its owner does; the run
     # still records the company it read and the one site it was made on, when it had one
     if decided.is_legacy:
-        return Frozen(await scoped_data.company_for(db, task.customer_code),
-                      (task.site_id,) if task.site_id else None)
+        company = await scoped_data.company_for(db, task.customer_code)
+        if not (is_by_hand and view_site_id):
+            return Frozen(company, (task.site_id,) if task.site_id else None)
+        # a run by hand of one stays inside the view too (chunk 312), so old and new routines
+        # behave the same: one made on Brighton is not about London
+        if task.site_id:
+            return Frozen(company, await _in_view(db, task, (task.site_id,), view_site_id))
+        if not owner.may_see(view_site_id) and owner.state("view_all_sites") != access.ALLOWED:
+            raise ValueError("its owner may not see that site")
+        return Frozen(company, (view_site_id,))
     sites = decided.site_ids
     # Step 2: A run by hand stays inside the view it was started from, and "All sites" means
     # all of the routine's own sites, never more
     if is_by_hand and view_site_id:
-        if view_site_id not in sites:
-            names = await scope_label.site_names(db, task.customer_code)
-            here = " or ".join([", ".join(names.get(s, s) for s in sites), scope_label.ALL_SITES])
-            raise ValueError(f"this routine is not about {names.get(view_site_id, view_site_id)}; open it from {here}")
-        sites = (view_site_id,)
+        sites = await _in_view(db, task, sites, view_site_id)
     return Frozen(task.company, sites)
+
+
+async def _in_view(db: AsyncSession, task: TeamsTask, sites: tuple[str, ...], view_site_id: str) -> tuple[str, ...]:
+    """The routine's sites cut down to the one site of the view, or why it is not about it.
+
+    (("BRI", "BIC"), "BRI") -> ("BRI",) ; (("BRI",), "LON") -> ValueError "this routine is not about London; ..."
+    """
+    if view_site_id not in sites:
+        names = await scope_label.site_names(db, task.customer_code)
+        here = " or ".join([", ".join(names.get(s, s) for s in sites), scope_label.ALL_SITES])
+        raise ValueError(f"this routine is not about {names.get(view_site_id, view_site_id)}; open it from {here}")
+    return (view_site_id,)
 
 
 async def _ask(run_query: RunQuery, task: TeamsTask, site_ids: tuple[str, ...] | None) -> dict[str, Any]:
@@ -373,7 +390,6 @@ async def purge_once(*, retention_days: int, session_factory=None, now: datetime
         gone = await store.purge_runs_before(db, now - timedelta(days=retention_days))
         await db.commit()
     return gone
-
 
 
 async def tick(mirror: MirrorWriter | None, *, run_query: RunQuery | None, enqueue=None,

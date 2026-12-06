@@ -173,16 +173,18 @@ async def _proposal(db: AsyncSession, job: QuestionJob, record: access.AccessRec
             await _audit(db, job, actor, "task.proposal.declined", str(proposal.id), now, f"{actor.name}: {text}")
             return text, proposal, None, [proposal.sender_object_id]
         # Accepting makes a routine of the receiver's own, so it is checked as their own is:
-        # their right to ask at their site, and the room they have left
+        # their right to ask at the site they accept it on, and the room they have left
+        site_id = _view_site(record, payload, job)
         if proposal.status == "waiting":
             if proposal.fields.get("kind") == "schedule" or proposal.fields.get("query_text"):
-                decision = access.decide(record, "ask", job.site_id)
+                decision = access.decide(record, "ask", site_id)
                 if not decision.is_allowed:
                     raise Refused(decision.reason or "you cannot schedule questions")
             await _check_room(db, record)
-        # the copy is saved with the receiver's own company and sites, as their own routine is
-        company, site_ids = await routine_scope.saved_for(db, record, job.customer_code, job.site_id)
-        task = await proposals.accept(db, proposal, site_id=job.site_id, tz=tz, now=now,
+        # the copy is saved with the receiver's own company and the sites of the view it was
+        # accepted on, as their own routine made there is (chunk 312)
+        company, site_ids = await routine_scope.saved_for(db, record, job.customer_code, site_id)
+        task = await proposals.accept(db, proposal, site_id=site_id, tz=tz, now=now,
                                       company=company, site_ids=site_ids)
         text = f"added to your routines · {store.task_payload(task, tz)['when_text']} · {task.title}"
         await _audit(db, job, actor, "task.proposal.accepted", str(proposal.id), now,
@@ -190,6 +192,24 @@ async def _proposal(db: AsyncSession, job: QuestionJob, record: access.AccessRec
         return text, task, None, [proposal.sender_object_id]
     except ValueError as exc:
         raise Refused(str(exc))
+
+
+def _view_site(record: access.AccessRecord, payload: dict, job: QuestionJob) -> str | None:
+    """The one site selected in the person's view when they acted, or None for All sites.
+
+    (payload BRI) -> "BRI" ; (no site in payload, job on BRI) -> "BRI" ; ("all" or none) -> None ;
+    (LON for a person of Brighton only) -> Refused
+    """
+    # Step 1: The page sends the context bar's site with the command; a job from elsewhere may
+    # name it itself, and "All sites" is no single site, so it never narrows anything
+    site_id = payload.get("site_id") or job.site_id
+    if not site_id or site_id == access.ALL_SITES:
+        return None
+    # Step 2: Refuse a site the person may not see, otherwise a forged payload would save or run
+    # a routine about a site outside their access
+    if not record.may_see(site_id) and record.state("view_all_sites") != access.ALLOWED:
+        raise Refused(f"site {site_id} is outside your sites")
+    return str(site_id)
 
 
 async def _template(db: AsyncSession, job: QuestionJob, record: access.AccessRecord, actor: access.Actor,
@@ -411,8 +431,9 @@ async def _routine_action(db: AsyncSession, job: QuestionJob, record: access.Acc
         # the runner; the clock is untouched, the answer is the receipt's line
         if task.status not in ("active", "paused"):
             raise Refused("that routine has ended; plan it again first")
+        view_site_id = _view_site(record, payload, job)
         if task.query_text:
-            decision = access.decide(record, "ask", task.site_id)
+            decision = access.decide(record, "ask", view_site_id or task.site_id)
             if not decision.is_allowed:
                 raise Refused(decision.reason or "you cannot run questions")
             if run_query is None:
@@ -420,7 +441,7 @@ async def _routine_action(db: AsyncSession, job: QuestionJob, record: access.Acc
         # the run stays inside the view it was started from: the site selected, or All sites
         try:
             run = await runner.run_by_hand(db, task, actor_object_id=actor.object_id, actor_name=actor.name,
-                                           now=now, run_query=run_query, view_site_id=job.site_id)
+                                           now=now, run_query=run_query, view_site_id=view_site_id)
         except ValueError as exc:
             raise Refused(str(exc))
         first_line = (run.text or run.error or "").strip().split("\n", 1)[0][:160]
@@ -470,4 +491,3 @@ async def _routine_action(db: AsyncSession, job: QuestionJob, record: access.Acc
         decision="allowed", subject_kind="task", subject_id=str(task.id), site_id=task.site_id, request_id=job.job_id,
         text=f"{actor.name or actor.object_id}: {text}", detail=detail, at=now)
     return text, task, undo
-
