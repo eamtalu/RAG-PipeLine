@@ -22,7 +22,7 @@ from app.persistence.models.access import (
     TeamsUserSite,
 )
 from app.services.access.authorization import matrix as matrix_file
-from app.services.access.authorization.matrix import ALLOWED, NO, WITH_APPROVAL
+from app.services.access.authorization.matrix import ALLOWED, NO
 
 ALL_SITES = "all"
 
@@ -110,8 +110,9 @@ def decide(record: AccessRecord | None, capability: str, site_id: str | None = N
     ('allowed', 'refused')
     >>> decide(r, "view_all_sites", "all").outcome, decide(r, "approve").outcome
     ('refused', 'refused')
-    >>> decide(None, "ask").outcome
-    'refused'
+    >>> decide(None, "ask").outcome, decide(AccessRecord("c", "u", "U", "supervisor", "Supervisor",
+    ...     "active", False, ("BRI",), {"ask": "maybe"}), "ask").outcome
+    ('refused', 'refused')
     """
     # Step 1: No record, or a person switched off, may do nothing, so a deactivated leaver is
     # locked out the moment the record is rewritten
@@ -121,9 +122,11 @@ def decide(record: AccessRecord | None, capability: str, site_id: str | None = N
         return Decision("refused", f"user is {record.status}")
     # Step 2: The capability's own state decides, except that a site outside the person's scope
     # is a refusal unless the capability is the one that widens the scope (view_all_sites)
-    # (chunk 277: "with approval" was removed, so a stray one decides as No, never as a request)
+    # (chunk 277: "with approval" was removed, so a stray one decides as No, never as a request;
+    # chunk 310: only "allowed" allows, otherwise a typo or an undefined value in a stored cell or
+    # override would quietly grant the capability)
     state = record.state(capability)
-    if state in (NO, WITH_APPROVAL):
+    if state != ALLOWED:
         return Decision("refused", f"{capability} is not allowed for {record.role_name}")
     if site_id is not None and capability != "view_all_sites" and not record.may_see(site_id):
         if record.state("view_all_sites") == ALLOWED:
