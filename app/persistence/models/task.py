@@ -80,6 +80,10 @@ class TeamsTask(Base):
     #: The group a schedule posts to (step 12); None for "me".
     target_group_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("notification_groups.id", ondelete="SET NULL"), nullable=True)
+    #: chunk 306c: the one Teams channel a schedule posts to, chosen directly (Post to Teams); None =
+    #: off. Old routines keep `target_group_id` until they are moved.
+    target_channel_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("customer_notification_channels.id", ondelete="SET NULL"), nullable=True)
     show_as: Mapped[str] = mapped_column(String(16), nullable=False, default="table", server_default="table")
     until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_via: Mapped[str] = mapped_column(String(16), nullable=False, default="tab", server_default="tab")

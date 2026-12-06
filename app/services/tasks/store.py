@@ -23,7 +23,7 @@ ACTIONS = ("pause", "resume", "run_now", "done", "skip", "stop", "delete", "edit
 #: handled by the runner and commands.py (they write a ledger row or make a new task)
 ROW_ACTIONS = ("pause", "resume", "stop", "delete", "edit", "repeat")
 EDITABLE = ("title", "note", "when", "query_text", "skip_if", "target", "show_as", "until", "site_id", "target_group_id",
-            "notify_bell")
+            "notify_bell", "target_channel_id")
 
 
 async def create(db: AsyncSession, customer_code: str, *, owner_object_id: str, owner_name: str | None,
@@ -32,6 +32,7 @@ async def create(db: AsyncSession, customer_code: str, *, owner_object_id: str, 
                  skip_if: dict | None = None, target: str = "me", show_as: str = "table",
                  until: datetime | None = None, created_via: str = "tab", source: dict | None = None,
                  target_group_id=None, notify_bell: bool = True, company: str | None = None,
+                 target_channel_id=None,
                  site_ids: list[str] | None = None) -> TeamsTask:
     """A new task with its first firing booked; ValueError for a spec or field that is wrong.
     `company` and `site_ids` are the scope it is saved with (chunk 296, `scope.saved_for`).
@@ -60,6 +61,7 @@ async def create(db: AsyncSession, customer_code: str, *, owner_object_id: str, 
                      query_text=(query_text or "").strip() or None, skip_if=skip_if, target=target,
                      show_as=show_as, until=until, created_via=created_via, source=dict(source or {}),
                      target_group_id=_uuid_or_none(target_group_id), notify_bell=bool(notify_bell),
+                     target_channel_id=_uuid_or_none(target_channel_id),
                      created_at=now, updated_at=now)
     db.add(task)
     await db.flush()
@@ -185,7 +187,7 @@ def apply(task: TeamsTask, action: str, fields: dict[str, Any], *, now: datetime
                 value = datetime.fromisoformat(str(value).replace("Z", "+00:00")) if value else None
             if name == "title" and not str(value or "").strip():
                 raise ValueError("a task needs a title")
-            if name == "target_group_id":
+            if name in ("target_group_id", "target_channel_id"):
                 value = _uuid_or_none(value)
             if name == "notify_bell":
                 value = bool(value)
@@ -291,6 +293,7 @@ def task_payload(task: TeamsTask, tz: ZoneInfo, *, names: Mapping[str, str] | No
         "next_fire_at": _iso(task.next_fire_at), "last_fired_at": _iso(task.last_fired_at),
         "fire_count": task.fire_count, "query_text": task.query_text, "skip_if": task.skip_if,
         "target": task.target, "target_group_id": str(task.target_group_id) if task.target_group_id else None,
+        "target_channel_id": str(task.target_channel_id) if task.target_channel_id else None,
         "show_as": task.show_as, "until": _iso(task.until),
         "created_via": task.created_via, "source": dict(task.source or {}), "last_result": _without_blocks(task.last_result),
         "proposed_by": task.proposed_by, "proposed_by_name": task.proposed_by_name,
@@ -306,7 +309,7 @@ def _uuid_or_none(value):
     try:
         return uuid.UUID(str(value))
     except ValueError:
-        raise ValueError("target_group_id is not a group id")
+        raise ValueError("that is not a group or channel id")
 
 
 def _iso(value: datetime | None) -> str | None:

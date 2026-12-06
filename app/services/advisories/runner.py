@@ -109,6 +109,27 @@ def notification_for(row, customer_code: str, *, route: Route | None = None) -> 
     )
 
 
+async def _fire_triggers(db: AsyncSession, row, *, now: datetime, tz, enqueue) -> int:
+    """The check triggers' tellings for one new issue; one failing never stops the tick."""
+    from app.services.triggers import firing  # the triggers build their card from notification_for
+
+    try:
+        async with db.begin_nested():
+            return await firing.fire(db, row, now=now, tz=tz, enqueue=enqueue)
+    except Exception:
+        logger.exception("triggers for advisory %s not fired", row.id)
+        return 0
+
+
+async def _trigger_summaries(db: AsyncSession, customer_code: str, *, now: datetime, tz, enqueue) -> None:
+    from app.services.triggers import firing
+
+    try:
+        await firing.summaries_due(db, customer_code, now=now, tz=tz, enqueue=enqueue)
+    except Exception:
+        logger.exception("trigger summaries for %s not sent", customer_code)
+
+
 async def _announce(enqueue, event: NotificationEvent, what: str) -> bool:
     """Hand one card to the outbox; False (and a log line) when the outbox refused it, so one bad
     card never stops the tick."""
@@ -134,7 +155,9 @@ async def notify(db: AsyncSession, customer_code: str, *, now: datetime, enqueue
         takers = await groups_store.takers(db, customer_code, routing.topic_of(row.agent), row.severity,
                                            advisory_id=row.id)
         row.notified_at = now
+        # chunk 306c: check triggers too, after the groups (below) for each issue; here when no group takes it
         if not takers:
+            await _fire_triggers(db, row, now=now, tz=tz, enqueue=enqueue)
             continue
         admission = await caps.admit(db, customer_code, takers, row.id, now=now)
         route = groups_store.route_of(admission.sent)
@@ -145,11 +168,15 @@ async def notify(db: AsyncSession, customer_code: str, *, now: datetime, enqueue
         for view in admission.notice_due:
             if view.channel_ids:
                 await _announce(enqueue, caps.notice_for(view, customer_code, now=now, tz=tz), f"cap notice {view.group.name}")
+        # chunk 306c: the check triggers, after the groups, so a channel a group just posted to is
+        # skipped as "already posted"
+        await _fire_triggers(db, row, now=now, tz=tz, enqueue=enqueue)
     # Step 3: Once an hour is over, what each group held in it goes out as one card; the ledger
     # line is written before the send, so a tick that dies here never repeats the summary
     for summary in await caps.summaries_due(db, customer_code, now=now):
         if summary.view.channel_ids:
             await _announce(enqueue, caps.summary_for(summary, customer_code, tz=tz), f"cap summary {summary.view.group.name}")
+    await _trigger_summaries(db, customer_code, now=now, tz=tz, enqueue=enqueue)
     await db.flush()
     return sent
 

@@ -19,6 +19,7 @@ from app.services.ask import demo as demo_actions
 from app.services.ask import forms as ask_forms
 from app.services.tasks import commands as task_commands
 from app.services.groups import commands as group_commands
+from app.services.triggers import commands as trigger_commands
 from app.services.watchlist import commands as watch_commands
 from app.services.preferences import commands as preference_commands
 from app.services.teams.contracts import ACCESS_COMMAND_KINDS, QuestionJob
@@ -102,6 +103,9 @@ async def run_command(job: QuestionJob, *, run_query=None) -> str:
     # the watchlist (step 14) lives with the watchlist service
     if command.kind in watch_commands.KINDS:
         return await watch_commands.run(job)  # a CommandOutcome: the line, a receipt or a choice
+    # a person's check triggers (Phase 4) live with the triggers service
+    if command.kind in trigger_commands.KINDS:
+        return await trigger_commands.run(job)  # a CommandOutcome: the line and the receipt
     # the groups and channels (step 12) live with the groups service
     if command.kind in group_commands.KINDS:
         return await group_commands.run(job)  # a CommandOutcome: the line and the receipt

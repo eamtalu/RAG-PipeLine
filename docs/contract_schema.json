@@ -174,6 +174,12 @@
       "sk": "USER#{user_id}#TESTMODE",
       "ttl_seconds": null
     },
+    "user_triggers": {
+      "is_company_keyed": false,
+      "pk": "EYE#{customer_code}",
+      "sk": "USER#{user_id}#TRIGGERS",
+      "ttl_seconds": null
+    },
     "user_watches": {
       "is_company_keyed": false,
       "pk": "EYE#{customer_code}",
@@ -1755,7 +1761,10 @@
                 "role_set",
                 "role_retire",
                 "test_mode_set",
-                "test_mode_clear"
+                "test_mode_clear",
+                "trigger_set",
+                "trigger_switch",
+                "trigger_delete"
               ],
               "title": "Kind",
               "type": "string"
@@ -1916,5 +1925,5 @@
       "type": "object"
     }
   },
-  "revision": "3.46"
+  "revision": "3.47"
 }

@@ -311,6 +311,10 @@ async def _create(db: AsyncSession, job: QuestionJob, record: access.AccessRecor
                                                    group_id=payload.get("target_group_id"))
         if refusal:
             raise Refused(f"this routine cannot post there: {refusal}")
+    # Step 4b (chunk 306c): Post to Teams picks one channel directly; it must be open to the owner now
+    if payload.get("target_channel_id"):
+        await _check_channel(db, job.customer_code, actor.object_id, payload["target_channel_id"], kind=kind,
+                             company=company, site_ids=site_ids)
     try:
         task = await store.create(
             db, job.customer_code, owner_object_id=actor.object_id, owner_name=actor.name, kind=kind,
@@ -318,6 +322,7 @@ async def _create(db: AsyncSession, job: QuestionJob, record: access.AccessRecor
             note=payload.get("note"), site_id=site_id, query_text=payload.get("query_text"),
             skip_if=payload.get("skip_if"), target=str(payload.get("target") or "me"),
             show_as=str(payload.get("show_as") or "table"), target_group_id=payload.get("target_group_id"),
+            target_channel_id=payload.get("target_channel_id"),
             # ticked unless the person unticked it (chunk 255)
             notify_bell=bool(payload.get("notify_bell", True)),
             until=datetime.fromisoformat(str(until).replace("Z", "+00:00")) if until else None,
@@ -332,6 +337,19 @@ async def _create(db: AsyncSession, job: QuestionJob, record: access.AccessRecor
         decision="allowed", subject_kind="task", subject_id=str(task.id), site_id=site_id, request_id=job.job_id,
         text=f"{actor.name or actor.object_id} set {text}", detail={"when": task.when, "via": task.created_via}, at=now)
     return text, task, {"task_id": str(task.id), "action": "delete"}
+
+
+async def _check_channel(db: AsyncSession, customer_code: str, object_id: str, channel_id, *, kind: str,
+                         company: str | None, site_ids) -> None:
+    """Refuse a channel the owner may not post this routine's scope to; only a schedule posts."""
+    from app.services.triggers import eligibility
+
+    if kind != "schedule":
+        raise Refused("only a scheduled report posts to Teams")
+    problem = await eligibility.channel_problem(db, customer_code, object_id, channel_id, company=company,
+                                                site_ids=site_ids)
+    if problem:
+        raise Refused(f"this routine cannot post there: {problem}")
 
 
 async def _update(db: AsyncSession, job: QuestionJob, record: access.AccessRecord, actor: access.Actor,
@@ -361,6 +379,10 @@ async def _update(db: AsyncSession, job: QuestionJob, record: access.AccessRecor
         parsed = (forms.reminder_from_form(values, tz=tz) if fields["form_id"] == "new_reminder"
                   else forms.schedule_from_form(values, tz=tz, groups=await sendable_groups(db, job.customer_code, actor.object_id)))
         fields = {k: v for k, v in parsed.items() if k in store.EDITABLE}
+    # chunk 306c: a newly chosen channel must be one the owner may post the routine's scope to now
+    if action == "edit" and fields.get("target_channel_id"):
+        await _check_channel(db, job.customer_code, actor.object_id, fields["target_channel_id"], kind=task.kind,
+                             company=task.company, site_ids=task.site_ids)
     # bringing a routine back to life needs room like a new one does
     if action in ("resume", "repeat") and task.status != "active":
         await _check_room(db, record)

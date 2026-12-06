@@ -33,7 +33,10 @@ KINDS = ("routine_ran", "routine_paused", "reminder_due", "watch_alert", "user_w
          "access_restored",
          # chunk 298: a result was made and then not delivered, because access or the channel's
          # scope changed in between; the notice carries the scope's label and no figures
-         "routine_not_delivered")
+         "routine_not_delivered",
+         # chunk 306c: a check trigger told its owner (Notify me), or could not post to its channel and
+         # says why without the result
+         "trigger_fired", "trigger_not_posted")
 #: The kinds People shows as a person's welcome.
 WELCOME_KINDS = ("user_welcome", "access_restored")
 #: queued: waiting to be handed to the edge; sent: Microsoft took it; refused: it said no (not
