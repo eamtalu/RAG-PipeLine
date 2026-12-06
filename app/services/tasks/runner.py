@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.persistence.models.advisory import Advisory
 from app.persistence.models.analytics_at_risk import AnalyticsAtRiskDelivery
+from app.persistence.models.notification import CustomerNotificationChannel
 from app.persistence.models.task import TeamsTask, TeamsTaskRun
 from app.persistence.repositories.customer_repository import get_customer_timezone
 from app.services import access, scoped_data
@@ -183,9 +184,13 @@ async def fire(db: AsyncSession, task: TeamsTask, *, now: datetime, tz: ZoneInfo
                     blocks = list(answer.get("blocks") or [])
                     run.trace_id = answer.get("trace_id")
                 run.outcome, run.text, run.blocks = "sent", text, blocks
+                # Step 1a (chunk 306c): a schedule with Post to Teams goes to its one chosen channel,
+                # after asking again whether the owner may post the run's scope there
+                if task.kind == "schedule" and task.target_channel_id is not None and enqueue is not None:
+                    await _post_to_channel(db, task, run, text, blocks, now=now, enqueue=enqueue)
                 # Step 1b: A schedule aimed at a group goes to that group's channels; a group
                 # that is gone or switched off means nothing is posted (the ledger still says sent)
-                if task.kind == "schedule" and task.target == "channel" and enqueue is not None:
+                elif task.kind == "schedule" and task.target == "channel" and enqueue is not None:
                     # Step 1c: The destination is checked apart from the owner and the scope
                     # (chunk 298): the group must still be approved for the run's company and
                     # cover every site it read. Otherwise nothing is posted, the output is
@@ -217,6 +222,36 @@ async def fire(db: AsyncSession, task: TeamsTask, *, now: datetime, tz: ZoneInfo
                 now=now)
     await db.flush()
     return run
+
+
+async def _post_to_channel(db: AsyncSession, task: TeamsTask, run: TeamsTaskRun, text: str, blocks: list, *,
+                           now: datetime, enqueue) -> None:
+    """Post one run to the routine's chosen channel, or say why not without the result (chunk 306c).
+
+    The owner losing the run's scope throws the result away, as a group post does; a channel the owner
+    may no longer post to keeps the result in Results and only skips the post.
+    """
+    from app.services.triggers import eligibility
+
+    # Step 1: The owner first: without the run's scope the result is not theirs to keep or send
+    refusal = await delivery.check_owner(db, run, task)
+    if refusal:
+        await delivery.discard(db, run, task, refusal, now=now)
+        return
+    # Step 2: The channel: the owner's posting rights and its scope, right before sending
+    problem = await eligibility.channel_problem(db, task.customer_code, task.owner_object_id,
+                                                task.target_channel_id, company=run.company, site_ids=run.site_ids)
+    if problem:
+        channel = await db.get(CustomerNotificationChannel, task.target_channel_id)
+        await bell.queue(db, task.customer_code, object_id=task.owner_object_id, kind=delivery.NOT_DELIVERED,
+                         subject_id=f"post:{run.id}", title=f"{task.title}: not posted to Teams",
+                         text=f"Not posted to {channel.name if channel else 'its channel'}, because "
+                              f"{eligibility.reason_for_owner(problem)}. The result is in Results.",
+                         tab="routines", now=now)
+        return
+    label = scope_label.text(run.company, run.site_ids, names=await scope_label.site_names(db, task.customer_code))
+    await enqueue(notification_for(task, text, blocks, route=Route(channel_ids=(str(task.target_channel_id),)),
+                                   run_id=str(run.id), label=label))
 
 
 async def _ring(db: AsyncSession, task: TeamsTask, run: TeamsTaskRun, *, has_just_paused: bool,

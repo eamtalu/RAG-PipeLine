@@ -57,6 +57,11 @@ Row types so far:
   [{id, title, kind, query_text, note, show_as, when, when_text, company, site_ids (null = every
   site), scope_label, published_by_name, published_at}]}. Rewritten after every template command
   and by the sweep. A template is not a routine: nothing in the row runs.
+- user_triggers (Phase 4, 3.47): one person's check triggers and what they may choose, {as_of,
+  can_post, checks: [{id, name, area}], channels: [{id, name, scope_label}] (only the channels the
+  person may post to now), triggers: [{id, check_id, check_name, min_severity, days, all_sites,
+  site_ids, scope_label, notify_me, channel: {id, name, scope_label} | null, enabled, fired_today,
+  last_fired_at}]}. Rewritten after every trigger command and by the sweep.
 - user_test_mode (step 90, 3.46): whether one person is looking at test data, {space, company,
   name, label, since} while they are and {} when they are on live data. Only the backend writes it,
   after a test_mode_set or test_mode_clear command; the edge reads the test space's rows for that
@@ -212,6 +217,10 @@ KEY_LAYOUT: dict[str, KeySpec] = {
     #: program step 2: one row per person with their preferences, resolved and their own
     "user_prefs": KeySpec(
         pk=f"{KEY_PREFIX}#{{customer_code}}", sk="USER#{user_id}#PREFS", ttl_seconds=None
+    ),
+    #: Phase 4: one row per person with their check triggers and the channels they may choose
+    "user_triggers": KeySpec(
+        pk=f"{KEY_PREFIX}#{{customer_code}}", sk="USER#{user_id}#TRIGGERS", ttl_seconds=None
     ),
     #: step 90: whether one person is looking at test data, and which company; until they go back
     "user_test_mode": KeySpec(

@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, model_validator
 #: Logged by both sides at start-up, so an operator can see which revision each runs. The
 #: schema_version fields below stay: every addition since v2 is optional, so an older side
 #: ignores what it does not know and a newer side fills in defaults.
-CONTRACT_REVISION = "3.46"
+CONTRACT_REVISION = "3.47"
 
 
 def _now() -> datetime:
@@ -125,6 +125,10 @@ def _now() -> datetime:
 #: test_mode_set {company} (step 90: look at the linked test space's company, an Admin only, the
 #:   company enabled there; stays until test_mode_clear) and test_mode_clear {} (back to live data).
 #:   Each is one audit line; the backend rewrites the person's user_test_mode row.
+#: trigger_set {trigger_id?, check_id, min_severity (high | medium), days (any | weekdays), all_sites,
+#:   site_ids, notify_me, channel_id (null = Post to Teams off), enabled}, trigger_switch {trigger_id,
+#:   enabled}, trigger_delete {trigger_id} (Phase 4, 3.47: a person's check triggers; refused in Test;
+#:   the backend checks the check, the sites and the channel and rewrites user_triggers).
 ACCESS_COMMAND_KINDS = (
     "access_set_user",
     "access_deactivate_user",
@@ -169,6 +173,9 @@ ACCESS_COMMAND_KINDS = (
     "role_retire",
     "test_mode_set",
     "test_mode_clear",
+    "trigger_set",
+    "trigger_switch",
+    "trigger_delete",
 )
 
 
@@ -227,6 +234,9 @@ class Command(BaseModel):
         "role_retire",
         "test_mode_set",
         "test_mode_clear",
+        "trigger_set",
+        "trigger_switch",
+        "trigger_delete",
     ]
     #: The at-risk fields; required for the two at-risk kinds, checked by the backend's runner.
     delivery_number: str | None = Field(default=None, max_length=64)

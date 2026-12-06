@@ -48,6 +48,7 @@ from app.services.watchlist import ask_hooks
 from app.services.watchlist import mirror as watch_mirror
 from app.services.watchlist import runner as watch_runner
 from app.services.groups import mirror as groups_mirror
+from app.services.triggers import mirror as triggers_mirror
 from app.services.groups import store as groups_store
 from app.services.teams import bell
 from app.services.notifications import dispatcher as notifications
@@ -513,6 +514,8 @@ async def _access_loop(stop: asyncio.Event) -> None:
             for code in written:
                 await ask_mirror.mirror_catalogue(mirror, code, tracker=tracker)
             await groups_mirror.sweep_once(mirror, tracker=tracker)
+            # Phase 4: each person's triggers, what they fired today and the channels they may pick
+            await triggers_mirror.sweep_once(mirror, tracker=tracker)
             # step 90: who looks at test data, put right within a minute if a switch's write was lost
             await test_mirror.sweep_once(mirror, tracker=tracker)
         except Exception:

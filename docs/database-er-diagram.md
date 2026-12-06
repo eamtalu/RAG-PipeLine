@@ -70,6 +70,9 @@ erDiagram
     customers ||--o{ tenant_companies : "carries the companies"
     customers ||--o{ customers : "test space of"
     customers ||--o{ teams_test_modes : "people looking at test data"
+    customers ||--o{ teams_triggers : "people's check triggers"
+    teams_triggers ||--o{ teams_trigger_firings : "fired on issues"
+    customer_notification_channels ||--o{ teams_triggers : "posted to by (SET NULL)"
 
     notification_events ||--o{ notification_deliveries : "fans out to"
     customer_notification_channels ||--o{ notification_deliveries : "sent via"
@@ -91,6 +94,7 @@ erDiagram
     customers ||--o{ tenant_sites : "FK (enforced)"
     customers ||--o{ tenant_companies : "FK (enforced)"
     customers ||--o{ teams_test_modes : "FK (enforced)"
+    customers ||--o{ teams_triggers : "FK (enforced)"
     customers ||..o{ teams_conversation_turns : "soft"
     customers ||..o{ agent_runs : "soft"
     customers ||..o{ agent_traces : "soft"
@@ -1433,6 +1437,8 @@ A routine's result is posted to a group only when it is that company's and insid
 A result that was made and then not delivered, because its owner or its destination lost the scope meanwhile, is discarded and its owner is told with a `teams_notifications` row of kind `routine_not_delivered`, which carries the scope label and no figure.
 Since chunk 299 (5 Dec 2026, migration `a2c8e0f4b6d9`) an Admin publishes a routine as a template: a row in `teams_task_templates` for one company, for every site (`site_ids` NULL) or for the sites listed.
 A template is not a routine: no row of it is claimed by the routine clock, and it names no owner, no destination and no site of its publisher.
+Since chunk 306c (6 Dec 2026, migration `d9a3c5e7f1b4`, Phase 4 Triggers) a person may keep check triggers: `teams_triggers` says which issue-based check, how severe (High only or Medium or higher), which days and sites, and whether it tells its owner and/or posts to one channel; `teams_trigger_firings` has one row per trigger and issue, so nothing is told twice, and an owner's triggers on one channel share five cards an hour.
+A scheduled report may post to one chosen channel (`teams_tasks.target_channel_id`).
 Since step 90 (5 Dec 2026, migration `b4d6f8a0c2e5`) an Admin can look at a company of the linked test space instead of live data: one `teams_test_modes` row per person of the live space while they do, naming the test space and the company, kept until they go back to live.
 It has two enforced foreign keys to `customers`: the live space (`customer_code`) and the test space (`test_space`).
 `tenant_companies.last_tested_at` is when someone last chose that test company ("Last used"), and `teams_conversation_turns.test_label` ("Test · 940") marks an answer read from test data, so the history says so and the agent's memory never mixes test and live turns.
@@ -1516,6 +1522,37 @@ erDiagram
         string test_space FK "the linked test space -> customers.customer_code (CASCADE)"
         string company "the test company looked at, enabled in test_space"
         datetime started_at
+    }
+
+    teams_triggers {
+        uuid id PK
+        string customer_code FK "customers (CASCADE)"
+        string company "the company it was made in; only issues of it fire it"
+        string owner_object_id "Entra object id of whoever made it; only they change it"
+        string check_id "one of the four issue-based checks"
+        string min_severity "high (High only) | medium (Medium or higher)"
+        string days "any | weekdays"
+        bool all_sites
+        jsonb site_ids "while all_sites is false"
+        bool notify_me "the owner's bell"
+        uuid channel_id FK "customer_notification_channels; SET NULL; null = Post to Teams off"
+        bool enabled
+        string created_by
+        datetime created_at
+        datetime updated_at
+    }
+
+    teams_trigger_firings {
+        uuid id PK
+        uuid trigger_id FK "teams_triggers (CASCADE); unique with advisory_id"
+        string customer_code "soft tenant key"
+        uuid advisory_id "the issue (soft)"
+        string owner_object_id "the cap is shared per owner and channel"
+        uuid channel_id "the channel when it fired (soft)"
+        string bell "sent | skipped | off"
+        string post "sent | held | already_posted | skipped | off"
+        string reason "why a telling was skipped; never the result"
+        datetime fired_at
     }
 
     tenant_site_places {
@@ -1710,6 +1747,7 @@ erDiagram
         jsonb skip_if "advisory or delivery that makes it pointless"
         string target "me | channel"
         uuid target_group_id FK "notification_groups; SET NULL"
+        uuid target_channel_id FK "customer_notification_channels; SET NULL; the one channel a schedule posts to (chunk 306c)"
         string show_as "table | chart | summary"
         datetime until
         string created_via "tab | ask | advisory"
@@ -2020,6 +2058,7 @@ erDiagram
     notification_groups ||--o{ notification_group_sites : "is about"
     tenant_sites ||..o{ notification_group_sites : "named by (site_id)"
     notification_groups ||--o{ teams_tasks : "target of (SET NULL)"
+    customer_notification_channels ||--o{ teams_tasks : "posted to by (SET NULL)"
     customers ||--o{ advisory_announcements : "announcement ledger of"
     notification_groups ||--o{ advisory_announcements : "sent or held by"
     advisories ||--o{ advisory_announcements : "announced as"
@@ -2161,6 +2200,10 @@ No table or column changed.
 | `notification_groups.id` | `notification_group_members.group_id` | CASCADE |
 | `notification_groups.id` | `notification_group_sites.group_id` | CASCADE |
 | `notification_groups.id` | `teams_tasks.target_group_id` | SET NULL |
+| `customer_notification_channels.id` | `teams_tasks.target_channel_id` | SET NULL |
+| `customers.customer_code` | `teams_triggers.customer_code` | CASCADE |
+| `customer_notification_channels.id` | `teams_triggers.channel_id` | SET NULL |
+| `teams_triggers.id` | `teams_trigger_firings.trigger_id` | CASCADE |
 | `customers.customer_code` | `advisory_announcements.customer_code` | CASCADE |
 | `notification_groups.id` | `advisory_announcements.group_id` | CASCADE |
 | `advisories.id` | `advisory_announcements.advisory_id` | CASCADE |

@@ -11,12 +11,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.persistence.models.notification import (CustomerNotificationChannel, NotificationChannelPoster,
                                                  NotificationChannelSite)
 from app.persistence.models.notification_group import NotificationGroup, NotificationGroupChannel
+from app.persistence.models.task import TeamsTask
+from app.persistence.models.teams_trigger import TeamsTrigger
 from app.persistence.models.tenant_company import ENABLED, TenantCompany
 from app.persistence.models.tenant_site import TenantSite
 from app.services import access
@@ -148,4 +150,13 @@ async def dependencies(db: AsyncSession, channel: CustomerNotificationChannel) -
         NotificationGroupChannel, NotificationGroupChannel.group_id == NotificationGroup.id).where(
         NotificationGroupChannel.channel_id == channel.id).order_by(NotificationGroup.name))).scalars()
     used += [f"Legacy group {name}" for name in names]
+    # chunk 306c: the triggers and scheduled reports that post here
+    triggers = await db.scalar(select(func.count()).select_from(TeamsTrigger).where(
+        TeamsTrigger.channel_id == channel.id)) or 0
+    routines = await db.scalar(select(func.count()).select_from(TeamsTask).where(
+        TeamsTask.target_channel_id == channel.id, TeamsTask.status != "stopped")) or 0
+    if triggers:
+        used.append(f"{triggers} trigger{'s' if triggers != 1 else ''}")
+    if routines:
+        used.append(f"{routines} scheduled report{'s' if routines != 1 else ''}")
     return used

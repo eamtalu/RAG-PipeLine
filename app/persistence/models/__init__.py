@@ -81,6 +81,7 @@ from app.persistence.models.task import (  # noqa: F401
     TeamsTaskTemplate,
 )
 from app.persistence.models.teams_notification import TeamsNotification  # noqa: F401
+from app.persistence.models.teams_trigger import TeamsTrigger, TeamsTriggerFiring  # noqa: F401
 from app.persistence.models.notification_group import (  # noqa: F401
     AdvisoryAnnouncement,
     NotificationGroup,
