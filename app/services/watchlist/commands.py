@@ -18,9 +18,10 @@ from app.persistence.models.watch import Watch
 from app.persistence.repositories.customer_repository import get_customer_timezone
 from app.services import access
 from app.services.teams.command_outcome import CommandOutcome, Refused, receipt
+from app.services.teams import scope_label
 from app.services.teams.contracts import QuestionJob
 from app.services.teams.mirror import MirrorWriter, build_mirror_writer_from_settings
-from app.services.watchlist import forms, registry, search, store
+from app.services.watchlist import forms, registry, search, site_scope, store
 from app.services.watchlist import mirror as watch_mirror
 from app.settings import settings
 
@@ -36,8 +37,8 @@ async def run(job: QuestionJob, *, session_factory=None, mirror: MirrorWriter | 
     With `db` the command runs and commits on that session (the Ask tools' own, step 14c), because
     a second session would wait on the rows the first one has not committed yet.
 
-    (watch_add delivery D-1) -> "Watching D-1 · Riverside Kitchens · 7 of 10 places used" + receipt with Undo ;
-    (11th) -> "Your watchlist is full (10 of 10)" + choice block ; (another site) -> Refused
+    (watch_add delivery D-1) -> "Watching D-1 · Riverside Kitchens · 7 of 10 used at Brighton" + receipt with Undo ;
+    (11th at Brighton) -> "Your watchlist is full at Brighton (10 of 10)" + choice block ; (another site) -> Refused
     """
     command = job.command
     if command is None or command.kind not in KINDS:
@@ -101,20 +102,28 @@ def _until(raw, now: datetime, tz: ZoneInfo) -> datetime | None:
     return at if at.tzinfo else at.replace(tzinfo=tz)
 
 
-def _places(db_used: int) -> str:
-    return f"{db_used} of {int(settings.teams_watches_limit)} places used"
+def places_text(used: dict[str, int], names: dict[str, str], limit: int) -> str:
+    """The places line of a new watch: the ten of each site it takes a place at.
+
+    >>> places_text({"BRI": 7}, {"BRI": "Brighton"}, 10)
+    '7 of 10 used at Brighton'
+    >>> places_text({"BRI": 3, "LON": 1}, {"BRI": "Brighton"}, 10), places_text({}, {}, 10)
+    ('3 of 10 used at Brighton · 1 of 10 used at LON', '')
+    """
+    return " · ".join(f"{n} of {limit} used at {names.get(site, site)}" for site, n in used.items())
 
 
-def full_choice(watches: list[Watch], limit: int, wanted: dict, label: str) -> dict:
-    """The swap state as a choice block: the person's watches quietest first, each carrying the
-    add that swaps it, and Never mind."""
+def full_choice(watches: list[Watch], limit: int, wanted: dict, label: str, site_name: str | None = None) -> dict:
+    """The swap state as a choice block: the full site's watches quietest first, each carrying
+    the add that swaps it, and Never mind."""
     options = [{
         "id": str(w.id), "label": w.label, "suggested": i == 0,
         "detail": (f"changed {w.last_changed_at.strftime('%H:%M')}" if w.last_changed_at else "never changed") + f" · {registry.status_text(w.last_status)}",
         "command": {"kind": "watch_add", "payload": {**wanted, "swap_watch_id": str(w.id), "via": "swap"}},
     } for i, w in enumerate(watches)]
     options.append({"id": "never_mind", "label": "Never mind", "detail": "", "suggested": False, "command": None})
-    return {"type": "choice", "question": f"Your watchlist is full ({limit} of {limit}). To watch {label}, stop watching one of these; the quietest are first.",
+    at = f" at {site_name}" if site_name else ""
+    return {"type": "choice", "question": f"Your watchlist is full{at} ({limit} of {limit}). To watch {label}, stop watching one of these; the quietest are first.",
             "options": options, "allow_typed": False}
 
 
@@ -133,7 +142,10 @@ async def _add(db: AsyncSession, job: QuestionJob, record: access.AccessRecord, 
                    "notify_bell": forms.bell_from_form(values), "via": payload.get("via") or "ask"}
     kind = str(payload.get("kind") or "").strip().lower()
     entity_id = str(payload.get("entity_id") or "").strip()
-    resolved = await search.resolve(db, job.customer_code, record, kind, entity_id, tz=tz)
+    # a product, location or zone is watched at the view's site (chunk 313); an older page sends
+    # the site on the job only, or not at all
+    view_site = payload.get("site_id") or job.site_id
+    resolved = await search.resolve(db, job.customer_code, record, kind, entity_id, tz=tz, site_id=view_site)
     alert = registry.clean_alert(resolved.kind, payload.get("alert"))
     until = _until(payload.get("until"), now, tz)
     via = str(payload.get("via") or "tab")[:16]
@@ -155,19 +167,25 @@ async def _add(db: AsyncSession, job: QuestionJob, record: access.AccessRecord, 
                                         notify_bell=notify_bell)
     except store.Full as full:
         wanted = {"kind": resolved.kind, "entity_id": resolved.entity_id, "alert": alert,
-                  **({"until": payload.get("until")} if payload.get("until") else {})}
-        text = f"Your watchlist is full ({full.limit} of {full.limit})"
-        return text, [full_choice(full.watches, full.limit, wanted, resolved.label)], None, {"kind": resolved.kind, "entity_id": resolved.entity_id, "full": True}
-    used = await store.count_active(db, job.customer_code, actor.object_id)
+                  **({"until": payload.get("until")} if payload.get("until") else {}),
+                  **({"site_id": resolved.site_id} if resolved.site_id else {})}
+        site_name = (await scope_label.site_names(db, job.customer_code)).get(full.site_id, full.site_id) if full.site_id else None
+        text = f"Your watchlist is full{f' at {site_name}' if site_name else ''} ({full.limit} of {full.limit})"
+        return text, [full_choice(full.watches, full.limit, wanted, resolved.label, site_name)], None, \
+            {"kind": resolved.kind, "entity_id": resolved.entity_id, "site_id": full.site_id, "full": True}
     if not is_new:
         text = f"Already watching · {watch.label}"
         return text, [receipt(text, reference=str(watch.id), now=now)], str(watch.id), {"kind": watch.kind, "existing": True}
     ends = watch_mirror.ends_text(watch, tz)
+    sites = list(site_scope.sites_of(watch))
+    places = places_text(await store.used_by_site(db, job.customer_code, actor.object_id, sites),
+                         await scope_label.site_names(db, job.customer_code), int(settings.teams_watches_limit))
     text = (f"{'Swapped · ' if swapped is not None else ''}Watching · {watch.label} · {registry.alert_text(watch.kind, alert)}"
-            f" · {_places(used)}" + (f" · {ends}" if ends else ""))
+            + (f" · {places}" if places else "") + (f" · {ends}" if ends else ""))
     undo = {"watch_id": str(watch.id), "action": "stop", "via": "undo", **({"resume_watch_id": str(swapped.id)} if swapped else {})}
     return text, [receipt(text, reference=str(watch.id), now=now, undo=undo)], str(watch.id), \
-        {"kind": watch.kind, "entity_id": watch.entity_id, "alert": alert, "via": via, "swapped": str(swapped.id) if swapped else None}
+        {"kind": watch.kind, "entity_id": watch.entity_id, "site_id": watch.site_id, "alert": alert, "via": via,
+         "swapped": str(swapped.id) if swapped else None}
 
 
 async def _own(db: AsyncSession, job: QuestionJob, actor: access.Actor, payload: dict) -> Watch:
@@ -230,8 +248,10 @@ async def _stop(db: AsyncSession, job: QuestionJob, record: access.AccessRecord,
 
 async def _seen(db: AsyncSession, job: QuestionJob, record: access.AccessRecord, actor: access.Actor, payload: dict,
                 now: datetime, tz: ZoneInfo):
-    n = await store.mark_seen(db, job.customer_code, actor.object_id, payload.get("event_ids"), now=now)
-    return f"marked seen · {n} change{'s' if n != 1 else ''}", [], None, {"count": n}
+    # the view's site marks only its own changes (chunk 313); no site marks every change
+    view_site = site_scope.view_site_of(payload.get("site_id") or job.site_id)
+    n = await store.mark_seen(db, job.customer_code, actor.object_id, payload.get("event_ids"), now=now, view_site=view_site)
+    return f"marked seen · {n} change{'s' if n != 1 else ''}", [], None, {"count": n, "site_id": view_site}
 
 
 async def _not_now(db: AsyncSession, job: QuestionJob, record: access.AccessRecord, actor: access.Actor, payload: dict,

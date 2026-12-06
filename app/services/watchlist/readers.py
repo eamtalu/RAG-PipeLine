@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.persistence.models.analytics_at_risk import AnalyticsAtRiskDelivery
 from app.persistence.models.analytics_fact import AnalyticsFact
 from app.persistence.models.analytics_lookup import AnalyticsLookupValue
-from app.services import access, scoped_data
+from app.services import scoped_data
 from app.services.advisories.agents import stock as stock_agent
 from app.services.teams import home_snapshot
 
@@ -93,12 +93,15 @@ async def route_aggregates(db: AsyncSession, customer_code: str, routes: Iterabl
 # ============================================================== products, locations, zones
 
 async def pick_activity(db: AsyncSession, customer_code: str, *, since: datetime, items: Iterable[str] = (),
-                        locations: Iterable[str] = ()) -> tuple[dict[str, dict], dict[str, dict]]:
-    """Today's picks and zero-picks per watched item and per watched location, from the facts.
+                        locations: Iterable[str] = (), warehouse: str | None = None) -> tuple[dict[str, dict], dict[str, dict]]:
+    """Today's picks and zero-picks per watched item and per watched location, from the facts;
+    one warehouse's only when `warehouse` names it (a site's watch, chunk 313), else every one.
 
-    (items [I1], locations [A-01]) -> ({"I1": {"picks": 5, "zero_picks": 1, ...}}, {"A-01": {...}})
+    (items [I1], locations [A-01]) -> ({"I1": {"picks": 5, "zero_picks": 1, ...}}, {"A-01": {...}}) ;
+    (items [33330], warehouse "BRI") -> Brighton's picks of 33330 only, never London's added in
     """
     f = AnalyticsFact
+    at_site = [f.warehouse == warehouse] if warehouse else []
     by_item: dict[str, dict] = {}
     by_location: dict[str, dict] = {}
     wanted_items = sorted({i for i in items if i})
@@ -107,7 +110,7 @@ async def pick_activity(db: AsyncSession, customer_code: str, *, since: datetime
             select(f.item_number, func.count(), func.count().filter(f.quantity_classification == ZERO_PICK),
                    func.max(f.event_time), func.min(f.warehouse))
             .where(f.customer_code == customer_code, f.method == PICK_METHOD, f.event_time >= since,
-                   f.item_number.in_(wanted_items)).group_by(f.item_number))).all()
+                   f.item_number.in_(wanted_items), *at_site).group_by(f.item_number))).all()
         for item, n, zero, last_at, warehouse in rows:
             by_item[item] = {"picks": int(n) - int(zero), "zero_picks": int(zero),
                              "last_pick_at": last_at.isoformat() if last_at else None, "warehouse": warehouse}
@@ -119,7 +122,7 @@ async def pick_activity(db: AsyncSession, customer_code: str, *, since: datetime
                    func.count(func.distinct(f.item_number)).filter(f.quantity_classification == ZERO_PICK),
                    func.max(f.event_time), func.min(f.warehouse))
             .where(f.customer_code == customer_code, f.method == PICK_METHOD, f.event_time >= since,
-                   loc.in_(wanted_locations)).group_by(loc))).all()
+                   loc.in_(wanted_locations), *at_site).group_by(loc))).all()
         for location, n, zero, items_empty, last_at, warehouse in rows:
             by_location[location] = {"picks": int(n) - int(zero), "zero_picks": int(zero), "items_empty": int(items_empty),
                                      "last_pick_at": last_at.isoformat() if last_at else None, "warehouse": warehouse}

@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.persistence.models.watch import Watch
 from app.persistence.repositories.customer_repository import get_customer_timezone
 from app.services import access, scoped_data
-from app.services.watchlist import readers, registry, store
+from app.services.watchlist import readers, registry, site_scope, store
 from app.services.watchlist import mirror as watch_mirror
 from app.services.teams import bell
 from app.services.teams.sites import company_reader
@@ -66,8 +66,8 @@ async def assess_routes(db: AsyncSession, customer_code: str, watches: list[Watc
     out: dict[uuid.UUID, Assessment] = {}
     for w in watches:
         agg = aggregates.get(w.entity_id) or {"open": 0, "by_tier": {}, "lines_picked": 0, "lines_expected": 0, "lines_confirmed": 0,
-                                               "lines_total": 0, "lines_short": 0, "next_departure": None, "closed_today": 0,
-                                               "late_today": 0, "warehouses": []}
+                                              "lines_total": 0, "lines_short": 0, "next_departure": None, "closed_today": 0,
+                                              "late_today": 0, "warehouses": []}
         status = registry.route_status(agg["by_tier"], agg["closed_today"])
         value = {k: v for k, v in agg.items() if k != "warehouses"}
         if status == "idle":
@@ -99,7 +99,32 @@ def assess_measures(customer_code: str, watches: list[Watch], *,
 
 
 async def assess_stock(db: AsyncSession, customer_code: str, watches: list[Watch], *, now: datetime, tz: ZoneInfo) -> dict[uuid.UUID, Assessment]:
-    """Products, locations and zones together: one facts read for the day, one for the counts."""
+    """Products, locations and zones, one site at a time (chunk 313): a Brighton watch reads
+    Brighton's picks and counts only; an old watch with no site reads every warehouse, as before.
+
+    ([33330 at BRI, 33330 at LON]) -> two assessments, each from its own warehouse's picks
+    """
+    # Step 1: One counts read for every site, because the counts carry their warehouse and the
+    # facts table is the expensive read
+    counts = await readers.latest_counts(db, customer_code, now - timedelta(hours=24))
+    by_site: dict[str | None, list[Watch]] = {}
+    for w in watches:
+        by_site.setdefault(w.site_id, []).append(w)
+    # Step 2: Each site's watches against that site's picks and counts only, so the same SKU at
+    # two sites never reads the sum of both
+    out: dict[uuid.UUID, Assessment] = {}
+    for site, group in by_site.items():
+        at_site = [c for c in counts if site is None or c.get("warehouse") == site]
+        out.update(await _assess_stock_at(db, customer_code, group, now=now, tz=tz, warehouse=site, counts=at_site))
+    return out
+
+
+async def _assess_stock_at(db: AsyncSession, customer_code: str, watches: list[Watch], *, now: datetime, tz: ZoneInfo,
+                           warehouse: str | None, counts: list[dict]) -> dict[uuid.UUID, Assessment]:
+    """Products, locations and zones of one warehouse (or every one): one facts read for the day.
+
+    ([33330 at BRI], warehouse "BRI", 2 Brighton picks) -> {id: Assessment("picking", ..., "2 picks today")}
+    """
     since = registry.day_start(now, tz)
     products = [w for w in watches if w.kind == "product"]
     locations = [w for w in watches if w.kind == "location"]
@@ -107,8 +132,8 @@ async def assess_stock(db: AsyncSession, customer_code: str, watches: list[Watch
     zone_members = {w.entity_id: list(w.entity_ref.get("locations") or []) for w in zones}
     all_locations = {w.entity_id for w in locations} | {loc for locs in zone_members.values() for loc in locs}
     by_item, by_location = await readers.pick_activity(db, customer_code, since=since, items=[w.entity_id for w in products],
-                                                        locations=all_locations)
-    item_counts, location_counts = readers.count_signals(await readers.latest_counts(db, customer_code, now - timedelta(hours=24)))
+                                                       locations=all_locations, warehouse=warehouse)
+    item_counts, location_counts = readers.count_signals(counts)
     out: dict[uuid.UUID, Assessment] = {}
     for w in products:
         picks = by_item.get(w.entity_id, {})
@@ -230,15 +255,16 @@ async def evaluate_customer(db: AsyncSession, customer_code: str, watches: list[
         watches = of_company(watches, scoped_data.company_of(reader))
     owners: set[str] = set()
     events = 0
-    # Step 1: A watch whose owner lost the site (or the record) ends quietly, so a watch never
-    # shows a person something their access no longer covers
+    # Step 1: A watch whose owner lost a site it is about (or the record) ends quietly, so a watch
+    # never shows a person something their access no longer covers: a route's every warehouse,
+    # and every site for the whole customer's fill rate (chunk 313)
     record_cache: dict[str, access.AccessRecord | None] = {}
     alive: list[Watch] = []
     for w in watches:
         if w.owner_object_id not in record_cache:
             record_cache[w.owner_object_id] = await access.access_record_for(db, customer_code, w.owner_object_id)
         record = record_cache[w.owner_object_id]
-        if record is None or not record.is_active or (w.site_id and not record.may_see(w.site_id)):
+        if record is None or not record.is_active or not site_scope.may_still_see(record, w):
             store.end(w, "access", now=now)
             owners.add(w.owner_object_id)
         elif w.until is not None and w.until <= now:

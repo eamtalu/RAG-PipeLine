@@ -6,8 +6,9 @@
 #   when the STATUS changes (never when a number moves). The person's unseen events are the
 #   in-app alerts; watch_not_now remembers "Not now" answers to Ask's suggestions for a day.
 #
-#   customer_code is a real foreign key, as on the access tables. One active watch per person
-#   and entity (a partial unique index), so adding something already watched finds that row.
+#   customer_code is a real foreign key, as on the access tables. One active watch per person,
+#   company, site and entity (a partial unique index, chunk 313), so adding something already
+#   watched at that site finds that row, and the same item can be watched at Brighton and London.
 
 import uuid
 from datetime import datetime, timezone
@@ -31,10 +32,12 @@ def _now() -> datetime:
 class Watch(Base):
     __tablename__ = "watches"
     __table_args__ = (
-        # One active watch per person, company and thing (chunk 290): a delivery number or a
-        # location code is a WMS company's own. NULLS NOT DISTINCT keeps the watches stored
-        # before they carried a company unique among themselves.
-        Index("uq_watches_active", "customer_code", "owner_object_id", "company", "kind", "entity_id", unique=True,
+        # One active watch per person, company, site and thing (chunks 290, 313): a delivery
+        # number or a location code is a WMS company's own, and a product is watched per site.
+        # NULLS NOT DISTINCT keeps the watches stored before they carried a company or a site
+        # unique among themselves.
+        Index("uq_watches_active", "customer_code", "owner_object_id", "company", "site_id", "kind", "entity_id",
+              unique=True,
               postgresql_where=text("status = 'active'"), postgresql_nulls_not_distinct=True),
         Index("ix_watches_due", "status", "next_check_at"),
         Index("ix_watches_owner", "customer_code", "owner_object_id", "status"),
@@ -103,6 +106,10 @@ class WatchEvent(Base):
     is_alert: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
     summary: Mapped[str] = mapped_column(Text, nullable=False)
     value: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    #: The site and company of the watch the change belongs to (chunk 313), so a view lists its
+    #: own changes; NULL on the events written before that, and for a watch with no site.
+    site_id: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    company: Mapped[str | None] = mapped_column(String(16), nullable=True)
     seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 

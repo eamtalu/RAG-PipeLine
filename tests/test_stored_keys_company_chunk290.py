@@ -304,7 +304,8 @@ async def test_the_watch_tick_checks_the_enabled_companys_watches_only(space):
 
 async def test_the_active_watch_key_holds_the_company(space):
     definition = await space.scalar(text("select indexdef from pg_indexes where indexname = 'uq_watches_active'"))
-    assert "(customer_code, owner_object_id, company, kind, entity_id) NULLS NOT DISTINCT" in definition
+    # chunk 313 adds the site beside the company, so a product is watched once per site
+    assert "(customer_code, owner_object_id, company, site_id, kind, entity_id) NULLS NOT DISTINCT" in definition
     assert "WHERE" in definition and "active" in definition
 
 

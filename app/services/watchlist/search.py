@@ -1,7 +1,8 @@
 """Finding what a person wants to watch (stage D, step 14): `resolve` turns a kind and an id into
 the watch's label, site and reference (or says why not), `find` turns typed words into candidates
-with their live state. Every candidate is filtered by the person's own sites. Used by commands.py
-(adding), by the WATCHABLES row and, from step 14c, by Ask's watch tools.
+with their live state. Every candidate is filtered by the person's own sites. A product, location
+or zone is watched at the one site the view names (chunk 313). Used by commands.py (adding), by
+the WATCHABLES row and, from step 14c, by Ask's watch tools.
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.persistence.models.watch import KINDS
 from app.services.access import AccessRecord
 from app.services.teams.sites import ALL_SITES_ID, list_sites
-from app.services.watchlist import readers, registry
+from app.services.watchlist import readers, registry, site_scope
 
 MEASURE_PREFIX = "fill_rate:"
 
@@ -27,6 +28,10 @@ class NotFound(ValueError):
 
 class NoAccess(ValueError):
     """The thing exists but belongs to a site outside the person's access."""
+
+
+class NeedsSite(ValueError):
+    """A product, location or zone is watched at one site, and the view names none."""
 
 
 @dataclass(frozen=True)
@@ -41,6 +46,25 @@ class Resolved:
     detail: str = ""
 
 
+def _delivery_detail(row, tz: ZoneInfo) -> str:
+    """A delivery's line in the search and the form: its lines picked and when it leaves.
+
+    (D-1, 31 of 36 picked, leaves 18:10) -> "31 of 36 lines picked · leaves 18:10"
+    """
+    lines = registry.lines_words(int(row.lines_picked or 0), row.lines_expected, row.lines_confirmed,
+                                 short=int(row.lines_short or 0))
+    return f"{lines} · leaves {registry.when_words(row.departure_at, datetime.now(timezone.utc), tz)}"
+
+
+def _route_detail(agg: dict) -> str:
+    """A route's line in the search and the form: what is left on it and its lines picked.
+
+    (R14, 1 open, 31 of 36 picked) -> "1 delivery to go · 31 of 36 lines picked"
+    """
+    lines = registry.lines_words(agg["lines_picked"], agg["lines_total"], None, short=agg["lines_short"])
+    return f"{registry.route_words(agg['open'], agg['by_tier'])} · {lines}"
+
+
 def _check_site(record: AccessRecord, site_id: str | None, what: str) -> None:
     """Refuse a thing outside the person's sites with the words the page shows."""
     if site_id is None:
@@ -50,12 +74,30 @@ def _check_site(record: AccessRecord, site_id: str | None, what: str) -> None:
         raise NoAccess(f"{what} belongs to {site_id}, and your access covers {mine} only")
 
 
+def view_site_for(record: AccessRecord, site_id: str | None, what: str) -> str:
+    """The one site a product, location or zone is watched at: the view's site, else the person's
+    only site; NeedsSite under All sites for someone with several, NoAccess for a site not theirs.
+
+    (record BRI+LON, "BRI") -> "BRI" ; (record BRI only, None) -> "BRI" ; (record BRI+LON, "all") -> NeedsSite ;
+    (record BRI only, "LON") -> NoAccess
+    """
+    site = site_scope.view_site_of(site_id)
+    if site is None:
+        if not record.all_sites and len(record.site_ids) == 1:
+            return record.site_ids[0]
+        raise NeedsSite(f"pick a site first: {what} is watched at one site, and All sites names none")
+    _check_site(record, site, what)
+    return site
+
+
 async def resolve(db: AsyncSession, customer_code: str, record: AccessRecord, kind: str, entity_id: str, *,
-                  tz: ZoneInfo) -> Resolved:
-    """Pin down one thing by kind and id; NotFound or NoAccess with the reason.
+                  tz: ZoneInfo, site_id: str | None = None) -> Resolved:
+    """Pin down one thing by kind and id; NotFound, NoAccess or NeedsSite with the reason. A
+    product, location or zone takes the view's site (`site_id`); the other kinds carry their own.
 
     ("delivery", "D-48213") -> Resolved(label "D-48213 · Riverside Kitchens", site BRI, ref {row_id}) ;
-    ("route", "R99") -> NotFound ; ("delivery" of another site) -> NoAccess
+    ("route", "R99") -> NotFound ; ("delivery" of another site) -> NoAccess ;
+    ("product", "33330", site "LON") -> Resolved(site LON) ; ("product", "33330", All sites) -> NeedsSite
     """
     kind = str(kind or "").strip().lower()
     entity_id = str(entity_id or "").strip()
@@ -71,7 +113,7 @@ async def resolve(db: AsyncSession, customer_code: str, record: AccessRecord, ki
         label = f"{row.delivery_number} · {row.customer_name}" if row.customer_name else row.delivery_number
         return Resolved("delivery", row.delivery_number, label, row.warehouse,
                         {"row_id": str(row.id), "route": row.route, "departure_date": row.departure_date.isoformat() if row.departure_date else None},
-                        detail=f"{registry.lines_words(int(row.lines_picked or 0), row.lines_expected, row.lines_confirmed, short=int(row.lines_short or 0))} · leaves {registry.when_words(row.departure_at, datetime.now(timezone.utc), tz)}")
+                        detail=_delivery_detail(row, tz))
     if kind == "route":
         aggregates = await readers.route_aggregates(db, customer_code, [entity_id], datetime.now(tz).date())
         agg = aggregates.get(entity_id)
@@ -81,7 +123,7 @@ async def resolve(db: AsyncSession, customer_code: str, record: AccessRecord, ki
         for warehouse in agg["warehouses"]:
             _check_site(record, warehouse, f"route {entity_id}")
         return Resolved("route", entity_id, f"Route {entity_id}", site, {"warehouses": agg["warehouses"]},
-                        detail=f"{registry.route_words(agg['open'], agg['by_tier'])} · {registry.lines_words(agg['lines_picked'], agg['lines_total'], None, short=agg['lines_short'])}")
+                        detail=_route_detail(agg))
     if kind == "measure":
         site_id = entity_id[len(MEASURE_PREFIX):] if entity_id.startswith(MEASURE_PREFIX) else entity_id
         sites = {s.site_id: s.name for s in await list_sites(db, customer_code)}
@@ -102,17 +144,20 @@ async def resolve(db: AsyncSession, customer_code: str, record: AccessRecord, ki
         names = await readers.item_names(db, customer_code, [entity_id])
         if entity_id not in names:
             raise NotFound(f"no item {entity_id} in the records")
-        return Resolved("product", entity_id, f"{names[entity_id]} · {entity_id}", None, {"description": names[entity_id]})
+        site = view_site_for(record, site_id, f"item {entity_id}")
+        return Resolved("product", entity_id, f"{names[entity_id]} · {entity_id}", site, {"description": names[entity_id]})
     if kind == "location":
         zones = await readers.locations_matching(db, customer_code, entity_id, limit=50)
         zone = zones.get(entity_id)
         if entity_id not in zones:
             raise NotFound(f"no location {entity_id} in the records")
-        return Resolved("location", entity_id, f"Location {entity_id}", None, {"zone": zone}, detail=f"zone {zone}" if zone else "")
+        site = view_site_for(record, site_id, f"location {entity_id}")
+        return Resolved("location", entity_id, f"Location {entity_id}", site, {"zone": zone}, detail=f"zone {zone}" if zone else "")
     locations = (await readers.zone_locations(db, customer_code, [entity_id])).get(entity_id)
     if not locations:
         raise NotFound(f"no zone {entity_id} in the records")
-    return Resolved("zone", entity_id, f"Zone {entity_id}", None, {"locations": locations},
+    site = view_site_for(record, site_id, f"zone {entity_id}")
+    return Resolved("zone", entity_id, f"Zone {entity_id}", site, {"locations": locations},
                     detail=f"{len(locations)} locations")
 
 
@@ -154,9 +199,7 @@ async def find(db: AsyncSession, customer_code: str, record: AccessRecord, text:
             hay = f"{row.delivery_number} {row.customer_name or ''}".lower()
             if words in hay and record.may_see(row.warehouse):
                 label = f"{row.delivery_number} · {row.customer_name}" if row.customer_name else row.delivery_number
-                out.append(Candidate("delivery", row.delivery_number, label,
-                                     f"{registry.lines_words(int(row.lines_picked or 0), row.lines_expected, row.lines_confirmed, short=int(row.lines_short or 0))} · leaves {registry.when_words(row.departure_at, datetime.now(timezone.utc), tz)}",
-                                     row.warehouse))
+                out.append(Candidate("delivery", row.delivery_number, label, _delivery_detail(row, tz), row.warehouse))
     if "route" in kinds:
         code = _route_code(words)
         rows = await readers.open_rows(db, customer_code)
@@ -165,7 +208,7 @@ async def find(db: AsyncSession, customer_code: str, record: AccessRecord, text:
         for route in routes:
             agg = aggregates[route]
             if all(record.may_see(w) for w in agg["warehouses"]):
-                out.append(Candidate("route", route, f"Route {route}", f"{registry.route_words(agg['open'], agg['by_tier'])} · {registry.lines_words(agg['lines_picked'], agg['lines_total'], None, short=agg['lines_short'])}",
+                out.append(Candidate("route", route, f"Route {route}", _route_detail(agg),
                                      agg["warehouses"][0] if len(agg["warehouses"]) == 1 else None))
     if "measure" in kinds and ("fill" in words or "rate" in words):
         company = await readers.company_for(db, customer_code)

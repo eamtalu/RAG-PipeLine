@@ -154,7 +154,7 @@ async def test_a_watch_is_added_once_within_the_persons_sites_and_the_eleventh_o
         await db.commit()
     # Step 1: the eye button adds a delivery with the default alert; the same tap again finds it
     outcome = await commands.run(_command("u-sup", "watch_add", {"kind": "delivery", "entity_id": "D-1", "via": "eye"}, "Sam"), mirror=mirror, now=NOW)
-    assert outcome.text.startswith("Watching · D-1 · Hove Deli · Tells you if it is likely to leave short or late · 1 of 10 places used")
+    assert outcome.text.startswith("Watching · D-1 · Hove Deli · Tells you if it is likely to leave short or late · 1 of 10 used at Brighton")
     receipt = outcome.blocks[0]
     assert receipt["type"] == "receipt" and receipt["undo"]["action"] == "stop" and receipt["undo_until"]
     watch_id = receipt["reference"]
@@ -169,7 +169,7 @@ async def test_a_watch_is_added_once_within_the_persons_sites_and_the_eleventh_o
     for n in range(9):
         await commands.run(_command("u-sup", "watch_add", {"kind": "product", "entity_id": f"10{n:04d}"}, "Sam"), mirror=mirror, now=NOW + timedelta(minutes=n))
     full = await commands.run(_command("u-sup", "watch_add", {"kind": "product", "entity_id": "100011"}, "Sam"), mirror=mirror, now=NOW + timedelta(minutes=20))
-    assert full.text == "Your watchlist is full (10 of 10)"
+    assert full.text == "Your watchlist is full at Brighton (10 of 10)"
     choice = full.blocks[0]
     assert choice["type"] == "choice" and choice["options"][-1]["label"] == "Never mind" and choice["options"][-1]["command"] is None
     assert choice["options"][0]["suggested"] and choice["options"][0]["command"]["kind"] == "watch_add"
@@ -433,3 +433,238 @@ async def test_a_watch_ends_quietly_when_its_time_is_up_or_the_person_lost_the_s
     async with async_session() as db:
         reasons = sorted((w.kind, w.ended_reason) for w in (await db.execute(select(Watch).where(Watch.customer_code == CC))).scalars())
         assert reasons == [("delivery", "access"), ("route", "access")]
+
+
+# ==================================================== 7. chunk 313: watches are kept per site
+
+def _site_command(sender: str, kind: str, payload: dict, *, site_id: str | None, name: str = "Olu") -> QuestionJob:
+    return QuestionJob(job_id=f"j-{uuid.uuid4()}", tenant_id="t", customer_code=CC, conversation_id="c",
+                       sender_object_id=sender, sender_name=name, question=f"watch: {kind}", source="tab",
+                       site_id=site_id, command=Command(kind=kind, by=name, payload=payload))
+
+
+def _pick_at(item: str, location: str, warehouse: str, *, zero: bool = False, when: datetime = NOW) -> AnalyticsFact:
+    fact = _pick(item, location, zero=zero, when=when)
+    fact.warehouse = warehouse
+    return fact
+
+
+def _old_watch(owner: str, kind: str, entity_id: str, label: str) -> Watch:
+    """A watch stored before chunk 313: a product, location or zone with no site."""
+    return Watch(customer_code=CC, owner_object_id=owner, owner_name="Olu", company=COMPANY, kind=kind,
+                 entity_id=entity_id, entity_ref={}, label=label, site_id=None, alert={"rule": "status_change"},
+                 status="active", next_check_at=NOW, created_via="tab", created_at=NOW - timedelta(days=3),
+                 updated_at=NOW - timedelta(days=3))
+
+
+async def test_the_same_product_is_watched_at_brighton_and_at_london_and_ten_places_are_per_site():
+    mirror = InMemoryMirrorWriter()
+    async with async_session() as db:
+        db.add_all([_lookup("item description", "33330", "ItemDescription", "Penne")]
+                   + [_lookup("item description", f"5{n:04d}", "ItemDescription", f"Item {n}") for n in range(10)])
+        await db.commit()
+    # Step 1: SKU 33330 watched from the Brighton view, then from the London view: two watches
+    bri = await commands.run(_site_command("u-ops", "watch_add", {"kind": "product", "entity_id": "33330", "site_id": "BRI"},
+                                           site_id="BRI"), mirror=mirror, now=NOW)
+    assert bri.text.startswith("Watching · Penne · 33330 · ") and bri.text.endswith("1 of 10 used at Brighton")
+    lon = await commands.run(_site_command("u-ops", "watch_add", {"kind": "product", "entity_id": "33330"}, site_id="LON"),
+                             mirror=mirror, now=NOW)
+    assert lon.text.endswith("1 of 10 used at London") and lon.blocks[0]["reference"] != bri.blocks[0]["reference"]
+    again = await commands.run(_site_command("u-ops", "watch_add", {"kind": "product", "entity_id": "33330", "site_id": "BRI"},
+                                             site_id="LON"), mirror=mirror, now=NOW)
+    assert again.text == "Already watching · Penne · 33330" and again.blocks[0]["reference"] == bri.blocks[0]["reference"]
+    async with async_session() as db:
+        rows = (await db.execute(select(Watch).where(Watch.customer_code == CC, Watch.status == "active"))).scalars().all()
+        assert sorted(w.site_id for w in rows) == ["BRI", "LON"]
+    # Step 2: All sites names no single site, so a product is refused with words that say what to do
+    with pytest.raises(access_commands.Refused, match="pick a site"):
+        await commands.run(_site_command("u-ops", "watch_add", {"kind": "product", "entity_id": "50001"}, site_id="all"),
+                           mirror=mirror, now=NOW)
+    with pytest.raises(access_commands.Refused, match="pick a site"):
+        await commands.run(_site_command("u-ops", "watch_add", {"kind": "product", "entity_id": "50001"}, site_id=None),
+                           mirror=mirror, now=NOW)
+    # a page that sends no site still works for someone with one site: it is theirs
+    sam = await commands.run(_site_command("u-sup", "watch_add", {"kind": "product", "entity_id": "50001"}, site_id=None,
+                                           name="Sam"), mirror=mirror, now=NOW)
+    assert sam.text.endswith("1 of 10 used at Brighton")
+    with pytest.raises(access_commands.Refused, match="belongs to LON"):
+        await commands.run(_site_command("u-sup", "watch_add", {"kind": "product", "entity_id": "50002", "site_id": "LON"},
+                                         site_id="LON", name="Sam"), mirror=mirror, now=NOW)
+    # Step 3: Brighton fills its ten; the eleventh at Brighton offers only Brighton's to swap
+    for n in range(9):
+        await commands.run(_site_command("u-ops", "watch_add", {"kind": "product", "entity_id": f"5{n:04d}", "site_id": "BRI"},
+                                         site_id="BRI"), mirror=mirror, now=NOW + timedelta(minutes=n))
+    full = await commands.run(_site_command("u-ops", "watch_add", {"kind": "product", "entity_id": "50009", "site_id": "BRI"},
+                                            site_id="BRI"), mirror=mirror, now=NOW + timedelta(minutes=20))
+    assert full.text == "Your watchlist is full at Brighton (10 of 10)"
+    choice = full.blocks[0]
+    assert len(choice["options"]) == 11 and choice["options"][0]["command"]["payload"]["site_id"] == "BRI"
+    assert lon.blocks[0]["reference"] not in {o["id"] for o in choice["options"]}
+    # London still has nine places free
+    more = await commands.run(_site_command("u-ops", "watch_add", {"kind": "product", "entity_id": "50009", "site_id": "LON"},
+                                            site_id="LON"), mirror=mirror, now=NOW + timedelta(minutes=21))
+    assert more.text.endswith("2 of 10 used at London")
+    row = json.loads(mirror.items[(f"EYE#{CC}", "USER#u-ops#WATCHES")].payload_json)
+    assert row["used_by_site"] == {"BRI": 10, "LON": 2} and row["used"] == 12
+
+
+async def test_an_old_watch_with_no_site_counts_at_every_site_and_shows_in_every_view():
+    mirror = InMemoryMirrorWriter()
+    async with async_session() as db:
+        db.add_all([_lookup("item description", "40001", "ItemDescription", "Rigatoni")]
+                   + [_lookup("item description", f"5{n:04d}", "ItemDescription", f"Item {n}") for n in range(10)])
+        db.add(_old_watch("u-ops", "product", "40001", "Rigatoni · 40001"))
+        await db.commit()
+    # Step 1: the old watch is never given a site; the same item can be added for Brighton beside it
+    added = await commands.run(_site_command("u-ops", "watch_add", {"kind": "product", "entity_id": "40001", "site_id": "BRI"},
+                                             site_id="BRI"), mirror=mirror, now=NOW)
+    assert added.text.startswith("Watching · Rigatoni · 40001") and added.text.endswith("2 of 10 used at Brighton")
+    # Step 2: the old watch takes a place at London too: nine more fill London
+    for n in range(9):
+        await commands.run(_site_command("u-ops", "watch_add", {"kind": "product", "entity_id": f"5{n:04d}", "site_id": "LON"},
+                                         site_id="LON"), mirror=mirror, now=NOW + timedelta(minutes=n))
+    full = await commands.run(_site_command("u-ops", "watch_add", {"kind": "product", "entity_id": "50009", "site_id": "LON"},
+                                            site_id="LON"), mirror=mirror, now=NOW + timedelta(minutes=20))
+    assert full.text == "Your watchlist is full at London (10 of 10)"
+    async with async_session() as db:
+        london = await watch_mirror.user_payload(db, CC, "u-ops", now=NOW, view_site="LON")
+        assert [w["entity_id"] for w in london["watches"] if w["needs_site"]] == ["40001"]
+        assert {w["entity_id"] for w in london["watches"]} == {"40001"} | {f"5{n:04d}" for n in range(9)}
+        brighton = await watch_mirror.user_payload(db, CC, "u-ops", now=NOW, view_site="BRI")
+        assert sorted((w["entity_id"], w["site_id"] or "") for w in brighton["watches"]) == [("40001", ""), ("40001", "BRI")]
+        assert brighton["used"] == 2 and london["used"] == 10
+        old = await db.scalar(select(Watch).where(Watch.customer_code == CC, Watch.created_via == "tab",
+                                                  Watch.entity_id == "40001", Watch.site_id.is_(None)))
+        assert old is not None and old.status == "active"
+
+
+async def test_brighton_view_reads_and_evaluates_only_brighton_watches_and_marks_seen_per_view():
+    mirror = InMemoryMirrorWriter()
+    async with async_session() as db:
+        db.add_all([_lookup("item description", "33330", "ItemDescription", "Penne"),
+                    _lookup("item description", "40001", "ItemDescription", "Rigatoni")])
+        db.add_all([_pick_at("33330", "A-01", "BRI", when=NOW - timedelta(hours=2)),
+                    _pick_at("33330", "A-01", "BRI", when=NOW - timedelta(hours=1))]
+                   + [_pick_at("33330", "L-09", "LON", when=NOW - timedelta(minutes=50 - n)) for n in range(5)])
+        db.add(_old_watch("u-ops", "product", "40001", "Rigatoni · 40001"))
+        await db.commit()
+    home_snapshot._LATEST_FILL_RATES[(CC, COMPANY, "all")] = {"fill_rate": 0.98, "as_of": NOW.isoformat(), "provisional": False, "expected": 900}
+    for site in ("BRI", "LON"):
+        await commands.run(_site_command("u-ops", "watch_add", {"kind": "product", "entity_id": "33330", "site_id": site},
+                                         site_id=site), mirror=mirror, now=NOW)
+    await commands.run(_site_command("u-ops", "watch_add", {"kind": "measure", "entity_id": "fill_rate:all"}, site_id="all"),
+                       mirror=mirror, now=NOW)
+    # Step 1: each site's watch reads its own warehouse's picks, never the sum of both
+    assert await _tick(NOW + timedelta(seconds=5), mirror) == {CC: 0}
+    async with async_session() as db:
+        by_site = {w.site_id: w for w in (await db.execute(select(Watch).where(
+            Watch.customer_code == CC, Watch.kind == "product", Watch.entity_id == "33330"))).scalars()}
+        assert by_site["BRI"].last_summary == "2 picks today" and by_site["LON"].last_summary == "5 picks today"
+    # Step 2: zero picks at London move only the London watch; its event carries the site and company
+    async with async_session() as db:
+        db.add_all([_pick_at("33330", "L-09", "LON", zero=True, when=NOW + timedelta(minutes=n)) for n in range(2)])
+        await db.commit()
+    assert await _tick(NOW + timedelta(minutes=6), mirror) == {CC: 1}
+    async with async_session() as db:
+        event = (await db.execute(select(WatchEvent).where(WatchEvent.customer_code == CC))).scalar_one()
+        assert event.site_id == "LON" and event.company == COMPANY
+        # Step 3: the Brighton view: Brighton's watch and the old no-site one, no London event
+        brighton = await watch_mirror.user_payload(db, CC, "u-ops", now=NOW + timedelta(minutes=7), view_site="BRI")
+        assert sorted((w["entity_id"], w["site_id"], w["needs_site"]) for w in brighton["watches"]) == [
+            ("33330", "BRI", False), ("40001", None, True)]
+        assert brighton["events_today"] == [] and brighton["unseen"] == 0
+        # All sites: everything, the whole-customer fill rate included, and the London change
+        everything = await watch_mirror.user_payload(db, CC, "u-ops", now=NOW + timedelta(minutes=7))
+        assert len(everything["watches"]) == 4 and everything["unseen"] == 1
+        assert [e["site_ids"] for e in everything["events_today"]] == [["LON"]]
+        assert {w["entity_id"]: w["all_sites"] for w in everything["watches"]}["fill_rate:all"] is True
+        assert everything["used_by_site"] == {"BRI": 2, "LON": 2} and everything["unseen_by_site"] == {"BRI": 0, "LON": 1}
+    # Step 4: marking Brighton seen leaves London's change unseen; London's then clears it
+    seen_bri = await commands.run(_site_command("u-ops", "watch_seen", {"site_id": "BRI"}, site_id="BRI"), mirror=mirror,
+                                  now=NOW + timedelta(minutes=8))
+    assert seen_bri.text == "marked seen · 0 changes"
+    seen_lon = await commands.run(_site_command("u-ops", "watch_seen", {}, site_id="LON"), mirror=mirror, now=NOW + timedelta(minutes=8))
+    assert seen_lon.text == "marked seen · 1 change"
+    row = json.loads(mirror.items[(f"EYE#{CC}", "USER#u-ops#WATCHES")].payload_json)
+    assert row["unseen_by_site"] == {"BRI": 0, "LON": 0}
+    assert sorted(w["site_ids"] for w in row["watches"] if w["entity_id"] == "33330") == [["BRI"], ["LON"]]
+
+
+async def test_a_suggestion_follows_the_view_and_a_product_watched_at_london_is_still_suggested_at_brighton():
+    async with async_session() as db:
+        db.add_all([_lookup("item description", "33330", "ItemDescription", "Penne")])
+        db.add(Advisory(id=uuid.uuid4(), customer_code=CC, agent="stock", dedup_key="count:33330:A-01", severity="high",
+                        title="Item 33330 at A-01 counted empty", status="open", site_id="BRI",
+                        source={"kind": "count", "item": "33330", "location": "A-01"}, opened_at=NOW, updated_at=NOW, last_seen_at=NOW))
+        await db.commit()
+    mirror = InMemoryMirrorWriter()
+    await commands.run(_site_command("u-ops", "watch_add", {"kind": "product", "entity_id": "33330", "site_id": "LON"},
+                                     site_id="LON"), mirror=mirror, now=NOW)
+    async with async_session() as db:
+        brighton = await watch_mirror.user_payload(db, CC, "u-ops", now=NOW, view_site="BRI")
+        assert brighton["suggestion"]["entity_id"] == "33330" and brighton["suggestion"]["site_id"] == "BRI"
+        london = await watch_mirror.user_payload(db, CC, "u-ops", now=NOW, view_site="LON")
+        assert london["suggestion"] is None
+    row = json.loads(mirror.items[(f"EYE#{CC}", "USER#u-ops#WATCHES")].payload_json)
+    assert row["suggestions_by_site"]["BRI"]["entity_id"] == "33330" and row["suggestions_by_site"]["LON"] is None
+
+
+async def test_the_tick_ends_a_route_across_two_sites_and_the_all_sites_fill_rate_once_a_site_is_lost():
+    mirror = InMemoryMirrorWriter()
+    async with async_session() as db:
+        db.add_all([_at_risk("D-1", route="R7"), _at_risk("D-2", route="R7", customer="Lewes Grocer", warehouse="LON")])
+        await db.commit()
+    home_snapshot._LATEST_FILL_RATES[(CC, COMPANY, "all")] = {"fill_rate": 0.98, "as_of": NOW.isoformat(), "provisional": False, "expected": 900}
+    await commands.run(_site_command("u-ops", "watch_add", {"kind": "route", "entity_id": "R7"}, site_id="all"), mirror=mirror, now=NOW)
+    await commands.run(_site_command("u-ops", "watch_add", {"kind": "measure", "entity_id": "fill_rate:all"}, site_id="all"),
+                       mirror=mirror, now=NOW)
+    assert await _tick(NOW + timedelta(seconds=5), mirror) == {CC: 0}
+    async with async_session() as db:
+        assert {w.kind: w.status for w in (await db.execute(select(Watch).where(Watch.customer_code == CC))).scalars()} == {
+            "route": "active", "measure": "active"}
+        await users.update_user(db, CC, "u-ops", actor=SUPER, now=NOW,
+                                change=users.UserChange(all_sites=False, site_ids=("BRI",)))
+        await db.commit()
+    await _tick(NOW + timedelta(hours=1), mirror)
+    async with async_session() as db:
+        ended = sorted((w.kind, w.ended_reason) for w in (await db.execute(select(Watch).where(Watch.customer_code == CC))).scalars())
+        assert ended == [("measure", "access"), ("route", "access")]
+
+
+def test_the_migration_keeps_the_site_in_the_unique_key_and_on_the_events_and_goes_back():
+    import asyncio
+    import os
+    import subprocess
+    import sys
+
+    from sqlalchemy import text as sql
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from app.settings import settings
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    alembic = [sys.executable, "-m", "alembic"]
+
+    async def read() -> tuple[str, set[str]]:
+        engine = create_async_engine(settings.database_url)
+        try:
+            async with engine.connect() as conn:
+                index = (await conn.execute(sql("SELECT indexdef FROM pg_indexes WHERE indexname = 'uq_watches_active'"))).scalar_one()
+                columns = {r[0] for r in await conn.execute(sql(
+                    "SELECT column_name FROM information_schema.columns WHERE table_name = 'watch_events'"))}
+            return index, columns
+        finally:
+            await engine.dispose()
+
+    def state() -> tuple[str, set[str]]:
+        return asyncio.run(read())
+
+    index, columns = state()
+    assert "site_id" in index and "NULLS NOT DISTINCT" in index and {"site_id", "company"} <= columns
+    subprocess.run([*alembic, "downgrade", "-1"], cwd=root, check=True, capture_output=True)
+    try:
+        index, columns = state()
+        assert "site_id" not in index and "company" in index and not ({"site_id", "company"} & columns)
+    finally:
+        subprocess.run([*alembic, "upgrade", "head"], cwd=root, check=True, capture_output=True)
+    index, columns = state()
+    assert "site_id" in index and {"site_id", "company"} <= columns

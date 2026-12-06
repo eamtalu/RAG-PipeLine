@@ -1,6 +1,8 @@
 """The rows the edge reads for the watchlist (stage D, step 14): `USER#<id>#WATCHES` per person
 (their watches as cards, today's events with their seen flags, the unseen count, the places used,
-the Suggested box) and `WATCHABLES` per customer (what can be watched right now, for the search
+the Suggested box; from chunk 313 each card and event says which sites it belongs to, and the row
+carries the places used, the unseen count and the suggestion of each site's view, so the edge
+answers a site's view from the one row) and `WATCHABLES` per customer (what can be watched right now, for the search
 and the eye toggle: open deliveries, routes, sites, zones, locations, items). Rewritten by the
 watches loop (the person's row after every tick that touched them, everything once a minute) and
 after every command.
@@ -24,7 +26,7 @@ from app.services import scoped_data
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, envelope, write_if_changed, write_company_row
 from app.services.teams.sites import company_reader
 from app.services.teams.sites import list_sites
-from app.services.watchlist import readers, registry, store, suggest
+from app.services.watchlist import readers, registry, site_scope, store, suggest
 from app.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -50,11 +52,22 @@ def ends_text(watch: Watch, tz: ZoneInfo) -> str:
     return ""
 
 
+def site_fields(watch: Watch) -> dict:
+    """Which views list a watch, as the edge filters on it (chunk 313): the sites it is about,
+    whether it is an old one with no site (listed everywhere), whether it is the whole customer's.
+
+    (product at BRI) -> {"site_ids": ["BRI"], "needs_site": False, "all_sites": False} ;
+    (old product) -> {"site_ids": [], "needs_site": True, ...} ; (fill rate of all) -> {..., "all_sites": True}
+    """
+    return {"site_ids": list(site_scope.sites_of(watch)), "needs_site": site_scope.needs_site(watch),
+            "all_sites": site_scope.is_all_sites(watch)}
+
+
 def card(watch: Watch, tz: ZoneInfo, *, names: dict[str, str] | None = None) -> dict:
     """One watch as the Watchlist tab draws it, with the label of what it is about (chunk 297):
-    its company, and its site when it has one.
+    its company, and its site when it has one; and the views that list it (chunk 313).
 
-    (a watch on a Brighton delivery of 915) -> {..., "scope_label": "Company 915 · Brighton"}
+    (a watch on a Brighton delivery of 915) -> {..., "scope_label": "Company 915 · Brighton", "site_ids": ["BRI"]}
     """
     status = watch.last_status
     return {
@@ -62,7 +75,7 @@ def card(watch: Watch, tz: ZoneInfo, *, names: dict[str, str] | None = None) -> 
         "scope_label": scope_label.text(watch.company, [watch.site_id] if watch.site_id else None,
                                         names=names or {}),
         "id": str(watch.id), "kind": watch.kind, "kind_label": registry.LABELS.get(watch.kind, watch.kind),
-        "entity_id": watch.entity_id, "label": watch.label, "site_id": watch.site_id,
+        "entity_id": watch.entity_id, "label": watch.label, "site_id": watch.site_id, **site_fields(watch),
         "status": status, "status_text": registry.status_text(status), "level": registry.level_of(status),
         "value": dict(watch.last_value or {}), "summary": watch.last_summary or "not checked yet",
         "alert": dict(watch.alert or {}), "alert_text": registry.alert_text(watch.kind, watch.alert or {}),
@@ -77,47 +90,87 @@ def sort_key(c: dict) -> tuple:
             c["label"].lower())
 
 
+async def _suggestion(db: AsyncSession, customer_code: str, record: access.AccessRecord | None, *, now: datetime,
+                      view_site: str | None, has_room: bool) -> dict | None:
+    """The Suggested box of one view: none without an active record or a free place, or on failure.
+
+    (Olu, view "BRI", 2 of 10 used) -> {"entity_id": "33330", "site_id": "BRI", ...} ; (10 of 10 used) -> None
+    """
+    if record is None or not record.is_active or not has_room:
+        return None
+    try:
+        return await suggest.suggestion_for(db, customer_code, record, now=now, view_site=view_site)
+    except Exception:
+        logger.warning("no suggestion for %s", record.object_id, exc_info=True)
+        return None
+
+
+def _event_line(e, watch: Watch | None) -> dict:
+    """One change as "What changed today" draws it, with the views that list it (its watch's).
+
+    (event of 33330 at LON) -> {..., "label": "Penne · 33330", "site_ids": ["LON"], "needs_site": False}
+    """
+    return {
+        "id": str(e.id), "at": _iso(e.at), "watch_id": str(e.watch_id),
+        "kind": watch.kind if watch else None, "label": watch.label if watch else "?",
+        "old_status": e.old_status, "new_status": e.new_status, "status_text": registry.status_text(e.new_status),
+        "level": registry.level_of(e.new_status), "summary": e.summary, "is_alert": e.is_alert,
+        "seen": e.seen_at is not None, "site_id": e.site_id,
+        **(site_fields(watch) if watch else {"site_ids": [e.site_id] if e.site_id else [], "needs_site": False,
+                                             "all_sites": False}),
+    }
+
+
 async def user_payload(db: AsyncSession, customer_code: str, owner_object_id: str, *, now: datetime | None = None,
-                       tz: ZoneInfo | None = None) -> dict:
+                       tz: ZoneInfo | None = None, view_site: str | None = None) -> dict:
     """The person's watchlist as the tab draws it: cards worst first, today's events, the unseen
-    count, the places used, one suggestion."""
+    count, the places used, one suggestion; for one site's view, or All sites when `view_site`
+    is None. All sites also carries each site's places used, unseen count and suggestion.
+
+    (view "BRI") -> 33330 at BRI and the old no-site 40001, Brighton's changes, used 2 ;
+    (view None) -> every watch, every change, used_by_site {"BRI": 2, "LON": 2}
+    """
     now = now or datetime.now(timezone.utc)
     tz = tz or ZoneInfo(await get_customer_timezone(db, customer_code))
-    watches = await store.active_for_owner(db, customer_code, owner_object_id)
+    view_site = site_scope.view_site_of(view_site)
+    limit = int(settings.teams_watches_limit)
+    # Step 1: The view's watches only, so a Brighton view never lists or counts London's
+    everything = await store.active_for_owner(db, customer_code, owner_object_id)
+    watches = [w for w in everything if site_scope.in_view(w, view_site)]
     names = await scope_label.site_names(db, customer_code)
     cards = sorted((card(w, tz, names=names) for w in watches), key=sort_key)
+    # Step 2: Today's changes of the view, each named by its watch (an ended one is read again)
     since = registry.day_start(now, tz)
-    events = await store.events_since(db, customer_code, owner_object_id, since)
-    labels = {w.id: w for w in watches}
+    events = await store.events_since(db, customer_code, owner_object_id, since, view_site=view_site)
+    labels = {w.id: w for w in everything}
     missing = [e.watch_id for e in events if e.watch_id not in labels]
     if missing:
         for w in (await db.execute(select(Watch).where(Watch.id.in_(missing)))).scalars():
             labels[w.id] = w
+    # Step 3: Each site's places, unseen count and suggestion, because the edge answers every
+    # site's view from this one row (the person's own sites only)
     record = await access.access_record_for(db, customer_code, owner_object_id)
-    suggestion = None
-    limit = int(settings.teams_watches_limit)
-    if record is not None and record.is_active and len(watches) < limit:
-        try:
-            suggestion = await suggest.suggestion_for(db, customer_code, record, now=now)
-        except Exception:
-            logger.warning("no suggestion for %s", owner_object_id, exc_info=True)
+    sites = [s for s in names if record is not None and record.may_see(s)]
+    used_by_site = {s: site_scope.used_at(everything, s) for s in sites}
+    used = used_by_site[view_site] if view_site in used_by_site else len(watches)
+    suggestion = await _suggestion(db, customer_code, record, now=now, view_site=view_site,
+                                   has_room=used < limit if view_site else len(watches) < limit)
+    suggestions_by_site = {} if view_site else {
+        s: await _suggestion(db, customer_code, record, now=now, view_site=s, has_room=used_by_site[s] < limit)
+        for s in sites}
     counts = {"high": 0, "medium": 0, "fine": 0}
     for c in cards:
         counts[c["level"]] = counts.get(c["level"], 0) + 1
     return {
-        "as_of": now.isoformat(), "object_id": owner_object_id, "limit": limit, "used": len(watches),
+        "as_of": now.isoformat(), "object_id": owner_object_id, "site_id": view_site, "limit": limit, "used": used,
         "counts": {"needs_look": counts["high"], "keep_an_eye": counts["medium"], "fine": counts["fine"]},
         "watches": cards,
-        "events_today": [{
-            "id": str(e.id), "at": _iso(e.at), "watch_id": str(e.watch_id),
-            "kind": labels[e.watch_id].kind if e.watch_id in labels else None,
-            "label": labels[e.watch_id].label if e.watch_id in labels else "?",
-            "old_status": e.old_status, "new_status": e.new_status, "status_text": registry.status_text(e.new_status),
-            "level": registry.level_of(e.new_status), "summary": e.summary, "is_alert": e.is_alert,
-            "seen": e.seen_at is not None,
-        } for e in events],
-        "unseen": await store.unseen_count(db, customer_code, owner_object_id),
+        "events_today": [_event_line(e, labels.get(e.watch_id)) for e in events],
+        "unseen": await store.unseen_count(db, customer_code, owner_object_id, view_site=view_site),
         "suggestion": suggestion,
+        "used_by_site": used_by_site,
+        "unseen_by_site": await store.unseen_by_site(db, customer_code, owner_object_id, sites),
+        "suggestions_by_site": suggestions_by_site,
     }
 
 
