@@ -4,11 +4,17 @@
 `test_mode_clear` puts them back on live data. Only an active Admin may switch, and only to a company
 enabled in the test space; each switch is one audit line, and the person's row is mirrored at once.
 The choice stays until they go back (owner, 5 Dec 2026). Used by app/services/teams/commands.py.
+
+Chunk 308: a switch stops the background build of the company the sender leaves when nobody else is
+on it, answers with the landing pages, and hands the rest of the pages to the consumer to start once
+the answer is posted (`CommandOutcome.after_answer`). Each switch logs its step times.
 """
 
 from __future__ import annotations
 
+import functools
 import logging
+import time
 from datetime import datetime, timezone
 
 from sqlalchemy import delete, select
@@ -22,19 +28,21 @@ from app.services.teams.contracts import QuestionJob
 from app.services.teams.mirror import MirrorWriter, build_mirror_writer_from_settings
 from app.services.test_mode import mirror as test_mirror
 from app.services.test_mode import pages as test_pages
-from app.services.test_mode.store import TestView, label_of, linked_space, may_switch
+from app.services.test_mode.store import TestView, is_watched, label_of, linked_space, may_switch
 from app.settings import settings as app_settings
 
 KINDS = ("test_mode_set", "test_mode_clear")
 SET, CLEAR = KINDS
+logger = logging.getLogger(__name__)
 
 
 async def run(job: QuestionJob, *, session_factory=None, mirror: MirrorWriter | None = None,
               now: datetime | None = None) -> CommandOutcome:
     """Switch the sender to a test company, or back to live data; the line the page shows.
 
-    (Admin, test_mode_set 940 enabled in acme-test) -> "Now showing test data for company 940" ;
-    (test_mode_clear) -> "Back on live data" ; (not an Admin, or 940 not enabled) -> Refused
+    (Admin, test_mode_set 940 enabled in acme-test) -> "Now showing test data for company 940", and the
+    rest of 940's pages in `after_answer` ; (test_mode_clear) -> "Back on live data" ;
+    (not an Admin, or 940 not enabled) -> Refused
     """
     command = job.command
     if command is None or command.kind not in KINDS:
@@ -45,6 +53,8 @@ async def run(job: QuestionJob, *, session_factory=None, mirror: MirrorWriter | 
         record = await access.access_record_for(db, job.customer_code, job.sender_object_id)
         if not may_switch(record):
             raise Refused("only an Admin may look at test data")
+        before = await db.get(TeamsTestMode, (job.customer_code, job.sender_object_id))
+        left = TestView(before.test_space, before.company) if before is not None else None
         if command.kind == CLEAR:
             await db.execute(delete(TeamsTestMode).where(TeamsTestMode.customer_code == job.customer_code,
                                                          TeamsTestMode.user_object_id == job.sender_object_id))
@@ -59,25 +69,50 @@ async def run(job: QuestionJob, *, session_factory=None, mirror: MirrorWriter | 
             subject_id=row.test_space if row else None, request_id=job.job_id,
             text=f"{job.sender_name or job.sender_object_id}: {text}", at=now)
         await db.commit()
-        # Step 3: The pages the person lands on, then their row, so the page finds them the moment it
-        # shows the Test strip; the rest is built right after without holding the answer (chunk 307:
-        # waiting for all 13 pages made a switch take about 30 s)
+        view = TestView(row.test_space, row.company) if row is not None else None
+        # Step 3: Stop the build of the company the sender left when nobody else is on it, otherwise it
+        # competes with this switch's own pages for the one consumer loop (chunk 308: up to 15 s)
+        is_stopped = (left is not None and left != view and not await is_watched(db, left)
+                      and test_pages.cancel_build(left))
         writer = mirror or build_mirror_writer_from_settings()
-        if writer is not None:
-            sizes = {"max_sites": app_settings.teams_max_sites_per_customer,
-                     "target": app_settings.teams_fill_rate_target, "share_limit": app_settings.teams_provisional_share}
-            try:
-                landed_on = None
-                if row is not None:
-                    view = TestView(row.test_space, row.company)
-                    landed_on = await test_pages.build_landing(view, writer, site_id=job.site_id,
-                                                               session_factory=session_factory, **sizes)
-                await test_mirror.mirror_person(db, writer, job.customer_code, job.sender_object_id, row, now=now)
-                if landed_on is not None:
-                    test_pages.start_rest(view, writer, landed_on=landed_on, session_factory=session_factory, **sizes)
-            except Exception:
-                logging.getLogger(__name__).exception("test_mode.mirror_failed user=%s", job.sender_object_id)
-    return CommandOutcome(text=text)
+        if writer is None:
+            return CommandOutcome(text=text)
+        after_answer = await _show(db, job, writer, row, view, now=now, session_factory=session_factory,
+                                   stopped=left.company if is_stopped else None)
+    return CommandOutcome(text=text, after_answer=after_answer)
+
+
+async def _show(db, job: QuestionJob, writer: MirrorWriter, row, view: TestView | None, *, now: datetime,
+                session_factory, stopped: str | None) -> tuple:
+    """Write the landing pages and the sender's row; the follow-up that builds the rest after the answer.
+
+    (switch to 940 from BRI) -> (start 940's rest,) with CO#940#SITE#BRI#CHECKS, #HOME and the row written ;
+    (back to Live) -> () ; (a write fails) -> () and logged, the switch itself stands
+    """
+    sizes = {"max_sites": app_settings.teams_max_sites_per_customer,
+             "target": app_settings.teams_fill_rate_target, "share_limit": app_settings.teams_provisional_share}
+    started = time.monotonic()
+    landed_on, landed_at = None, started
+    try:
+        # Step 1: The pages the person lands on, then their row, so the page finds them the moment it
+        # shows the Test strip
+        if view is not None:
+            landed_on = await test_pages.build_landing(view, writer, site_id=job.site_id,
+                                                       session_factory=session_factory, **sizes)
+        landed_at = time.monotonic()
+        await test_mirror.mirror_person(db, writer, job.customer_code, job.sender_object_id, row, now=now)
+    except Exception:
+        logger.exception("test_mode.mirror_failed user=%s", job.sender_object_id)
+        return ()
+    finally:
+        logger.info("test_mode.switched kind=%s company=%s landing_ms=%d mirror_ms=%d stopped=%s",
+                    job.command.kind, view.company if view else "live", (landed_at - started) * 1000,
+                    (time.monotonic() - landed_at) * 1000, stopped or "-")
+    # Step 2: The rest once the answer is posted, so the background build never delays the answer
+    if landed_on is None:
+        return ()
+    return (functools.partial(test_pages.start_rest_if_watched, view, writer, landed_on=landed_on,
+                              session_factory=session_factory, **sizes),)
 
 
 async def _set(db, job: QuestionJob, company: str, *, now: datetime) -> TeamsTestMode:

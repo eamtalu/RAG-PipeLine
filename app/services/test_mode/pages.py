@@ -11,6 +11,11 @@ page the person lands on, answers, and builds the rest right after (`build_landi
 One build at a time per company: the minute sweep leaves a company alone while a switch is building
 it and for 5 minutes after any build, because test data changes only when test logs arrive and two
 builds of the same pages at once slowed each other (the first cause of the 30 s).
+
+Chunk 308 (940 -> 920 -> Live still took up to 15 s): the rest is started only once the answer is
+posted, two switches to one company share one build, and a build nobody looks at any more is stopped
+when its last viewer switches away (`cancel_build`). A stopped or failed build is never marked built,
+so the next switch or sweep builds that company again in full.
 """
 
 from __future__ import annotations
@@ -24,22 +29,31 @@ from app.services.checks import site_checks
 from app.services.teams import all_sites, home_snapshot, releases_detail
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, envelope, write_company_row, write_if_changed
 from app.services.teams.sites import ALL_SITES_ID, company_reader, list_sites
-from app.services.test_mode.store import TestView, active_views
+from app.services.test_mode.store import TestView, active_views, is_watched
 
 logger = logging.getLogger(__name__)
 
 #: How long a company's pages count as fresh after a build; the sweep rebuilds them after that.
 REBUILD_SECONDS = 300.0
+#: How long a switch's landing build keeps the sweep away while its answer is posted and its rest
+#: starts; a switch that never starts its rest (a crash in between) stops blocking after this.
+CLAIM_SECONDS = 60.0
 _clock = time.monotonic
-#: (space, company) whose pages a switch is building now, and when each was last built. One
-#: consumer process runs the switches and the sweep, so memory is the right place for both.
-_building: set[tuple[str, str]] = set()
+#: When a switch last built a company's landing pages, each company's running rest-of-the-pages build,
+#: and when each was last built in full. One consumer process runs the switches and the sweep, so
+#: memory is the right place for all three.
+_claimed_at: dict[tuple[str, str], float] = {}
+_rest_tasks: dict[tuple[str, str], asyncio.Task] = {}
 _built_at: dict[tuple[str, str], float] = {}
-_tasks: set[asyncio.Task] = set()
 
 
 def _key(view: TestView) -> tuple[str, str]:
     return view.space, view.company
+
+
+def _is_running(key: tuple[str, str]) -> bool:
+    task = _rest_tasks.get(key)
+    return task is not None and not task.done() and not task.cancelling()
 
 
 def is_fresh(view: TestView) -> bool:
@@ -50,20 +64,30 @@ def is_fresh(view: TestView) -> bool:
     >>> _built_at[("acme-test", "940")] = _clock(); is_fresh(v)
     True
     """
-    key = _key(view)
-    return key in _building or _clock() - _built_at.get(key, float("-inf")) < REBUILD_SECONDS
+    key, now = _key(view), _clock()
+    return (_is_running(key) or now - _claimed_at.get(key, float("-inf")) < CLAIM_SECONDS
+            or now - _built_at.get(key, float("-inf")) < REBUILD_SECONDS)
+
+
+def running_builds() -> set[tuple[str, str]]:
+    """The (space, company) whose rest-of-the-pages build is under way and not being stopped.
+
+    >>> forget_builds(); running_builds()
+    set()
+    """
+    return {key for key in _rest_tasks if _is_running(key)}
 
 
 def forget_builds() -> None:
     """Forget every build, as after a restart (tests, and a build that must be redone)."""
-    _building.clear()
+    _claimed_at.clear()
     _built_at.clear()
 
 
 async def wait_for_builds() -> None:
     """Wait for the rest-of-the-page builds started by switches (tests; a clean shutdown)."""
-    while _tasks:
-        await asyncio.gather(*list(_tasks), return_exceptions=True)
+    while _rest_tasks:
+        await asyncio.gather(*list(_rest_tasks.values()), return_exceptions=True)
 
 
 async def sweep_once(mirror: MirrorWriter, *, tracker: ChangeTracker | None = None, max_sites: int = 3,
@@ -113,8 +137,8 @@ async def build_view(view: TestView, mirror: MirrorWriter, *, tracker: ChangeTra
 async def build_landing(view: TestView, mirror: MirrorWriter, *, site_id: str | None, max_sites: int = 3,
                         target: float = 0.98, share_limit: float = 0.20, session_factory=None) -> str:
     """The pages a person sees first after a switch: their site's Health check and Overview and the site
-    list; the site built ("all" when the test company has no site of that id). Marks the company as being
-    built until `start_rest` finishes, so the sweep leaves it alone.
+    list; the site built ("all" when the test company has no site of that id). Claims the company until
+    `start_rest` takes over (at most CLAIM_SECONDS), so the sweep leaves it alone meanwhile.
 
     (acme-test 940, from BRI, a site of 940) -> "BRI" with CO#940#SITE#BRI#CHECKS, #HOME and the site list ;
     (from ZZZ, or All sites) -> "all"
@@ -122,14 +146,14 @@ async def build_landing(view: TestView, mirror: MirrorWriter, *, site_id: str | 
     from app.config.database import async_session
 
     factory = session_factory or async_session
-    _building.add(_key(view))
+    _claimed_at[_key(view)] = _clock()
     try:
         return await _landing(view, mirror, factory, site_id=site_id, max_sites=max_sites, target=target,
                               share_limit=share_limit)
     except Exception:
-        # a landing build that failed starts no rest, so nothing would clear the mark: clear it here
+        # a landing build that failed starts no rest, so nothing would clear the claim: clear it here
         # and the next sweep builds the company
-        _building.discard(_key(view))
+        _claimed_at.pop(_key(view), None)
         raise
 
 
@@ -151,14 +175,51 @@ async def _landing(view: TestView, mirror: MirrorWriter, factory, *, site_id: st
     return site.site_id if site else ALL_SITES_ID
 
 
+async def start_rest_if_watched(view: TestView, mirror: MirrorWriter, *, landed_on: str, max_sites: int = 3,
+                                target: float = 0.98, share_limit: float = 0.20,
+                                session_factory=None) -> asyncio.Task | None:
+    """Start the rest of a company's pages once the switch's answer is posted, unless nobody is on it now.
+
+    (u-adm still on 940) -> the build's task ; (u-adm already switched on to 920) -> None, claim dropped
+    """
+    from app.config.database import async_session
+
+    async with (session_factory or async_session)() as db:
+        is_wanted = await is_watched(db, view)
+    if not is_wanted:
+        # Step 1: A second switch overtook this one: build nothing for a company nobody looks at
+        _claimed_at.pop(_key(view), None)
+        return None
+    return start_rest(view, mirror, landed_on=landed_on, max_sites=max_sites, target=target,
+                      share_limit=share_limit, session_factory=session_factory)
+
+
 def start_rest(view: TestView, mirror: MirrorWriter, *, landed_on: str, max_sites: int = 3, target: float = 0.98,
-               share_limit: float = 0.20, session_factory=None) -> asyncio.Task:
-    """Build the rest of a switched-to company's pages in the background; the answer does not wait for it."""
+               share_limit: float = 0.20, session_factory=None) -> asyncio.Task | None:
+    """Build the rest of a switched-to company's pages in the background; None when one is already under way.
+
+    (940, nothing building) -> a new task ; (940, another Admin's switch already building it) -> None
+    """
+    key = _key(view)
+    _claimed_at.pop(key, None)
+    if _is_running(key):
+        return None
     task = asyncio.create_task(_rest(view, mirror, landed_on=landed_on, max_sites=max_sites, target=target,
                                      share_limit=share_limit, session_factory=session_factory))
-    _tasks.add(task)
-    task.add_done_callback(_tasks.discard)
+    _rest_tasks[key] = task
     return task
+
+
+def cancel_build(view: TestView) -> bool:
+    """Stop a company's rest-of-the-pages build, for when its last viewer switched away; whether one ran.
+
+    (940 building, its one viewer moved to 920) -> True, nothing of 940 marked built ; (nothing building) -> False
+    """
+    key = _key(view)
+    if not _is_running(key):
+        return False
+    _rest_tasks[key].cancel()
+    return True
 
 
 async def _rest(view: TestView, mirror: MirrorWriter, *, landed_on: str, max_sites: int, target: float,
@@ -166,20 +227,25 @@ async def _rest(view: TestView, mirror: MirrorWriter, *, landed_on: str, max_sit
     """Every page the landing build skipped; a failure is logged and leaves the company for the sweep."""
     from app.config.database import async_session
 
-    factory = session_factory or async_session
-    is_built = False
+    factory, key, started, outcome = session_factory or async_session, _key(view), _clock(), "failed"
     try:
         async with factory() as db:
             await _build(db, view, mirror, None, factory, max_sites=max_sites, target=target, share_limit=share_limit,
                          skip={(landed_on, "site_checks"), (landed_on, "site_home")})
-        is_built = True
+        # Step 1: Fresh only when every page was written, so a stopped or failed build is built again
+        _built_at[key] = _clock()
+        outcome = "built"
+    except asyncio.CancelledError:
+        outcome = "stopped"
+        raise
     except Exception:
         logger.exception("test_mode.rest_failed space=%s company=%s", view.space, view.company)
     finally:
-        # Step 2: Fresh only when it worked, otherwise the next sweep builds the company again
-        _building.discard(_key(view))
-        if is_built:
-            _built_at[_key(view)] = _clock()
+        # Step 2: Let go of the company, unless a newer build of it has already taken the slot
+        if _rest_tasks.get(key) is asyncio.current_task():
+            del _rest_tasks[key]
+        logger.info("test_mode.rest_done space=%s company=%s outcome=%s ms=%d", view.space, view.company,
+                    outcome, (_clock() - started) * 1000)
 
 
 async def _write(mirror: MirrorWriter, tracker: ChangeTracker | None, view: TestView, row_type: str, row: dict,
@@ -208,8 +274,10 @@ async def _build(db, view: TestView, mirror: MirrorWriter, tracker: ChangeTracke
         await write_company_row(mirror, tracker, row_type, view.space, site_id=site_id, company=view.company,
                                 payload=row, as_of=row["as_of"], now=stamp, with_plain=False)
 
-    # Step 1: Every page is read inside the test company, the whole company and each site in its own scope
+    # Step 1: Every page is read inside the test company, the whole company and each site in its own scope;
+    # a pause between pages so the consumer's other jobs (a switch, a Notify me) get a turn
     for site in [None, *sites]:
+        await asyncio.sleep(0)
         site_id = site.site_id if site else ALL_SITES_ID
         async with company_reader(db, view.space, site=site, session_factory=factory, company=view.company) as reader:
             if (site_id, "site_home") not in skip:

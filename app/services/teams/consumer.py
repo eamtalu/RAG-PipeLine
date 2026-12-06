@@ -295,18 +295,33 @@ class TeamsQuestionConsumer:
                 return
             # Step 2: Run, then store the answer before posting it, so that a post the edge never
             # received is replayed from the ledger on redelivery instead of being computed again.
-            payload = await self._answer(job)
+            after_answer: list = []
+            payload = await self._answer(job, after_answer)
             payload.duration_seconds = round(self._clock() - started, 1)
             if self._finish_run is not None:
                 await self._finish_run(job, payload)
-            await self._poster.post(payload)  # raises -> message stays visible for a retry
+            try:
+                await self._poster.post(payload)  # raises -> message stays visible for a retry
+            finally:
+                # Step 3: A command's follow-up work starts only now, so it never delays the answer;
+                # even when the post failed, since a retry replays the stored answer without the command
+                await self._start_after_answer(job, after_answer)
             await self._delete(receipt)
             logger.info("Teams job %s answered for %s in %.1fs (%s)", job.job_id, job.customer_code,
                         payload.duration_seconds, payload.status)
         finally:
             heartbeat.cancel()
 
-    async def _answer(self, job: QuestionJob) -> AnswerPayload:
+    async def _start_after_answer(self, job: QuestionJob, follow_ups: list) -> None:
+        """Start each follow-up a command handed back; one that fails is logged and never fails the job."""
+        for follow_up in follow_ups:
+            try:
+                await follow_up()
+            except Exception:  # noqa: BLE001 - the answer is out; a follow-up's failure is only logged
+                logger.exception("Teams job %s: a follow-up of command %s failed", job.job_id,
+                                 job.command.kind if job.command else "-")
+
+    async def _answer(self, job: QuestionJob, after_answer: list | None = None) -> AnswerPayload:
         base = dict(job_id=job.job_id, conversation_id=job.conversation_id)
         try:
             # Step 1: Resolve the customer from the tenant binding in Postgres, not from the job,
@@ -329,6 +344,8 @@ class TeamsQuestionConsumer:
                     # an access command (step 7c) answers with a line and a receipt (step 8)
                     text = outcome if isinstance(outcome, str) else outcome.text
                     blocks = [] if isinstance(outcome, str) else list(outcome.blocks)
+                    if after_answer is not None and not isinstance(outcome, str):
+                        after_answer.extend(outcome.after_answer)
                     return AnswerPayload(**base, status="ok", answer=text, blocks=blocks,
                                          answered_at=datetime.now(timezone.utc))
                 except Exception as exc:  # noqa: BLE001 - a refused command is a sentence, never a crash

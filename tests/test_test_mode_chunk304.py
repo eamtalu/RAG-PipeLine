@@ -19,6 +19,7 @@ Pinned here
     answers    labelled "Test · 802" and kept in the history; the agent's memory never mixes them
 """
 
+import asyncio
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -113,8 +114,12 @@ def _job(sender: str, kind: str, payload: dict | None = None, site_id: str | Non
 
 
 async def _switch(company: str = "802", sender: str = "u-adm", mirror=None, site_id: str | None = None):
-    return await test_commands.run(_job(sender, "test_mode_set", {"company": company}, site_id=site_id),
-                                   mirror=mirror or InMemoryMirrorWriter())
+    outcome = await test_commands.run(_job(sender, "test_mode_set", {"company": company}, site_id=site_id),
+                                      mirror=mirror or InMemoryMirrorWriter())
+    # chunk 308: what the consumer does once the answer is posted (the rest of the pages)
+    for follow_up in outcome.after_answer:
+        await follow_up()
+    return outcome
 
 
 @pytest.fixture(autouse=True)
@@ -399,3 +404,179 @@ async def test_a_failed_landing_build_does_not_keep_the_company_from_the_sweep(m
     monkeypatch.undo()
     await test_pages.wait_for_builds()
     assert await test_pages.sweep_once(mirror) == [(TEST, "802")]
+
+
+# ==================================================== chunk 308: rapid switches, end to end
+# Live, 6 Dec 2026: switching 940 -> 920 -> Live took up to 15 s, because each switch left the last
+# company's background build running beside the next switch. These go through the real consumer and
+# command router, as a tab's switch does; 802 stands for 940 and 803 for 920.
+
+
+class _Sqs:
+    def __init__(self):
+        self.deleted: list[str] = []
+
+    def delete_message(self, **kwargs):
+        self.deleted.append(kwargs["ReceiptHandle"])
+
+    def change_message_visibility(self, **kwargs):
+        pass
+
+
+class _Poster:
+    """Every answer posted, with the background builds running at the moment it was posted."""
+
+    def __init__(self):
+        self.posted: list[tuple[str, list]] = []
+
+    async def post(self, payload):
+        self.posted.append((payload.answer, sorted(test_pages.running_builds())))
+
+
+class _Gate:
+    """Holds every background build at its first Pick releases page until opened, as a slow live build."""
+
+    def __init__(self, monkeypatch):
+        self.opened = asyncio.Event()
+        original = test_pages.releases_detail.compute
+
+        async def held(*args, **kwargs):
+            await self.opened.wait()
+            return await original(*args, **kwargs)
+        monkeypatch.setattr(test_pages.releases_detail, "compute", held)
+
+    async def open_and_finish(self):
+        self.opened.set()
+        await test_pages.wait_for_builds()
+
+
+@pytest.fixture
+def gate(monkeypatch):
+    """A `_Gate` that always opens at the end, so a failed test never leaves a build waiting forever."""
+    held = _Gate(monkeypatch)
+    yield held
+    held.opened.set()
+
+
+@pytest.fixture
+def tab(monkeypatch):
+    """A consumer wired as live (real command router), its pages going to one in-memory mirror."""
+    from app.services.teams.commands import run_command
+    from app.services.teams.consumer import TeamsQuestionConsumer
+
+    mirror, poster = InMemoryMirrorWriter(), _Poster()
+    monkeypatch.setattr(test_commands, "build_mirror_writer_from_settings", lambda: mirror)
+
+    async def bound(_tenant):
+        return LIVE
+    consumer = TeamsQuestionConsumer(sqs=_Sqs(), queue_url="q", poster=poster, run_agent=None, load_history=None,
+                                     record_exchange=None, resolve_customer=bound, concurrency=1,
+                                     visibility_seconds=60, run_command=run_command)
+
+    async def send(sender: str, kind: str, company: str | None = None, site_id: str | None = "AAA"):
+        job = _job(sender, kind, {"company": company} if company else None, site_id=site_id)
+        await consumer.process_message({"ReceiptHandle": job.job_id, "Body": job.model_dump_json()})
+    return type("Tab", (), {"send": staticmethod(send), "mirror": mirror, "poster": poster})
+
+
+async def _second_admin() -> None:
+    async with async_session() as db:
+        await users.create_user(db, LIVE, "u-adm2", actor=users.Actor.system("superadmin"), now=NOW,
+                                change=users.UserChange(display_name="u-adm2", role_code="admin", all_sites=True))
+        await db.commit()
+
+
+def _test_keys(mirror: InMemoryMirrorWriter) -> set[str]:
+    return {sk for pk, sk in mirror.items if pk == f"EYE#{TEST}"}
+
+
+async def test_a_rapid_switch_802_803_live_stops_the_builds_nobody_looks_at_any_more(tab, gate):
+    await tab.send("u-adm", "test_mode_set", "802")
+    await tab.send("u-adm", "test_mode_set", "803")
+    await tab.send("u-adm", "test_mode_clear")
+    assert [text for text, _ in tab.poster.posted] == [
+        "Now showing test data for company 802", "Now showing test data for company 803", "Back on live data"]
+    # each switch answered with its landing pages
+    assert {"CO#802#SITE#AAA#CHECKS", "CO#803#SITE#AAA#CHECKS", "SITES"} <= _test_keys(tab.mirror)
+    # nobody looks at 802 or 803 any more: neither background build goes on to write its pages
+    await gate.open_and_finish()
+    assert not {"CO#802#SITE#all#RELEASES", "CO#803#SITE#all#RELEASES"} & _test_keys(tab.mirror)
+    assert test_pages.running_builds() == set()
+    # and a stopped build is never taken for a finished one
+    assert not test_pages.is_fresh(test_store.TestView(TEST, "802"))
+    assert not test_pages.is_fresh(test_store.TestView(TEST, "803"))
+
+
+async def test_leaving_a_company_another_admin_still_looks_at_keeps_its_build(tab, gate):
+    await _second_admin()
+    await tab.send("u-adm2", "test_mode_set", "802")
+    await tab.send("u-adm", "test_mode_set", "802")
+    await tab.send("u-adm", "test_mode_set", "803")
+    await tab.send("u-adm", "test_mode_clear")
+    # u-adm2 is still on 802: its build goes on; nobody is on 803 any more: that one stops
+    assert test_pages.running_builds() == {(TEST, "802")}
+    await gate.open_and_finish()
+    assert {"CO#802#SITE#all#RELEASES", "CO#802#SITE#BBB#CHECKS"} <= _test_keys(tab.mirror)
+    assert "CO#803#SITE#all#RELEASES" not in _test_keys(tab.mirror)
+    assert test_pages.is_fresh(test_store.TestView(TEST, "802"))
+    assert not test_pages.is_fresh(test_store.TestView(TEST, "803"))
+
+
+async def test_two_admins_switching_to_one_company_share_one_build(tab, gate):
+    await _second_admin()
+    await tab.send("u-adm", "test_mode_set", "802")
+    await tab.send("u-adm2", "test_mode_set", "802")
+    assert test_pages.running_builds() == {(TEST, "802")}
+    assert len([t for t in test_pages._rest_tasks.values() if not t.done()]) == 1
+    await gate.open_and_finish()
+    assert test_pages.is_fresh(test_store.TestView(TEST, "802"))
+
+
+async def test_coming_back_to_a_stopped_company_builds_it_again_in_full(tab, gate):
+    await tab.send("u-adm", "test_mode_set", "802")
+    await tab.send("u-adm", "test_mode_set", "803")
+    await tab.send("u-adm", "test_mode_set", "802")
+    assert test_pages.running_builds() == {(TEST, "802")}
+    await gate.open_and_finish()
+    assert {"CO#802#SITE#all#RELEASES", "CO#802#SITE#BBB#CHECKS", "CO#802#SITE#all#SITES"} <= _test_keys(tab.mirror)
+    assert test_pages.is_fresh(test_store.TestView(TEST, "802"))
+    assert not test_pages.is_fresh(test_store.TestView(TEST, "803"))
+
+
+async def test_the_answer_is_posted_before_the_background_build_starts(tab, gate):
+    await tab.send("u-adm", "test_mode_set", "802")
+    assert tab.poster.posted == [("Now showing test data for company 802", [])]
+    assert test_pages.running_builds() == {(TEST, "802")}
+    await gate.open_and_finish()
+
+
+async def test_a_stopped_build_leaves_the_company_to_the_sweep_for_whoever_is_still_on_it(tab, gate):
+    await tab.send("u-adm", "test_mode_set", "802")
+    # an Admin's row moved by hand (a second tab, say) is still on 802 after the build is stopped
+    test_pages.cancel_build(test_store.TestView(TEST, "802"))
+    await gate.open_and_finish()
+    assert not test_pages.is_fresh(test_store.TestView(TEST, "802"))
+    test_pages.forget_builds()       # the landing claim too, as after it runs out
+    assert await test_pages.sweep_once(tab.mirror) == [(TEST, "802")]
+
+
+async def test_a_landing_claim_that_never_gets_its_build_runs_out(monkeypatch):
+    view = test_store.TestView(TEST, "802")
+    now = [1000.0]
+    monkeypatch.setattr(test_pages, "_clock", lambda: now[0])
+    await test_pages.build_landing(view, InMemoryMirrorWriter(), site_id="AAA")
+    assert test_pages.is_fresh(view)          # the sweep leaves it to the switch for now
+    now[0] += test_pages.CLAIM_SECONDS + 1
+    assert not test_pages.is_fresh(view)      # a switch that never started its build does not block it
+
+
+async def test_each_switch_logs_how_long_each_step_took(tab, caplog):
+    import logging
+    caplog.set_level(logging.INFO, logger="app.services.test_mode.commands")
+    await tab.send("u-adm", "test_mode_set", "802")
+    await tab.send("u-adm", "test_mode_set", "803")
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("test_mode.switched")]
+    assert len(lines) == 2
+    assert "company=802" in lines[0] and "landing_ms=" in lines[0] and "mirror_ms=" in lines[0]
+    assert "stopped=802" in lines[1]
+    await test_pages.wait_for_builds()

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from sqlalchemy import select
+from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.persistence.models.customer import Customer, LogSpaceEnvironment
@@ -103,3 +103,12 @@ async def active_views(db: AsyncSession) -> list[tuple[str, TestView]]:
     rows = (await db.execute(select(TeamsTestMode.customer_code, TeamsTestMode.test_space,
                                     TeamsTestMode.company).distinct())).all()
     return sorted((live, TestView(space, company)) for live, space, company in rows)
+
+
+async def is_watched(db: AsyncSession, view: TestView) -> bool:
+    """Whether anyone, in any live space, is in Test on this test space and company now.
+
+    (u-adm2 still on acme-test 940) -> True ; (the last person left 940 for 920 or Live) -> False
+    """
+    return bool(await db.scalar(select(exists().where(TeamsTestMode.test_space == view.space,
+                                                      TeamsTestMode.company == view.company))))

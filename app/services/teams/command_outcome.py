@@ -5,8 +5,9 @@ undo window, and `Refused` for an action the sender may not take. Shared by ever
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from typing import Awaitable, Callable
 
 from app.services.teams.contracts import ReceiptBlock
 from app.settings import settings
@@ -18,10 +19,12 @@ class Refused(ValueError):
 
 @dataclass(frozen=True)
 class CommandOutcome:
-    """What a command answers with: one line, and the blocks the page draws (a receipt)."""
+    """What a command answers with: one line, the blocks the page draws (a receipt), and the work the
+    consumer starts once the answer is posted (chunk 308: a test switch's rest of the pages)."""
 
     text: str
     blocks: tuple[dict, ...] = ()
+    after_answer: tuple[Callable[[], Awaitable[object]], ...] = field(default=(), compare=False)
 
 
 def receipt(text: str, *, status: str = "done", reference: str | None = None, undo: dict | None = None,
