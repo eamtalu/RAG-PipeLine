@@ -95,14 +95,9 @@ class TeamsChannel(Channel):
     @staticmethod
     def _facts(event: NotificationEvent) -> list[tuple[str, object]]:
         """Prefer an explicit ordered `facts` dict in the payload; else use scalar payload entries."""
-        payload = event.payload or {}
-        facts = payload.get("facts")
-        if isinstance(facts, dict):
-            return [(k, v) for k, v in facts.items() if v not in (None, "")]
-        return [
-            (k, v) for k, v in payload.items()
-            if k not in ("facts", "url") and isinstance(v, (str, int, float, bool)) and v not in (None, "")
-        ]
+        from app.services.notifications.card_lines import facts_of
+
+        return facts_of(event.payload)
 
     @staticmethod
     def _link(event: NotificationEvent) -> str | None:

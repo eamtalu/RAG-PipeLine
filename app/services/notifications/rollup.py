@@ -33,6 +33,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import func, select
 
 from app.config.database import async_session
+from app.persistence.models.log_transaction import LogTransaction
 from app.persistence.models.notification import (
     DeliveryStatus, NotificationDelivery, NotificationEvent as NotificationEventRow,
     NotificationRule,
@@ -87,7 +88,7 @@ def window_index(at: datetime, *, window_seconds: int | None = None) -> int:
 
 def build_summary(*, customer_code: str, rule_id, rule_name: str, titles: list[str],
                   window_index: int, severity: str,
-                  target_channel_ids) -> NotificationEvent:
+                  target_channel_ids, places: list | None = None) -> NotificationEvent:
     """The one card that stands in for everything suppressed in this window.
 
     Counts and the top offenders both matter: a bare number says something is wrong but not what, and
@@ -107,7 +108,9 @@ def build_summary(*, customer_code: str, rule_id, rule_name: str, titles: list[s
         summary="; ".join(f"{t} ({n})" for t, n in top) or None,
         dedup_key=f"rollup:{rule_id}:window:{window_index}",
         payload={"facts": {"Suppressed": total, "Rule": rule_name,
-                           **{f"Top {i + 1}": f"{t} ({n})" for i, (t, n) in enumerate(top)}}},
+                           **{f"Top {i + 1}": f"{t} ({n})" for i, (t, n) in enumerate(top)}},
+                 # chunk 306b: every company and warehouse the suppressed alerts were about
+                 "card_scope": {"places": list(places or [])}},
         target_channel_ids=target_channel_ids,
         rule_id=str(rule_id),
     )
@@ -136,7 +139,8 @@ async def count_delivered_this_window(db, rule_id, since: datetime) -> int:
 async def _windows_to_summarise(db, window_start: datetime, window_end: datetime, idx: int):
     """(rule, suppressed titles) for every rule with suppressions in the completed window."""
     rows = (await db.execute(
-        select(NotificationEventRow.rule_id, NotificationEventRow.title)
+        select(NotificationEventRow.rule_id, NotificationEventRow.title,
+               NotificationEventRow.payload["transaction_id"].astext)
         .join(NotificationDelivery, NotificationDelivery.event_id == NotificationEventRow.id)
         .where(NotificationDelivery.status == DeliveryStatus.suppressed.value,
                NotificationEventRow.created_at >= window_start,
@@ -144,12 +148,27 @@ async def _windows_to_summarise(db, window_start: datetime, window_end: datetime
                NotificationEventRow.rule_id.isnot(None))
     )).all()
     by_rule: dict = {}
-    for rule_id, title in rows:
-        by_rule.setdefault(rule_id, []).append(title)
+    for rule_id, title, transaction_id in rows:
+        by_rule.setdefault(rule_id, []).append((title, transaction_id))
     return by_rule
 
 
-async def _summarise_rule(db, rule_id, titles: list[str], idx: int) -> int:
+async def _places_of(db, customer_code: str, transaction_ids) -> list:
+    """The distinct company and warehouse pairs of the suppressed transactions (chunk 306b)."""
+    ids = []
+    for raw in transaction_ids:
+        try:
+            ids.append(uuid.UUID(str(raw)))
+        except (TypeError, ValueError):
+            continue
+    if not ids:
+        return []
+    rows = (await db.execute(select(LogTransaction.company, LogTransaction.warehouse).where(
+        LogTransaction.customer_code == customer_code, LogTransaction.id.in_(ids)).distinct())).all()
+    return [(company, warehouse) for company, warehouse in rows]
+
+
+async def _summarise_rule(db, rule_id, suppressed: list, idx: int) -> int:
     """Publish one summary for this rule's window. Returns 1 if it published, 0 if it did not.
 
     Returns 0 rather than raising when the rule was deleted mid-window: the suppressed delivery rows
@@ -159,10 +178,12 @@ async def _summarise_rule(db, rule_id, titles: list[str], idx: int) -> int:
     rule = await db.get(NotificationRule, rule_id)
     if rule is None:
         return 0
+    titles = [title for title, _txn in suppressed]
     event = build_summary(
         customer_code=rule.customer_code, rule_id=rule_id, rule_name=rule.name,
         titles=titles, window_index=idx, severity=rule.severity,
-        target_channel_ids=rule.target_channel_ids)
+        target_channel_ids=rule.target_channel_ids,
+        places=await _places_of(db, rule.customer_code, [txn for _title, txn in suppressed]))
     already = await db.scalar(select(NotificationEventRow.id).where(
         NotificationEventRow.dedup_key == event.dedup_key))
     if already is not None:
@@ -185,8 +206,8 @@ async def run_once(*, now: datetime | None = None) -> int:
 
     published = 0
     async with async_session() as db:
-        for rule_id, titles in (await _windows_to_summarise(db, start, end, idx)).items():
-            published += await _summarise_rule(db, rule_id, titles, idx)
+        for rule_id, suppressed in (await _windows_to_summarise(db, start, end, idx)).items():
+            published += await _summarise_rule(db, rule_id, suppressed, idx)
     if published:
         logger.info("Notification rollup: published %d summary card(s)", published)
     return published

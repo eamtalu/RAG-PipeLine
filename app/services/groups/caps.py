@@ -140,6 +140,13 @@ def _clock(moment: datetime, tz: ZoneInfo) -> str:
     return moment.astimezone(tz).strftime("%H:%M")
 
 
+def _card_hints(view: GroupView) -> dict:
+    """The group's company and sites, and its maker, for the card's scope and owner lines (chunk 306b)."""
+    return {"card_scope": {"company": view.group.company,
+                           "site_ids": None if view.group.all_sites else list(view.site_ids)},
+            "card_by": {"label": "Rule owner", "group_ids": [str(view.group.id)]}}
+
+
 def notice_for(view: GroupView, customer_code: str, *, now: datetime, tz: ZoneInfo) -> NotificationEvent:
     """The one card a group sends when it reaches its cap: the cards stop, the tab goes on, a
     summary follows at the hour.
@@ -157,7 +164,7 @@ def notice_for(view: GroupView, customer_code: str, *, now: datetime, tz: ZoneIn
         dedup_key=f"advisory-cap:{view.group.id}:{start.isoformat()}",
         target_channel_ids=[str(c) for c in view.channel_ids],
         payload={"group_id": str(view.group.id), "group": view.group.name, "max_per_hour": cap,
-                 "window_start": start.isoformat()},
+                 "window_start": start.isoformat(), **_card_hints(view)},
     )
 
 
@@ -178,7 +185,8 @@ def summary_for(summary: Summary, customer_code: str, *, tz: ZoneInfo) -> Notifi
         dedup_key=f"advisory-summary:{view.group.id}:{start.isoformat()}",
         target_channel_ids=[str(c) for c in view.channel_ids],
         payload={"group_id": str(view.group.id), "group": view.group.name, "window_start": start.isoformat(),
-                 "held": summary.held, "by_severity": dict(summary.by_severity), "by_agent": dict(summary.by_agent)},
+                 "held": summary.held, "by_severity": dict(summary.by_severity), "by_agent": dict(summary.by_agent),
+                 **_card_hints(view)},
     )
 
 

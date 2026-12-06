@@ -47,7 +47,10 @@ def transaction_payload(txn: LogTransaction) -> dict:
         "Error": redact_secrets(txn.error_text),
     }
     facts = {k: v for k, v in facts.items() if v not in (None, "")}
-    return {"transaction_id": str(txn.id), **link_keys(txn), "facts": facts}
+    # chunk 306b: the card's scope is the transaction's own company and warehouse; a web app rule
+    # has no owner, so the card says "Source: eSmart Eye"
+    return {"transaction_id": str(txn.id), **link_keys(txn), "facts": facts,
+            "card_scope": {"company": getattr(txn, "company", None), "warehouse": txn.warehouse}}
 
 
 def _target_ids(rule: NotificationRule) -> list[str] | None:
@@ -165,7 +168,9 @@ class ErrorDigestEvaluator(WindowEvaluator):
             summary=f"{len(rows)} matching transactions between {iso_display(window_start)} and "
                     f"{iso_display(window_end)}.",
             dedup_key=dedup_key,
-            payload={"facts": facts},
+            payload={"facts": facts,
+                     "card_scope": {"places": sorted({(r.company, r.warehouse) for r in rows},
+                                                     key=lambda p: (p[0] or "", p[1] or ""))}},
             target_channel_ids=_target_ids(self.rule),
             rule_id=str(self.rule.id),
         )
