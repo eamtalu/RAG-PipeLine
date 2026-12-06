@@ -173,6 +173,9 @@ ACCESS_COMMAND_KINDS = (
     "role_retire",
     "test_mode_set",
     "test_mode_clear",
+    "trigger_set",
+    "trigger_switch",
+    "trigger_delete",
 )
 
 
