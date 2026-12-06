@@ -104,7 +104,7 @@ async def _space_block(db: AsyncSession, space: Customer, *, now: datetime) -> d
     """One data space with its recorded companies, each with what the recent calls show.
 
     (LIVE with 701 seen at AAA) -> {"code", "name", "environment", "companies": [{company, name,
-    state, warehouses, calls, first_seen_at, last_seen_at}]}
+    state, warehouses, calls, first_seen_at, last_seen_at, last_tested_at}]}
     """
     found = await seen(db, space.customer_code, now=now)
     rows = (await db.execute(select(TenantCompany).where(
@@ -120,6 +120,8 @@ async def _space_block(db: AsyncSession, space: Customer, *, now: datetime) -> d
             "calls": found.get(row.company, {}).get("calls", 0),
             "first_seen_at": row.first_seen_at.isoformat(),
             "last_seen_at": row.last_seen_at.isoformat(),
+            # step 90: when someone last chose it as a test company, for the switch's "Last used"
+            "last_tested_at": row.last_tested_at.isoformat() if row.last_tested_at else None,
         } for row in rows],
     }
 

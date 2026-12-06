@@ -9,6 +9,7 @@ sites under the company's key, beside the other detail pages, by app/teams_consu
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -89,6 +90,17 @@ async def last_runs(db: AsyncSession, cc: str) -> dict[str, datetime | None]:
     return {agent: at for agent, at in rows}
 
 
+def ran_lately(runs: dict[str, datetime | None], now: datetime) -> frozenset[str]:
+    """The agents that looked within their last two cycles (step 90).
+
+    >>> t = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+    >>> sorted(ran_lately({"stock": t - timedelta(minutes=20), "delivery": t - timedelta(hours=2)}, t))
+    ['stock']
+    """
+    return frozenset(agent for agent, at in runs.items()
+                     if at is not None and now - at <= timedelta(seconds=2 * agents.spec(agent).cadence_seconds))
+
+
 def runs_text(check: registry.Check) -> str | None:
     """How often a check is looked at, in words.
 
@@ -118,6 +130,7 @@ async def compute(db: AsyncSession, customer_code: str, site: Site | None, *, no
     # Step 2: The facts once, every check from them, so two checks cannot disagree
     facts = await gather(db, customer_code, site, now=now, midnight=midnight, target=target, share_limit=share_limit)
     runs = await last_runs(db, customer_code)
+    facts = replace(facts, agents_ran=ran_lately(runs, now))
     checks = []
     for check, judged in zip(registry.CHECKS, registry.judge_all(facts)):
         was_looked_at = judged["status"] in registry.JUDGED

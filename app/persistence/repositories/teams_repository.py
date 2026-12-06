@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from fastapi import Depends
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config.database import get_session
@@ -29,6 +29,8 @@ class ExchangeDetails:
     answered_at: datetime | None
     data_as_of: datetime | None
     provisional: bool
+    #: step 90: "Test · 940" on an answer read from test data; None on live data.
+    test_label: str | None = None
 
 
 class TeamsBindingRepository:
@@ -100,12 +102,26 @@ class TeamsConversationRepository:
     def __init__(self, db: AsyncSession):
         self.db = db
 
-    async def recent_turns(self, conversation_id: str, customer_code: str, *, limit: int) -> list[dict]:
+    async def recent_turns(self, conversation_id: str, customer_code: str, *, limit: int,
+                           test_label: str | None = None) -> list[dict]:
+        """The last turns of one mode (step 90): live turns, or the turns of one test company.
+
+        (conv with 2 live and 2 "Test · 940" turns) -> the 2 live ; (test_label "Test · 940") -> the 2 test
+        """
         if limit <= 0:
             return []
+        # an exchange is two rows written together; the question row carries no label, so both are
+        # picked by the answer's job
+        labelled = select(TeamsConversationTurn.job_id).where(
+            TeamsConversationTurn.conversation_id == conversation_id,
+            TeamsConversationTurn.customer_code == customer_code, TeamsConversationTurn.test_label.is_not(None))
+        if test_label is None:
+            mode = or_(TeamsConversationTurn.job_id.is_(None), TeamsConversationTurn.job_id.not_in(labelled))
+        else:
+            mode = TeamsConversationTurn.job_id.in_(labelled.where(TeamsConversationTurn.test_label == test_label))
         stmt = (select(TeamsConversationTurn.role, TeamsConversationTurn.content, TeamsConversationTurn.job_id)
                 .where(TeamsConversationTurn.conversation_id == conversation_id,
-                       TeamsConversationTurn.customer_code == customer_code)
+                       TeamsConversationTurn.customer_code == customer_code, mode)
                 .order_by(TeamsConversationTurn.created_at.desc(), TeamsConversationTurn.position.desc())
                 .limit(limit))
         rows = (await self.db.execute(stmt)).all()
@@ -122,7 +138,8 @@ class TeamsConversationRepository:
         now = _now()
         who = dict(sender_object_id=details.sender_object_id, site_id=details.site_id) if details else {}
         what = (dict(blocks=details.blocks, asked_at=details.asked_at, answered_at=details.answered_at,
-                     data_as_of=details.data_as_of, provisional=details.provisional) if details else {})
+                     data_as_of=details.data_as_of, provisional=details.provisional,
+                     test_label=details.test_label) if details else {})
         self.db.add_all([
             TeamsConversationTurn(conversation_id=conversation_id, customer_code=customer_code,
                                   role=ROLE_USER, position=0, content=question, job_id=job_id, created_at=now,

@@ -31,14 +31,18 @@ async def scope_for(db: AsyncSession, record: access.AccessRecord | None, *,
 
 
 async def sites_scope(db: AsyncSession, customer_code: str, *, all_sites: bool,
-                      site_ids: tuple[str, ...] | list[str]) -> DataScope:
-    """The scope of a set of sites with no person behind it, as a notification group has.
+                      site_ids: tuple[str, ...] | list[str], company: str | None = None) -> DataScope:
+    """The scope of a set of sites with no person behind it, as a notification group has; `company`
+    names which enabled company to read, for a test space that has several (step 90).
 
     ("acme", all_sites=True) -> every site ; ("acme", site_ids=["BRI"]) with BRI = 915/BRI ->
-    DataScope(sites=("BRI",), places=(915/BRI,)) ; (no site) -> a scope that reads nothing
+    DataScope(sites=("BRI",), places=(915/BRI,)) ; (no site) -> a scope that reads nothing ;
+    ("acme-test", company="940") -> 940's rows only, when 940 is enabled there
     """
     scope = (DataScope.for_system(customer_code) if all_sites
              else DataScope(customer_code=customer_code, site_ids=tuple(sorted(set(site_ids)))))
+    if company:
+        scope = replace(scope, company=company)
     return await _with_places(db, await _within_company(db, scope))
 
 
@@ -76,15 +80,22 @@ async def can_read(db: AsyncSession, scope: DataScope, model, row_id) -> bool:
 NO_COMPANY = ("no company is enabled for this data yet; an Admin enables it under Admin, "
               "Companies")
 SEVERAL_COMPANIES = "more than one company is enabled for this data and none has been chosen"
+NOT_ENABLED = "the company chosen is not enabled for this data; an Admin enables it under Admin, Companies"
 
 
 async def _within_company(db: AsyncSession, scope: DataScope) -> DataScope:
     """The scope inside the one enabled company of its data space, or closed when there is not
-    exactly one, because a scope is never widened to make a read work (chunk 279).
+    exactly one, because a scope is never widened to make a read work (chunk 279). A scope that
+    already names a company (a test space's, step 90) keeps it only while it is enabled there.
 
-    (701 enabled) -> company 701 ; (none enabled, or two) -> closed, with the reason
+    (701 enabled) -> company 701 ; (none enabled, or two) -> closed, with the reason ;
+    (names 940, 920 and 940 enabled) -> 940 ; (names 960, not enabled) -> closed
     """
     enabled, _recorded = await access.company_census(db, scope.customer_code)
+    if scope.company:
+        if scope.company in enabled:
+            return scope
+        return replace(scope, company=None, closed_reason=NOT_ENABLED)
     if len(enabled) != 1:
         return replace(scope, closed_reason=SEVERAL_COMPANIES if enabled else NO_COMPANY)
     return replace(scope, company=enabled[0])

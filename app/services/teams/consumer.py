@@ -181,8 +181,10 @@ class TeamsQuestionConsumer:
                  run_timeout_seconds: float | None = None, claim_run: RunClaimer | None = None,
                  finish_run: RunFinisher | None = None, read_freshness: FreshnessReader | None = None,
                  progress_factory: ProgressFactory | None = None,
-                 check_access: AccessCheck | None = None):
+                 check_access: AccessCheck | None = None, test_view_of=None):
         self._read_freshness = read_freshness
+        #: step 90: async (job) -> (space, label) when the asker looks at test data, else None
+        self._test_view_of = test_view_of
         self._progress_factory = progress_factory
         self._check_access = check_access
         if concurrency < 1:
@@ -340,7 +342,13 @@ class TeamsQuestionConsumer:
                     logger.info("Teams job %s refused by access control for %s", job.job_id,
                                 job.sender_object_id)
                     return AnswerPayload(**base, status="error", answer=refusal)
-            history = await self._load_history(job.conversation_id, job.customer_code)
+            # step 90: a person in Test reads the test space; their history holds only test turns,
+            # and a live question's only live ones, so the agent never quotes one in the other
+            test = await self._test_view_of(job) if self._test_view_of is not None else None
+            if test is None:
+                history = await self._load_history(job.conversation_id, job.customer_code)
+            else:
+                history = await self._load_history(job.conversation_id, job.customer_code, test_label=test[1])
             # Step 3: Report progress while the agent runs (step 6), so the page can show what is
             # happening; a reporter that fails never delays or loses the answer.
             progress = self._progress_factory(job) if self._progress_factory is not None else None
@@ -354,7 +362,8 @@ class TeamsQuestionConsumer:
             answer = (result.get("answer") or "").strip() or "I could not find anything to say about that."
             # Step 4: Stamp the answer with its times and the figures' freshness (step 5), so the
             # page can say when it was asked, answered, and how settled the numbers are.
-            fresh = await self._read_freshness(job.customer_code) if self._read_freshness else {}
+            space = test[0] if test is not None else job.customer_code
+            fresh = await self._read_freshness(space) if self._read_freshness else {}
             payload = AnswerPayload(**base, status="ok", answer=answer,
                                     cited_transaction_ids=cited_transaction_ids(result),
                                     tool_call_count=len(result.get("tool_calls") or []),
@@ -362,7 +371,8 @@ class TeamsQuestionConsumer:
                                     blocks=list(result.get("blocks") or []),
                                     asked_at=job.enqueued_at, answered_at=datetime.now(timezone.utc),
                                     data_as_of=fresh.get("data_as_of"),
-                                    provisional=bool(fresh.get("provisional", False)))
+                                    provisional=bool(fresh.get("provisional", False)),
+                                    test_label=test[1] if test is not None else None)
             # Step 5: Record the exchange as posted, so the agent's memory and the history (step 6)
             # hold the same answer the person saw.
             await self._record(job, payload)

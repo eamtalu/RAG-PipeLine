@@ -137,18 +137,22 @@ def build_mirror_writer_from_settings() -> MirrorWriter | None:
 
 async def write_company_row(writer: MirrorWriter, tracker: ChangeTracker | None, row_type: str, customer_code: str,
                             *, company: str | None, payload: dict, as_of: str, now: float,
-                            site_id: str | None = None) -> bool:
+                            site_id: str | None = None, with_plain: bool = True) -> bool:
     """Write a row that holds one company's figures: under the company's key, which the edge
     reads, and under the key without a company, which stays as the way back until the edge has
     switched. With no company (no enabled company in the data space) only the old key is
     written. Whether the old key's row was written.
 
     ("site_home", "acme", company="701", site_id="BRI") -> CO#701#SITE#BRI#HOME and SITE#BRI#HOME ;
-    (company=None) -> SITE#BRI#HOME only
+    (company=None) -> SITE#BRI#HOME only ; (with_plain=False, a test space's) -> CO#701#... only
     """
     if company:
         keyed = envelope(row_type, customer_code, site_id=site_id, company_id=company, payload=payload,
                          as_of=as_of, now=now)
-        await write_if_changed(writer, tracker, keyed, now=now)
+        changed = await write_if_changed(writer, tracker, keyed, now=now)
+        # a test space can have several companies: one key without a company would hold whichever
+        # company was written last, so its rows are written under the company's key only (step 90)
+        if not with_plain:
+            return changed
     plain = envelope(row_type, customer_code, site_id=site_id, payload=payload, as_of=as_of, now=now)
     return await write_if_changed(writer, tracker, plain, now=now)

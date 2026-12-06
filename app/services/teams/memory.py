@@ -39,14 +39,16 @@ class ConversationMemory:
         self._repo = TeamsConversationRepository(db)
         self._max_turns = max_turns
 
-    async def history(self, conversation_id: str, customer_code: str) -> list[dict]:
+    async def history(self, conversation_id: str, customer_code: str, *, test_label: str | None = None) -> list[dict]:
         """The last turns, oldest first, at most max_turns entries; an earlier answer carries the
         data calls of its run as data_calls.
 
         (conv with "logins of Ongard" answered by wms_activity(user OPRACHASUK)) ->
         [{role user, ...}, {role assistant, content, data_calls: [{name wms_activity, args}]}]
         """
-        turns = await self._repo.recent_turns(conversation_id, customer_code, limit=self._max_turns)
+        # step 90: the turns of the asker's mode only, live or one test company
+        turns = await self._repo.recent_turns(conversation_id, customer_code, limit=self._max_turns,
+                                              test_label=test_label)
         # Step 1: The runs behind the answers, by job id and for this customer only, so a job id
         # of another customer can never lend its calls to this conversation
         job_ids = {t["job_id"] for t in turns if t["role"] == "assistant" and t.get("job_id")}
