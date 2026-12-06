@@ -22,7 +22,7 @@ from app.services import access
 from app.services.teams.command_outcome import Refused
 from app.services.teams.contracts import Command, QuestionJob
 from app.services.watchlist import commands as watch_commands
-from app.services.watchlist import forms, readers, registry, search, store
+from app.services.watchlist import forms, readers, registry, search, site_scope, store
 
 WATCH_NOW = "watch_now"
 STOP_WATCHING = "stop_watching"
@@ -182,12 +182,15 @@ async def stop_watching(db: AsyncSession, customer_code: str, actor_object_id: s
     """
     words = " ".join(str(args.get("what") or "").split()).strip()
     what = words.lower()
-    watches = await store.active_for_owner(db, customer_code, actor_object_id)
+    # only the watches the asker's view lists (chunk 313), so "stop 33330" from Brighton never
+    # stops London's
+    view_site = site_scope.view_site_of(site_id)
+    watches = [w for w in await store.active_for_owner(db, customer_code, actor_object_id) if site_scope.in_view(w, view_site)]
     if not watches:
         return _problems("you are not watching anything")
     code = search.code_of(what)
     matches = [w for w in watches if what and (what in w.label.lower() or what == w.entity_id.lower()
-                                                  or (w.kind == "route" and search.code_of(w.entity_id) == code and code))]
+                                               or (w.kind == "route" and search.code_of(w.entity_id) == code and code))]
     if not matches:
         return _problems(f"nothing on your watchlist matches {words!r}; you watch " + ", ".join(w.label for w in watches[:10]))
     if len(matches) > 1:
@@ -195,7 +198,7 @@ async def stop_watching(db: AsyncSession, customer_code: str, actor_object_id: s
                     "command": {"kind": "watch_stop", "payload": {"watch_id": str(w.id), "via": "ask"}}} for i, w in enumerate(matches[:6])]
         return _choice(f"You watch {len(matches)} things like that. Which one do you want to stop?", options, allow_typed=False)
     return await _run_command(db, _job(customer_code, actor_object_id, actor_name, site_id, "watch_stop",
-                                   {"watch_id": str(matches[0].id), "via": "ask"}))
+                                       {"watch_id": str(matches[0].id), "via": "ask"}))
 
 
 async def run_watch_tool(db: AsyncSession, customer_code: str, actor_object_id: str, actor_site_id: str | None,

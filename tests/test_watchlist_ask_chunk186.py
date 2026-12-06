@@ -21,7 +21,6 @@ from app.agent.presentation.blocks import blocks_from_trace
 from app.agent.presentation.entities import entities_from_trace
 from app.config.database import async_session
 from app.persistence.models.watch import Watch
-from app.services.analytics_agent import watch_tools
 from app.services.analytics_agent.action_tools import ACTION_TOOL_NAMES, ACTION_TOOLS, run_action_tool
 from app.services.teams import home_snapshot
 from app.services.teams.command_outcome import Refused
@@ -132,7 +131,7 @@ async def test_watch_now_adds_a_plain_watch_asks_one_question_or_hands_back_the_
     async with async_session() as s:
         out = json.loads(await run_action_tool(s, CC, "u-sup", "BRI", "watch_now", {"what": "route 14"}, actor_name="Sam Super"))
         assert out["shown"] == "receipt" and out["block"]["type"] == "receipt"
-        assert out["text"].startswith("Watching · Route R14") and "1 of 10 places used" in out["text"]
+        assert out["text"].startswith("Watching · Route R14") and "1 of 10 used at Brighton" in out["text"]
         assert out["block"]["undo"]["action"] == "stop"
         # the same words again: one watch, the receipt says so
         again = json.loads(await run_action_tool(s, CC, "u-sup", "BRI", "watch_now", {"what": "Route 14"}))
@@ -175,7 +174,7 @@ async def test_a_confirmed_form_becomes_the_watch_and_stop_watching_finds_it_by_
     text = (await run_command(_command("u-sup", "watch_add", {"form_id": forms.FORM_ID, "values": values, "via": "ask"}))).text
     # "7 days from now" is read from the real clock, so the expected day is too
     until = (datetime.now(timezone.utc) + timedelta(days=7)).strftime("%a %-d %b")
-    assert text.startswith(f"Watching · Fill rate · Brighton · Tells you if it drops below 95% · 1 of 10 places used · until {until}")
+    assert text.startswith(f"Watching · Fill rate · Brighton · Tells you if it drops below 95% · 1 of 10 used at Brighton · until {until}")
     async with async_session() as s:
         watch = (await s.execute(select(Watch).where(Watch.customer_code == CC, Watch.status == "active"))).scalar_one()
         assert watch.kind == "measure" and watch.alert == {"rule": "below", "level": 0.95, "band": 0.005}

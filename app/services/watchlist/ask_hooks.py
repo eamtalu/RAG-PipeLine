@@ -1,8 +1,9 @@
 """What the consumer adds to an answer for the asker's watchlist (stage D, step 14c): the entity
 chips marked watched or not, and at most one suggestion to watch the thing the question was
 about, held back when it is already watched, when the person said "Not now" within a day, when
-their list is full, or when the thing is outside their sites. Used by app/teams_consumer.py after
-the agent returns; a failure here never costs the answer.
+their list is full, or when the thing is outside their sites. "Watched" and "full" are those of the
+site the page was looking at (chunk 313). Used by app/teams_consumer.py after the agent returns;
+a failure here never costs the answer.
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ from zoneinfo import ZoneInfo
 from app.persistence.repositories.customer_repository import get_customer_timezone
 from app.services import access
 from app.services.teams.contracts import QuestionJob
-from app.services.watchlist import registry, search, store
+from app.services.watchlist import registry, search, site_scope, store
 from app.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -61,7 +62,11 @@ async def decorate(result: dict, job: QuestionJob, *, session_factory=None, now:
         if record is None or not record.is_active:
             return result
         tz = ZoneInfo(await get_customer_timezone(db, job.customer_code))
-        watched = {(w.kind, w.entity_id): w for w in await store.active_for_owner(db, job.customer_code, job.sender_object_id)}
+        # the page's site decides what counts as watched and full, as on the Watchlist tab
+        view_site = site_scope.view_site_of(job.site_id)
+        in_view = [w for w in await store.active_for_owner(db, job.customer_code, job.sender_object_id)
+                   if site_scope.in_view(w, view_site)]
+        watched = {(w.kind, w.entity_id): w for w in in_view}
         # Step 1: Every chip says whether it is watched and whether it may be, so the page draws
         # the right state of the eye without a second read
         for item in entities["items"]:
@@ -84,7 +89,7 @@ async def decorate(result: dict, job: QuestionJob, *, session_factory=None, now:
         target = named_in(job.question, entities["items"])
         if target is None or target["watched"] or not target["can_watch"]:
             return result
-        if len(watched) >= int(settings.teams_watches_limit):
+        if len(in_view) >= int(settings.teams_watches_limit):
             return result
         if await store.is_not_now(db, job.customer_code, job.sender_object_id, target["kind"], target["id"], now=now):
             return result

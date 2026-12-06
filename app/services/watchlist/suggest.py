@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.services.access import AccessRecord
 from app.services.advisories import store as advisories_store
-from app.services.watchlist import store
+from app.services.watchlist import site_scope, store
 
 
 def entity_of(source: dict | None) -> tuple[str, str] | None:
@@ -33,14 +33,22 @@ def entity_of(source: dict | None) -> tuple[str, str] | None:
     return None
 
 
-async def suggestion_for(db: AsyncSession, customer_code: str, record: AccessRecord, *, now: datetime) -> dict | None:
-    """One unwatched thing from the open HIGH advisories the person may see, or None.
+async def suggestion_for(db: AsyncSession, customer_code: str, record: AccessRecord, *, now: datetime,
+                         view_site: str | None = None) -> dict | None:
+    """One thing from the open HIGH advisories the person may see that the view does not watch
+    yet, or None. A site's view takes that site's advisories (and the ones of no site) and counts
+    only its own watches, so 33330 watched at London is still suggested at Brighton (chunk 313).
 
-    (HIGH stock advisory on item I1, not watched) -> {"kind": "product", "entity_id": "I1", "text": "..."}
+    (HIGH stock advisory on item I1 at BRI, not watched) -> {"kind": "product", "entity_id": "I1", "site_id": "BRI", ...} ;
+    (same, view "LON") -> None
     """
-    watched = {(w.kind, w.entity_id) for w in await store.active_for_owner(db, customer_code, record.object_id)}
+    view_site = site_scope.view_site_of(view_site)
+    watched = {(w.kind, w.entity_id) for w in await store.active_for_owner(db, customer_code, record.object_id)
+               if site_scope.in_view(w, view_site)}
     for row in await advisories_store.live_rows(db, customer_code, limit=50):
         if row.severity != "high" or not record.may_see(row.site_id):
+            continue
+        if view_site is not None and row.site_id not in (None, view_site):
             continue
         entity = entity_of(row.source)
         if entity is None or entity in watched:
@@ -48,7 +56,7 @@ async def suggestion_for(db: AsyncSession, customer_code: str, record: AccessRec
         if await store.is_not_now(db, customer_code, record.object_id, entity[0], entity[1], now=now):
             continue
         kind, entity_id = entity
-        return {"kind": kind, "entity_id": entity_id, "label": entity_id,
+        return {"kind": kind, "entity_id": entity_id, "label": entity_id, "site_id": row.site_id,
                 "text": f"A HIGH advisory is open on it: {row.title}. Add it to your watchlist?",
                 "advisory_id": str(row.id)}
     return None
