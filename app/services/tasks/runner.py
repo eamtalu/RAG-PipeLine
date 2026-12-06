@@ -147,7 +147,10 @@ def notification_for(task: TeamsTask, text: str, blocks: list[dict], *, route: R
         payload={"task_id": str(task.id), "run_id": run_id, "owner_object_id": task.owner_object_id,
                  "show_as": task.show_as, "scope_label": label,
                  "blocks": blocks[:4], "site_id": task.site_id,
-                 "groups": list(route.group_names) if route is not None else []},
+                 "groups": list(route.group_names) if route is not None else [],
+                 # chunk 306b: the run's own scope (never anyone's selection) and its owner by name
+                 "card_scope": {"label": label} if label else {},
+                 "card_by": {"label": "Rule owner", "object_id": task.owner_object_id}},
     )
 
 

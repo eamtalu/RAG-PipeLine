@@ -39,7 +39,7 @@ from app.services.notifications import channel_secrets
 from app.services.notifications import tenant_gate
 from app.services.notifications.bus import bus
 from app.services.notifications.events import NotificationEvent
-from app.services.notifications import pacing, rollup
+from app.services.notifications import card_lines, pacing, rollup
 from app.services.notifications.channels import get_channel
 from app.services.notifications.channels.base import ChannelRateLimited
 
@@ -176,6 +176,9 @@ async def enqueue(event: NotificationEvent) -> list[uuid.UUID]:
         if existing is not None:
             return []  # already published (and deliveries already created) — nothing to do
 
+        # chunk 306b: the scope and attribution lines, written once here, the door both apps use,
+        # so a card reads the same everywhere and never changes after it is queued
+        event = await card_lines.finish(db, event)
         channels = await _resolve_channels(db, event)
         if not channels:
             logger.info("notification event %s has no enabled target channel for customer %s — "

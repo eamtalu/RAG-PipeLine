@@ -339,11 +339,12 @@ async def publish_manual_endpoint(
     if body.facts:
         facts.update({str(k): v for k, v in body.facts.items()})
     facts["Status"] = body.severity
-    if body.posted_by:
-        facts["Posted by"] = body.posted_by
     facts["Posted at"] = datetime.now(timezone.utc).isoformat()
-    payload: dict = {"facts": facts}
+    # chunk 306b: a manual card says who ran it ("Run by", in place of the old "Posted by") and, when it
+    # is about a transaction, that transaction's own company and site
+    payload: dict = {"facts": facts, "card_by": {"label": "Run by", "name": body.posted_by} if body.posted_by else {}}
     if body.transaction_id:
+        payload["card_scope"] = {"transaction_id": body.transaction_id}
         payload["transaction_id"] = body.transaction_id
         payload.update(await repo.transaction_link_keys(code, body.transaction_id))
         facts["Transaction"] = body.transaction_id

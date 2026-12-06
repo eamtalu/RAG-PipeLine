@@ -100,7 +100,12 @@ def notification_for(row, customer_code: str, *, route: Route | None = None) -> 
         target_channel_ids=list(route.channel_ids) if route is not None else None,
         payload={"advisory_id": str(row.id), "agent": row.agent, "severity": row.severity,
                  "site_id": row.site_id, "recommended": row.recommended, "source": dict(row.source or {}),
-                 "groups": list(route.group_names) if route is not None else []},
+                 "groups": list(route.group_names) if route is not None else [],
+                 # chunk 306b: the issue's own company and site, and the groups' makers as its owners
+                 "card_scope": {"company": getattr(row, "company", None),
+                                "site_ids": [row.site_id] if row.site_id else None},
+                 "card_by": {"label": "Rule owner",
+                             "group_ids": list(route.group_ids) if route is not None else []}},
     )
 
 
