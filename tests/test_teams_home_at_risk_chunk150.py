@@ -234,7 +234,22 @@ class _Harness:
             await asyncio.sleep(0.01)
 
 
+async def _sender_may_act() -> None:
+    """The job's sender as a Supervisor at BRI, so the check passes the access lookup (chunk 310)."""
+    from app.persistence.models.tenant_site import TenantSite
+    from app.services.access.people import users
+
+    async with async_session() as db:
+        db.add(TenantSite(customer_code=CC, site_id="BRI", name="Brighton", sort_order=1))
+        await db.commit()
+        await users.create_user(db, CC, "u-9", actor=users.Actor.system("superadmin"), now=NOW,
+                                change=users.UserChange(display_name="Amin Talukder", role_code="supervisor",
+                                                        site_ids=("BRI",)))
+        await db.commit()
+
+
 async def test_a_command_job_records_the_check_and_never_runs_the_agent():
+    await _sender_may_act()
     await _apply([_state("risk", packages_loaded=1)])
     h = _Harness([_job(note="loader called")], run_command=commands.run_command)
     await h.drain()
@@ -255,6 +270,7 @@ async def test_a_command_job_records_the_check_and_never_runs_the_agent():
 
 
 async def test_a_refused_command_is_a_short_error_sentence_not_a_crash():
+    await _sender_may_act()
     h = _Harness([_job(delivery_number="nope")], run_command=commands.run_command)
     await h.drain()
     [p] = h.poster.posted

@@ -121,12 +121,34 @@ async def run_command(job: QuestionJob, *, run_query=None) -> str:
     # the Admin tab's actions (step 7c) live with the access service
     if command.kind in ACCESS_COMMAND_KINDS:
         return await access.run_admin_command(job)  # a CommandOutcome: the line and the receipt
+    return await _run_at_risk(job)
+
+
+#: chunk 310: marking a delivery checked is acting on the board, the same right the edge checks
+AT_RISK_CAPABILITY = "run_actions"
+
+
+async def _run_at_risk(job: QuestionJob) -> str:
+    """Record or take back a person's check of one delivery on the at-risk board; the tab's line.
+
+    (supervisor, at_risk_check D1) -> "checked · delivery D1 · Sam" ; (no record, or a role
+    without run_actions) -> Refused, nothing written ; (no delivery_number) -> ValueError
+    """
+    command = job.command
     if not command.delivery_number:
         raise ValueError("an at-risk command names a delivery_number")
     actor = (command.by or job.sender_name or check_store.DEFAULT_ACTOR).strip()[:128]
     departure_date = _departure_date(command.departure_date)
     now = datetime.now(timezone.utc)
     async with async_session() as db:
+        # Step 1: The sender's own record decides, as for every other command, otherwise anyone
+        # who can put a job on the queue (no record, switched off, a Picker) could mark a delivery
+        # checked and hide it from the people watching the board
+        record = await access.access_record_for(db, job.customer_code, job.sender_object_id)
+        decision = access.decide(record, AT_RISK_CAPABILITY)
+        if not decision.is_allowed:
+            raise Refused(decision.reason or f"{AT_RISK_CAPABILITY} is not allowed for you")
+        # Step 2: Write the check on the enabled company's row and say what changed
         # the delivery is the enabled company's (chunk 290): another company of the data space
         # can use the same delivery number, and a person's check must never land on its row
         company = await scoped_data.company_for(db, job.customer_code)
