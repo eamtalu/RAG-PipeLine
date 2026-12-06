@@ -104,6 +104,8 @@ def _ser_channel(c: CustomerNotificationChannel) -> dict:
         "id": str(c.id), "customer_code": c.customer_code, "channel_type": c.channel_type,
         "name": c.name, "config": channel_secrets.public_config(c.config), "enabled": c.enabled,
         "implemented": c.channel_type in IMPLEMENTED_CHANNEL_TYPES,
+        # chunk 306a: shown read only in the web app; changed only from Teams by Manage channels
+        "gets_web_alerts": c.gets_web_alerts, "company": c.company,
         "created_at": c.created_at.isoformat() if c.created_at else None,
         "updated_at": c.updated_at.isoformat() if c.updated_at else None,
     }

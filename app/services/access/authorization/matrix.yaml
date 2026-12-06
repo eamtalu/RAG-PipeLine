@@ -36,7 +36,11 @@ capabilities:
   # groups inside their own sites and manages the ones they made; configure_agents manages
   # every group and the channels.
   - code: manage_groups
-    name: Make & manage own groups
+    name: Manage channels
+  # chunk 306a (Phase 4 Triggers): choosing a Teams channel as a destination; no role holds it
+  # until an Admin gives it, and the channel's own poster list must name the person or role too.
+  - code: post_to_teams_channels
+    name: Post to Teams channels
   - code: export
     name: Export data & board packs
 
@@ -51,4 +55,5 @@ matrix:
   approve:          ["no", "no", "no", allowed, allowed, allowed]
   configure_agents: ["no", "no", "no", allowed, "no", allowed]
   manage_groups:    ["no", "no", "no", allowed, "no", allowed]
+  post_to_teams_channels: ["no", "no", "no", "no", "no", "no"]
   export:           ["no", "no", "no", allowed, allowed, allowed]

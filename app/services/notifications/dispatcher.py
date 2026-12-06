@@ -18,6 +18,7 @@ import asyncio
 import logging
 import uuid
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import func, select
@@ -43,6 +44,51 @@ from app.services.notifications.channels import get_channel
 from app.services.notifications.channels.base import ChannelRateLimited
 
 logger = logging.getLogger(__name__)
+
+#: Cards the Teams app sends to a channel it names (chunk 306a). Everything else is a web app alert
+#: (rules, digests, rollups, Notify team): it only ever reaches channels with web app alerts on, goes
+#: first, and keeps at least half of every channel's budget.
+APP_EVENT_TYPES = frozenset({"advisory", "advisory_cap", "advisory_summary", "schedule",
+                             "trigger", "trigger_cap", "trigger_summary"})
+
+
+def is_app_event(event_type: str | None) -> bool:
+    """Whether an event is a Teams app card rather than a web app alert.
+
+    >>> is_app_event("advisory"), is_app_event("trigger"), is_app_event("transaction_error"), is_app_event(None)
+    (True, True, False, False)
+    """
+    return event_type in APP_EVENT_TYPES
+
+
+@dataclass
+class Budget:
+    """What one channel may still send in the rate window: in all, and of that, as app cards."""
+
+    total: int
+    app: int
+
+    @classmethod
+    def of(cls, *, limit: int, sent: int, app_sent: int) -> "Budget":
+        """The channel's room now; app cards may use half the limit at most, so web alerts always keep the rest.
+
+        >>> Budget.of(limit=20, sent=5, app_sent=4)
+        Budget(total=15, app=6)
+        >>> Budget.of(limit=3, sent=0, app_sent=1)
+        Budget(total=3, app=0)
+        """
+        total = pacing.allowance(sent_in_window=sent, limit=limit)
+        return cls(total=total, app=max(0, min(total, limit // 2 - app_sent)))
+
+
+def web_first(selected: list) -> list:
+    """The due deliveries with web app alerts ahead of app cards, each kind in its own order.
+
+    >>> from types import SimpleNamespace as N
+    >>> [r.event_type for r, _ in web_first([(N(event_type="advisory"), "c"), (N(event_type="rollup"), "c")])]
+    ['rollup', 'advisory']
+    """
+    return sorted(selected, key=lambda pair: is_app_event(getattr(pair[0], "event_type", None)))
 
 
 def _now() -> datetime:
@@ -181,6 +227,10 @@ async def _resolve_channels(db: AsyncSession,
         CustomerNotificationChannel.enabled.is_(True),
     )
     rows = list((await db.execute(stmt)).scalars().all())
+    # chunk 306a: a web app alert reaches only channels with web app alerts on, even when it names
+    # one, so a channel connected for triggers never starts receiving every error
+    if not is_app_event(event.event_type):
+        rows = [r for r in rows if r.gets_web_alerts]
     if event.target_channel_ids:
         wanted = {str(c) for c in event.target_channel_ids}
         rows = [r for r in rows if str(r.id) in wanted]
@@ -325,10 +375,16 @@ def _spend_budgets(selected, budgets: dict, *, now: datetime,
     """
     claimed: list[uuid.UUID] = []
     for row, _cc in selected:
-        if budgets.get(row.channel_id, 0) <= 0:
+        budget = budgets.get(row.channel_id)
+        is_app = is_app_event(getattr(row, "event_type", None))
+        # chunk 306a: an app card also needs the app share, so trigger traffic can never take the
+        # room web app alerts need
+        if budget is None or budget.total <= 0 or (is_app and budget.app <= 0):
             row.next_attempt_at = pacing.retry_at(now)
             continue
-        budgets[row.channel_id] -= 1
+        budget.total -= 1
+        if is_app:
+            budget.app -= 1
         row.next_attempt_at = now + lease  # lease so a concurrent loop skips it
         claimed.append(row.id)
     return claimed
@@ -344,7 +400,7 @@ async def _claim_due(db, now: datetime) -> list[tuple[NotificationDelivery, str]
     The tenant comes from the event, since a delivery does not carry `customer_code` itself.
     """
     rows = (await db.execute(
-        select(NotificationDelivery, NotificationEventRow.customer_code)
+        select(NotificationDelivery, NotificationEventRow.customer_code, NotificationEventRow.event_type)
         .join(NotificationEventRow, NotificationEventRow.id == NotificationDelivery.event_id)
         .where(
             NotificationDelivery.status.in_(
@@ -360,7 +416,10 @@ async def _claim_due(db, now: datetime) -> list[tuple[NotificationDelivery, str]
         .order_by(NotificationDelivery.created_at.asc())
         .with_for_update(skip_locked=True, of=NotificationDelivery)
     )).all()
-    return [(r, cc) for r, cc in rows]
+    # the event's type rides on the row for this pass only, so the budget can tell app cards apart
+    for r, _cc, event_type in rows:
+        r.event_type = event_type
+    return [(r, cc) for r, cc, _event_type in rows]
 
 
 async def _channel_budgets(db, channel_ids: set, now: datetime) -> dict:
@@ -373,19 +432,23 @@ async def _channel_budgets(db, channel_ids: set, now: datetime) -> dict:
     if not ids:
         return {}
     since = now - timedelta(seconds=settings.notification_rate_window_seconds)
-    sent = dict((await db.execute(
-        select(NotificationDelivery.channel_id, func.count())
+    counted = (await db.execute(
+        select(NotificationDelivery.channel_id, func.count(),
+               func.count().filter(NotificationEventRow.event_type.in_(sorted(APP_EVENT_TYPES))))
+        .join(NotificationEventRow, NotificationEventRow.id == NotificationDelivery.event_id)
         .where(NotificationDelivery.channel_id.in_(ids),
                NotificationDelivery.delivered_at.isnot(None),
                NotificationDelivery.delivered_at >= since)
         .group_by(NotificationDelivery.channel_id)
-    )).all())
+    )).all()
+    sent = {cid: n for cid, n, _app in counted}
+    app_sent = {cid: app for cid, _n, app in counted}
     configs = dict((await db.execute(
         select(CustomerNotificationChannel.id, CustomerNotificationChannel.config)
         .where(CustomerNotificationChannel.id.in_(ids))
     )).all())
-    return {cid: pacing.allowance(sent_in_window=sent.get(cid, 0),
-                                  limit=pacing.channel_limit(configs.get(cid)))
+    return {cid: Budget.of(limit=pacing.channel_limit(configs.get(cid)), sent=sent.get(cid, 0),
+                           app_sent=app_sent.get(cid, 0))
             for cid in ids}
 
 
@@ -415,10 +478,12 @@ async def deliver_due(batch: int | None = None) -> int:
             # Fair across tenants BEFORE the batch is cut. Ordering by next_attempt_at and taking the
             # first N let one tenant's flood fill every batch, because freshly published deliveries
             # all have NULL — the quiet tenant's single alert waited however many ticks the flood took.
-            selected = pacing.round_robin(due, key=lambda r: r[1], limit=batch)
+            # chunk 306a: web app alerts ahead of app cards before the batch is cut, so a burst of
+            # trigger cards can never push an error alert out of this pass
+            selected = pacing.round_robin(web_first(due), key=lambda r: r[1], limit=batch)
 
             budgets = await _channel_budgets(db, {r.channel_id for r, _ in selected}, now)
-            claimed = _spend_budgets(selected, budgets, now=now, lease=lease)
+            claimed = _spend_budgets(web_first(selected), budgets, now=now, lease=lease)
         # transaction committed here → locks released
 
     for did in claimed:

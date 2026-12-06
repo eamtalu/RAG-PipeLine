@@ -73,6 +73,8 @@ erDiagram
 
     notification_events ||--o{ notification_deliveries : "fans out to"
     customer_notification_channels ||--o{ notification_deliveries : "sent via"
+    customer_notification_channels ||--o{ notification_channel_sites : "covers"
+    customer_notification_channels ||--o{ notification_channel_posters : "chosen by"
 ```
 
 ### Tenant partitioning (`customer_code`, soft links)
@@ -722,8 +724,22 @@ erDiagram
         jsonb config "transport settings; a secret value is a reference into tenant_secrets"
         bool enabled
         string created_by "Entra object id of who connected it (chunk 250); null = only an Admin manages it"
+        string company "company the channel may receive results about (chunk 306a); null = not scoped"
+        bool all_sites "covers every site of the company (chunk 306a)"
+        bool gets_web_alerts "web app alerts come here (chunk 306a); true for channels made before and by the web app"
         datetime created_at
         datetime updated_at
+    }
+
+    notification_channel_sites {
+        uuid channel_id PK,FK "customer_notification_channels (CASCADE)"
+        string site_id PK "a site the channel covers; read while all_sites is false"
+    }
+
+    notification_channel_posters {
+        uuid channel_id PK,FK "customer_notification_channels (CASCADE)"
+        string kind PK "person | role"
+        string value PK "Entra object id or role code allowed to choose the channel"
     }
 
     notification_rules {
@@ -770,6 +786,8 @@ erDiagram
 
     notification_events ||--o{ notification_deliveries : "fans out to"
     customer_notification_channels ||--o{ notification_deliveries : "sent via"
+    customer_notification_channels ||--o{ notification_channel_sites : "covers"
+    customer_notification_channels ||--o{ notification_channel_posters : "chosen by"
     notification_rules ||..o{ notification_events : "raised by (soft)"
 ```
 
@@ -1421,6 +1439,8 @@ It has two enforced foreign keys to `customers`: the live space (`customer_code`
 A person adopts one, which makes an ordinary `teams_tasks` row they own, saved with their own sites kept inside the template's, with `created_via` "template" and the template named in `source.template_id`.
 Retiring a template (`retired_at`) takes it out of the list and leaves the routines made from it as they are.
 Since chunks 249 and 250 (28 Nov 2026, migrations `d6a1b9c3e5f0` and `e7b2c0d4f6a1`) a group and a channel belong to who made them (`notification_groups.created_by`, `customer_notification_channels.created_by`) and to Admins: whoever holds the capability `manage_groups` makes groups and connects channels and manages their own, the Admin role manages all of them, and a group posts only to channels its maker connected.
+Since chunk 306a (6 Dec 2026, migration `c7e1f3a5b9d2`, Phase 4 Triggers) a channel has a scope and posters: `customer_notification_channels.company` and `all_sites` with `notification_channel_sites`, and `notification_channel_posters` (people or roles who may choose it, with the new capability `post_to_teams_channels`).
+`customer_notification_channels.gets_web_alerts` says whether the web app's alerts (rules, Notify team, rollups) come to it; it was true for every channel that existed, so their recipients did not change, and a channel connected from Teams starts false.
 Since chunk 251 (28 Nov 2026, migration `f8c3d1e5a7b2`, program step 3) a routine set up for a colleague is a row in `teams_task_proposals` until the colleague answers.
 Accepting makes a `teams_tasks` row the colleague owns, marked with `proposed_by`, so a run always reads with the access of the person it is for.
 A person has at most as many active routines as the customer allows (`preferences` area `routines`, 20 until an Admin sets another), and a routine pauses itself after three failed runs in a row or when its owner no longer has access (`teams_tasks.pause_reason`).
@@ -2136,6 +2156,8 @@ No table or column changed.
 | `customers.customer_code` | `notification_groups.customer_code` | CASCADE |
 | `notification_groups.id` | `notification_group_channels.group_id` | CASCADE |
 | `customer_notification_channels.id` | `notification_group_channels.channel_id` | CASCADE |
+| `customer_notification_channels.id` | `notification_channel_sites.channel_id` | CASCADE |
+| `customer_notification_channels.id` | `notification_channel_posters.channel_id` | CASCADE |
 | `notification_groups.id` | `notification_group_members.group_id` | CASCADE |
 | `notification_groups.id` | `notification_group_sites.group_id` | CASCADE |
 | `notification_groups.id` | `teams_tasks.target_group_id` | SET NULL |
