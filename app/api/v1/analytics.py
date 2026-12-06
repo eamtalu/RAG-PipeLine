@@ -23,11 +23,7 @@ backfill would contradict a decision taken deliberately. `POST /analytics/reconc
 that is the half of Phase 4 that survived.
 """
 
-import hashlib
-import json
 import logging
-from decimal import Decimal
-from zoneinfo import ZoneInfo
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Response
@@ -53,9 +49,9 @@ from app.services.analytics import payload as pl
 from app.services.analytics import pending_windows
 from app.services.analytics import definition as d
 from app.services.analytics import lookup as lookup_model
+from app.services.analytics import rule_checks
 from app.services.analytics import lookup_store
 from app.services.analytics import settle as settle_model
-from app.services.analytics import settle_query
 from app.services.analytics import settle_reads
 from app.services.analytics import settle_store
 from app.services.analytics import read as n6
@@ -898,9 +894,7 @@ async def create_lookup(body: dict = Body(...),
         declared = _lookup_from_payload(body)
     except ValueError as exc:
         raise HTTPException(400, detail=str(exc)) from None
-    known = await capture.approved_attributes(db, customer)
-    problems = lookup_model.validate(declared, fact_fields=contract.FACT_FIELDS,
-                                     known_attributes=known)
+    problems = await rule_checks.lookup_problems(db, customer, declared)
     if problems:
         raise HTTPException(400, detail="; ".join(problems))
     exists = await db.scalar(select(AnalyticsLookup.id).where(
@@ -936,9 +930,7 @@ async def update_lookup(name: str, body: dict = Body(...),
                                              "attributes": body.get("attributes", row.attributes)})
         except ValueError as exc:
             raise HTTPException(400, detail=str(exc)) from None
-        known = await capture.approved_attributes(db, customer)
-        problems = lookup_model.validate(declared, fact_fields=contract.FACT_FIELDS,
-                                         known_attributes=known)
+        problems = await rule_checks.lookup_problems(db, customer, declared)
         if problems:
             raise HTTPException(400, detail="; ".join(problems))
         row.key_field = declared.key_field
@@ -1620,29 +1612,7 @@ async def _settlement_row(db, customer: str, name: str) -> AnalyticsSettlement:
 
 async def _validate_settlement(db, customer: str, declared: settle_model.Settlement) -> None:
     """The pure rules, plus the one thing they cannot know: which attributes this tenant approved."""
-    problems = settle_model.validate(declared)
-    known = await capture.approved_attributes(db, customer)
-    named = list(declared.key) + list(declared.carry) + [
-        v.field for v in declared.values if v.field and v.rule is not settle_model.Rule.lookup]
-    named += [m for v in declared.values for m in v.match]
-    value_names = {v.name for v in declared.values}
-    named += [v.left for v in declared.values
-              if v.rule is settle_model.Rule.lookup and v.left and v.left not in value_names]
-    lookups = await lookup_store.load(db, customer, enabled_only=False)
-    for v in declared.values:
-        if v.rule is settle_model.Rule.lookup and v.field and v.field.startswith(settle_model.LOOKUP_PREFIX):
-            lookup_name, _dot, attribute = v.field[len(settle_model.LOOKUP_PREFIX):].partition(".")
-            declared_lookup = lookups.get(lookup_name)
-            if declared_lookup is None:
-                problems.append(f"{v.field!r} names lookup {lookup_name!r}, which is not declared")
-            elif declared_lookup.attribute(attribute) is None:
-                problems.append(f"lookup {lookup_name!r} declares no attribute {attribute!r}")
-    for field in named:
-        if contract.is_attr_path(field) and contract.attr_key(field) not in known:
-            problems.append(f"{field!r} is not an approved attribute: tick it in fact composition first")
-        elif not contract.is_attr_path(field) and field not in contract.FACT_FIELDS \
-                and field not in ("event_time", "business_date"):
-            problems.append(f"{field!r} is not a field on the fact row")
+    problems = await rule_checks.settlement_problems(db, customer, declared)
     if problems:
         raise HTTPException(400, detail=problems)
 
