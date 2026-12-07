@@ -38,6 +38,9 @@ REBUILD_SECONDS = 300.0
 #: How long a switch's landing build keeps the sweep away while its answer is posted and its rest
 #: starts; a switch that never starts its rest (a crash in between) stops blocking after this.
 CLAIM_SECONDS = 60.0
+#: What a landing build returns when the person has no site to land on (chunk 314): no landing page
+#: was built, so the rest builds every page; it is never a site id.
+NO_LANDING = "-"
 _clock = time.monotonic
 #: When a switch last built a company's landing pages, each company's running rest-of-the-pages build,
 #: and when each was last built in full. One consumer process runs the switches and the sweep, so
@@ -134,22 +137,26 @@ async def build_view(view: TestView, mirror: MirrorWriter, *, tracker: ChangeTra
                      share_limit=share_limit)
 
 
-async def build_landing(view: TestView, mirror: MirrorWriter, *, site_id: str | None, max_sites: int = 3,
-                        target: float = 0.98, share_limit: float = 0.20, session_factory=None) -> str:
+async def build_landing(view: TestView, mirror: MirrorWriter, *, site_id: str | None,
+                        allowed: tuple[str, ...] | None = None, max_sites: int = 3, target: float = 0.98,
+                        share_limit: float = 0.20, session_factory=None) -> str:
     """The pages a person sees first after a switch: their site's Health check and Overview and the site
-    list; the site built ("all" when the test company has no site of that id). Claims the company until
-    `start_rest` takes over (at most CLAIM_SECONDS), so the sweep leaves it alone meanwhile.
+    list; the site built ("all" when the test company has no site of that id). `allowed` names the only
+    sites the person may land on (None: every site and All sites), so a Supervisor never lands on All
+    sites (chunk 314). Claims the company until `start_rest` takes over (at most CLAIM_SECONDS), so the
+    sweep leaves it alone meanwhile.
 
     (acme-test 940, from BRI, a site of 940) -> "BRI" with CO#940#SITE#BRI#CHECKS, #HOME and the site list ;
-    (from ZZZ, or All sites) -> "all"
+    (from ZZZ, or All sites) -> "all" ; (allowed ("LON",), from ZZZ) -> "LON" ;
+    (allowed ()) -> NO_LANDING with the site list only
     """
     from app.config.database import async_session
 
     factory = session_factory or async_session
     _claimed_at[_key(view)] = _clock()
     try:
-        return await _landing(view, mirror, factory, site_id=site_id, max_sites=max_sites, target=target,
-                              share_limit=share_limit)
+        return await _landing(view, mirror, factory, site_id=site_id, allowed=allowed, max_sites=max_sites,
+                              target=target, share_limit=share_limit)
     except Exception:
         # a landing build that failed starts no rest, so nothing would clear the claim: clear it here
         # and the next sweep builds the company
@@ -157,22 +164,40 @@ async def build_landing(view: TestView, mirror: MirrorWriter, *, site_id: str | 
         raise
 
 
-async def _landing(view: TestView, mirror: MirrorWriter, factory, *, site_id: str | None, max_sites: int,
-                   target: float, share_limit: float) -> str:
+async def _landing(view: TestView, mirror: MirrorWriter, factory, *, site_id: str | None,
+                   allowed: tuple[str, ...] | None, max_sites: int, target: float, share_limit: float) -> str:
     async with factory() as db:
         sites = (await list_sites(db, view.space))[:max_sites]
-        site = next((s for s in sites if s.site_id == site_id), None)
+        site = _landing_site(sites, site_id, allowed)
         stamp = datetime.now(timezone.utc).timestamp()
-        # Step 1: The landing page first, so the switch can answer as soon as it is there
+        # Step 1: A person with no site to land on gets the site list only, because the edge cuts it
+        # down to none of theirs and the page shows its empty state, never All sites instead
+        if allowed is not None and site is None:
+            await _write_listing(mirror, None, view, sites, stamp)
+            return NO_LANDING
+        # Step 2: The landing page first, so the switch can answer as soon as it is there
         async with company_reader(db, view.space, site=site, session_factory=factory, company=view.company) as reader:
             await _write(mirror, None, view, "site_checks", await site_checks.compute(
                 reader, view.space, site, target=target, share_limit=share_limit), site, stamp)
             home = await home_snapshot.compute(reader, view.space, site)
             if home is not None:
                 await _write(mirror, None, view, "site_home", home, site, stamp)
-        # Step 2: The site list, so the page offers the test company's sites at once
+        # Step 3: The site list, so the page offers the test company's sites at once
         await _write_listing(mirror, None, view, sites, stamp)
     return site.site_id if site else ALL_SITES_ID
+
+
+def _landing_site(sites: list, site_id: str | None, allowed: tuple[str, ...] | None):
+    """The site a switch lands on: the one switched from when it may, else the first allowed; None is
+    All sites for a person of every site, and no site at all for anyone else.
+
+    ([BRI, LON], "LON", None) -> LON ; ([BRI, LON], "ZZZ", None) -> None ;
+    ([BRI, LON], "BRI", ("LON",)) -> LON ; ([BRI], "BRI", ()) -> None
+    """
+    if allowed is None:
+        return next((s for s in sites if s.site_id == site_id), None)
+    mine = [s for s in sites if s.site_id in allowed]
+    return next((s for s in mine if s.site_id == site_id), mine[0] if mine else None)
 
 
 async def start_rest_if_watched(view: TestView, mirror: MirrorWriter, *, landed_on: str, max_sites: int = 3,

@@ -57,7 +57,7 @@ async def _wipe() -> None:
         for model in (TeamsTestMode, TeamsConversationTurn, LogTransaction, Job, TenantCompany, AuditEvent):
             await s.execute(delete(model).where(model.customer_code.in_((LIVE, TEST))))
         for space in (LIVE, TEST):
-            for site in ("AAA", "BBB"):
+            for site in ("AAA", "BBB", "CCC"):
                 await SiteRepository(s).remove(space, site)
         await s.execute(delete(Customer).where(Customer.customer_code == TEST))
         await s.execute(delete(Customer).where(Customer.customer_code == LIVE))
@@ -68,7 +68,8 @@ async def _wipe() -> None:
 async def spaces():
     """A live space (company 701, site AAA) and its linked test space (802 and 803 enabled, 804 not
     configured; site AAA standing for 802/AAA and 803/AAA, site BBB for 802/BBB); an Admin and an
-    Ops manager of the live space; calls at AAA in both spaces."""
+    Ops manager of the live space; Supervisors of site AAA, of BBB (a test site of 802 only) and of
+    CCC (a live site the test space has not) (chunk 314); calls at AAA in both spaces."""
     await _wipe()
     async with async_session() as db:
         db.add(Customer(customer_code=LIVE, display_name="Live Co", kind=LogSpaceKind.permanent,
@@ -84,6 +85,8 @@ async def spaces():
         repo = SiteRepository(db)
         await repo.upsert(LIVE, "AAA", "Alpha", sort_order=0)
         await repo.set_places(LIVE, "AAA", [("701", "AAA")], actor="test")
+        await repo.upsert(LIVE, "BBB", "Beta", sort_order=1)
+        await repo.upsert(LIVE, "CCC", "Gamma", sort_order=2)
         await repo.upsert(TEST, "AAA", "Alpha test", sort_order=0)
         await repo.set_places(TEST, "AAA", [("802", "AAA"), ("803", "AAA")], actor="test")
         await repo.upsert(TEST, "BBB", "Beta test", sort_order=1)
@@ -92,6 +95,11 @@ async def spaces():
             await users.create_user(
                 db, LIVE, object_id, actor=users.Actor.system("superadmin"), now=NOW,
                 change=users.UserChange(display_name=object_id, role_code=role, all_sites=True))
+        for object_id, site in (("u-sup", "AAA"), ("u-sup-b", "BBB"), ("u-sup-c", "CCC")):
+            await users.create_user(
+                db, LIVE, object_id, actor=users.Actor.system("superadmin"), now=NOW,
+                change=users.UserChange(display_name=object_id, role_code="supervisor", all_sites=False,
+                                        site_ids=(site,)))
         job = Job(customer_code=TEST, filename="t.log", document_type="transaction_log",
                   storage_key=f"{TEST}/{uuid.uuid4().hex}/t.log", status="completed")
         db.add(job)
@@ -174,16 +182,36 @@ async def test_switching_company_while_in_test_moves_the_one_row():
 
 
 @pytest.mark.parametrize("sender,company,why", [
-    ("u-ops", "802", "Admin"),            # not an Admin
+    ("u-ops", "802", "Supervisor"),       # an Ops manager is neither an Admin nor a Supervisor
     ("u-adm", "804", "not enabled"),      # in the test space, not configured
     ("u-adm", "701", "not enabled"),      # the live company is not a test company
     ("u-adm", "9x9", "not enabled"),      # never seen anywhere
 ])
-async def test_a_switch_is_refused_for_anyone_but_an_admin_and_any_company_not_enabled(sender, company, why):
+async def test_a_switch_is_refused_for_other_roles_and_any_company_not_enabled(sender, company, why):
     with pytest.raises(Refused, match=why):
         await _switch(company, sender=sender)
     async with async_session() as db:
         assert await test_store.current(db, LIVE, sender) is None
+
+
+async def test_a_supervisor_switches_to_an_enabled_test_company():
+    mirror = InMemoryMirrorWriter()
+    outcome = await _switch("802", sender="u-sup", mirror=mirror)
+    assert "802" in str(outcome)
+    async with async_session() as db:
+        row = await test_store.current(db, LIVE, "u-sup")
+    assert (row.test_space, row.company) == (TEST, "802")
+    assert _row(mirror, "USER#u-sup#TESTMODE")["label"] == "Test · 802"
+
+
+def test_only_admins_and_supervisors_may_switch():
+    def record(role: str, status: str = "active") -> access.AccessRecord:
+        return access.AccessRecord(LIVE, "u", "U", role, role, status, False, ("AAA",))
+
+    assert [test_store.may_switch(record(role)) for role in ("admin", "supervisor", "ops_manager", "picker")] == [
+        True, True, False, False]
+    assert not test_store.may_switch(record("supervisor", "deactivated"))
+    assert not test_store.may_switch(None)
 
 
 # ==================================================== 2. the scope
@@ -217,6 +245,49 @@ async def test_a_question_by_someone_in_test_reads_the_test_company_only():
     async with scoped_data.open_session(async_session, scope) as db:
         companies = set((await db.execute(select(LogTransaction.company))).scalars().all())
     assert companies == {"803"}
+
+
+async def test_a_supervisors_question_in_test_reads_their_own_sites_only():
+    await _switch("802", sender="u-sup")
+    from app import teams_consumer
+
+    ask = QuestionJob(job_id="j-sup", tenant_id="t", customer_code=LIVE, conversation_id="c",
+                      sender_object_id="u-sup", sender_name="u-sup", question="how many picks?", source="tab")
+    _, scope = await teams_consumer._asker(ask)
+    # site BBB is 802's too, but the Supervisor has only AAA, so only 802/AAA is read
+    assert (scope.customer_code, scope.company, scope.all_sites, scope.site_ids) == (TEST, "802", False, ("AAA",))
+    assert [(p.company, p.warehouse) for p in scope.site_places] == [("802", "AAA")]
+    assert scope.closed_reason == ""
+
+
+@pytest.mark.parametrize("sender,company", [
+    ("u-sup-c", "802"),   # CCC is a live site the test space has not
+    ("u-sup-b", "803"),   # BBB is a test site, but of 802 only
+])
+async def test_a_supervisor_with_no_site_in_the_test_company_reads_nothing(sender, company):
+    # owner, 7 Dec 2026: "if no authorized site matches, show no data", never every site instead
+    await _switch(company, sender=sender)
+    async with async_session() as db:
+        record = await access.access_record_for(db, LIVE, sender)
+        scope = await test_store.scope_for(db, record, LIVE)
+    assert (scope.customer_code, scope.all_sites, scope.site_ids) == (TEST, False, ())
+    assert scope.closed_reason == test_store.NO_SITE_IN_COMPANY
+
+
+async def test_a_supervisor_of_a_test_site_of_the_company_still_reads_it():
+    await _switch("802", sender="u-sup-b")
+    async with async_session() as db:
+        record = await access.access_record_for(db, LIVE, "u-sup-b")
+        scope = await test_store.scope_for(db, record, LIVE)
+    assert (scope.site_ids, scope.closed_reason) == (("BBB",), "")
+
+
+async def test_an_admins_question_in_test_still_reads_every_site():
+    await _switch("802")
+    async with async_session() as db:
+        record = await access.access_record_for(db, LIVE, "u-adm")
+        scope = await test_store.scope_for(db, record, LIVE)
+    assert (scope.customer_code, scope.company, scope.all_sites, scope.closed_reason) == (TEST, "802", True, "")
 
 
 async def test_a_routine_run_and_another_person_stay_on_live():
@@ -367,6 +438,24 @@ async def test_a_switch_from_a_site_the_test_company_has_not_lands_on_all_sites(
     await _switch("802", mirror=mirror, site_id="ZZZ")
     keys = {sk for pk, sk in mirror.items if pk == f"EYE#{TEST}"}
     assert "CO#802#SITE#all#CHECKS" in keys and "CO#802#SITE#AAA#CHECKS" not in keys
+
+
+@pytest.mark.parametrize("from_site", ["ZZZ", None])
+async def test_a_supervisor_lands_on_their_own_site_never_on_all_sites(from_site):
+    mirror = InMemoryMirrorWriter()
+    await _switch("802", sender="u-sup", mirror=mirror, site_id=from_site)
+    keys = {sk for pk, sk in mirror.items if pk == f"EYE#{TEST}"}
+    assert {"CO#802#SITE#AAA#CHECKS", "SITES"} <= keys
+    assert "CO#802#SITE#all#CHECKS" not in keys
+
+
+async def test_a_supervisor_with_no_site_in_the_test_company_lands_on_no_page():
+    mirror = InMemoryMirrorWriter()
+    await _switch("802", sender="u-sup-c", mirror=mirror, site_id="CCC")
+    keys = {sk for pk, sk in mirror.items if pk == f"EYE#{TEST}"}
+    # only the site list, which the edge cuts down to none of theirs, so the page shows its empty state
+    assert keys == {"SITES"}
+    assert _row(mirror, "USER#u-sup-c#TESTMODE")["company"] == "802"
 
 
 async def test_the_sweep_never_builds_a_company_a_switch_is_building_or_built_in_the_last_5_minutes():
