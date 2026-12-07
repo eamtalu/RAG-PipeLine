@@ -770,3 +770,47 @@ def test_the_migration_keeps_the_site_in_the_unique_key_and_on_the_events_and_go
         subprocess.run([*alembic, "upgrade", "head"], cwd=root, check=True, capture_output=True)
     index, columns = state()
     assert "site_id" in index and {"site_id", "company"} <= columns
+
+
+# ==================================================== 9. chunk 320: a watch before its first check
+
+async def test_a_new_watch_is_published_before_its_first_check_and_fills_in_when_the_worker_runs():
+    """Chunk 320: the row the edge reads for a brand new watch carries no value, no status and no
+    checked_at, because commands._add mirrors the person's row the moment the watch is stored and
+    the worker has not looked at it yet. The same watch fills in on the first tick. The edge draws
+    "Waiting for first check" from checked_at being null (edge step 121), so this is the guard that
+    the field stays empty until something really has checked it.
+    """
+    mirror = InMemoryMirrorWriter()
+    async with async_session() as db:
+        db.add(_lookup("item description", "104568", "ItemDescription", "Ginger"))
+        db.add_all([_pick("104568", "A-12-03", when=NOW - timedelta(minutes=n + 1)) for n in range(7)])
+        await db.commit()
+    # Step 1: the eye adds it and the row goes out at once; nothing has checked it
+    await commands.run(_command("u-sup", "watch_add", {"kind": "product", "entity_id": "104568", "via": "eye"}, "Sam"),
+                       mirror=mirror, now=NOW)
+    row = json.loads(mirror.items[(f"EYE#{CC}", "USER#u-sup#WATCHES")].payload_json)
+    fresh = row["watches"][0]
+    assert fresh["checked_at"] is None and fresh["value"] == {} and fresh["status"] is None
+    assert fresh["status_text"] == "Not checked yet" and fresh["summary"] == "not checked yet"
+    assert fresh["changed_at"] is None
+    async with async_session() as db:
+        w = (await db.execute(select(Watch).where(Watch.customer_code == CC))).scalar_one()
+        assert w.last_checked_at is None and w.last_value is None and w.next_check_at == NOW
+    # Step 2: the first tick reads the seven picks and fills the same watch in
+    assert await _tick(NOW + timedelta(seconds=5), mirror) == {CC: 0}
+    row = json.loads(mirror.items[(f"EYE#{CC}", "USER#u-sup#WATCHES")].payload_json)
+    checked = row["watches"][0]
+    assert checked["id"] == fresh["id"]
+    assert checked["checked_at"] == (NOW + timedelta(seconds=5)).isoformat()
+    assert checked["value"]["picks"] == 7 and checked["status"] == "picking"
+    assert checked["summary"] == "7 picks today" and checked["status_text"] == "Picking fine"
+    # Step 3: a real zero is a real zero, not a missing check
+    async with async_session() as db:
+        await db.execute(delete(AnalyticsFact).where(AnalyticsFact.customer_code == CC))
+        await db.commit()
+    assert await _tick(NOW + timedelta(hours=25), mirror) == {CC: 0}
+    row = json.loads(mirror.items[(f"EYE#{CC}", "USER#u-sup#WATCHES")].payload_json)
+    quiet = row["watches"][0]
+    assert quiet["value"]["picks"] == 0 and quiet["status"] == "no_activity"
+    assert quiet["checked_at"] == (NOW + timedelta(hours=25)).isoformat()
