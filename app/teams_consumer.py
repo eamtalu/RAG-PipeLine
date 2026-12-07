@@ -307,10 +307,21 @@ async def _before_the_model(job: QuestionJob, within=None) -> tuple[str, dict | 
     return resolved.text if resolved is not None else framed_question(job), None
 
 
-async def _load_history(conversation_id: str, customer_code: str, *, test_label: str | None = None) -> list[dict]:
+async def _load_history(job: QuestionJob, *, test_label: str | None = None) -> list[dict]:
+    """The earlier turns of the job's conversation the model may read: its mode's (step 90), and
+    within the same narrowed scope the question reads its data in (chunk 319).
+
+    (LON turn, then a question on BRI) -> the BRI turns only ; (All sites) -> visible sites' and
+    All sites turns ; (Supervisor of BRI on LON, a closed scope) -> []
+    """
+    # Step 1: Build the scope exactly as the run does, so the history follows the selected site
+    # and the person's access as they are now, never as they were when a turn was asked
+    _, scope = await _asker(job)
+    # Step 2: Read only the turns that scope covers
     async with async_session() as db:
         return await ConversationMemory(db, max_turns=settings.teams_history_turns).history(
-            conversation_id, customer_code, test_label=test_label)
+            job.conversation_id, job.customer_code, test_label=test_label,
+            sites=scoped_data.history_within(scope))
 
 
 async def _read_freshness(customer_code: str) -> dict:

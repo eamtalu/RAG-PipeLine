@@ -93,8 +93,8 @@ class ProgressReporter(Protocol):
 AgentRunner = Callable[[QuestionJob, list[dict], "ProgressReporter | None"], Awaitable[dict]]
 """(job, history, progress) -> the agent's result dict ({"answer", "tool_calls", ...})."""
 
-HistoryLoader = Callable[[str, str], Awaitable[list[dict]]]
-"""(conversation_id, customer_code) -> prior turns, oldest first."""
+HistoryLoader = Callable[..., Awaitable[list[dict]]]
+"""(job, test_label=None) -> the prior turns the job's question may read, oldest first."""
 
 ExchangeRecorder = Callable[[QuestionJob, AnswerPayload], Awaitable[None]]
 """(job, the answer as posted) -> None: the turn stored for the agent's memory and the history."""
@@ -362,10 +362,11 @@ class TeamsQuestionConsumer:
             # step 90: a person in Test reads the test space; their history holds only test turns,
             # and a live question's only live ones, so the agent never quotes one in the other
             test = await self._test_view_of(job) if self._test_view_of is not None else None
+            # (chunk 319: the loader takes the job, so the turns follow the site the question reads)
             if test is None:
-                history = await self._load_history(job.conversation_id, job.customer_code)
+                history = await self._load_history(job)
             else:
-                history = await self._load_history(job.conversation_id, job.customer_code, test_label=test[1])
+                history = await self._load_history(job, test_label=test[1])
             # Step 3: Report progress while the agent runs (step 6), so the page can show what is
             # happening; a reporter that fails never delays or loses the answer.
             progress = self._progress_factory(job) if self._progress_factory is not None else None

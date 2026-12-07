@@ -88,6 +88,63 @@ async def apply_narrowings(db: AsyncSession, scope: DataScope,
     return scope
 
 
+@dataclass(frozen=True, slots=True)
+class HistorySites:
+    """Which earlier turns of a conversation a question may be shown, by the site each was asked
+    on (chunk 319); a turn asked on All sites, or stored before turns kept a site, has no site."""
+
+    every_site: bool = False
+    site_ids: tuple[str, ...] = ()
+    with_all_sites_turns: bool = False
+
+    @property
+    def is_empty(self) -> bool:
+        """Whether no turn at all may be shown.
+
+        >>> HistorySites().is_empty, HistorySites(site_ids=("BRI",)).is_empty
+        (True, False)
+        """
+        return not (self.every_site or self.site_ids or self.with_all_sites_turns)
+
+    def covers(self, turn_site: str | None) -> bool:
+        """Whether a turn asked on this site may be shown; "all" and None are both All sites.
+
+        >>> HistorySites(site_ids=("BRI",)).covers("BRI"), HistorySites(site_ids=("BRI",)).covers("LON")
+        (True, False)
+        >>> HistorySites(with_all_sites_turns=True).covers("all"), HistorySites(site_ids=("BRI",)).covers(None)
+        (True, False)
+        """
+        site = None if not turn_site or turn_site == access.ALL_SITES else turn_site
+        if site is None:
+            return self.with_all_sites_turns
+        return self.every_site or site in self.site_ids
+
+
+def history_within(scope: DataScope) -> HistorySites:
+    """The earlier turns a question may be shown, inside the same narrowed scope as its data: the
+    selected site's turns only; on All sites the turns of every site the scope reads and those
+    asked on All sites; none for a closed scope.
+
+    >>> history_within(DataScope("c", site_ids=("BRI",), selected_site="BRI"))
+    HistorySites(every_site=False, site_ids=('BRI',), with_all_sites_turns=False)
+    >>> history_within(DataScope("c", site_ids=("BRI", "LON")))
+    HistorySites(every_site=False, site_ids=('BRI', 'LON'), with_all_sites_turns=True)
+    >>> history_within(DataScope("c", all_sites=True, closed_reason="no company is enabled")).is_empty
+    True
+    """
+    # Step 1: A scope that reads nothing is shown nothing, because an earlier answer holds the
+    # figures the person may no longer read
+    if scope.is_closed:
+        return HistorySites()
+    # Step 2: A selected site shows only what was asked on it, so a London answer is never read
+    # back to the model under Brighton (owner, 7 Dec 2026)
+    if scope.selected_site:
+        return HistorySites(site_ids=(scope.selected_site,))
+    # Step 3: All sites shows the sites the scope reads as it is now, so a site lost since is
+    # dropped, plus the turns asked on All sites, which only an All sites view may see again
+    return HistorySites(every_site=scope.all_sites, site_ids=scope.site_ids, with_all_sites_turns=True)
+
+
 async def _is_inside(db: AsyncSession, scope: DataScope, site_id: str) -> bool:
     """Whether a site is one the scope may read: one of its sites, or for every site an active
     site of the space whose pairs, if any, include the scope's company.
