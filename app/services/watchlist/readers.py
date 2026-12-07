@@ -52,19 +52,29 @@ async def open_rows(db: AsyncSession, customer_code: str) -> list[AnalyticsAtRis
         .order_by(AnalyticsAtRiskDelivery.departure_at))).scalars())
 
 
-async def route_aggregates(db: AsyncSession, customer_code: str, routes: Iterable[str], today: date) -> dict[str, dict]:
-    """Per route: its open deliveries by tier with their lines, and what already closed today.
+async def route_aggregates(db: AsyncSession, customer_code: str, routes: Iterable[str], today: date, *,
+                           warehouses: Iterable[str] = (), company: str | None = None) -> dict[str, dict]:
+    """Per route: its open deliveries by tier with their lines, and what already closed today;
+    only those warehouses' and that company's deliveries when given (a saved watch, chunk 315).
 
-    (R14 with 3 open, 1 at risk, 2 closed today) -> {"R14": {"open": 3, "by_tier": {...}, "closed_today": 2, ...}}
+    (R14 with 3 open, 1 at risk, 2 closed today) -> {"R14": {"open": 3, "by_tier": {...}, "closed_today": 2, ...}} ;
+    (R14, warehouses ["BRI"]) -> Brighton's R14 only, never London's R14 added in
     """
+    # Step 1: Keep only the routes named, so an empty list costs no query
     wanted = sorted({r for r in routes if r})
     if not wanted:
         return {}
+    # Step 2: Narrow both reads to the watch's own places, because a route code is a warehouse's
+    # own and London can run an R14 of its own that a Brighton watch must never sum
+    d = AnalyticsAtRiskDelivery
+    places = sorted({w for w in warehouses if w})
+    in_place = ([d.warehouse.in_(places)] if places else []) + ([d.company == company] if company else [])
     out = {r: {"open": 0, "by_tier": {}, "lines_picked": 0, "lines_expected": 0, "lines_confirmed": 0, "lines_total": 0,
                "lines_short": 0, "next_departure": None, "closed_today": 0, "late_today": 0, "warehouses": set()} for r in wanted}
-    d = AnalyticsAtRiskDelivery
+    # Step 3: Roll up the open deliveries per route by tier, lines and next departure
     open_rows_ = (await db.execute(select(d).where(
-        d.customer_code == customer_code, d.status == "open", d.route.in_(wanted)).order_by(d.departure_at))).scalars()
+        d.customer_code == customer_code, d.status == "open", d.route.in_(wanted), *in_place)
+        .order_by(d.departure_at))).scalars()
     for row in open_rows_:
         agg = out[row.route]
         agg["open"] += 1
@@ -78,9 +88,11 @@ async def route_aggregates(db: AsyncSession, customer_code: str, routes: Iterabl
             agg["next_departure"] = row.departure_at.isoformat()
         if row.warehouse:
             agg["warehouses"].add(row.warehouse)
+    # Step 4: Count what already left today and how much of it late, from the same places
     closed = (await db.execute(
         select(d.route, func.count(), func.count().filter(d.outcome.in_(("loaded_late", "picked_late", "never_loaded"))))
-        .where(d.customer_code == customer_code, d.status == "closed", d.route.in_(wanted), d.departure_date == today)
+        .where(d.customer_code == customer_code, d.status == "closed", d.route.in_(wanted), d.departure_date == today,
+               *in_place)
         .group_by(d.route))).all()
     for route, n, late in closed:
         out[route]["closed_today"] = int(n)

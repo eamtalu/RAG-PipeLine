@@ -631,6 +631,35 @@ async def test_the_tick_ends_a_route_across_two_sites_and_the_all_sites_fill_rat
         assert ended == [("measure", "access"), ("route", "access")]
 
 
+async def test_a_route_watch_saved_for_brighton_never_sums_a_london_delivery_on_the_same_route():
+    """Chunk 315: a route watch reads only the warehouses (and company) it was saved with."""
+    mirror = InMemoryMirrorWriter()
+    async with async_session() as db:
+        db.add(_at_risk("D-1", route="R14"))
+        await db.commit()
+    await commands.run(_command("u-sup", "watch_add", {"kind": "route", "entity_id": "R14"}, "Sam"), mirror=mirror, now=NOW)
+    async with async_session() as db:
+        watch = (await db.execute(select(Watch).where(Watch.customer_code == CC, Watch.kind == "route"))).scalar_one()
+        assert watch.entity_ref["warehouses"] == ["BRI"]
+    assert await _tick(NOW + timedelta(seconds=5), mirror) == {CC: 0}
+    # Step 1: London starts a delivery on its own R14 that is left behind, and one already gone
+    # late today; neither is Brighton's, so the Brighton watch keeps its numbers and stays quiet
+    async with async_session() as db:
+        db.add_all([_at_risk("D-L1", "left_behind", route="R14", customer="Camden Deli", warehouse="LON", lines_picked=2),
+                    _at_risk("D-L2", route="R14", customer="Soho Deli", warehouse="LON", status="closed",
+                             outcome="loaded_late")])
+        await db.commit()
+    assert await _tick(NOW + timedelta(minutes=2), mirror) == {CC: 0}
+    async with async_session() as db:
+        watch = (await db.execute(select(Watch).where(Watch.customer_code == CC, Watch.kind == "route"))).scalar_one()
+        assert watch.last_status == "on_track"
+        assert watch.last_value["open"] == 1 and watch.last_value["lines_picked"] == 31
+        assert watch.last_value["closed_today"] == 0 and watch.last_value["late_today"] == 0
+    row_payload = json.loads(mirror.items[(f"EYE#{CC}", "USER#u-sup#WATCHES")].payload_json)
+    route = {w["kind"]: w for w in row_payload["watches"]}["route"]
+    assert route["summary"].startswith("1 delivery to go · 31 of 36 lines picked")
+
+
 def test_the_migration_keeps_the_site_in_the_unique_key_and_on_the_events_and_goes_back():
     import asyncio
     import os
