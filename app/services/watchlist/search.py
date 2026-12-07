@@ -30,6 +30,11 @@ class NoAccess(ValueError):
     """The thing exists but belongs to a site outside the person's access."""
 
 
+class UnknownSite(NoAccess):
+    """The thing exists but no warehouse in the records says which site it belongs to, so no
+    access check can pass (chunk 318)."""
+
+
 class NeedsSite(ValueError):
     """A product, location or zone is watched at one site, and the view names none."""
 
@@ -74,6 +79,23 @@ def _check_site(record: AccessRecord, site_id: str | None, what: str) -> None:
         raise NoAccess(f"{what} belongs to {site_id}, and your access covers {mine} only")
 
 
+def route_sites_for(record: AccessRecord, entity_id: str, warehouses: list[str]) -> list[str]:
+    """The verified warehouses a route watch is saved with, every one inside the person's access;
+    UnknownSite when no delivery names one, NoAccess when any is outside their sites.
+
+    (record BRI, "R14", ["BRI"]) -> ["BRI"] ; (record all, "R7", ["BRI", "LON"]) -> ["BRI", "LON"] ;
+    (record BRI, "R21", ["LON"]) -> NoAccess ; (any record, "R30", []) -> UnknownSite
+    """
+    # Step 1: Refuse a route no delivery places, because a watch saved with no warehouse would
+    # be read across every warehouse and checked against none
+    if not warehouses:
+        raise UnknownSite(f"can't tell which site route {entity_id} belongs to yet")
+    # Step 2: Check every warehouse, so a route that London also runs is refused to Brighton
+    for warehouse in warehouses:
+        _check_site(record, warehouse, f"route {entity_id}")
+    return list(warehouses)
+
+
 def view_site_for(record: AccessRecord, site_id: str | None, what: str) -> str:
     """The one site a product, location or zone is watched at: the view's site, else the person's
     only site; NeedsSite under All sites for someone with several, NoAccess for a site not theirs.
@@ -97,6 +119,7 @@ async def resolve(db: AsyncSession, customer_code: str, record: AccessRecord, ki
 
     ("delivery", "D-48213") -> Resolved(label "D-48213 · Riverside Kitchens", site BRI, ref {row_id}) ;
     ("route", "R99") -> NotFound ; ("delivery" of another site) -> NoAccess ;
+    ("route", "R30" whose deliveries name no warehouse) -> UnknownSite ;
     ("product", "33330", site "LON") -> Resolved(site LON) ; ("product", "33330", All sites) -> NeedsSite
     """
     kind = str(kind or "").strip().lower()
@@ -119,10 +142,9 @@ async def resolve(db: AsyncSession, customer_code: str, record: AccessRecord, ki
         agg = aggregates.get(entity_id)
         if agg is None or (agg["open"] == 0 and agg["closed_today"] == 0):
             raise NotFound(f"no deliveries on route {entity_id} today")
-        site = agg["warehouses"][0] if len(agg["warehouses"]) == 1 else None
-        for warehouse in agg["warehouses"]:
-            _check_site(record, warehouse, f"route {entity_id}")
-        return Resolved("route", entity_id, f"Route {entity_id}", site, {"warehouses": agg["warehouses"]},
+        warehouses = route_sites_for(record, entity_id, agg["warehouses"])
+        site = warehouses[0] if len(warehouses) == 1 else None
+        return Resolved("route", entity_id, f"Route {entity_id}", site, {"warehouses": warehouses},
                         detail=_route_detail(agg))
     if kind == "measure":
         site_id = entity_id[len(MEASURE_PREFIX):] if entity_id.startswith(MEASURE_PREFIX) else entity_id
@@ -207,7 +229,7 @@ async def find(db: AsyncSession, customer_code: str, record: AccessRecord, text:
         aggregates = await readers.route_aggregates(db, customer_code, routes, datetime.now(tz).date())
         for route in routes:
             agg = aggregates[route]
-            if all(record.may_see(w) for w in agg["warehouses"]):
+            if agg["warehouses"] and all(record.may_see(w) for w in agg["warehouses"]):
                 out.append(Candidate("route", route, f"Route {route}", _route_detail(agg),
                                      agg["warehouses"][0] if len(agg["warehouses"]) == 1 else None))
     if "measure" in kinds and ("fill" in words or "rate" in words):

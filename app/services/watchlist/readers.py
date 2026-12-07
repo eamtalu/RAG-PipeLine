@@ -54,11 +54,12 @@ async def open_rows(db: AsyncSession, customer_code: str) -> list[AnalyticsAtRis
 
 async def route_aggregates(db: AsyncSession, customer_code: str, routes: Iterable[str], today: date, *,
                            warehouses: Iterable[str] = (), company: str | None = None) -> dict[str, dict]:
-    """Per route: its open deliveries by tier with their lines, and what already closed today;
-    only those warehouses' and that company's deliveries when given (a saved watch, chunk 315).
+    """Per route: its open deliveries by tier with their lines, what already closed today, and
+    the warehouses of both; only those warehouses' and that company's deliveries when given.
 
     (R14 with 3 open, 1 at risk, 2 closed today) -> {"R14": {"open": 3, "by_tier": {...}, "closed_today": 2, ...}} ;
-    (R14, warehouses ["BRI"]) -> Brighton's R14 only, never London's R14 added in
+    (R14, warehouses ["BRI"]) -> Brighton's R14 only, never London's R14 added in ;
+    (R21 with only a delivery closed today at LON) -> {"R21": {"open": 0, "closed_today": 1, "warehouses": ["LON"]}}
     """
     # Step 1: Keep only the routes named, so an empty list costs no query
     wanted = sorted({r for r in routes if r})
@@ -88,15 +89,20 @@ async def route_aggregates(db: AsyncSession, customer_code: str, routes: Iterabl
             agg["next_departure"] = row.departure_at.isoformat()
         if row.warehouse:
             agg["warehouses"].add(row.warehouse)
-    # Step 4: Count what already left today and how much of it late, from the same places
+    # Step 4: Count what already left today and how much of it late, from the same places, and
+    # keep their warehouses too, so a route whose vans have all gone still names its site and
+    # is checked against the person's access (chunk 318)
     closed = (await db.execute(
-        select(d.route, func.count(), func.count().filter(d.outcome.in_(("loaded_late", "picked_late", "never_loaded"))))
+        select(d.route, d.warehouse, func.count(),
+               func.count().filter(d.outcome.in_(("loaded_late", "picked_late", "never_loaded"))))
         .where(d.customer_code == customer_code, d.status == "closed", d.route.in_(wanted), d.departure_date == today,
                *in_place)
-        .group_by(d.route))).all()
-    for route, n, late in closed:
-        out[route]["closed_today"] = int(n)
-        out[route]["late_today"] = int(late)
+        .group_by(d.route, d.warehouse))).all()
+    for route, warehouse, n, late in closed:
+        out[route]["closed_today"] += int(n)
+        out[route]["late_today"] += int(late)
+        if warehouse:
+            out[route]["warehouses"].add(warehouse)
     for agg in out.values():
         agg["warehouses"] = sorted(agg["warehouses"])
     return out

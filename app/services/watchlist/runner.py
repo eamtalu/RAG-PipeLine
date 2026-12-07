@@ -62,7 +62,8 @@ async def assess_deliveries(db: AsyncSession, customer_code: str, watches: list[
 
 
 def route_places(watches: list[Watch]) -> dict[tuple[tuple[str, ...], str | None], list[Watch]]:
-    """Route watches grouped by the warehouses and company they were saved with, one read each.
+    """Route watches grouped by the warehouses and company they were saved with, one read each
+    (the group with no warehouses is never read, chunk 318).
 
     (R14 at BRI of 701, R7 at BRI of 701, R14 old with no warehouses) -> {(("BRI",), "701"): [R14, R7], ((), None): [R14 old]}
     """
@@ -72,24 +73,42 @@ def route_places(watches: list[Watch]) -> dict[tuple[tuple[str, ...], str | None
     return groups
 
 
+EMPTY_ROUTE = {"open": 0, "by_tier": {}, "lines_picked": 0, "lines_expected": 0, "lines_confirmed": 0, "lines_total": 0,
+               "lines_short": 0, "next_departure": None, "closed_today": 0, "late_today": 0}
+
+
+def unplaced_route(watch: Watch) -> Assessment:
+    """A route watch saved with no warehouse: no data and the resting status, never a company-wide
+    read and never an alert, and no site given to it silently (chunk 318).
+
+    (old R14 with entity_ref {}) -> Assessment("idle", zeros, "can't tell which site route R14 belongs to, so no data is shown")
+    """
+    return Assessment("idle", dict(EMPTY_ROUTE, by_tier={}),
+                      f"can't tell which site route {watch.entity_id} belongs to, so no data is shown")
+
+
 async def assess_routes(db: AsyncSession, customer_code: str, watches: list[Watch], *, now: datetime, tz: ZoneInfo) -> dict[uuid.UUID, Assessment]:
     """Each route watch's status and words from its own warehouses' and company's deliveries.
 
-    (R14 saved at BRI; LON also runs an R14) -> Brighton's R14 numbers only ; (old R14, no warehouses) -> every warehouse's
+    (R14 saved at BRI; LON also runs an R14) -> Brighton's R14 numbers only ; (old R14, no warehouses) -> no data, site unknown
     """
     # Step 1: Read each group of watches from the places it was saved with (chunk 315), so a
-    # Brighton watch on R14 never sums London's R14; an old watch with none reads every warehouse
+    # Brighton watch on R14 never sums London's R14; a watch with none is not read at all,
+    # because "no warehouse" would otherwise mean every warehouse (chunk 318)
     aggregates: dict[uuid.UUID, dict] = {}
+    out: dict[uuid.UUID, Assessment] = {}
     for (warehouses, company), group in route_places(watches).items():
+        if not warehouses:
+            out.update({w.id: unplaced_route(w) for w in group})
+            continue
         by_route = await readers.route_aggregates(db, customer_code, [w.entity_id for w in group], now.astimezone(tz).date(),
                                                   warehouses=warehouses, company=company)
         aggregates.update({w.id: by_route[w.entity_id] for w in group if w.entity_id in by_route})
-    # Step 2: Word each watch's status from its own roll-up
-    out: dict[uuid.UUID, Assessment] = {}
+    # Step 2: Word each placed watch's status from its own roll-up
     for w in watches:
-        agg = aggregates.get(w.id) or {"open": 0, "by_tier": {}, "lines_picked": 0, "lines_expected": 0, "lines_confirmed": 0,
-                                              "lines_total": 0, "lines_short": 0, "next_departure": None, "closed_today": 0,
-                                              "late_today": 0, "warehouses": []}
+        if w.id in out:
+            continue
+        agg = aggregates.get(w.id) or dict(EMPTY_ROUTE, by_tier={}, warehouses=[])
         status = registry.route_status(agg["by_tier"], agg["closed_today"])
         value = {k: v for k, v in agg.items() if k != "warehouses"}
         if status == "idle":

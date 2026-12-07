@@ -680,6 +680,59 @@ async def test_a_route_watch_saved_for_brighton_never_sums_a_london_delivery_on_
     assert route["summary"].startswith("1 delivery to go · 31 of 36 lines picked")
 
 
+# ==================================================== 8. chunk 318: a route watch needs a verified warehouse
+
+async def test_a_route_with_only_closed_deliveries_is_placed_at_their_warehouse_and_checked_against_access():
+    """Chunk 318: a route whose deliveries all left today still names its warehouse, so a
+    Brighton Supervisor cannot watch London's route and the all-sites manager's watch keeps LON."""
+    mirror = InMemoryMirrorWriter()
+    closed = [_at_risk("D-L1", route="R21", customer="Camden Deli", warehouse="LON", status="closed",
+                       outcome="loaded_in_time"),
+              _at_risk("D-X1", route="R30", customer="Nowhere Deli", warehouse=None, status="closed",
+                       outcome="loaded_in_time")]
+    for row in closed:
+        # adding a watch counts what closed on the wall clock's today, not the test's NOW
+        row.departure_date = datetime.now(TZ).date()
+    async with async_session() as db:
+        db.add_all(closed)
+        await db.commit()
+    # Step 1: the Brighton Supervisor is refused London's route in plain words
+    with pytest.raises(access_commands.Refused, match="belongs to LON, and your access covers BRI only"):
+        await commands.run(_command("u-sup", "watch_add", {"kind": "route", "entity_id": "R21"}, "Sam"), mirror=mirror, now=NOW)
+    # Step 2: the all-sites manager's watch is saved at London, never company-wide
+    await commands.run(_site_command("u-ops", "watch_add", {"kind": "route", "entity_id": "R21"}, site_id="all"),
+                       mirror=mirror, now=NOW)
+    async with async_session() as db:
+        watch = (await db.execute(select(Watch).where(Watch.customer_code == CC, Watch.kind == "route"))).scalar_one()
+        assert watch.entity_ref["warehouses"] == ["LON"] and watch.site_id == "LON"
+    # Step 3: a route whose deliveries name no warehouse cannot be placed, so nobody may watch it
+    with pytest.raises(access_commands.Refused, match="can't tell which site route R30 belongs to yet"):
+        await commands.run(_site_command("u-ops", "watch_add", {"kind": "route", "entity_id": "R30"}, site_id="all"),
+                           mirror=mirror, now=NOW)
+
+
+async def test_an_old_route_watch_with_no_warehouses_reads_nothing_company_wide_and_raises_no_alert():
+    """Chunk 318: a route watch saved before warehouses were kept is never read across every
+    warehouse; it shows that its site is unknown, stays quiet, and is not given a site."""
+    mirror = InMemoryMirrorWriter()
+    async with async_session() as db:
+        db.add_all([_at_risk("D-1", "left_behind", route="R14"),
+                    _at_risk("D-L1", "left_behind", route="R14", customer="Camden Deli", warehouse="LON")])
+        old = _old_watch("u-ops", "route", "R14", "Route R14")
+        old.alert, old.last_status = {"rule": "tier_from", "tier": "at_risk"}, "on_track"
+        db.add(old)
+        await db.commit()
+    assert await _tick(NOW + timedelta(seconds=5), mirror) == {CC: 0}
+    async with async_session() as db:
+        watch = (await db.execute(select(Watch).where(Watch.customer_code == CC, Watch.kind == "route"))).scalar_one()
+        assert watch.status == "active" and watch.site_id is None and not watch.entity_ref.get("warehouses")
+        assert watch.last_status == "idle" and watch.last_value["open"] == 0
+        assert watch.last_summary == "can't tell which site route R14 belongs to, so no data is shown"
+        alerts = (await db.execute(select(WatchEvent).where(WatchEvent.watch_id == watch.id,
+                                                            WatchEvent.is_alert.is_(True)))).scalars().all()
+        assert alerts == []
+
+
 def test_the_migration_keeps_the_site_in_the_unique_key_and_on_the_events_and_goes_back():
     import asyncio
     import os
