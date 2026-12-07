@@ -72,21 +72,43 @@ def variance_of(counted, balance) -> tuple[Decimal, Decimal | None] | None:
 
 
 async def latest_counts(db: AsyncSession, customer_code: str, since: datetime) -> list[dict]:
-    """The latest count per item and location since the moment: item, location, counted, balance, at."""
+    """The latest count per company, warehouse, item and location since the moment.
+
+    (A-01-02 of 104568 counted at BRI 10:00 and at LON 10:30) -> both, BRI's and LON's ;
+    (A-01-02 of 104568 counted twice at BRI) -> the later one only
+    """
     f = AnalyticsFact
     loc = f.attributes["Location"].astext
-    latest = (select(f.item_number, loc.label("location"), func.max(f.event_time).label("at"))
+    # Step 1: Find the latest moment per company, warehouse, item and location, because a location
+    # code is a warehouse's own: London's newer count of A-01-02 must not hide Brighton's (chunk 316)
+    latest = (select(f.company, f.warehouse, f.item_number, loc.label("location"), func.max(f.event_time).label("at"))
               .where(f.customer_code == customer_code, f.method == COUNT_METHOD, f.event_time >= since,
                      f.attributes.has_key("CountedQuantity"), f.attributes.has_key("BalanceQuantity"))
-              .group_by(f.item_number, loc).subquery())
+              .group_by(f.company, f.warehouse, f.item_number, loc).subquery())
+    # Step 2: Join back on all four keys, null-safe for the older facts with no company or
+    # warehouse, so each place reads its own count's quantities and never another's; oldest first,
+    # so a reader that folds every warehouse together (an old watch with no site) ends on the latest
     rows = (await db.execute(
         select(f.item_number, loc, f.attributes["CountedQuantity"].astext, f.attributes["BalanceQuantity"].astext,
                f.event_time, f.warehouse, f.company)
-        .join(latest, (f.item_number == latest.c.item_number) & (loc == latest.c.location) & (f.event_time == latest.c.at))
-        .where(f.customer_code == customer_code, f.method == COUNT_METHOD)
+        .join(latest, f.company.is_not_distinct_from(latest.c.company) & f.warehouse.is_not_distinct_from(latest.c.warehouse)
+              & (f.item_number == latest.c.item_number) & (loc == latest.c.location) & (f.event_time == latest.c.at))
+        .where(f.customer_code == customer_code, f.method == COUNT_METHOD).order_by(f.event_time)
     )).all()
     return [{"item": r[0], "location": r[1], "counted": r[2], "balance": r[3], "at": r[4],
              "warehouse": r[5], "company": r[6]} for r in rows]
+
+
+def count_key(count: dict) -> str:
+    """The dedup key of a count finding: one per item, location and warehouse (chunk 316).
+
+    >>> count_key({"item": "104568", "location": "A-01-02", "warehouse": "BRI"})
+    'count:104568:A-01-02:BRI'
+    >>> count_key({"item": "104568", "location": "A-01-02", "warehouse": None})
+    'count:104568:A-01-02'
+    """
+    base = f"count:{count['item']}:{count['location']}"
+    return f"{base}:{count['warehouse']}" if count.get("warehouse") else base
 
 
 async def chronic_shorts(db: AsyncSession, customer_code: str, now: datetime) -> list[dict]:
@@ -129,9 +151,10 @@ async def descriptions_of(db: AsyncSession, customer_code: str, items: set[str],
 
 async def run(db: AsyncSession, customer_code: str, now: datetime, tz: ZoneInfo) -> list[Finding]:
     findings: list[Finding] = []
-    # Step 1: Count variances, from the latest count per item and location in the last day; the
-    # items are named in words where the description lookup knows them, because a supervisor
-    # reads "Ginger (104568)" and not a number
+    # Step 1: Count variances, from the latest count per warehouse, item and location in the last
+    # day, one finding per warehouse so Brighton's and London's gaps at the same location code
+    # keep a row each; the items are named in words where the description lookup knows them,
+    # because a supervisor reads "Ginger (104568)" and not a number
     counts = await latest_counts(db, customer_code, now - timedelta(hours=LOOKBACK_HOURS))
     names = await descriptions_of(db, customer_code, {str(c["item"]) for c in counts}, now)
     for c in counts:
@@ -145,7 +168,7 @@ async def run(db: AsyncSession, customer_code: str, now: datetime, tz: ZoneInfo)
         when = c["at"].astimezone(tz).strftime("%H:%M")
         about = kinds.about_item(str(c["item"]), names.get(str(c["item"])), where=c["location"])
         findings.append(Finding(
-            dedup_key=f"count:{c['item']}:{c['location']}",
+            dedup_key=count_key(c),
             severity=severity,
             title=(f"{about['label']} at {c['location']} counted empty, system has {plain(balance)}" if empty
                    else f"{about['label']} at {c['location']}: counted {plain(counted)}, system {plain(balance)}"),

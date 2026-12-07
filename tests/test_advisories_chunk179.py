@@ -151,13 +151,13 @@ async def test_the_stock_agent_flags_counts_that_disagree_with_the_system():
         await db.commit()
         findings = await stock_agent.run(db, CC, NOW, TZ)
     by_key = {f.dedup_key: f for f in findings}
-    assert set(by_key) == {"count:104568:A-01-02", "count:200100:B-07-01"}
-    assert by_key["count:104568:A-01-02"].severity == "high"  # half the balance is gone
-    assert by_key["count:104568:A-01-02"].title == "Item 104568 at A-01-02: counted 2, system 4"
-    assert by_key["count:104568:A-01-02"].evidence == "Quick Stock Count at 08:00 · gap -2 units · 50% of the balance"
-    assert by_key["count:200100:B-07-01"].evidence == "Quick Stock Count at 08:30 · gap -13.33 units · 100% of the balance"
-    assert by_key["count:200100:B-07-01"].title == "Item 200100 at B-07-01 counted empty, system has 13.33"
-    assert by_key["count:200100:B-07-01"].recommended == "Recount B-07-01 and adjust the balance for item 200100"
+    assert set(by_key) == {"count:104568:A-01-02:BRI", "count:200100:B-07-01:BRI"}
+    assert by_key["count:104568:A-01-02:BRI"].severity == "high"  # half the balance is gone
+    assert by_key["count:104568:A-01-02:BRI"].title == "Item 104568 at A-01-02: counted 2, system 4"
+    assert by_key["count:104568:A-01-02:BRI"].evidence == "Quick Stock Count at 08:00 · gap -2 units · 50% of the balance"
+    assert by_key["count:200100:B-07-01:BRI"].evidence == "Quick Stock Count at 08:30 · gap -13.33 units · 100% of the balance"
+    assert by_key["count:200100:B-07-01:BRI"].title == "Item 200100 at B-07-01 counted empty, system has 13.33"
+    assert by_key["count:200100:B-07-01:BRI"].recommended == "Recount B-07-01 and adjust the balance for item 200100"
 
 
 async def test_the_location_agent_counts_the_picks_that_found_a_slot_empty_today():
