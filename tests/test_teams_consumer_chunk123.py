@@ -73,8 +73,8 @@ class Harness:
         self.max_in_flight = 0
         self._agent = agent or self.default_agent
 
-        async def load_history(conv, code):
-            self.history_calls.append((conv, code))
+        async def load_history(job, test_label=None):
+            self.history_calls.append((job.conversation_id, job.customer_code))
             return [{"role": "user", "content": "earlier"}, {"role": "assistant", "content": "before"}]
 
         async def record(job, payload):

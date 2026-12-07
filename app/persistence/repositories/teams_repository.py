@@ -3,15 +3,21 @@ step 6, the Ask history read from the same turns)."""
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from typing import Iterable
 
 from fastapi import Depends
-from sqlalchemy import delete, or_, select, update
+from sqlalchemy import and_, delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config.database import get_session
 from app.persistence.models.teams_binding import TeamsTenantBinding
 from app.persistence.models.teams_conversation import TeamsConversation
 from app.persistence.models.teams_conversation_turn import ROLE_ASSISTANT, ROLE_USER, TeamsConversationTurn
+
+
+#: What a turn asked on All sites stores as its site (the page's id for All sites); NULL means
+#: the same, on turns asked with no site or stored before turns kept one.
+ALL_SITES_ID = "all"
 
 
 def _now() -> datetime:
@@ -103,15 +109,30 @@ class TeamsConversationRepository:
         self.db = db
 
     async def recent_turns(self, conversation_id: str, customer_code: str, *, limit: int,
-                           test_label: str | None = None) -> list[dict]:
-        """The last turns of one mode (step 90): live turns, or the turns of one test company.
+                           test_label: str | None = None, sites: Iterable[str] | None = None,
+                           every_site: bool = True, with_all_sites_turns: bool = True) -> list[dict]:
+        """The last turns of one mode (step 90) and of the sites given (chunk 319): live turns or
+        one test company's; of the named sites, every site, and the turns asked on All sites.
 
-        (conv with 2 live and 2 "Test · 940" turns) -> the 2 live ; (test_label "Test · 940") -> the 2 test
+        (conv with 2 live and 2 "Test · 940" turns) -> the 2 live ; (test_label "Test · 940") -> the 2 test ;
+        (turns on LON then BRI, sites ["BRI"], every_site False, with_all_sites_turns False) -> the BRI turns
         """
         if limit <= 0:
             return []
-        # an exchange is two rows written together; the question row carries no label, so both are
-        # picked by the answer's job
+        # Step 1: Pick the turns by the site they were asked on before the limit, so that ten
+        # London turns never push the last Brighton turns out of a Brighton question's history
+        site = TeamsConversationTurn.site_id
+        asked_on = []
+        if with_all_sites_turns:
+            asked_on.append(or_(site.is_(None), site == ALL_SITES_ID))
+        if every_site:
+            asked_on.append(and_(site.is_not(None), site != ALL_SITES_ID))
+        elif sites:
+            asked_on.append(site.in_(sorted(set(sites))))
+        if not asked_on:
+            return []
+        # Step 2: Pick the turns of the asker's mode; an exchange is two rows written together and
+        # the question row carries no label, so both are picked by the answer's job
         labelled = select(TeamsConversationTurn.job_id).where(
             TeamsConversationTurn.conversation_id == conversation_id,
             TeamsConversationTurn.customer_code == customer_code, TeamsConversationTurn.test_label.is_not(None))
@@ -121,7 +142,7 @@ class TeamsConversationRepository:
             mode = TeamsConversationTurn.job_id.in_(labelled.where(TeamsConversationTurn.test_label == test_label))
         stmt = (select(TeamsConversationTurn.role, TeamsConversationTurn.content, TeamsConversationTurn.job_id)
                 .where(TeamsConversationTurn.conversation_id == conversation_id,
-                       TeamsConversationTurn.customer_code == customer_code, mode)
+                       TeamsConversationTurn.customer_code == customer_code, mode, or_(*asked_on))
                 .order_by(TeamsConversationTurn.created_at.desc(), TeamsConversationTurn.position.desc())
                 .limit(limit))
         rows = (await self.db.execute(stmt)).all()

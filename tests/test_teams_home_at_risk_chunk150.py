@@ -213,7 +213,7 @@ class _Harness:
             self.agent_calls.append(job.question)
             return {"answer": "should not run"}
 
-        async def load_history(conv, code):
+        async def load_history(job, test_label=None):
             return []
 
         async def record(*a):
