@@ -104,13 +104,35 @@ async def test_the_stock_agent_names_the_item_in_words_where_the_lookup_knows_it
         ])
         await db.commit()
         findings = {f.dedup_key: f for f in await stock_agent.run(db, CC, NOW, TZ)}
-    named, numbered = findings["count:104568:A-01-02"], findings["count:200100:B-07-01"]
+    named, numbered = findings["count:104568:A-01-02:BRI"], findings["count:200100:B-07-01:BRI"]
     assert named.title == "Ginger (104568) at A-01-02: counted 2, system 4"
     assert named.kind == "count_gap"
     assert named.about == {"kind": "item", "id": "104568", "label": "Ginger (104568)", "where": "A-01-02", "area": "A"}
     # an item the lookup does not know keeps its number, and the words of chunk 179
     assert numbered.title == "Item 200100 at B-07-01 counted empty, system has 13.33"
     assert numbered.about["label"] == "Item 200100" and numbered.about["area"] == "B"
+
+
+async def test_brighton_and_london_counts_at_the_same_location_code_are_two_findings_each_at_its_site():
+    """Chunk 316: London's newer count no longer hides Brighton's, and each site keeps its own row."""
+    london = _fact("ReportCount", NOW - timedelta(minutes=10), item="104568",
+                   attributes={"Location": "A-01-02", "CountedQuantity": "0", "BalanceQuantity": "9"})
+    london.warehouse = "LON"
+    async with async_session() as db:
+        db.add_all([_fact("ReportCount", NOW - timedelta(hours=1), item="104568",
+                          attributes={"Location": "A-01-02", "CountedQuantity": "2", "BalanceQuantity": "4"}), london])
+        await db.commit()
+        findings = await stock_agent.run(db, CC, NOW, TZ)
+        by_site = {f.site_id: f for f in findings if f.kind == "count_gap"}
+        assert sorted(by_site) == ["BRI", "LON"]
+        assert by_site["BRI"].title == "Item 104568 at A-01-02: counted 2, system 4"
+        assert by_site["LON"].title == "Item 104568 at A-01-02 counted empty, system has 9"
+        assert by_site["BRI"].dedup_key != by_site["LON"].dedup_key
+        # Step 1: both are stored, each on its own row at its own site, so neither overwrites the other
+        await store.reconcile(db, CC, "stock", findings, now=NOW)
+        rows = (await db.execute(select(Advisory).where(Advisory.customer_code == CC, Advisory.kind == "count_gap"))).scalars().all()
+        assert sorted((r.site_id, r.severity) for r in rows) == [("BRI", "high"), ("LON", "high")]
+        await db.rollback()
 
 
 async def test_the_location_and_delivery_agents_name_their_kind_and_subject():
@@ -228,3 +250,54 @@ async def test_an_advisory_of_another_company_or_of_none_is_not_theirs_to_change
     async with async_session() as db:
         rows = {r.dedup_key: r.status for r in (await db.execute(select(Advisory).where(Advisory.customer_code == CC))).scalars()}
     assert rows == {"count:1": "acknowledged", "count:other": "open", "count:none": "open"}
+
+
+async def test_the_migration_gives_stored_count_rows_their_warehouse_key_and_goes_back():
+    """Chunk 316: a stored count row takes the key the agent now writes, so it keeps its row."""
+    import os
+    import subprocess
+    import sys
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    alembic = [sys.executable, "-m", "alembic"]
+
+    async def keys() -> list[tuple[str | None, str]]:
+        async with async_session() as db:
+            rows = (await db.execute(select(Advisory.site_id, Advisory.dedup_key)
+                                     .where(Advisory.customer_code == CC).order_by(Advisory.dedup_key))).all()
+            return [(site, key) for site, key in rows]
+
+    # Step 1: rows stored by the agent before chunk 316: a Brighton count, a count with no site, a chronic short
+    subprocess.run([*alembic, "downgrade", "e6c8a0b2d4f7"], cwd=root, check=True, capture_output=True)
+    try:
+        async with async_session() as db:
+            await store.reconcile(db, CC, "stock", [
+                _finding("count:104568:A-01-02"), _finding("count:200100:B-07-01", site=None),
+                _finding("chronic:104568:BRI", kind="chronic_short", severity="medium")], now=NOW)
+            await db.commit()
+        subprocess.run([*alembic, "upgrade", "head"], cwd=root, check=True, capture_output=True)
+        assert await keys() == [("BRI", "chronic:104568:BRI"), ("BRI", "count:104568:A-01-02:BRI"),
+                                (None, "count:200100:B-07-01")]
+        # Step 2: the agent's next run finds the same Brighton gap: the same row, not a new one
+        async with async_session() as db:
+            opened, _ = await store.reconcile(db, CC, "stock", [
+                _finding("count:104568:A-01-02:BRI"), _finding("count:200100:B-07-01", site=None),
+                _finding("chronic:104568:BRI", kind="chronic_short", severity="medium"),
+                _finding("count:104568:A-01-02:LON", site="LON")], now=NOW + timedelta(minutes=15))
+            await db.commit()
+        assert opened == 1
+        # Step 3: going back strips the warehouse; London's twin, seen less recently, keeps the
+        # new key rather than collide with Brighton's
+        async with async_session() as db:
+            london = await db.scalar(select(Advisory).where(Advisory.customer_code == CC, Advisory.site_id == "LON"))
+            london.last_seen_at = NOW
+            await db.commit()
+        subprocess.run([*alembic, "downgrade", "e6c8a0b2d4f7"], cwd=root, check=True, capture_output=True)
+        assert sorted(await keys(), key=str) == sorted([
+            ("BRI", "chronic:104568:BRI"), ("BRI", "count:104568:A-01-02"), ("LON", "count:104568:A-01-02:LON"),
+            (None, "count:200100:B-07-01")], key=str)
+    finally:
+        subprocess.run([*alembic, "upgrade", "head"], cwd=root, check=True, capture_output=True)
+        async with async_session() as db:
+            await db.execute(delete(Advisory).where(Advisory.customer_code == CC))
+            await db.commit()

@@ -36,7 +36,7 @@ from app.services.teams import home_snapshot
 from app.services.teams.commands import run_command
 from app.services.teams.contracts import Command, QuestionJob
 from app.services.teams.mirror import InMemoryMirrorWriter
-from app.services.watchlist import commands, registry, runner, search, store
+from app.services.watchlist import commands, readers, registry, runner, search, store
 from app.services.watchlist import mirror as watch_mirror
 
 from tests.company_fixtures import COMPANY, enabled_company  # noqa: E402
@@ -324,6 +324,26 @@ async def test_products_locations_and_zones_read_todays_picks_and_the_latest_cou
     assert await _tick(tomorrow, mirror) == {CC: 0}
     row_payload = json.loads(mirror.items[(f"EYE#{CC}", "USER#u-sup#WATCHES")].payload_json)
     assert {w["status"] for w in row_payload["watches"]} == {"no_activity", "quiet"} and row_payload["events_today"] == []
+
+
+async def test_a_newer_london_count_at_the_same_location_code_never_hides_brightons_count():
+    """Chunk 316: the latest count is kept per warehouse, so London's newer count of the same item
+    at the same location code leaves Brighton's own latest count in place."""
+    mirror = InMemoryMirrorWriter()
+    london = _count("104568", "A-12-03", "20", "20", when=NOW - timedelta(minutes=10))
+    london.warehouse = "LON"
+    async with async_session() as db:
+        db.add_all([_lookup("item description", "104568", "ItemDescription", "Ginger"),
+                    _count("104568", "A-12-03", "0", "13.33", when=NOW - timedelta(minutes=40)), london])
+        await db.commit()
+        counts = await readers.latest_counts(db, CC, NOW - timedelta(hours=24))
+    assert sorted((c["warehouse"], c["counted"]) for c in counts) == [("BRI", "0"), ("LON", "20")]
+    await commands.run(_command("u-sup", "watch_add", {"kind": "product", "entity_id": "104568"}, "Sam"), mirror=mirror, now=NOW)
+    await _tick(NOW + timedelta(seconds=5), mirror)
+    row_payload = json.loads(mirror.items[(f"EYE#{CC}", "USER#u-sup#WATCHES")].payload_json)
+    product = {w["kind"]: w for w in row_payload["watches"]}["product"]
+    assert product["status"] == "counted_empty"
+    assert product["summary"] == "counted empty at A-12-03 · counted 0 against 13.33 at A-12-03"
 
 
 # ==================================================== 6. stop and undo, the alert, Not now, the rows
@@ -689,7 +709,7 @@ def test_the_migration_keeps_the_site_in_the_unique_key_and_on_the_events_and_go
 
     index, columns = state()
     assert "site_id" in index and "NULLS NOT DISTINCT" in index and {"site_id", "company"} <= columns
-    subprocess.run([*alembic, "downgrade", "-1"], cwd=root, check=True, capture_output=True)
+    subprocess.run([*alembic, "downgrade", "d9a3c5e7f1b4"], cwd=root, check=True, capture_output=True)
     try:
         index, columns = state()
         assert "site_id" not in index and "company" in index and not ({"site_id", "company"} & columns)
