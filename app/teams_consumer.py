@@ -145,24 +145,42 @@ async def _asker(job: QuestionJob, within=None) -> tuple[access.AccessRecord | N
     `within` (a group's sites) cuts that down further, for an answer that is posted to a group.
 
     (u-7, supervisor of BRI) -> (record, DataScope(sites=("BRI",))) ;
+    (an Admin's question on BRI) -> (record, DataScope(sites=("BRI",))) ;
     (an all-sites owner, within the group "BRI · Stock") -> (record, DataScope(sites=("BRI",))) ;
     (no user row) -> (None, a scope with no sites)
     """
     async with async_session() as db:
         record = await access.access_record_for(db, job.customer_code, job.sender_object_id)
-        # step 90: a person's own question follows them into test data: the linked test space and
-        # the chosen company only; a routine of theirs keeps running on live data
+        # Step 1: Build the base scope the record gives, because a person's own question follows
+        # them into test data (step 90: the linked test space and the chosen company only) while a
+        # routine of theirs keeps running on live data, each site resolved to its pairs (chunk 223)
         test = await test_store.scope_for(db, record, job.customer_code) if _is_question(job) else None
-        if test is not None:
-            return record, test
-        # each site is resolved to the company and warehouse pairs it stands for (chunk 223)
-        scope = await scoped_data.scope_for(db, record, customer_code=job.customer_code)
-        if within is not None:
-            # what is posted to a channel is read by people nobody checked one by one, so it
-            # stays inside the group's sites as well as the owner's own (program step 3)
-            scope = await scoped_data.narrow(db, scope, all_sites=within.all_sites,
-                                             site_ids=within.site_ids)
+        base = test if test is not None else await scoped_data.scope_for(db, record,
+                                                                         customer_code=job.customer_code)
+        # Step 2: Cut it down by every rule that applies to this run, in order, so that a new
+        # limit is one more rule in `_narrowings` instead of another branch here
+        scope = await scoped_data.apply_narrowings(db, base, _narrowings(job, within, is_test=test is not None))
     return record, scope
+
+
+def _narrowings(job: QuestionJob, within, *, is_test: bool) -> tuple[scoped_data.ScopeNarrowing, ...]:
+    """The rules that cut the asker's base scope down for this run, in the order they apply.
+
+    (a routine posted to the group "BRI · Stock") -> (SitesNarrowing BRI,) ;
+    (a question on LON, in Test) -> (SelectedSiteNarrowing LON, with the Test reason,) ;
+    (a routine to its owner) -> ()
+    """
+    rules: list[scoped_data.ScopeNarrowing] = []
+    # Step 1: What is posted to a channel is read by people nobody checked one by one, so it
+    # stays inside the group's sites as well as the owner's own (program step 3)
+    if within is not None:
+        rules.append(scoped_data.SitesNarrowing(within.all_sites, tuple(within.site_ids)))
+    # Step 2: A person's own question reads only the site selected in the context bar (owner,
+    # 7 Dec 2026), because the answer is shown under that site; a routine keeps its saved sites
+    if _is_question(job):
+        reason = test_store.SITE_NOT_IN_COMPANY if is_test else scoped_data.OUTSIDE_YOUR_SITES
+        rules.append(scoped_data.SelectedSiteNarrowing(job.site_id, outside_reason=reason))
+    return tuple(rules)
 
 
 async def _data_scope(job: QuestionJob) -> scoped_data.DataScope:
@@ -175,12 +193,14 @@ def _access_facts(record: access.AccessRecord | None, scope: scoped_data.DataSco
     """What the trace keeps about who asked: the role, the scope and the check, as they are now.
 
     (supervisor of BRI) -> {"role": "supervisor", "site_ids": ["BRI"], "capability": "ask", ...} ;
+    (an Admin on a site that does not exist) -> {..., "site_ids": [], "closed_reason": "this site is..."} ;
     (no record) -> None
     """
     if record is None:
         return None
     return {"role": record.role_code, "all_sites": scope.all_sites,
             "site_ids": list(scope.site_ids), "categories": list(scope.categories),
+            "closed_reason": scope.closed_reason,
             "capability": "ask", "outcome": access.decide(record, "ask", job.site_id).outcome}
 
 

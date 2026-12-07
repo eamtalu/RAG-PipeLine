@@ -36,6 +36,9 @@ class DataScope:
     is_unsigned: bool = False
     #: Why nothing may be read, in words for the person; empty when the scope is open.
     closed_reason: str = ""
+    #: The one site the person selected in the context bar, when the scope was cut down to it
+    #: (chunk 317); None when it holds every site they may see.
+    selected_site: str | None = None
 
     @property
     def site_places(self) -> tuple[Place, ...]:
@@ -128,10 +131,17 @@ class DataScope:
 they ask about another site, say that it is outside their sites.)'
         >>> DataScope("c", all_sites=True).note
         ''
+        >>> DataScope("c", site_ids=("BRI",), selected_site="BRI").note
+        '(This question is about BRI, the site selected. Data of any other site is not read; if \
+they ask about another site, say that they choose it in the site picker to ask about it.)'
         """
         if self.is_closed:
             return (f"(No data can be read for this person now: {self.closed_reason}. Say so "
                     "plainly; do not say that there is no data.)")
+        if self.selected_site:
+            return (f"(This question is about {self.selected_site}, the site selected. Data of any "
+                    "other site is not read; if they ask about another site, say that they choose "
+                    "it in the site picker to ask about it.)")
         if self.all_sites:
             return ""
         return (f"(This person may see data for: {self.sites_text}. Data of any other site is "

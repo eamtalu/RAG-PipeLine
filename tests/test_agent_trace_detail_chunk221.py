@@ -194,7 +194,8 @@ def test_the_consumer_states_the_role_the_scope_and_the_check_for_the_trace():
     scope = scoped_data.DataScope.from_record(record)
     facts = teams_consumer._access_facts(record, scope, _job("j1"))
     assert facts == {"role": "supervisor", "all_sites": False, "site_ids": ["BRI"],
-                     "categories": ["operations"], "capability": "ask", "outcome": "allowed"}
+                     "categories": ["operations"], "closed_reason": "", "capability": "ask",
+                     "outcome": "allowed"}
     assert teams_consumer._access_facts(None, scoped_data.DataScope(CC), _job("j1")) is None
 
 
