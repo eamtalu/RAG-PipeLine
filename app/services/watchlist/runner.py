@@ -61,11 +61,33 @@ async def assess_deliveries(db: AsyncSession, customer_code: str, watches: list[
     return out
 
 
+def route_places(watches: list[Watch]) -> dict[tuple[tuple[str, ...], str | None], list[Watch]]:
+    """Route watches grouped by the warehouses and company they were saved with, one read each.
+
+    (R14 at BRI of 701, R7 at BRI of 701, R14 old with no warehouses) -> {(("BRI",), "701"): [R14, R7], ((), None): [R14 old]}
+    """
+    groups: dict[tuple[tuple[str, ...], str | None], list[Watch]] = {}
+    for w in watches:
+        groups.setdefault((tuple(sorted(site_scope.sites_of(w))), w.company), []).append(w)
+    return groups
+
+
 async def assess_routes(db: AsyncSession, customer_code: str, watches: list[Watch], *, now: datetime, tz: ZoneInfo) -> dict[uuid.UUID, Assessment]:
-    aggregates = await readers.route_aggregates(db, customer_code, [w.entity_id for w in watches], now.astimezone(tz).date())
+    """Each route watch's status and words from its own warehouses' and company's deliveries.
+
+    (R14 saved at BRI; LON also runs an R14) -> Brighton's R14 numbers only ; (old R14, no warehouses) -> every warehouse's
+    """
+    # Step 1: Read each group of watches from the places it was saved with (chunk 315), so a
+    # Brighton watch on R14 never sums London's R14; an old watch with none reads every warehouse
+    aggregates: dict[uuid.UUID, dict] = {}
+    for (warehouses, company), group in route_places(watches).items():
+        by_route = await readers.route_aggregates(db, customer_code, [w.entity_id for w in group], now.astimezone(tz).date(),
+                                                  warehouses=warehouses, company=company)
+        aggregates.update({w.id: by_route[w.entity_id] for w in group if w.entity_id in by_route})
+    # Step 2: Word each watch's status from its own roll-up
     out: dict[uuid.UUID, Assessment] = {}
     for w in watches:
-        agg = aggregates.get(w.entity_id) or {"open": 0, "by_tier": {}, "lines_picked": 0, "lines_expected": 0, "lines_confirmed": 0,
+        agg = aggregates.get(w.id) or {"open": 0, "by_tier": {}, "lines_picked": 0, "lines_expected": 0, "lines_confirmed": 0,
                                               "lines_total": 0, "lines_short": 0, "next_departure": None, "closed_today": 0,
                                               "late_today": 0, "warehouses": []}
         status = registry.route_status(agg["by_tier"], agg["closed_today"])
