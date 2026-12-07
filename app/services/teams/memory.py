@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.persistence.models.agent_trace import AgentTrace
 from app.persistence.repositories.teams_repository import ExchangeDetails, TeamsConversationRepository
-from app.services.scoped_data.narrowing import HistorySites
+from app.services.scoped_data import HistorySites
 
 #: At most this many data calls of one earlier answer are replayed, the last ones it made.
 MAX_DATA_CALLS = 3
