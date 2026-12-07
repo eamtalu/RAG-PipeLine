@@ -122,8 +122,9 @@ def _now() -> datetime:
 #: demo_act {action_id, form_id, values} (step 18: a confirmed demo form; one audit line marked demo,
 #:   nothing else changes, the receipt's status is "demo"). A confirmed form of any kind may also
 #:   arrive as {form_id, values, via}: the service unwraps it into its own fields (step 18).
-#: test_mode_set {company} (step 90: look at the linked test space's company, an Admin only, the
-#:   company enabled there; stays until test_mode_clear) and test_mode_clear {} (back to live data).
+#: test_mode_set {company} (step 90: look at the linked test space's company, an Admin or a
+#:   Supervisor only (chunk 314: a Supervisor reads only their own sites there), the company enabled
+#:   there; stays until test_mode_clear) and test_mode_clear {} (back to live data).
 #:   Each is one audit line; the backend rewrites the person's user_test_mode row.
 #: trigger_set {trigger_id?, check_id, min_severity (high | medium), days (any | weekdays), all_sites,
 #:   site_ids, notify_me, channel_id (null = Post to Teams off), enabled}, trigger_switch {trigger_id,
