@@ -311,7 +311,9 @@ async def test_a_routine_for_a_groups_channel_runs_inside_the_groups_sites(monke
 
 
 async def test_the_asker_reads_inside_the_group_when_one_is_named():
-    job = _job("u-ops", "group_join", {})  # any job of Olu: only who asks matters here
+    # any job of Olu on All sites: only who asks matters here (chunk 317 narrows a question to the
+    # site selected, so a job on BRI would read BRI without any group)
+    job = _job("u-ops", "group_join", {}).model_copy(update={"site_id": "all"})
     _, wide = await teams_consumer._asker(job)
     _, narrow = await teams_consumer._asker(job, within=GroupSites(False, ("BRI",)))
     assert wide.all_sites and narrow.site_ids == ("BRI",) and not narrow.covers("LON")

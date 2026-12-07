@@ -31,6 +31,10 @@ NOT_ALLOWED = "only an Admin or a Supervisor may look at test data"
 #: What a person in Test is told when none of their own sites is a site of the test company.
 NO_SITE_IN_COMPANY = "none of your sites is in this test company, so there is no test data to show"
 
+#: What a person in Test is told when the site selected is not one of their sites in the test
+#: company (chunk 317), such as a live site the test space has not.
+SITE_NOT_IN_COMPANY = "this site is not one of your sites in this test company, so there is no test data to show"
+
 
 @dataclass(frozen=True)
 class TestView:

@@ -46,6 +46,21 @@ It answers one question: which rows may this run read.
   Example: a supervisor of site AAA in company 701 reads the AAA forecast of 701, never the AAA forecast of 702.
 - Tables with no company column (the fact ledger, conversations) are not limited by company.
 
+## Narrowing rules (chunk 317)
+
+- `narrowing.py` holds small rules that each cut a base scope down, applied in order by `apply_narrowings`.
+- A rule implements `ScopeNarrowing`: `async narrow(db, scope) -> DataScope`.
+  It never widens a scope, and once a scope is closed the later rules are not asked, so the person reads the first reason.
+- `SitesNarrowing` keeps the sites a scope shares with a set of sites, as a group's channel needs.
+  Example: an Admin's routine posted to the group "BRI · Stock" reads Brighton only.
+  Example: a Supervisor of Brighton whose routine goes to a London group reads nothing.
+- `SelectedSiteNarrowing` keeps only the site selected in the context bar; "All sites" or no site leaves the scope as it is.
+  A site outside the base scope closes it with a reason, never falls back to every site.
+  Example: an Admin on Brighton asks how many picks are open and gets company 701's Brighton picks only; on All sites, every site.
+  Example: a Supervisor of Brighton whose page sends London reads nothing and is told "this site is outside what you may see".
+- `app/teams_consumer.py` builds the base scope (Live, or the test company in Test) and then applies the list `_narrowings` gives for the run.
+  The next limit (a company, a zone, a shift) is one more class here and one more line in `_narrowings`.
+
 ## Adding a table
 
 Add one line to `RULES` in `registry.py` with the rule that fits.
