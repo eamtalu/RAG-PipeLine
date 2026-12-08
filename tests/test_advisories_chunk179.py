@@ -158,6 +158,14 @@ async def test_the_stock_agent_flags_counts_that_disagree_with_the_system():
     assert by_key["count:200100:B-07-01:BRI"].evidence == "Quick Stock Count at 08:30 · gap -13.33 units · 100% of the balance"
     assert by_key["count:200100:B-07-01:BRI"].title == "Item 200100 at B-07-01 counted empty, system has 13.33"
     assert by_key["count:200100:B-07-01:BRI"].recommended == "Recount B-07-01 and adjust the balance for item 200100"
+    # chunk 321: the same figures as fields, so a page never reads the sentence back. The gap
+    # carries its own sign and the share is None when the balance is zero.
+    assert by_key["count:104568:A-01-02:BRI"].source == {
+        "kind": "count", "item": "104568", "location": "A-01-02",
+        "counted": "2", "balance": "4", "gap": "-2", "share": "0.5", "empty": False}
+    assert by_key["count:200100:B-07-01:BRI"].source == {
+        "kind": "count", "item": "200100", "location": "B-07-01",
+        "counted": "0", "balance": "13.33", "gap": "-13.33", "share": "1", "empty": True}
 
 
 async def test_the_location_agent_counts_the_picks_that_found_a_slot_empty_today():

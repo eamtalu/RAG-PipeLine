@@ -178,7 +178,13 @@ async def run(db: AsyncSession, customer_code: str, now: datetime, tz: ZoneInfo)
                    if gap < 0 else "More stock here than the system knows; a pick may be sent elsewhere",
             recommended=f"Recount {c['location']} and adjust the balance for item {c['item']}",
             site_id=c["warehouse"], company=c["company"],
-            source={"kind": "count", "item": c["item"], "location": c["location"]},
+            # chunk 321: the figures the words are made of, so a page can draw "counted 54,
+            # system 33" and a signed "+21" from fields instead of reading the sentence back.
+            # The delivery agent has carried lines_picked and lines_expected this way since
+            # chunk 179; nothing is computed here that the words above did not already use.
+            source={"kind": "count", "item": c["item"], "location": c["location"],
+                    "counted": plain(counted), "balance": plain(balance), "gap": plain(gap),
+                    "share": None if share is None else plain(share), "empty": empty},
             kind="count_gap", about=about,
         ))
     # Step 2: Items short on several releases this week
@@ -192,7 +198,10 @@ async def run(db: AsyncSession, customer_code: str, now: datetime, tz: ZoneInfo)
             site_id=s["warehouse"], company=s["company"],
             impact="Customers on tomorrow's releases of this item are likely to be short again",
             recommended="Check the stock and the replenishment of this item before tomorrow's picks",
-            source={"kind": "item", "item": s["item"]},
+            # chunk 321: as above. "Releases this week" and "last short" would each need another
+            # read, so they are not here; the page says "short on 26 releases" without a total.
+            source={"kind": "item", "item": s["item"], "releases": s["releases"],
+                    "units_short": plain(s["units_short"])},
             kind="chronic_short", about=kinds.about_item(str(s["item"]), s["description"] or None),
         ))
     return findings
