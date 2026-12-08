@@ -301,6 +301,14 @@ async def test_facts_are_read_once_per_run_and_by_hour_only_when_every_day_deriv
         return await real(db, customer_code, hours, dates, hidden, since=since)
 
     monkeypatch.setattr(n5, "_read_dirty_facts", spy)
+    # 8 December 2026: this test asks what happens when every dirty day CAN be merged from hourly
+    # rows, and T0 is a fixed September date. A day stops being derivable once it is older than
+    # HOURLY_RETENTION_DAYS minus DERIVE_MARGIN_DAYS, which is 88, so the day the test plants
+    # aged out of the window and the test began failing on its own, with nothing changed. The
+    # calendar is pinned to the day the facts are planted; every other rule stays real.
+    real_derivable = n5.daily_derivable
+    monkeypatch.setattr(n5, "daily_derivable",
+                        lambda day, tz, *, today: real_derivable(day, tz, today=T0.date()))
     await _plant([(T0, "A", "10.0"), (T0 + timedelta(hours=1), "B", "5.0")])
     await n3.consume_tenant(CC)
     assert len(calls) == 1, f"one read for three metrics (plus the seed), got {len(calls)}"
