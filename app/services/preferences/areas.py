@@ -45,6 +45,10 @@ class App(_Area):
     #: they choose, so the page can use their role's starting view. A display choice only: it
     #: changes nothing a person may see, and it is not one of a page's saved views.
     view: Literal["simple", "detailed"] | None = None
+    #: chunk 323: the theme the person chose with the appearance switch (edge step 117): follow
+    #: Teams, Light or Dusk. None until they choose. A display choice only, like `view`; the
+    #: switch wrote it from 7 Dec 2026 and every save was refused until this field existed.
+    appearance: Literal["teams", "light", "dusk"] | None = None
 
 
 #: The most days an Admin may set for a line search. A week of lines limited to a site took
@@ -156,12 +160,35 @@ class PageViews(_Area, Generic[PageT]):
         return self
 
 
+#: chunk 323: "<live WMS company>|<site id or all>", e.g. "915|BRI" or "915|all".
+BoardKey = Annotated[str, StringConstraints(pattern=r"^[0-9A-Za-z_-]{1,20}\|[0-9A-Za-z_-]{1,40}$")]
+#: The most boards one person keeps (companies x sites) and the most cards on one board.
+MAX_BOARDS = 60
+MAX_BOARD_KINDS = 32
+
+
+class Board(_Area):
+    """The kinds of issue one board shows as cards, in the person's order."""
+
+    kinds: list[Kind] = Field(default_factory=list, max_length=MAX_BOARD_KINDS)
+
+
+class IssuesBoard(_Area):
+    """A person's Issues boards, one per live company and site (edge step 126, owner 9 Dec 2026).
+
+    A scope that has no board was never customized: the page then shows every kind with
+    something open there. A board that is present is exactly the person's choice.
+    """
+
+    boards: dict[BoardKey, Board] = Field(default_factory=dict, max_length=MAX_BOARDS)
+
+
 #: The pages that have views, each with the shape of what a view holds.
 PAGES: dict[str, type[_Area]] = {"advisories": AdvisoriesPage}
 
 #: What a person's values are resolved for: the app, Ask, and each page's views.
 AREAS: dict[str, type[_Area]] = {"app": App, "ask": Ask, "routines": Routines,
-                                 "notify": Notify,
+                                 "notify": Notify, "issues_board": IssuesBoard,
                                  **{page: PageViews[shape] for page, shape in PAGES.items()}}
 
 _DEFAULT_SUFFIX = "_default"
@@ -199,14 +226,16 @@ def holders(area: str) -> tuple[str, ...]:
 
     >>> holders("ask"), holders("app"), holders("advisories"), holders("advisories_default")
     (('customer', 'role', 'user'), ('role', 'user'), ('user',), ('role',))
-    >>> holders("routines"), holders("notify")
-    (('customer',), ('user',))
+    >>> holders("routines"), holders("notify"), holders("issues_board")
+    (('customer',), ('user',), ('user',))
     """
     _shape(area)
     if area in ROLE_DEFAULT_AREAS:
         return (ROLE,)
-    if area in PAGES or area == "notify":
-        return (USER,)  # quiet hours are about one person's evening, nobody sets them for them
+    if area in PAGES or area in ("notify", "issues_board"):
+        # quiet hours are about one person's evening, and a board is the cards one person
+        # chose to look at: nobody sets either for them
+        return (USER,)
     if area == "routines":
         return (CUSTOMER,)  # one number for everyone: a limit a person set for themselves is none
     return (CUSTOMER, ROLE, USER) if area == "ask" else (ROLE, USER)
