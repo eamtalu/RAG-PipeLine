@@ -71,7 +71,7 @@ from app.persistence.models.access import (  # noqa: F401
     TeamsUserSite,
     AccessCustomerRole,
 )
-from app.persistence.models.advisory import Advisory, AdvisoryAgent, AdvisoryAgentRun  # noqa: F401
+from app.persistence.models.advisory import Advisory, AdvisoryAgent, AdvisoryAgentRun, IssueNextStep  # noqa: F401
 from app.persistence.models.watch import Watch, WatchEvent, WatchNotNow  # noqa: F401
 from app.persistence.models.preference import Preference  # noqa: F401
 from app.persistence.models.task import (  # noqa: F401

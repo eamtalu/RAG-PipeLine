@@ -13,7 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.persistence.models.advisory import AdvisoryAgent
-from app.services.advisories import kinds, registry, store
+from app.services.advisories import kinds, next_steps, registry, store
 from app.services.teams import signal_release
 from app.services import scoped_data
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, write_company_row
@@ -77,6 +77,9 @@ async def mirror_customer(db: AsyncSession, mirror: MirrorWriter, customer_code:
     async with company_reader(db, customer_code) as reader:
         company = scoped_data.company_of(reader)
         payload = await advisories_payload(reader, customer_code, now=now)
+    # chunk 324: each kind's What to do next lists are settings, not operational rows, so they are
+    # read with the plain session, for the company the row is built for
+    payload["next_steps"] = next_steps.steps_payload(await next_steps.rows_of(db, customer_code, company))
     written = await write_company_row(mirror, tracker, "advisories", customer_code, company=company,
                                       payload=payload, as_of=payload["as_of"], now=now.timestamp())
     # chunk 275: the row now holds these advisories, so their channel cards may go out
