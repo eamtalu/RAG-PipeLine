@@ -1427,6 +1427,7 @@ Every one of them is a real foreign key to the customer; the effective record a 
 Since step 43 a person can be invited by email before they sign in: a `teams_users` row with status `pending` and no `object_id`, claimed at their first sign-in (`claimed_at`), expired after `TEAMS_INVITE_DAYS`.
 Emails are stored lower case and are unique per customer, and an invite must be to one of the `email_domains` on the customer's `teams_tenant_bindings`.
 Advisories (stage D, step 9) are what the agents found: `advisories` holds one row per thing (unique on `customer_code` + `company` + `dedup_key`, NULLS NOT DISTINCT, since chunk 290), kept open while the agent keeps finding it, resolved with reason `cleared` when it stops, reopened on the same row when it returns, and moved by people to `acknowledged`, `snoozed`, `dismissed` or `resolved` with an `audit_events` line each (`advisory.<action>`; since step 17 one command may act on up to 50 at once, one line each); since step 17 each row says its `kind` and what it is `about` in words (`app/services/advisories/kinds.py`), so the tab groups the feed without parsing titles; `advisory_agents` is each agent's switch and cadence per customer, seeded from `app/services/advisories/registry.py` on the first tick (Delivery, Stock controller and Location on; the others off with a reason); `advisory_agent_runs` the ledger of every run with what it opened, resolved or raised.
+Since chunk 324 `issue_next_steps` holds each kind's "What to do next" list, one row per step in order, for one company and one site or the whole company (`site_id` NULL; unique on `customer_code` + `company` + `site_id` + `kind` + `position`, NULLS NOT DISTINCT); each step names an action from `app/services/advisories/next_steps.py`, and a kind with no list of its own shows the default there (`docs/issue-next-steps.md`).
 All three are real foreign keys to the customer; the agents read `analytics_at_risk_deliveries` and `analytics_facts`, never a table of their own.
 Notification groups (stage D, step 12) route what the agents and the schedules produce: `notification_groups` is a named route per customer (the topics it takes as a JSON list, the lowest severity it takes, enabled), `notification_group_channels` the Teams channels it posts to (`customer_notification_channels`, by webhook), `notification_group_members` the people who see it in the app; `teams_tasks.target_group_id` names the group a schedule posts to.
 Since chunk 247 (28 Nov 2026, migration `c5f0a8b2d4e9`, program step 3) a group is about some sites: every site of the customer (`notification_groups.all_sites`) or the ones listed in `notification_group_sites`.
@@ -1725,6 +1726,20 @@ erDiagram
         int opened
         int resolved
         text error
+    }
+
+    issue_next_steps {
+        uuid id PK
+        string customer_code FK "customers; unique with company, site_id, kind, position"
+        string company "WMS company; null in a space with no company"
+        string site_id "null is the company's own list"
+        string kind "count_gap | chronic_short | empty_location | delivery_at_risk | other"
+        int position "order of the step, from 0"
+        string title
+        string line
+        string action "next_steps.ACTIONS key; null is read-only"
+        datetime updated_at
+        string updated_by
     }
 
     teams_tasks {
@@ -2039,6 +2054,7 @@ erDiagram
     customers ||--o{ advisories : "findings for"
     customers ||--o{ advisory_agents : "switches of"
     customers ||--o{ advisory_agent_runs : "agent runs of"
+    customers ||--o{ issue_next_steps : "what to do next lists of"
     advisories ||..o{ audit_events : "acted on (subject_kind advisory)"
     customers ||--o{ teams_tasks : "tasks of"
     customers ||--o{ teams_task_runs : "task firings of"
@@ -2182,6 +2198,7 @@ No table or column changed.
 | `customers.customer_code` | `advisories.customer_code` | CASCADE |
 | `customers.customer_code` | `advisory_agents.customer_code` | CASCADE |
 | `customers.customer_code` | `advisory_agent_runs.customer_code` | CASCADE |
+| `customers.customer_code` | `issue_next_steps.customer_code` | CASCADE |
 | `customers.customer_code` | `teams_tasks.customer_code` | CASCADE |
 | `customers.customer_code` | `teams_task_runs.customer_code` | CASCADE |
 | `teams_tasks.id` | `teams_task_runs.task_id` | CASCADE |

@@ -100,3 +100,33 @@ class AdvisoryAgentRun(Base):
     opened: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     resolved: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class IssueNextStep(Base):
+    """One step of a kind's "What to do next" list (chunk 324), for one company, and for one site
+    or (site_id NULL) the whole company. The page shows a site's own list, then the company's,
+    then the default in app/services/advisories/next_steps.py."""
+
+    __tablename__ = "issue_next_steps"
+    __table_args__ = (
+        # One step per position of a list; NULLS NOT DISTINCT keeps a company-wide list (no site),
+        # and a data space with no company, unique among themselves too.
+        UniqueConstraint("customer_code", "company", "site_id", "kind", "position",
+                         name="uq_issue_next_steps_position", postgresql_nulls_not_distinct=True),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    customer_code: Mapped[str] = mapped_column(
+        String(64), ForeignKey("customers.customer_code", ondelete="CASCADE"), nullable=False)
+    #: The WMS company the list belongs to; NULL for a data space with no company.
+    company: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    #: The site the list is for; NULL is the company's own list, used by every site without one.
+    site_id: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
+    title: Mapped[str] = mapped_column(String(120), nullable=False)
+    line: Mapped[str | None] = mapped_column(String(240), nullable=True)
+    #: The catalogue action the step would take (next_steps.ACTIONS); NULL is a step to read only.
+    action: Mapped[str | None] = mapped_column(String(48), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, onupdate=_now, nullable=False)
+    updated_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
