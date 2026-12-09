@@ -2,6 +2,12 @@
 
 Instructions for Claude when working in this repository.
 
+## Estate: dev and customer installations (read first)
+
+`docs/esmart-eye-estate.md` describes the product, the two environments and the release flow.
+This repository is PUBLIC: never commit server addresses, cloud ids, URLs, directory ids, customer names or env files.
+There is one `main` and no per-customer branch; the full private estate notes are in `teams-agent-edge/docs/esmart-eye-estate.md`.
+
 ## Keep the ER diagram in sync with the schema
 
 The file `docs/database-er-diagram.md` is a human-facing ER diagram of the entire database.
