@@ -183,12 +183,20 @@ class IssuesBoard(_Area):
     boards: dict[BoardKey, Board] = Field(default_factory=dict, max_length=MAX_BOARDS)
 
 
+class WatchingBoard(_Area):
+    """A person's Watching boards, one per live company and site (edge step 130, owner 10 Dec
+    2026), with the same rules as the Issues board: a scope with no board was never customized,
+    and the page then shows every kind the person watches there."""
+
+    boards: dict[BoardKey, Board] = Field(default_factory=dict, max_length=MAX_BOARDS)
+
+
 #: The pages that have views, each with the shape of what a view holds.
 PAGES: dict[str, type[_Area]] = {"advisories": AdvisoriesPage}
 
 #: What a person's values are resolved for: the app, Ask, and each page's views.
 AREAS: dict[str, type[_Area]] = {"app": App, "ask": Ask, "routines": Routines,
-                                 "notify": Notify, "issues_board": IssuesBoard,
+                                 "notify": Notify, "issues_board": IssuesBoard, "watching_board": WatchingBoard,
                                  **{page: PageViews[shape] for page, shape in PAGES.items()}}
 
 _DEFAULT_SUFFIX = "_default"
@@ -226,13 +234,13 @@ def holders(area: str) -> tuple[str, ...]:
 
     >>> holders("ask"), holders("app"), holders("advisories"), holders("advisories_default")
     (('customer', 'role', 'user'), ('role', 'user'), ('user',), ('role',))
-    >>> holders("routines"), holders("notify"), holders("issues_board")
-    (('customer',), ('user',), ('user',))
+    >>> holders("routines"), holders("notify"), holders("issues_board"), holders("watching_board")
+    (('customer',), ('user',), ('user',), ('user',))
     """
     _shape(area)
     if area in ROLE_DEFAULT_AREAS:
         return (ROLE,)
-    if area in PAGES or area in ("notify", "issues_board"):
+    if area in PAGES or area in ("notify", "issues_board", "watching_board"):
         # quiet hours are about one person's evening, and a board is the cards one person
         # chose to look at: nobody sets either for them
         return (USER,)
