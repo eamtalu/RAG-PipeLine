@@ -191,12 +191,21 @@ class WatchingBoard(_Area):
     boards: dict[BoardKey, Board] = Field(default_factory=dict, max_length=MAX_BOARDS)
 
 
+class HealthBoard(_Area):
+    """A person's Health check sections, one choice per live company and site (edge step 132,
+    owner 10 Dec 2026), with the same rules as the Issues board: a scope with no board was never
+    customized, and the page then shows every section."""
+
+    boards: dict[BoardKey, Board] = Field(default_factory=dict, max_length=MAX_BOARDS)
+
+
 #: The pages that have views, each with the shape of what a view holds.
 PAGES: dict[str, type[_Area]] = {"advisories": AdvisoriesPage}
 
 #: What a person's values are resolved for: the app, Ask, and each page's views.
 AREAS: dict[str, type[_Area]] = {"app": App, "ask": Ask, "routines": Routines,
                                  "notify": Notify, "issues_board": IssuesBoard, "watching_board": WatchingBoard,
+                                 "health_board": HealthBoard,
                                  **{page: PageViews[shape] for page, shape in PAGES.items()}}
 
 _DEFAULT_SUFFIX = "_default"
@@ -234,13 +243,13 @@ def holders(area: str) -> tuple[str, ...]:
 
     >>> holders("ask"), holders("app"), holders("advisories"), holders("advisories_default")
     (('customer', 'role', 'user'), ('role', 'user'), ('user',), ('role',))
-    >>> holders("routines"), holders("notify"), holders("issues_board"), holders("watching_board")
+    >>> holders("routines"), holders("notify"), holders("issues_board"), holders("health_board")
     (('customer',), ('user',), ('user',), ('user',))
     """
     _shape(area)
     if area in ROLE_DEFAULT_AREAS:
         return (ROLE,)
-    if area in PAGES or area in ("notify", "issues_board", "watching_board"):
+    if area in PAGES or area in ("notify", "issues_board", "watching_board", "health_board"):
         # quiet hours are about one person's evening, and a board is the cards one person
         # chose to look at: nobody sets either for them
         return (USER,)
