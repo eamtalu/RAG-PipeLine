@@ -28,6 +28,9 @@ MIN_GAP_UNITS = Decimal("2")
 MIN_GAP_SHARE = Decimal("0.10")
 HIGH_GAP_SHARE = Decimal("0.25")
 CHRONIC_RELEASES = 3
+#: A release short by less than this many units is rounding dust, not a short (chunk 325: on live
+#: data LIME was short by 0.00004 on each of 9 releases and raised as an item short this week).
+SHORT_TOLERANCE = "0.01"
 #: The company comes last, so the positions the existing readers use do not move (chunk 231).
 ITEM_GROUP = ["item_number", "lookup:item description.ItemDescription", "warehouse", "company"]
 DESCRIPTION_LOOKUP, DESCRIPTION_ATTRIBUTE = "item description", "ItemDescription"
@@ -115,7 +118,7 @@ async def chronic_shorts(db: AsyncSession, customer_code: str, now: datetime) ->
     """Items short on at least CHRONIC_RELEASES releases in the last 7 days, worst first."""
     try:
         result = await aggregate_releases(db, {
-            "start": (now - timedelta(days=7)).isoformat(), "end": now.isoformat(), "where": ["shortfall<0"],
+            "start": (now - timedelta(days=7)).isoformat(), "end": now.isoformat(), "where": [f"shortfall<-{SHORT_TOLERANCE}"],
             "group_by": ITEM_GROUP, "sort": "rows", "limit": 10}, customer_code)
     except (UnknownSettlement, ReadProblem):
         return []
@@ -130,6 +133,23 @@ async def chronic_shorts(db: AsyncSession, customer_code: str, now: datetime) ->
                         "company": str(dims[3]) if len(dims) > 3 and dims[3] else None,
                         "releases": releases, "units_short": units})
     return out
+
+
+def recount_advice(name: str | None, location: str, *, item: str = "") -> str:
+    """What to do about a count gap: recount first, and correct only what the recount confirms,
+    because a count found a difference, it did not prove the balance wrong (chunk 325).
+
+    >>> recount_advice("Peach", "C02A")
+    'Recount Peach at C02A. Request a stock correction only if the recount confirms the gap.'
+    >>> recount_advice(None, "C02A", item="102014")
+    'Recount item 102014 at C02A. Request a stock correction only if the recount confirms the gap.'
+    >>> recount_advice("PEAR CONFERENCE", "H02B")[:31]
+    'Recount Pear conference at H02B'
+    """
+    # Step 1: Name the item as the page does, in sentence case, because the WMS descriptions are
+    # in capitals and the advice is shown word for word under the page's own sentence-case names
+    what = (name[:1].upper() + name[1:].lower() if name and name.isupper() else name) or f"item {item}"
+    return f"Recount {what} at {location}. Request a stock correction only if the recount confirms the gap."
 
 
 async def descriptions_of(db: AsyncSession, customer_code: str, items: set[str], at: datetime) -> dict[str, str]:
@@ -176,7 +196,7 @@ async def run(db: AsyncSession, customer_code: str, now: datetime, tz: ZoneInfo)
                      + (f" · {share * 100:.0f}% of the balance" if share is not None else ""),
             impact="Picks from this location will be short until the balance is corrected"
                    if gap < 0 else "More stock here than the system knows; a pick may be sent elsewhere",
-            recommended=f"Recount {c['location']} and adjust the balance for item {c['item']}",
+            recommended=recount_advice(names.get(str(c["item"])), c["location"], item=str(c["item"])),
             site_id=c["warehouse"], company=c["company"],
             # chunk 321: the figures the words are made of, so a page can draw "counted 54,
             # system 33" and a signed "+21" from fields instead of reading the sentence back.

@@ -5,6 +5,10 @@ whole company (site NULL). The ADVISORIES row carries every list of the company,
 the selected site's own list, then the company's. A kind with no company list gets the default
 below, so the panel is never empty.
 
+A step's words may name the issue's own facts in curly brackets, which the page fills in for each
+issue (chunk 325): "Recount {item} at {location}" reads "Recount Peach at C02A". FIELDS lists them;
+a field an issue does not have is left out of the sentence, with the small word before it.
+
 Every step names the action it would take, from ACTIONS. Today every step is drawn as a marked
 placeholder on the page (owner's decision); `how` says how each action would be connected, and
 docs/issue-next-steps.md is the plan. Used by the mirror and by scripts/seed_issue_next_steps.py.
@@ -12,6 +16,7 @@ docs/issue-next-steps.md is the plan. Used by the mirror and by scripts/seed_iss
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 
@@ -25,6 +30,33 @@ from app.services.advisories import kinds
 MAX_STEPS = 8
 #: A runaway guard on one company's lists: every kind, every site, MAX_STEPS each.
 MAX_ROWS = 2000
+
+
+#: The issue facts a step may name, as the page fills them (chunk 325).
+FIELDS: dict[str, str] = {
+    "item": "the item's name as the page shows it, or its number",
+    "code": "the item number",
+    "location": "the location code",
+    "counted": "what the count found (count gaps)",
+    "system": "what the system holds (count gaps)",
+    "difference": "counted minus system, signed (count gaps)",
+    "releases": "how many releases were short this week (items short)",
+    "units_short": "how many units were short this week (items short)",
+    "route": "the route in words (deliveries at risk)",
+    "customer": "who the delivery goes to (deliveries at risk)",
+}
+_FIELD = re.compile(r"\{(\w+)\}")
+
+
+def fields_in(words: str) -> set[str]:
+    """The fields named in a step's words.
+
+    >>> sorted(fields_in("Recount {item} at {location}"))
+    ['item', 'location']
+    >>> fields_in("Watch the location")
+    set()
+    """
+    return set(_FIELD.findall(words or ""))
 
 
 @dataclass(frozen=True)
@@ -53,6 +85,21 @@ ACTIONS: dict[str, Action] = {
                                      "to build: a WMS integration that creates a replenishment for the pick face"),
     "wms_stock_adjustment": Action("Adjust the stock balance", False,
                                    "to build: a WMS integration that posts an adjustment once a recount confirms it"),
+    # chunk 325, from the owner's review of ChatGPT's suggestions (10 Dec 2026)
+    "check_reserve_stock": Action("Check reserve stock", False,
+                                  "to build: read the item's stock outside the pick face (a WMS stock read)"),
+    "view_affected_picks": Action("View affected picks", False,
+                                  "to build: open the item's short releases this week (pick_release rows by item)"),
+    "view_orders_at_risk": Action("View orders at risk", False,
+                                  "to build: needs a stock on hand against order demand feed, which does not exist"),
+    "view_dispatch_blockers": Action("View dispatch blockers", False,
+                                     "to build: list the route's unpicked lines and missing stock before cut-off"),
+    "view_eligible_orders": Action("View eligible orders", False,
+                                   "to build: needs batch use-by dates and each order's minimum shelf life"),
+    "escalate_to_quality": Action("Escalate to Quality", False,
+                                  "to build: post to the site's Quality group through the announcer"),
+    "trace_affected_orders": Action("Trace affected orders", False,
+                                    "to build: needs batch numbers on picks, to find the orders a batch went to"),
 }
 
 
@@ -67,24 +114,30 @@ class Step:
 
 #: The lists a kind shows until its company has its own; words only, no customer's names.
 DEFAULTS: dict[str, tuple[Step, ...]] = {
+    # chunk 325: the first step is the main one, and the words name the issue's own facts
     "count_gap": (
-        Step("Recount the location", "Someone counts it again before anything is changed", "wms_recount_task"),
-        Step("Check the last moves there", "A late putaway or a missed pick often explains a gap", "ask_about_issue"),
-        Step("Adjust the balance once the count is confirmed", None, "wms_stock_adjustment"),
+        Step("Recount {item} at {location}", "The system shows {system}; the count was {counted}", "wms_recount_task"),
+        Step("Check the last moves at {location}", "A late putaway or a missed pick often explains a gap",
+             "ask_about_issue"),
+        Step("Request a stock correction only if the recount confirms the gap", None, "wms_stock_adjustment"),
     ),
     "chronic_short": (
-        Step("Check stock on hand against this week's demand", None, "ask_about_issue"),
-        Step("Top up the pick face", "So the next release is not short again", "wms_replenishment_task"),
-        Step("Tell purchasing it keeps running short", None, "notify_team"),
+        Step("Review the short picks of {item}",
+             "Short on {releases} releases this week: the same location, or replenishment too late?",
+             "view_affected_picks"),
+        Step("Top up the pick face of {item}", "So the next release is not short again", "wms_replenishment_task"),
+        Step("Tell purchasing {item} keeps running short", None, "notify_team"),
     ),
     "empty_location": (
-        Step("Replenish the location", "Pickers keep finding it empty", "wms_replenishment_task"),
-        Step("Check the location's minimum and maximum", None, "ask_about_issue"),
-        Step("Watch the location", "You hear when it goes empty again", "watch_location"),
+        Step("Check reserve stock for {location}", "If usable stock is there, replenish {location} before the next pick",
+             "check_reserve_stock"),
+        Step("Recount {location} first if the system still shows stock there", None, "wms_recount_task"),
+        Step("Watch {location}", "You hear when it goes empty again", "watch_location"),
     ),
     "delivery_at_risk": (
-        Step("Check what is still to pick on the route", None, "ask_about_issue"),
-        Step("Tell the transport planner", "Before the route is loaded", "notify_team"),
+        Step("Check what is blocking {route}", "Incomplete picks, missing stock or transport", "view_dispatch_blockers"),
+        Step("Give the blocker to someone before cut-off", "Tell the transport planner if the van must wait",
+             "notify_team"),
         Step("Acknowledge once the plan has changed", None, "acknowledge"),
     ),
     kinds.OTHER: (
@@ -152,6 +205,9 @@ def _checked(kind: str, steps: list[Mapping[str, Any]]) -> list[Step]:
             raise ValueError(f"{kind} step {at}: a title of 1 to 120 characters is needed")
         if line is not None and len(line) > 240:
             raise ValueError(f"{kind} step {at}: the line is over 240 characters")
+        unknown = fields_in(f"{title} {line or ''}") - set(FIELDS)
+        if unknown:
+            raise ValueError(f"{kind} step {at}: unknown field {', '.join(sorted(unknown))}; one of {', '.join(FIELDS)}")
         if action is not None and action not in ACTIONS:
             raise ValueError(f"{kind} step {at}: unknown action {action!r}; one of {', '.join(ACTIONS)}")
         out.append(Step(title, line, action))
