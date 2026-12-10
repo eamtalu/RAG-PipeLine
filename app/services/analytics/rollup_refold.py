@@ -118,7 +118,8 @@ async def refold_range(session_factory: SessionFactory, customer_code: str, *, s
                        end: date, tz: str, max_write_wait_ms: float,
                        read_write_wait: Callable[[], Awaitable[float | None]],
                        pause_seconds: float = 0.0,
-                       on_day: Callable[[date, float | None], None] | None = None) -> Progress:
+                       on_day: Callable[[date, float | None], None] | None = None,
+                       now: datetime | None = None) -> Progress:
     """Refold the rollups of every day in the range, oldest first, one day at a time.
 
     (3 days, healthy disk) -> Progress(days_done=[d1, d2, d3])
@@ -135,7 +136,7 @@ async def refold_range(session_factory: SessionFactory, customer_code: str, *, s
             return progress
         # Step 2: Fold one day in its own transaction, so that a failure keeps the days already
         # done and the lock is never held across the pause.
-        await fold_day(session_factory, customer_code, day, tz)
+        await fold_day(session_factory, customer_code, day, tz, now=now)
         progress.days_done.append(day)
         if on_day is not None:
             on_day(day, waited)

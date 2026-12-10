@@ -32,6 +32,11 @@ from tests import test_rollup_place_chunk232 as base
 CC = base.CC
 TZ = "Europe/London"
 DAY = base.DAY
+#: 10 December 2026: DAY is a fixed September date, and once it is older than the hourly rows are
+#: kept (90 days) a fold leaves the hourly level alone, so these tests began failing on their own
+#: with nothing changed. They ask about a day still inside the window, so the clock is pinned to
+#: the day after DAY; the test of a day past the window passes its own later clock.
+SOON = datetime.combine(DAY + timedelta(days=1), time.min, tzinfo=timezone.utc)
 
 
 @pytest.fixture(autouse=True)
@@ -74,7 +79,7 @@ async def _folded_day() -> None:
 async def test_folding_a_day_gives_its_rows_their_place_back_and_queues_no_ticket():
     await _folded_day()
     tickets = await _count(AnalyticsPendingWindow)
-    stats = await refold.fold_day(async_session, CC, DAY, TZ)
+    stats = await refold.fold_day(async_session, CC, DAY, TZ, now=SOON)
     assert stats["rows_written"] >= 2
     for model in (AnalyticsHourlyRollup, AnalyticsDailyRollup):
         assert await base._places(model) == {("915", "BRI"): Decimal("10")}
@@ -86,7 +91,7 @@ async def test_folding_a_day_whose_source_has_aged_out_keeps_facts_and_totals():
     async with async_session() as db:
         await db.execute(delete(LogTransaction).where(LogTransaction.customer_code == CC))
         await db.commit()
-    await refold.fold_day(async_session, CC, DAY, TZ)
+    await refold.fold_day(async_session, CC, DAY, TZ, now=SOON)
     assert await _count(AnalyticsFact) == 1
     assert await _count(AnalyticsFactLedger, AnalyticsFactLedger.reason == "reverse") == 0
     for model in (AnalyticsHourlyRollup, AnalyticsDailyRollup):
@@ -108,7 +113,7 @@ async def test_a_range_is_folded_one_day_at_a_time_oldest_first():
     progress = await refold.refold_range(
         async_session, CC, start=DAY - timedelta(days=1), end=DAY + timedelta(days=1), tz=TZ,
         max_write_wait_ms=200, read_write_wait=_healthy,
-        on_day=lambda day, waited: seen.append((day, waited)))
+        on_day=lambda day, waited: seen.append((day, waited)), now=SOON)
     assert progress.days_done == [DAY - timedelta(days=1), DAY, DAY + timedelta(days=1)]
     assert progress.stopped_at is None and [day for day, _w in seen] == progress.days_done
     assert await base._places(AnalyticsHourlyRollup) == {("915", "BRI"): Decimal("10")}
