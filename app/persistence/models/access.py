@@ -36,7 +36,8 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.config.database import Base
 
 USER_STATUSES = ("active", "pending", "dormant", "deactivated", "expired")
-APPROVAL_STATUSES = ("pending", "approved", "declined", "expired", "withdrawn")
+#: `ended`: an approved access request whose person was deleted later (chunk 328)
+APPROVAL_STATUSES = ("pending", "approved", "declined", "expired", "withdrawn", "ended")
 
 
 def _now() -> datetime:

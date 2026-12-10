@@ -132,6 +132,11 @@ async def mirror_customer(db: AsyncSession, mirror: MirrorWriter, customer_code:
     requested = await access_requests.newest_per_requester(
         db, customer_code, since=now - access_requests.EDGE_ROW_WINDOW)
     for object_id, row in requested.items():
+        # chunk 328: an approved request with no user behind it (deleted before chunk 328 ended
+        # such requests) leaves the edge, otherwise the page waits on "Loading your access..."
+        if row.status == "approved" and object_id not in present:
+            await mirror.remove(*_key("access_request", customer_code, object_id))
+            continue
         env = envelope("access_request", customer_code,
                        payload=access_requests.request_payload(row, names),
                        as_of=as_of, now=stamp, user_id=object_id)
