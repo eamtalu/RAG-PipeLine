@@ -2,9 +2,10 @@
 
 An Admin deletes someone already deactivated, or an invite withdrawn or expired. Their user row,
 their own routines and watches, their group places, settings, Ask history and quota go; an
-advisory assigned to them goes back to unassigned; their open requests are withdrawn. Every
-earlier audit line stays and one more says who deleted them. The edge rows keyed by the person are
-removed after the commit (`remove_edge_rows`). Used by app/services/access/admin_commands.py.
+advisory assigned to them goes back to unassigned; their open requests are withdrawn and an
+approved access request ends (chunk 328). Every earlier audit line stays and one more says who
+deleted them. The edge rows keyed by the person are removed after the commit (`remove_edge_rows`).
+Used by app/services/access/admin_commands.py.
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ from app.persistence.models.teams_conversation_turn import TeamsConversationTurn
 from app.persistence.models.teams_notification import TeamsNotification
 from app.persistence.models.watch import Watch, WatchNotNow
 from app.services.access import audit
-from app.services.access.people import users
+from app.services.access.people import access_requests, users
 from app.services.teams.mirror import MirrorWriter
 from app.services.teams.mirror_rows import KEY_LAYOUT, invite_key
 
@@ -123,6 +124,14 @@ async def delete_person(db: AsyncSession, user: TeamsUser, *, actor: users.Actor
                                          AccessApproval.requested_by == oid,
                                          AccessApproval.status == "pending")
             .values(status="withdrawn", decided_by=actor.object_id, decided_at=now))).rowcount or 0
+        # Step 3b: Their approved access request ends (chunk 328), otherwise the Teams page reads
+        # "approved" with no record behind it and waits on "Loading your access..." for ever
+        counts["requests_ended"] = (await db.execute(
+            update(AccessApproval).where(AccessApproval.customer_code == customer_code,
+                                         AccessApproval.requested_by == oid,
+                                         AccessApproval.kind == access_requests.KIND,
+                                         AccessApproval.status == "approved")
+            .values(status="ended", decided_by=actor.object_id, decided_at=now))).rowcount or 0
     # Step 4: The user row last; its sites, overrides and bells go with it by foreign key
     name, email = user.display_name, user.email
     await db.execute(delete(TeamsUser).where(TeamsUser.id == user.id))

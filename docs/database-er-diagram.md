@@ -1646,7 +1646,7 @@ erDiagram
         string title
         string detail
         jsonb payload
-        string status "pending | approved | declined | expired"
+        string status "pending | approved | declined | expired | withdrawn | ended"
         string decided_by
         datetime decided_at
         jsonb changes "what the approver altered"
