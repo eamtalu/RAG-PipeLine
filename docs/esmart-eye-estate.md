@@ -2,7 +2,7 @@
 
 This repository is PUBLIC on GitHub, so this file deliberately holds no server addresses, cloud account ids, URLs, directory ids or customer names.
 The full version, with all of those, lives in the private repositories `teams-agent-edge` and `matrix-log-explorer` as `docs/esmart-eye-estate.md`, and in the owner's `/info-tmp-esmart-eye` command.
-Last verified: 10 Dec 2026, release v0.9.3.
+Last verified: 10 Dec 2026, release v0.9.4.
 
 ## The product
 
@@ -15,7 +15,7 @@ Last verified: 10 Dec 2026, release v0.9.3.
 - There is ONE `main` branch and NO per-customer branch.
 - Dev runs on our office server with our dev Teams edge; the customer installation (TMP) runs on the customer's own server with its own Teams edge, queue and table.
 - Both run the same commits; they differ only in settings (`.env`, `/etc/fastapirag/teams-consumer.env`), which are never committed.
-- Releases are annotated tags `vX.Y.Z`: `v0.9.3` marks backend `b4dbabe` (10 Dec 2026), `v0.9.2` marked `eded92e` (9 Dec 2026).
+- Releases are annotated tags `vX.Y.Z`: `v0.9.4` marks backend `ddccfc0` (10 Dec 2026), `v0.9.3` marked `b4dbabe` (10 Dec 2026), `v0.9.2` marked `eded92e` (9 Dec 2026).
 - The Teams package keeps its own version and changes only when its manifest does.
 
 ## Rules
