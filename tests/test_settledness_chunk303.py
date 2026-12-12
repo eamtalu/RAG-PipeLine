@@ -217,9 +217,9 @@ async def test_overview_and_asks_stamp_say_settled(settled_day):
     async with async_session() as db:
         fresh = await freshness_for(db, CC, threshold=Decimal("0.20"))
     assert fresh.provisional is False and fresh.as_dict()["text"] == ""
-    from app import teams_consumer
+    from app import teams_question_steps
 
-    assert (await teams_consumer._read_freshness(CC))["provisional"] is False
+    assert (await teams_question_steps.read_freshness(CC))["provisional"] is False
 
 
 async def test_the_models_tool_no_longer_says_provisional_over_a_settled_day(settled_day):

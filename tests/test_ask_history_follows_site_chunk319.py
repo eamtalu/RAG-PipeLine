@@ -104,7 +104,7 @@ def _question(sender: str, site_id: str | None) -> QuestionJob:
 
 async def _history_given(job: QuestionJob) -> list[str]:
     """What the model is handed as earlier turns when the consumer answers the job."""
-    from app import teams_consumer
+    from app import teams_question_steps
 
     seen: list[list[dict]] = []
 
@@ -119,9 +119,9 @@ async def _history_given(job: QuestionJob) -> list[str]:
         return LIVE
 
     consumer = c.TeamsQuestionConsumer(
-        sqs=None, queue_url="q", poster=None, run_agent=run_agent, load_history=teams_consumer._load_history,
+        sqs=None, queue_url="q", poster=None, run_agent=run_agent, load_history=teams_question_steps.load_history,
         record_exchange=record, resolve_customer=resolve, concurrency=1, visibility_seconds=30, wait_seconds=0,
-        test_view_of=teams_consumer._test_view_of)
+        test_view_of=teams_question_steps.view_of_test_data)
     payload = await consumer._answer(job)
     assert payload.status == "ok", payload.answer
     return [turn["content"] for turn in seen[0]]
@@ -184,10 +184,10 @@ async def test_a_scope_that_reads_nothing_is_given_no_history():
 
 
 async def test_test_mode_turns_are_kept_apart_by_label_and_by_site():
-    from app import teams_consumer
+    from app import teams_question_steps
 
     await _switch_to_test("u-adm")
-    label = (await teams_consumer._test_view_of(_question("u-adm", "BRI")))[1]
+    label = (await teams_question_steps.view_of_test_data(_question("u-adm", "BRI")))[1]
     await _turn("u-adm", "BRI", "live picks at Brighton?", "live 12")
     await _turn("u-adm", "LON", "test picks at London?", "test 4", test_label=label)
     await _turn("u-adm", "BRI", "test picks at Brighton?", "test 3", test_label=label)

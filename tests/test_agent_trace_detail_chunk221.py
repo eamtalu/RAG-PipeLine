@@ -177,7 +177,7 @@ async def test_traces_older_than_the_retention_are_purged_and_newer_ones_kept(_s
 
 # --- the Teams consumer hands the facts over, and a routine run names its trace ----------------
 
-from app import teams_consumer  # noqa: E402
+from app import teams_question_steps
 from app.services.access import AccessRecord  # noqa: E402
 from app.services.teams.contracts import QuestionJob  # noqa: E402
 
@@ -192,16 +192,16 @@ def test_the_consumer_states_the_role_the_scope_and_the_check_for_the_trace():
     record = AccessRecord(CC, "u-sup", "Sam", "supervisor", "Supervisor", "active", False,
                           ("BRI",), {"ask": "allowed"})
     scope = scoped_data.DataScope.from_record(record)
-    facts = teams_consumer._access_facts(record, scope, _job("j1"))
+    facts = teams_question_steps.access_facts(record, scope, _job("j1"))
     assert facts == {"role": "supervisor", "all_sites": False, "site_ids": ["BRI"],
                      "categories": ["operations"], "closed_reason": "", "capability": "ask",
                      "outcome": "allowed"}
-    assert teams_consumer._access_facts(None, scoped_data.DataScope(CC), _job("j1")) is None
+    assert teams_question_steps.access_facts(None, scoped_data.DataScope(CC), _job("j1")) is None
 
 
 def test_a_routines_job_is_marked_as_a_routine_run():
-    assert teams_consumer._trigger(_job("task-7-1764072000")) == "routine"
-    assert teams_consumer._trigger(_job("j1")) == "ask"
+    assert teams_question_steps.trigger_of(_job("task-7-1764072000")) == "routine"
+    assert teams_question_steps.trigger_of(_job("j1")) == "ask"
 
 
 @pytest.mark.asyncio
@@ -212,12 +212,12 @@ async def test_a_routine_run_keeps_the_trace_of_the_run_that_answered_it(monkeyp
     async def allowed(job):
         return None
 
-    monkeypatch.setattr(teams_consumer, "_run_agent_traced", answered)
-    monkeypatch.setattr(teams_consumer, "_check_access", allowed)
+    monkeypatch.setattr(teams_question_steps, "run_agent_traced", answered)
+    monkeypatch.setattr(teams_question_steps, "check_access", allowed)
 
     class Task:
         id, customer_code, owner_object_id, owner_name = uuid.uuid4(), CC, "u-sup", "Sam"
         query_text, title, site_id = "short products", "Shorts", "BRI"
 
-    out = await teams_consumer._run_task_query(Task())
+    out = await teams_question_steps.run_task_query(Task())
     assert out["trace_id"] == "trace-9" and out["answer"] == "fine"

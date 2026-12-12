@@ -13,7 +13,7 @@ import pytest
 from pydantic import ValidationError
 from sqlalchemy import delete
 
-from app import teams_consumer
+from app import teams_question_steps
 from app.config.database import async_session
 from app.persistence.models.customer import Customer
 from app.persistence.models.teams_binding import TeamsTenantBinding
@@ -85,21 +85,21 @@ async def _wipe():
 async def test_the_consumer_process_resolves_the_customer_from_the_binding():
     await _wipe()
     try:
-        assert await teams_consumer._resolve_customer(TENANT) is None, "unbound tenant"
+        assert await teams_question_steps.resolve_customer(TENANT) is None, "unbound tenant"
         async with async_session() as db:
             db.add(Customer(customer_code=CC, name="c157", timezone="Europe/London", active=True))
             await db.commit()
             await TeamsBindingRepository(db).upsert(TENANT, CC, enabled=True)
-        assert await teams_consumer._resolve_customer(TENANT) == CC
+        assert await teams_question_steps.resolve_customer(TENANT) == CC
         async with async_session() as db:
             await TeamsBindingRepository(db).upsert(TENANT, CC, enabled=False)
-        assert await teams_consumer._resolve_customer(TENANT) is None, "disabled binding"
+        assert await teams_question_steps.resolve_customer(TENANT) is None, "disabled binding"
         async with async_session() as db:
             await TeamsBindingRepository(db).upsert(TENANT, CC, enabled=True)
             cust = await db.get(Customer, (await db.execute(
                 Customer.__table__.select().where(Customer.customer_code == CC))).one().id)
             cust.active = False
             await db.commit()
-        assert await teams_consumer._resolve_customer(TENANT) is None, "inactive customer"
+        assert await teams_question_steps.resolve_customer(TENANT) is None, "inactive customer"
     finally:
         await _wipe()

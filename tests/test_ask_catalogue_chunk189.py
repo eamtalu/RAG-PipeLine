@@ -39,7 +39,7 @@ from app.services.groups import commands as group_commands
 from app.services.teams.commands import run_command, unwrap_form
 from app.services.teams.contracts import Command, QuestionJob
 from app.services.teams.mirror import InMemoryMirrorWriter
-from app import teams_consumer
+from app import teams_question_steps
 
 CC = "test_c189"
 NOW = datetime(2026, 11, 14, 9, 0, tzinfo=timezone.utc)
@@ -124,13 +124,13 @@ async def test_the_catalogue_is_filtered_by_what_a_record_may_do():
 async def test_what_can_i_ask_is_answered_from_the_catalogue_without_the_model():
     job = QuestionJob(job_id="j", tenant_id="t", customer_code=CC, conversation_id="c", sender_object_id="u-pick",
                       sender_name="Pat", question="What can I ask you about?", source="tab")
-    text, direct = await teams_consumer._before_the_model(job)
+    text, direct = await teams_question_steps.before_the_model(job)
     assert direct is not None and direct["model"] == "catalogue"
     assert direct["answer"].startswith("I can help with stock and locations, deliveries and vans")
     assert direct["blocks"][0]["type"] == "topics" and [t["id"] for t in direct["blocks"][0]["topics"]][-1] == "people"
     # a data question goes to the model as before
     job2 = QuestionJob(**{**job.model_dump(), "question": "What was short today?"})
-    text, direct = await teams_consumer._before_the_model(job2)
+    text, direct = await teams_question_steps.before_the_model(job2)
     assert direct is None and text == "What was short today?"
 
 
@@ -146,7 +146,7 @@ async def test_slash_commands_are_framed_for_the_model_or_answered_with_the_list
     assert slash.resolve("/graph", sup).answer.startswith("Tell me what to draw")
     job = QuestionJob(job_id="j", tenant_id="t", customer_code=CC, conversation_id="c", sender_object_id="u-sup",
                       sender_name="Sam", question="/schedule the short products list every weekday at 4pm", source="tab")
-    text, direct = await teams_consumer._before_the_model(job)
+    text, direct = await teams_question_steps.before_the_model(job)
     assert direct is None and text.startswith("(Command /schedule: call propose_schedule")
 
 

@@ -20,7 +20,7 @@ import uuid
 
 import pytest
 
-from app import teams_consumer
+from app import teams_question_steps
 from app.services import scoped_data
 from app.services.ask import briefs
 from app.services.groups.store import GroupSites
@@ -82,39 +82,39 @@ def built(monkeypatch):
 
 
 async def test_an_all_sites_owners_brief_sent_to_a_brighton_group_is_brightons(built):
-    text, direct = await teams_consumer._before_the_model(_job("u-ops", "/brief"), GroupSites(False, ("BRI",)))
+    text, direct = await teams_question_steps.before_the_model(_job("u-ops", "/brief"), GroupSites(False, ("BRI",)))
     assert built == [{"site": "BRI", "is_site_limited": True, "company": "915"}]
     assert direct["answer"].startswith("Brighton brief:")
     # the same for the sign-ins report
-    await teams_consumer._before_the_model(_job("u-ops", "/logins"), GroupSites(False, ("BRI",)))
+    await teams_question_steps.before_the_model(_job("u-ops", "/logins"), GroupSites(False, ("BRI",)))
     assert built[-1] == {"site": "BRI", "is_site_limited": True, "company": "915"}
 
 
 async def test_the_owners_own_question_is_answered_as_before(built):
-    await teams_consumer._before_the_model(_job("u-ops", "/brief"))
+    await teams_question_steps.before_the_model(_job("u-ops", "/brief"))
     assert built == [{"site": "all", "is_site_limited": False, "company": "915"}]
-    await teams_consumer._before_the_model(_job("u-bri", "/brief", "BRI"))
+    await teams_question_steps.before_the_model(_job("u-bri", "/brief", "BRI"))
     assert built[-1] == {"site": "BRI", "is_site_limited": True, "company": "915"}
 
 
 async def test_the_owners_permissions_still_decide_first(built):
     # Bea may see Brighton only: her /brief for London is refused whatever the group covers
-    _, direct = await teams_consumer._before_the_model(_job("u-bri", "/brief", "LON"), GroupSites(True, ()))
+    _, direct = await teams_question_steps.before_the_model(_job("u-bri", "/brief", "LON"), GroupSites(True, ()))
     # refused by her role's rule or, where that allows it, by her own data scope: never built
     assert built == [] and "LON" in direct["answer"] and direct["blocks"] == []
 
 
 async def test_no_common_site_is_refused_and_nothing_is_built(built):
     # Bea (Brighton) sends to a London group: the owner and the channel share no site
-    _, direct = await teams_consumer._before_the_model(_job("u-bri", "/brief", "BRI"), GroupSites(False, ("LON",)))
+    _, direct = await teams_question_steps.before_the_model(_job("u-bri", "/brief", "BRI"), GroupSites(False, ("LON",)))
     assert built == [] and direct["blocks"] == [] and "no site" in direct["answer"]
 
 
 async def test_a_report_that_compares_every_site_is_not_posted_to_a_channel_of_some_sites(built):
-    _, direct = await teams_consumer._before_the_model(_job("u-ops", "/review"), GroupSites(False, ("BRI",)))
+    _, direct = await teams_question_steps.before_the_model(_job("u-ops", "/review"), GroupSites(False, ("BRI",)))
     assert built == [] and "every site" in direct["answer"]
     # sent to an all-sites group it is built as before
-    await teams_consumer._before_the_model(_job("u-ops", "/review"), GroupSites(True, ()))
+    await teams_question_steps.before_the_model(_job("u-ops", "/review"), GroupSites(True, ()))
     assert built == [{"site": "all", "is_site_limited": False, "company": "915"}]
 
 
@@ -129,16 +129,16 @@ async def test_a_routines_group_reaches_the_report_path(monkeypatch):
     async def allowed(job):
         return None
 
-    monkeypatch.setattr(teams_consumer, "_before_the_model", before)
-    monkeypatch.setattr(teams_consumer, "_check_access", allowed)
+    monkeypatch.setattr(teams_question_steps, "before_the_model", before)
+    monkeypatch.setattr(teams_question_steps, "check_access", allowed)
 
     class Task:
         id, customer_code, owner_object_id, owner_name = uuid.uuid4(), CC, "u-ops", "Olu"
         query_text, title, site_id = "/brief", "Morning brief", "all"
         target, target_group_id = "channel", uuid.UUID(stock)
 
-    out = await teams_consumer._run_task_query(Task())
+    out = await teams_question_steps.run_task_query(Task())
     assert seen["within"] == GroupSites(False, ("BRI",)) and out["answer"] == "ok"
     Task.target, Task.target_group_id = "me", None
-    await teams_consumer._run_task_query(Task())
+    await teams_question_steps.run_task_query(Task())
     assert seen["within"] is None

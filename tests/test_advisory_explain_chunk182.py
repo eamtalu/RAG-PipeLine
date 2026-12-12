@@ -26,7 +26,7 @@ from app.services.advisories.agents import location as location_agent
 from app.services.advisories.agents import stock as stock_agent
 from app.services.analytics_agent import advisory_tools, namespaces
 from app.services.teams.contracts import QuestionJob
-from app.teams_consumer import framed_question
+from app.teams_question_steps import framed_question
 
 CC = "test_c182"
 TZ = ZoneInfo("Europe/London")

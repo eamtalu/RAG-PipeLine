@@ -358,8 +358,8 @@ async def test_the_purge_deletes_a_tenants_usage_rows():
 
 
 def test_each_process_has_one_usage_store():
-    from app import teams_consumer
+    from app import teams_question_steps
     from app.api import deps
 
     assert deps.usage_store() is deps.usage_store()
-    assert isinstance(teams_consumer._USAGE, PostgresUsageStore)
+    assert isinstance(teams_question_steps.USAGE, PostgresUsageStore)

@@ -104,9 +104,9 @@ async def _switch_to_test(sender: str) -> None:
 
 
 async def _scope(job: QuestionJob, within=None) -> scoped_data.DataScope:
-    from app import teams_consumer
+    from app import teams_question_steps
 
-    return (await teams_consumer._asker(job, within))[1]
+    return (await teams_question_steps.asker(job, within))[1]
 
 
 def _pairs(scope: scoped_data.DataScope) -> list[tuple[str | None, str]]:
@@ -153,11 +153,11 @@ async def test_an_admin_on_a_site_outside_the_space_reads_nothing(site_id):
 
 
 async def test_the_trace_keeps_the_narrowed_scope():
-    from app import teams_consumer
+    from app import teams_question_steps
 
     job = _question("u-adm", "BRI")
-    record, scope = await teams_consumer._asker(job)
-    facts = teams_consumer._access_facts(record, scope, job)
+    record, scope = await teams_question_steps.asker(job)
+    facts = teams_question_steps.access_facts(record, scope, job)
     assert (facts["all_sites"], facts["site_ids"], facts["closed_reason"]) == (False, ["BRI"], "")
 
 
