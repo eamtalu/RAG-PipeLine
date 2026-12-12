@@ -109,9 +109,15 @@ AccessCheck = Callable[[QuestionJob], Awaitable[str | None]]
 #: The customer a Teams tenant id is bound to in Postgres, or None when the tenant is unbound,
 #: the binding is disabled or the customer is inactive. The job's own customer_code is not trusted.
 CustomerResolver = Callable[[str], Awaitable[str | None]]
-"""customer_code -> True when the log space exists and is active."""
+"""tenant id -> the customer code it is bound to, or None."""
 
-CommandRunner = Callable[[QuestionJob], Awaitable[str]]
+#: Runs a job that carries a `command` (an action, not a question). Raises on a refused command.
+CommandRunner = Callable[[QuestionJob], Awaitable[object]]
+"""job -> the one-line confirmation, or an outcome with `text`, `blocks` and `after_answer`."""
+
+#: Whether the asker of a question looks at test data (step 90 of the Teams program).
+TestViewReader = Callable[[QuestionJob], Awaitable[tuple[str, str] | None]]
+"""job -> (test space, label) when the person is in Test, else None."""
 
 #: Claims the run for a job before the model runs: whether to run, wait, or replay a stored answer.
 RunClaimer = Callable[[QuestionJob], Awaitable[Claim]]
@@ -121,7 +127,6 @@ RunFinisher = Callable[[QuestionJob, AnswerPayload], Awaitable[None]]
 #: How fresh a customer's figures are, for the answer's stamp (step 5): a dict with
 #: `data_as_of` (datetime or None) and `provisional` (bool), from app.services.teams.freshness.
 FreshnessReader = Callable[[str], Awaitable[dict]]
-"""A job carrying a `command` -> the one-line confirmation to show. Raises on a refused command."""
 
 
 # ------------------------------------------------------------------------------- HTTP poster
@@ -181,9 +186,8 @@ class TeamsQuestionConsumer:
                  run_timeout_seconds: float | None = None, claim_run: RunClaimer | None = None,
                  finish_run: RunFinisher | None = None, read_freshness: FreshnessReader | None = None,
                  progress_factory: ProgressFactory | None = None,
-                 check_access: AccessCheck | None = None, test_view_of=None):
+                 check_access: AccessCheck | None = None, test_view_of: TestViewReader | None = None):
         self._read_freshness = read_freshness
-        #: step 90: async (job) -> (space, label) when the asker looks at test data, else None
         self._test_view_of = test_view_of
         self._progress_factory = progress_factory
         self._check_access = check_access
@@ -197,7 +201,7 @@ class TeamsQuestionConsumer:
             raise ValueError(f"run_timeout_seconds ({run_timeout_seconds}) must be below "
                              f"visibility_seconds ({visibility_seconds})")
         self._sqs, self._queue_url, self._poster = sqs, queue_url, poster
-        self._run_agent, self._load_history, self._record = run_agent, load_history, record_exchange
+        self._run_agent, self._load_history, self._record_exchange = run_agent, load_history, record_exchange
         self._resolve_customer = resolve_customer
         self._run_command = run_command
         self._claim_run, self._finish_run = claim_run, finish_run
@@ -322,85 +326,127 @@ class TeamsQuestionConsumer:
                                  job.command.kind if job.command else "-")
 
     async def _answer(self, job: QuestionJob, after_answer: list | None = None) -> AnswerPayload:
+        """The answer to post for one job; whatever goes wrong becomes a sentence, never a crash.
+
+        (a question) -> ok payload ; (a command) -> its confirmation ;
+        (wrong tenant | no access | agent failed) -> error payload holding the sentence to show
+        """
         base = dict(job_id=job.job_id, conversation_id=job.conversation_id)
         try:
-            # Step 1: Resolve the customer from the tenant binding in Postgres, not from the job,
+            # Step 1: Check the customer against the tenant binding in Postgres, not the job,
             # because the edge's copy can be stale and a forged job could name any log space.
-            bound = await self._resolve_customer(job.tenant_id)
-            if bound is None:
-                logger.warning("Teams job %s: tenant %s unbound, disabled or its customer inactive",
-                               job.job_id, job.tenant_id)
-                return AnswerPayload(**base, status="error", answer=CUSTOMER_NOT_READY)
-            if bound != job.customer_code:
-                logger.warning("Teams job %s refused: tenant %s is bound to %s, the job names %s",
-                               job.job_id, job.tenant_id, bound, job.customer_code)
-                return AnswerPayload(**base, status="error", answer=CUSTOMER_MISMATCH)
+            problem = await self._customer_problem(job)
+            if problem is not None:
+                return AnswerPayload(**base, status="error", answer=problem)
+            # Step 2: Run a command at once, because it is an action, not a question: the agent
+            # never runs for it and nothing is recorded as a turn.
             if job.command is not None:
-                # An action, not a question: the agent never runs, and nothing is recorded as a turn.
-                if self._run_command is None:
-                    return AnswerPayload(**base, status="error", answer=COMMAND_UNSUPPORTED)
-                try:
-                    outcome = await self._run_command(job)
-                    # an access command (step 7c) answers with a line and a receipt (step 8)
-                    text = outcome if isinstance(outcome, str) else outcome.text
-                    blocks = [] if isinstance(outcome, str) else list(outcome.blocks)
-                    if after_answer is not None and not isinstance(outcome, str):
-                        after_answer.extend(outcome.after_answer)
-                    return AnswerPayload(**base, status="ok", answer=text, blocks=blocks,
-                                         answered_at=datetime.now(timezone.utc))
-                except Exception as exc:  # noqa: BLE001 - a refused command is a sentence, never a crash
-                    logger.warning("Teams job %s: command %s refused: %s", job.job_id, job.command.kind, exc)
-                    return AnswerPayload(**base, status="error", answer=f"Could not record that: {exc}")
-            # Step 2: Refuse before any model runs when the person may not ask here (step 7), so a
+                return await self._answer_command(job, base, after_answer)
+            # Step 3: Refuse before any model runs when the person may not ask here, so that a
             # refusal costs nothing and the refusal sentence is the whole answer.
-            if self._check_access is not None:
-                refusal = await self._check_access(job)
-                if refusal is not None:
-                    logger.info("Teams job %s refused by access control for %s", job.job_id,
-                                job.sender_object_id)
-                    return AnswerPayload(**base, status="error", answer=refusal)
-            # step 90: a person in Test reads the test space; their history holds only test turns,
-            # and a live question's only live ones, so the agent never quotes one in the other
-            test = await self._test_view_of(job) if self._test_view_of is not None else None
-            # (chunk 319: the loader takes the job, so the turns follow the site the question reads)
-            if test is None:
-                history = await self._load_history(job)
-            else:
-                history = await self._load_history(job, test_label=test[1])
-            # Step 3: Report progress while the agent runs (step 6), so the page can show what is
-            # happening; a reporter that fails never delays or loses the answer.
-            progress = self._progress_factory(job) if self._progress_factory is not None else None
-            if progress is not None:
-                await progress.started()
-            try:
-                result = await self._run_agent(job, history, progress)
-            finally:
-                if progress is not None:
-                    await progress.finished()
-            answer = (result.get("answer") or "").strip() or "I could not find anything to say about that."
-            # Step 4: Stamp the answer with its times and the figures' freshness (step 5), so the
-            # page can say when it was asked, answered, and how settled the numbers are.
-            space = test[0] if test is not None else job.customer_code
-            fresh = await self._read_freshness(space) if self._read_freshness else {}
-            payload = AnswerPayload(**base, status="ok", answer=answer,
-                                    cited_transaction_ids=cited_transaction_ids(result),
-                                    tool_call_count=len(result.get("tool_calls") or []),
-                                    evidence=result.get("evidence_data") or None,
-                                    blocks=list(result.get("blocks") or []),
-                                    asked_at=job.enqueued_at, answered_at=datetime.now(timezone.utc),
-                                    data_as_of=fresh.get("data_as_of"),
-                                    provisional=bool(fresh.get("provisional", False)),
-                                    test_label=test[1] if test is not None else None)
-            # Step 5: Record the exchange as posted, so the agent's memory and the history (step 6)
-            # hold the same answer the person saw.
-            await self._record(job, payload)
-            return payload
+            refusal = await self._access_refusal(job)
+            if refusal is not None:
+                return AnswerPayload(**base, status="error", answer=refusal)
+            # Step 4: Only now ask the agent, with the earlier turns the person may read.
+            return await self._answer_question(job, base)
         except Exception as exc:
             message = failure_message(exc)
             log = logger.critical if message == MODEL_UNAVAILABLE else logger.exception
             log("Teams job %s: agent failed for %s: %s", job.job_id, job.customer_code, exc,
                 exc_info=message != MODEL_UNAVAILABLE)
             return AnswerPayload(**base, status="error", answer=message)
+
+    async def _customer_problem(self, job: QuestionJob) -> str | None:
+        """Why the job's customer cannot be trusted, as the sentence to show, or None when it can.
+
+        (tenant bound to acme, job names acme) -> None ; (tenant unbound) -> CUSTOMER_NOT_READY ;
+        (tenant bound to acme, job names other) -> CUSTOMER_MISMATCH
+        """
+        bound = await self._resolve_customer(job.tenant_id)
+        if bound is None:
+            logger.warning("Teams job %s: tenant %s unbound, disabled or its customer inactive",
+                           job.job_id, job.tenant_id)
+            return CUSTOMER_NOT_READY
+        if bound != job.customer_code:
+            logger.warning("Teams job %s refused: tenant %s is bound to %s, the job names %s",
+                           job.job_id, job.tenant_id, bound, job.customer_code)
+            return CUSTOMER_MISMATCH
+        return None
+
+    async def _answer_command(self, job: QuestionJob, base: dict, after_answer: list | None) -> AnswerPayload:
+        """The confirmation of a command; its follow-up work is handed back in `after_answer`.
+
+        (add a watch) -> ok payload "Watching ..." ; (a refused command) -> error "Could not record that: ..."
+        """
+        if self._run_command is None:
+            return AnswerPayload(**base, status="error", answer=COMMAND_UNSUPPORTED)
+        try:
+            outcome = await self._run_command(job)
+            # an access command answers with a line and a receipt, any other with a line only
+            text = outcome if isinstance(outcome, str) else outcome.text
+            blocks = [] if isinstance(outcome, str) else list(outcome.blocks)
+            if after_answer is not None and not isinstance(outcome, str):
+                after_answer.extend(outcome.after_answer)
+            return AnswerPayload(**base, status="ok", answer=text, blocks=blocks,
+                                 answered_at=datetime.now(timezone.utc))
+        except Exception as exc:  # noqa: BLE001 - a refused command is a sentence, never a crash
+            logger.warning("Teams job %s: command %s refused: %s", job.job_id, job.command.kind, exc)
+            return AnswerPayload(**base, status="error", answer=f"Could not record that: {exc}")
+
+    async def _access_refusal(self, job: QuestionJob) -> str | None:
+        """The sentence that refuses the person, or None when they may ask at the site in view.
+
+        (supervisor of BRI asks on BRI) -> None ; (no user row) -> "You have no access ... yet"
+        """
+        if self._check_access is None:
+            return None
+        refusal = await self._check_access(job)
+        if refusal is not None:
+            logger.info("Teams job %s refused by access control for %s", job.job_id, job.sender_object_id)
+        return refusal
+
+    async def _answer_question(self, job: QuestionJob, base: dict) -> AnswerPayload:
+        """The agent's answer to a question, stamped and recorded as the person will see it.
+
+        (question on live data) -> ok payload ; (asker in Test) -> ok payload with `test_label`
+        """
+        # Step 1: Read the earlier turns of the mode the person is in, because a person in Test
+        # reads the test space: their history holds only test turns and a live question's only
+        # live ones, so the agent never quotes one in the other. The loader takes the job, so
+        # the turns also follow the site the question reads.
+        test = await self._test_view_of(job) if self._test_view_of is not None else None
+        if test is None:
+            history = await self._load_history(job)
+        else:
+            history = await self._load_history(job, test_label=test[1])
+        # Step 2: Run the agent and report progress while it runs, so that the page can show
+        # what is happening; the reporter is closed even when the run fails.
+        progress = self._progress_factory(job) if self._progress_factory is not None else None
+        if progress is not None:
+            await progress.started()
+        try:
+            result = await self._run_agent(job, history, progress)
+        finally:
+            if progress is not None:
+                await progress.finished()
+        answer = (result.get("answer") or "").strip() or "I could not find anything to say about that."
+        # Step 3: Stamp the answer with its times and the figures' freshness, so that the page
+        # can say when it was asked, answered, and how settled the numbers are.
+        space = test[0] if test is not None else job.customer_code
+        fresh = await self._read_freshness(space) if self._read_freshness else {}
+        payload = AnswerPayload(**base, status="ok", answer=answer,
+                                cited_transaction_ids=cited_transaction_ids(result),
+                                tool_call_count=len(result.get("tool_calls") or []),
+                                evidence=result.get("evidence_data") or None,
+                                blocks=list(result.get("blocks") or []),
+                                asked_at=job.enqueued_at, answered_at=datetime.now(timezone.utc),
+                                data_as_of=fresh.get("data_as_of"),
+                                provisional=bool(fresh.get("provisional", False)),
+                                test_label=test[1] if test is not None else None)
+        # Step 4: Record the exchange as posted, so that the agent's memory and the history
+        # hold the same answer the person saw.
+        await self._record_exchange(job, payload)
+        return payload
 
     async def _heartbeat(self, receipt: str) -> None:
         try:
