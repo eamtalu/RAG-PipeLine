@@ -236,11 +236,11 @@ async def test_the_live_space_still_reads_its_one_company():
 
 async def test_a_question_by_someone_in_test_reads_the_test_company_only():
     await _switch("803")
-    from app import teams_consumer
+    from app import teams_question_steps
 
     ask = QuestionJob(job_id="j-ask", tenant_id="t", customer_code=LIVE, conversation_id="c",
                       sender_object_id="u-adm", sender_name="u-adm", question="how many picks?", source="tab")
-    _, scope = await teams_consumer._asker(ask)
+    _, scope = await teams_question_steps.asker(ask)
     assert (scope.customer_code, scope.company, scope.all_sites) == (TEST, "803", True)
     async with scoped_data.open_session(async_session, scope) as db:
         companies = set((await db.execute(select(LogTransaction.company))).scalars().all())
@@ -249,11 +249,11 @@ async def test_a_question_by_someone_in_test_reads_the_test_company_only():
 
 async def test_a_supervisors_question_in_test_reads_their_own_sites_only():
     await _switch("802", sender="u-sup")
-    from app import teams_consumer
+    from app import teams_question_steps
 
     ask = QuestionJob(job_id="j-sup", tenant_id="t", customer_code=LIVE, conversation_id="c",
                       sender_object_id="u-sup", sender_name="u-sup", question="how many picks?", source="tab")
-    _, scope = await teams_consumer._asker(ask)
+    _, scope = await teams_question_steps.asker(ask)
     # site BBB is 802's too, but the Supervisor has only AAA, so only 802/AAA is read
     assert (scope.customer_code, scope.company, scope.all_sites, scope.site_ids) == (TEST, "802", False, ("AAA",))
     assert [(p.company, p.warehouse) for p in scope.site_places] == [("802", "AAA")]
@@ -292,14 +292,14 @@ async def test_an_admins_question_in_test_still_reads_every_site():
 
 async def test_a_routine_run_and_another_person_stay_on_live():
     await _switch("802")
-    from app import teams_consumer
+    from app import teams_question_steps
 
     routine = QuestionJob(job_id="task-7-1764072000", tenant_id="t", customer_code=LIVE, conversation_id="c",
                           sender_object_id="u-adm", sender_name="u-adm", question="picks?", source="tab")
     other = QuestionJob(job_id="j-2", tenant_id="t", customer_code=LIVE, conversation_id="c",
                         sender_object_id="u-ops", sender_name="u-ops", question="picks?", source="tab")
-    assert (await teams_consumer._asker(routine))[1].customer_code == LIVE
-    assert (await teams_consumer._asker(other))[1].customer_code == LIVE
+    assert (await teams_question_steps.asker(routine))[1].customer_code == LIVE
+    assert (await teams_question_steps.asker(other))[1].customer_code == LIVE
 
 
 async def test_a_test_company_disabled_after_the_switch_reads_nothing():

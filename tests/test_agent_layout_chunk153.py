@@ -3,7 +3,7 @@
 Rules (docs/esmart-agent-architecture.md, section 12):
 - `app.agent` never imports the web, worker or persistence layers.
 - The analytics side (`app.services`, `app.persistence`) never imports `app.agent`; only the
-  channels (`app/teams_consumer.py`, `app/api/*`) may.
+  channels (`app/teams_consumer.py`, `app/teams_question_steps.py`, `app/api/*`) may.
 """
 
 import ast
@@ -16,7 +16,8 @@ AGENT = ROOT / "app" / "agent"
 AGENT_MAY_NOT_IMPORT = ("app.persistence", "app.api", "app.background", "app.worker", "app.main")
 
 # Who may import the agent package: the channels, until they move inside it.
-CHANNEL_FILES = {"app/teams_consumer.py"}
+# The Teams channel is two files: the process entrypoint and the steps of one question.
+CHANNEL_FILES = {"app/teams_consumer.py", "app/teams_question_steps.py"}
 CHANNEL_DIRS = ("app/api/",)
 
 # The legacy agent modules still outside the package (their tools read the database directly,

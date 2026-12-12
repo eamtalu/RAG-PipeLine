@@ -47,7 +47,7 @@ A test model injected into `GroundedAgent(model=...)` bypasses the router, as ev
 
 ## The provider guards (step 18)
 
-Since step 18 every model call of a run, the gate's and the loop's, goes through a guard owned per provider (`ollama`, `bedrock`, `anthropic`, `openai`) and shared by every run of the process: the router is one object per process (`app/teams_consumer.py` `_ROUTER`, `app/api/deps.py` `model_router()`) and holds the guards in its `ProviderHealth`.
+Since step 18 every model call of a run, the gate's and the loop's, goes through a guard owned per provider (`ollama`, `bedrock`, `anthropic`, `openai`) and shared by every run of the process: the router is one object per process (`app/teams_question_steps.py` `ROUTER`, `app/api/deps.py` `model_router()`) and holds the guards in its `ProviderHealth`.
 The wrap is `GuardedChatModel` (`app/agent/router/guarded.py`): LangChain's agent loop requires a `BaseChatModel` and calls `bind_tools` then `ainvoke`, so the bound runnable is wrapped too; the sync path delegates unguarded because the agent only runs async.
 
 | guard | rule | setting (default) |

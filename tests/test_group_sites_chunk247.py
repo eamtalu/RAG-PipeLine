@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 import pytest
 from sqlalchemy import delete
 
-from app import teams_consumer
+from app import teams_question_steps
 from app.config.database import async_session
 from app.persistence.models.access import AuditEvent
 from app.persistence.models.advisory import Advisory
@@ -294,19 +294,19 @@ async def test_a_routine_for_a_groups_channel_runs_inside_the_groups_sites(monke
     async def allowed(job):
         return None
 
-    monkeypatch.setattr(teams_consumer, "_run_agent_traced", answered)
-    monkeypatch.setattr(teams_consumer, "_check_access", allowed)
+    monkeypatch.setattr(teams_question_steps, "run_agent_traced", answered)
+    monkeypatch.setattr(teams_question_steps, "check_access", allowed)
 
     class Task:
         id, customer_code, owner_object_id, owner_name = uuid.uuid4(), CC, "u-ops", "Olu"
         query_text, title, site_id = "how many picks are open", "Open picks", "all"
         target, target_group_id = "channel", uuid.UUID(stock)
 
-    await teams_consumer._run_task_query(Task())
+    await teams_question_steps.run_task_query(Task())
     assert seen["within"] == GroupSites(False, ("BRI",))
     # the same routine sent to the owner alone is not narrowed by any group
     Task.target, Task.target_group_id = "me", None
-    await teams_consumer._run_task_query(Task())
+    await teams_question_steps.run_task_query(Task())
     assert seen["within"] is None
 
 
@@ -314,8 +314,8 @@ async def test_the_asker_reads_inside_the_group_when_one_is_named():
     # any job of Olu on All sites: only who asks matters here (chunk 317 narrows a question to the
     # site selected, so a job on BRI would read BRI without any group)
     job = _job("u-ops", "group_join", {}).model_copy(update={"site_id": "all"})
-    _, wide = await teams_consumer._asker(job)
-    _, narrow = await teams_consumer._asker(job, within=GroupSites(False, ("BRI",)))
+    _, wide = await teams_question_steps.asker(job)
+    _, narrow = await teams_question_steps.asker(job, within=GroupSites(False, ("BRI",)))
     assert wide.all_sites and narrow.site_ids == ("BRI",) and not narrow.covers("LON")
 
 

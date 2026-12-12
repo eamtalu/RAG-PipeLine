@@ -192,7 +192,7 @@ def test_a_table_with_no_site_is_read_only_by_an_all_sites_person():
 
 # --- the Teams consumer hands the asker's scope to the run ------------------------------------
 
-from app import teams_consumer  # noqa: E402
+from app import teams_question_steps
 from app.services.teams.contracts import QuestionJob  # noqa: E402
 from tests.test_access_chunk176 import CC as CC176, _customer, _supervisor  # noqa: E402,F401
 
@@ -208,13 +208,13 @@ async def test_the_consumer_builds_the_scope_from_the_askers_record(_customer): 
     async with async_session() as db:
         await _supervisor(db)
         await db.commit()
-    scope = await teams_consumer._data_scope(_job("u-sup"))
+    scope = await teams_question_steps.data_scope_of(_job("u-sup"))
     assert (scope.customer_code, scope.all_sites, scope.site_ids) == (CC176, False, ("BRI",))
 
 
 @pytest.mark.asyncio
 async def test_the_consumer_gives_a_stranger_a_scope_that_covers_nothing(_customer):  # noqa: F811
-    scope = await teams_consumer._data_scope(_job("u-nobody"))
+    scope = await teams_question_steps.data_scope_of(_job("u-nobody"))
     assert scope.customer_code == CC176 and not scope.all_sites and scope.site_ids == ()
 
 

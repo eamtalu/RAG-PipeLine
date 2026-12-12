@@ -29,7 +29,7 @@ from app.services.teams.contracts import QuestionJob
 from app.services.teams.mirror import InMemoryMirrorWriter
 from app.services.watchlist import ask_hooks, forms, store
 from app.services.watchlist import commands as watch_commands
-from app.teams_consumer import framed_question
+from app.teams_question_steps import framed_question
 from tests.company_fixtures import COMPANY
 from tests.test_watchlist_chunk185 import CC, NOW, _at_risk, _command, _customer, _record  # noqa: F401
 

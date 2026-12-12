@@ -203,7 +203,7 @@ async def _answer(question, history):
 
 
 async def test_the_consumer_runs_the_analytics_profile_through_the_gateway(monkeypatch):
-    from app import teams_consumer
+    from app import teams_question_steps
     from app.agent.contracts import AgentResult
     from app.services.teams.contracts import QuestionJob
     calls = []
@@ -215,7 +215,7 @@ async def test_the_consumer_runs_the_analytics_profile_through_the_gateway(monke
     monkeypatch.setattr(GroundedAgent, "run", run)
     job = QuestionJob(job_id="j", tenant_id="t", customer_code=CC, conversation_id="c",
                       question="q1", sender_object_id="u-1")
-    out = await teams_consumer._run_agent(job, [])
+    out = await teams_question_steps.run_agent(job, [])
     # chunk 220: a person with a limited scope has it named to the model after their question
     (profile, text), = calls
     assert profile == "analytics" and text.startswith("q1") and out["stop_reason"] == "end_turn"

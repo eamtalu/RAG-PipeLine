@@ -281,7 +281,7 @@ async def test_the_analytics_runtime_reads_no_settings_inside_a_run(monkeypatch)
 
 from sqlalchemy import text  # noqa: E402
 
-from app import teams_consumer  # noqa: E402
+from app import teams_question_steps
 from app.api.v1 import analytics_agent as agent_api  # noqa: E402
 from app.api.v1 import logs as logs_api  # noqa: E402
 from app.config.database import async_session  # noqa: E402
@@ -333,8 +333,8 @@ async def test_the_consumer_adapter_builds_the_request_from_the_job(monkeypatch)
         assert usage_store is not None  # and its usage store (step 19)
         return AgentResult(answer="ok", stop_reason="end_turn", model="m")
 
-    monkeypatch.setattr(teams_consumer, "run_request", spy)
-    out = await teams_consumer._run_agent(_job(), [{"role": "user", "content": "earlier"}])
+    monkeypatch.setattr(teams_question_steps, "run_request", spy)
+    out = await teams_question_steps.run_agent(_job(), [{"role": "user", "content": "earlier"}])
     request = seen["request"]
     assert (request.request_id, request.tenant, request.profile) == ("job-7", CC, "analytics")
     assert request.principal == Principal(tenant=CC, object_id="u-7", display_name="Jo")
@@ -366,7 +366,7 @@ async def test_the_consumer_adapter_reads_no_settings_inside_the_run(monkeypatch
         grounded, "make_model", lambda model_settings: _scripted(*script)
     )
     _poison(monkeypatch)
-    out = await teams_consumer._run_agent(_job(), [])
+    out = await teams_question_steps.run_agent(_job(), [])
     assert out["stop_reason"] == "end_turn" and len(out["tool_calls"]) == 1
 
 

@@ -318,11 +318,11 @@ def test_the_snapshot_carries_the_four_numbers_with_their_defaults():
 
 
 def test_each_process_has_one_router_with_shared_health():
-    from app import teams_consumer
+    from app import teams_question_steps
     from app.api import deps
 
     assert deps.model_router() is deps.model_router()
-    assert isinstance(teams_consumer._ROUTER, ModelRouter)
+    assert isinstance(teams_question_steps.ROUTER, ModelRouter)
     assert isinstance(deps.model_router().health, ProviderHealth)
 
 

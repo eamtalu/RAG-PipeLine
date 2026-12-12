@@ -16,7 +16,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import delete
 
-from app import teams_consumer
+from app import teams_question_steps
 from app.api.v1 import teams_access as access_api
 from app.config.database import async_session
 from app.main import app
@@ -287,10 +287,10 @@ async def test_the_real_check_reads_the_record_and_audits_a_refusal():
     async with async_session() as db:
         await _supervisor(db)
         await db.commit()
-    assert await teams_consumer._check_access(_job("nobody", "BRI")) == teams_consumer.NO_ACCESS_YET
-    refusal = await teams_consumer._check_access(_job("u-sup", "LON"))
+    assert await teams_question_steps.check_access(_job("nobody", "BRI")) == teams_question_steps.NO_ACCESS_YET
+    refusal = await teams_question_steps.check_access(_job("u-sup", "LON"))
     assert refusal and "outside" in refusal
-    assert await teams_consumer._check_access(_job("u-sup", "BRI")) is None
+    assert await teams_question_steps.check_access(_job("u-sup", "BRI")) is None
     async with async_session() as db:
         user = await users.get_user(db, CC, "u-sup")
         assert user.last_active_at is not None
