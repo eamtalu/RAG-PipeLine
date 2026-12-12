@@ -37,6 +37,7 @@ from app.services.groups import store as groups_store
 from app.services.logspace_agent.namespaces import logspace_namespace
 from app.services.tasks import scope as routine_scope
 from app.services.teams import history
+from app.services.teams.command_outcome import CommandOutcome
 from app.services.teams.commands import run_command
 from app.services.teams.consumer import QuestionSteps
 from app.services.teams.contracts import AnswerPayload, QuestionJob
@@ -476,7 +477,7 @@ class TeamsQuestionSteps(QuestionSteps):
     async def resolve_customer(self, tenant_id: str) -> str | None:
         return await resolve_customer(tenant_id)
 
-    async def run_command(self, job: QuestionJob) -> object:
+    async def run_command(self, job: QuestionJob) -> str | CommandOutcome:
         return await run_command(job, run_query=run_task_query)
 
     async def check_access(self, job: QuestionJob) -> str | None:
