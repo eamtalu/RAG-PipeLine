@@ -36,6 +36,7 @@ from app.services.teams.contracts import Command, QuestionJob
 from app.services.teams.memory import ConversationMemory
 from app.services.teams.mirror import InMemoryMirrorWriter
 from app.services.test_mode import commands as test_commands
+from tests.teams_fakes import StubQuestionSteps
 
 LIVE, TEST = "test_c319_live", "test_c319_test"
 CONV = "conv-c319"
@@ -119,9 +120,10 @@ async def _history_given(job: QuestionJob) -> list[str]:
         return LIVE
 
     consumer = c.TeamsQuestionConsumer(
-        sqs=None, queue_url="q", poster=None, run_agent=run_agent, load_history=teams_question_steps.load_history,
-        record_exchange=record, resolve_customer=resolve, concurrency=1, visibility_seconds=30, wait_seconds=0,
-        test_view_of=teams_question_steps.view_of_test_data)
+        sqs=None, queue_url="q", poster=None, concurrency=1, visibility_seconds=30, wait_seconds=0,
+        steps=StubQuestionSteps(run_agent=run_agent, load_history=teams_question_steps.load_history,
+                                record_exchange=record, resolve_customer=resolve,
+                                view_of_test_data=teams_question_steps.view_of_test_data))
     payload = await consumer._answer(job)
     assert payload.status == "ok", payload.answer
     return [turn["content"] for turn in seen[0]]

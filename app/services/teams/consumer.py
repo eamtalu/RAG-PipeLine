@@ -20,7 +20,7 @@ import asyncio
 import logging
 import time
 from datetime import datetime, timezone
-from typing import Awaitable, Callable, Protocol
+from typing import Callable, Protocol
 
 import httpx
 from pydantic import ValidationError
@@ -42,7 +42,6 @@ MODEL_BUSY = ("The AI service is busy or unreachable at the moment. Please try a
 CUSTOMER_MISMATCH = ("This question was sent to a log space that is not your organisation's, so "
                      "it was not answered. Please try again in a minute; if it keeps happening, "
                      "contact your account manager.")
-COMMAND_UNSUPPORTED = "This consumer cannot record actions yet; the check was not saved."
 
 
 def failure_message(exc: BaseException) -> str:
@@ -87,46 +86,92 @@ class ProgressReporter(Protocol):
     def on_event(self, kind: str, data: dict) -> None: ...
 
 
-#: Runs the agent for a job with the conversation's earlier turns; the adapter in
-#: app/teams_consumer.py builds the request (who asked, where) from the job. The reporter, when
-#: there is one, hears every tool call, model call and guard verdict as the run makes them.
-AgentRunner = Callable[[QuestionJob, list[dict], "ProgressReporter | None"], Awaitable[dict]]
-"""(job, history, progress) -> the agent's result dict ({"answer", "tool_calls", ...})."""
+class QuestionSteps(Protocol):
+    """What the worker asks for while it answers one job, listed in the order it asks.
 
-HistoryLoader = Callable[..., Awaitable[list[dict]]]
-"""(job, test_label=None) -> the prior turns the job's question may read, oldest first."""
+    The worker owns the queue (receive, heartbeat, post, delete); how a question is answered is
+    behind this interface, so the worker never imports the agent and runs in tests with no model.
+    Production: `TeamsQuestionSteps` in app/teams_question_steps.py. Tests: tests/teams_fakes.py.
+    """
 
-ExchangeRecorder = Callable[[QuestionJob, AnswerPayload], Awaitable[None]]
-"""(job, the answer as posted) -> None: the turn stored for the agent's memory and the history."""
+    async def claim_run(self, job: QuestionJob) -> Claim:
+        """Claim the job's run before any work, so that a message delivered twice is answered once.
 
-#: Builds the progress reporter for one job, or None when progress goes nowhere (no mirror).
-ProgressFactory = Callable[[QuestionJob], "ProgressReporter | None"]
+        (new job) -> Claim("claimed") ; (another consumer has it) -> Claim("running") ;
+        (already answered) -> Claim("done", stored=the answer as posted)
+        """
+        ...
 
-#: Whether the person may ask this, at the site in view (step 7): None to run the agent, else the
-#: sentence to answer with instead. The job's own claims are never trusted for this.
-AccessCheck = Callable[[QuestionJob], Awaitable[str | None]]
+    async def resolve_customer(self, tenant_id: str) -> str | None:
+        """The customer a Teams tenant is bound to in Postgres; the job's own claim is not trusted.
 
-#: The customer a Teams tenant id is bound to in Postgres, or None when the tenant is unbound,
-#: the binding is disabled or the customer is inactive. The job's own customer_code is not trusted.
-CustomerResolver = Callable[[str], Awaitable[str | None]]
-"""tenant id -> the customer code it is bound to, or None."""
+        (bound, enabled, customer active) -> "acme" ; (unbound | disabled | inactive) -> None
+        """
+        ...
 
-#: Runs a job that carries a `command` (an action, not a question). Raises on a refused command.
-CommandRunner = Callable[[QuestionJob], Awaitable[object]]
-"""job -> the one-line confirmation, or an outcome with `text`, `blocks` and `after_answer`."""
+    async def run_command(self, job: QuestionJob) -> object:
+        """Carry out a job that is an action, not a question. Raises on a refused command.
 
-#: Whether the asker of a question looks at test data (step 90 of the Teams program).
-TestViewReader = Callable[[QuestionJob], Awaitable[tuple[str, str] | None]]
-"""job -> (test space, label) when the person is in Test, else None."""
+        (add a watch) -> "Watching ..." or an outcome with `text`, `blocks` and `after_answer`
+        """
+        ...
 
-#: Claims the run for a job before the model runs: whether to run, wait, or replay a stored answer.
-RunClaimer = Callable[[QuestionJob], Awaitable[Claim]]
+    async def check_access(self, job: QuestionJob) -> str | None:
+        """Whether the person may ask at the site in view: None to go on, else the refusal sentence.
 
-#: Stores the answer for a job before it is posted, so a redelivery can replay it.
-RunFinisher = Callable[[QuestionJob, AnswerPayload], Awaitable[None]]
-#: How fresh a customer's figures are, for the answer's stamp (step 5): a dict with
-#: `data_as_of` (datetime or None) and `provisional` (bool), from app.services.teams.freshness.
-FreshnessReader = Callable[[str], Awaitable[dict]]
+        (supervisor of BRI asks on BRI) -> None ; (no user row) -> "You have no access ... yet"
+        """
+        ...
+
+    async def view_of_test_data(self, job: QuestionJob) -> tuple[str, str] | None:
+        """The test space and its label when the asker looks at test data, else None.
+
+        (Admin in Test on company 940) -> ("acme-test", "Test · 940") ; (anyone on live data) -> None
+        """
+        ...
+
+    async def load_history(self, job: QuestionJob, *, test_label: str | None = None) -> list[dict]:
+        """The earlier turns of the conversation the question may read, oldest first.
+
+        (second question of a thread) -> [the first question, its answer] ; (first) -> []
+        """
+        ...
+
+    def progress_for(self, job: QuestionJob) -> "ProgressReporter | None":
+        """Where the run's progress goes for this job, or None when nothing shows it.
+
+        (an edge with a mirror table) -> a reporter ; (no mirror) -> None
+        """
+        ...
+
+    async def run_agent(self, job: QuestionJob, history: list[dict],
+                        progress: "ProgressReporter | None") -> dict:
+        """The agent's answer to the question, as a dict: {"answer", "tool_calls", "blocks", ...}.
+
+        (question, earlier turns) -> {"answer": "Two items were short ...", "tool_calls": [...]}
+        """
+        ...
+
+    async def read_freshness(self, customer_code: str) -> dict:
+        """How fresh the customer's figures are, for the answer's stamp.
+
+        ("acme") -> {"data_as_of": <datetime or None>, "provisional": True | False}
+        """
+        ...
+
+    async def record_exchange(self, job: QuestionJob, payload: AnswerPayload) -> None:
+        """Store the question and the answer as posted, for the agent's memory and the history.
+
+        (job j1, its payload) -> None, two turns stored
+        """
+        ...
+
+    async def finish_run(self, job: QuestionJob, payload: AnswerPayload) -> None:
+        """Store the answer in the run ledger before it is posted, so that a redelivery replays it.
+
+        (job j1, its payload) -> None, the claim of j1 is now "done"
+        """
+        ...
 
 
 # ------------------------------------------------------------------------------- HTTP poster
@@ -178,19 +223,10 @@ def cited_transaction_ids(result: dict) -> list[str]:
 
 
 class TeamsQuestionConsumer:
-    def __init__(self, *, sqs: SqsClient, queue_url: str, poster: AnswerPoster, run_agent: AgentRunner,
-                 load_history: HistoryLoader, record_exchange: ExchangeRecorder,
-                 resolve_customer: CustomerResolver, concurrency: int, visibility_seconds: int,
-                 wait_seconds: int = 20, heartbeat_seconds: float | None = None,
-                 clock: Callable[[], float] = time.monotonic, run_command: CommandRunner | None = None,
-                 run_timeout_seconds: float | None = None, claim_run: RunClaimer | None = None,
-                 finish_run: RunFinisher | None = None, read_freshness: FreshnessReader | None = None,
-                 progress_factory: ProgressFactory | None = None,
-                 check_access: AccessCheck | None = None, test_view_of: TestViewReader | None = None):
-        self._read_freshness = read_freshness
-        self._test_view_of = test_view_of
-        self._progress_factory = progress_factory
-        self._check_access = check_access
+    def __init__(self, *, sqs: SqsClient, queue_url: str, poster: AnswerPoster, steps: QuestionSteps,
+                 concurrency: int, visibility_seconds: int, wait_seconds: int = 20,
+                 heartbeat_seconds: float | None = None, clock: Callable[[], float] = time.monotonic,
+                 run_timeout_seconds: float | None = None):
         if concurrency < 1:
             raise ValueError("concurrency must be >= 1")
         if visibility_seconds < 30:
@@ -201,10 +237,7 @@ class TeamsQuestionConsumer:
             raise ValueError(f"run_timeout_seconds ({run_timeout_seconds}) must be below "
                              f"visibility_seconds ({visibility_seconds})")
         self._sqs, self._queue_url, self._poster = sqs, queue_url, poster
-        self._run_agent, self._load_history, self._record_exchange = run_agent, load_history, record_exchange
-        self._resolve_customer = resolve_customer
-        self._run_command = run_command
-        self._claim_run, self._finish_run = claim_run, finish_run
+        self._steps = steps
         self._semaphore = asyncio.Semaphore(concurrency)
         self._concurrency = concurrency
         self._visibility, self._wait, self._clock = visibility_seconds, wait_seconds, clock
@@ -287,12 +320,12 @@ class TeamsQuestionConsumer:
             # Step 1: Claim the run before anything else, so that a redelivered message is never
             # answered twice: a claim another consumer holds is left for the queue to show again,
             # and a finished one is replayed from the ledger without asking the model.
-            claim = await self._claim_run(job) if self._claim_run is not None else None
-            if claim is not None and claim.outcome == "running":
+            claim = await self._steps.claim_run(job)
+            if claim.outcome == "running":
                 logger.info("Teams job %s is being answered by another consumer; leaving it",
                             job.job_id)
                 return
-            if claim is not None and claim.outcome == "done":
+            if claim.outcome == "done":
                 await self._poster.post(AnswerPayload.model_validate(claim.stored))
                 await self._delete(receipt)
                 logger.info("Teams job %s re-posted from the run ledger", job.job_id)
@@ -302,8 +335,7 @@ class TeamsQuestionConsumer:
             after_answer: list = []
             payload = await self._answer(job, after_answer)
             payload.duration_seconds = round(self._clock() - started, 1)
-            if self._finish_run is not None:
-                await self._finish_run(job, payload)
+            await self._steps.finish_run(job, payload)
             try:
                 await self._poster.post(payload)  # raises -> message stays visible for a retry
             finally:
@@ -362,7 +394,7 @@ class TeamsQuestionConsumer:
         (tenant bound to acme, job names acme) -> None ; (tenant unbound) -> CUSTOMER_NOT_READY ;
         (tenant bound to acme, job names other) -> CUSTOMER_MISMATCH
         """
-        bound = await self._resolve_customer(job.tenant_id)
+        bound = await self._steps.resolve_customer(job.tenant_id)
         if bound is None:
             logger.warning("Teams job %s: tenant %s unbound, disabled or its customer inactive",
                            job.job_id, job.tenant_id)
@@ -378,10 +410,8 @@ class TeamsQuestionConsumer:
 
         (add a watch) -> ok payload "Watching ..." ; (a refused command) -> error "Could not record that: ..."
         """
-        if self._run_command is None:
-            return AnswerPayload(**base, status="error", answer=COMMAND_UNSUPPORTED)
         try:
-            outcome = await self._run_command(job)
+            outcome = await self._steps.run_command(job)
             # an access command answers with a line and a receipt, any other with a line only
             text = outcome if isinstance(outcome, str) else outcome.text
             blocks = [] if isinstance(outcome, str) else list(outcome.blocks)
@@ -398,9 +428,7 @@ class TeamsQuestionConsumer:
 
         (supervisor of BRI asks on BRI) -> None ; (no user row) -> "You have no access ... yet"
         """
-        if self._check_access is None:
-            return None
-        refusal = await self._check_access(job)
+        refusal = await self._steps.check_access(job)
         if refusal is not None:
             logger.info("Teams job %s refused by access control for %s", job.job_id, job.sender_object_id)
         return refusal
@@ -414,18 +442,18 @@ class TeamsQuestionConsumer:
         # reads the test space: their history holds only test turns and a live question's only
         # live ones, so the agent never quotes one in the other. The loader takes the job, so
         # the turns also follow the site the question reads.
-        test = await self._test_view_of(job) if self._test_view_of is not None else None
+        test = await self._steps.view_of_test_data(job)
         if test is None:
-            history = await self._load_history(job)
+            history = await self._steps.load_history(job)
         else:
-            history = await self._load_history(job, test_label=test[1])
+            history = await self._steps.load_history(job, test_label=test[1])
         # Step 2: Run the agent and report progress while it runs, so that the page can show
         # what is happening; the reporter is closed even when the run fails.
-        progress = self._progress_factory(job) if self._progress_factory is not None else None
+        progress = self._steps.progress_for(job)
         if progress is not None:
             await progress.started()
         try:
-            result = await self._run_agent(job, history, progress)
+            result = await self._steps.run_agent(job, history, progress)
         finally:
             if progress is not None:
                 await progress.finished()
@@ -433,7 +461,7 @@ class TeamsQuestionConsumer:
         # Step 3: Stamp the answer with its times and the figures' freshness, so that the page
         # can say when it was asked, answered, and how settled the numbers are.
         space = test[0] if test is not None else job.customer_code
-        fresh = await self._read_freshness(space) if self._read_freshness else {}
+        fresh = await self._steps.read_freshness(space)
         payload = AnswerPayload(**base, status="ok", answer=answer,
                                 cited_transaction_ids=cited_transaction_ids(result),
                                 tool_call_count=len(result.get("tool_calls") or []),
@@ -445,7 +473,7 @@ class TeamsQuestionConsumer:
                                 test_label=test[1] if test is not None else None)
         # Step 4: Record the exchange as posted, so that the agent's memory and the history
         # hold the same answer the person saw.
-        await self._record_exchange(job, payload)
+        await self._steps.record_exchange(job, payload)
         return payload
 
     async def _heartbeat(self, receipt: str) -> None:

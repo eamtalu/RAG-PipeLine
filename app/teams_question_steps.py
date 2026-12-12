@@ -3,8 +3,10 @@
 `TeamsQuestionConsumer` (app/services/teams/consumer.py) owns the queue: receive, claim, post,
 delete. Each step it takes for a question is a function here: who the tenant is, whether the
 person may ask, what they may read, the earlier turns, the agent run, the stored exchange.
-`app/teams_consumer.py` (the process entrypoint) hands these functions to the consumer; a
-routine's saved question (`run_task_query`) takes the same path without the queue.
+The consumer reaches them through `TeamsQuestionSteps` at the end of this file, one method per
+step and each named like the function it calls; `app/teams_consumer.py` (the process entrypoint)
+only builds that object. A routine's saved question (`run_task_query`) takes the same path
+without the queue.
 
 It sits beside the entrypoint, not under app/services, because it imports the agent package and
 only a channel may (tests/test_agent_layout_chunk153.py).
@@ -35,6 +37,8 @@ from app.services.groups import store as groups_store
 from app.services.logspace_agent.namespaces import logspace_namespace
 from app.services.tasks import scope as routine_scope
 from app.services.teams import history
+from app.services.teams.commands import run_command
+from app.services.teams.consumer import QuestionSteps
 from app.services.teams.contracts import AnswerPayload, QuestionJob
 from app.services.teams.freshness import freshness_for
 from app.services.teams.memory import ConversationMemory
@@ -457,3 +461,44 @@ async def run_task_query(task, site_ids=None) -> dict:
     # the run's trace id rides with the answer, so the routine's run row can name it (chunk 221)
     answer, trace_id = await run_agent_traced(job, [], within=within)
     return {**answer, "trace_id": trace_id}
+
+
+class TeamsQuestionSteps(QuestionSteps):
+    """The live steps of one Teams question, in the order `TeamsQuestionConsumer` calls them.
+
+    Each method is one line: it calls the function of the same name above, so that a routine's
+    question (`run_task_query`) and the tests can still call those functions without a consumer.
+    """
+
+    async def claim_run(self, job: QuestionJob) -> Claim:
+        return await claim_run(job)
+
+    async def resolve_customer(self, tenant_id: str) -> str | None:
+        return await resolve_customer(tenant_id)
+
+    async def run_command(self, job: QuestionJob) -> object:
+        return await run_command(job, run_query=run_task_query)
+
+    async def check_access(self, job: QuestionJob) -> str | None:
+        return await check_access(job)
+
+    async def view_of_test_data(self, job: QuestionJob) -> tuple[str, str] | None:
+        return await view_of_test_data(job)
+
+    async def load_history(self, job: QuestionJob, *, test_label: str | None = None) -> list[dict]:
+        return await load_history(job, test_label=test_label)
+
+    def progress_for(self, job: QuestionJob) -> ProgressReporter | None:
+        return progress_factory(job)
+
+    async def run_agent(self, job: QuestionJob, history: list[dict], progress=None) -> dict:
+        return await run_agent(job, history, progress)
+
+    async def read_freshness(self, customer_code: str) -> dict:
+        return await read_freshness(customer_code)
+
+    async def record_exchange(self, job: QuestionJob, payload: AnswerPayload) -> None:
+        await record_exchange(job, payload)
+
+    async def finish_run(self, job: QuestionJob, payload: AnswerPayload) -> None:
+        await finish_run(job, payload)

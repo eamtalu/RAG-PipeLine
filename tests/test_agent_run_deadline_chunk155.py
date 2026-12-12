@@ -19,6 +19,7 @@ from app.services.teams import consumer as c
 from app.settings import settings
 from tests.test_analytics_agent_chunk124 import CC, ScriptedModel, _scripted, clean  # noqa: F401
 from tests.test_teams_consumer_chunk123 import FakePoster, FakeSqs, Harness, Q, job
+from tests.teams_fakes import StubQuestionSteps
 
 
 class HangingModel(ScriptedModel):
@@ -86,6 +87,5 @@ async def test_the_consumer_posts_the_timeout_answer_and_frees_the_slot():
 
 def test_the_consumer_refuses_a_deadline_that_outlives_the_visibility_window():
     with pytest.raises(ValueError, match="visibility"):
-        c.TeamsQuestionConsumer(sqs=FakeSqs([]), queue_url=Q, poster=FakePoster(), run_agent=None,
-                                load_history=None, record_exchange=None, resolve_customer=None,
+        c.TeamsQuestionConsumer(sqs=FakeSqs([]), queue_url=Q, poster=FakePoster(), steps=StubQuestionSteps(),
                                 concurrency=1, visibility_seconds=60, run_timeout_seconds=60)

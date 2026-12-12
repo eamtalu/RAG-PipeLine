@@ -238,14 +238,14 @@ async def test_the_consumer_brackets_the_run_with_the_reporter_and_records_the_p
         return {"answer": "Two.", "tool_calls": [], "blocks": [{"type": "text", "markdown": "Two."}]}
 
     h = Harness([job(question="q")], agent=agent)
-    h.consumer._progress_factory = lambda job_: Reporter()
-    original = h.consumer._record_exchange
+    h.steps.swap(progress_for=lambda job_: Reporter())
+    original = h.steps.given("record_exchange")
 
     async def record(job_, payload):
         seen.append((job_.job_id, payload.answer, [b.type for b in payload.blocks]))
         await original(job_, payload)
 
-    h.consumer._record_exchange = record
+    h.steps.swap(record_exchange=record)
     await h.drain()
     assert events == ["started", "run", "finished"]
     assert seen == [(h.poster.posted[0].job_id, "Two.", ["text"])]
@@ -269,7 +269,7 @@ async def test_the_reporter_is_finished_even_when_the_run_fails():
         raise RuntimeError("provider down")
 
     h = Harness([job(question="q")], agent=agent)
-    h.consumer._progress_factory = lambda job_: Reporter()
+    h.steps.swap(progress_for=lambda job_: Reporter())
     await h.drain()
     assert events == ["started", "finished"] and h.poster.posted[0].status == "error"
 

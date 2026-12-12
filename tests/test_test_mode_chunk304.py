@@ -47,6 +47,7 @@ from app.services.teams.mirror import InMemoryMirrorWriter
 from app.services.test_mode import commands as test_commands
 from app.services.test_mode import pages as test_pages
 from app.services.test_mode import store as test_store
+from tests.teams_fakes import StubQuestionSteps
 
 LIVE, TEST = "test_c304_live", "test_c304_test"
 NOW = datetime.now(timezone.utc).replace(microsecond=0)
@@ -558,9 +559,8 @@ def tab(monkeypatch):
 
     async def bound(_tenant):
         return LIVE
-    consumer = TeamsQuestionConsumer(sqs=_Sqs(), queue_url="q", poster=poster, run_agent=None, load_history=None,
-                                     record_exchange=None, resolve_customer=bound, concurrency=1,
-                                     visibility_seconds=60, run_command=run_command)
+    consumer = TeamsQuestionConsumer(sqs=_Sqs(), queue_url="q", poster=poster, concurrency=1, visibility_seconds=60,
+                                     steps=StubQuestionSteps(resolve_customer=bound, run_command=run_command))
 
     async def send(sender: str, kind: str, company: str | None = None, site_id: str | None = "AAA"):
         job = _job(sender, kind, {"company": company} if company else None, site_id=site_id)

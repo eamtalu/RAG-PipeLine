@@ -27,6 +27,7 @@ from app.services.teams import consumer as c
 from app.services.access.tenancy.binding_mirror import InMemoryMirror
 from app.services.access.tenancy.binding_sweep import sweep_once
 from app.services.teams.contracts import AnswerPayload, QuestionJob
+from tests.teams_fakes import StubQuestionSteps
 
 Q = "https://sqs.test/queue"
 
@@ -100,12 +101,13 @@ class Harness:
                 return await resolve(tenant_id)
             return "acme" if ready else None
 
+        self.steps = StubQuestionSteps(
+            run_agent=run_agent, load_history=load_history, record_exchange=record,
+            resolve_customer=resolve_customer, read_freshness=read_freshness,
+            claim_run=claims.claim if claims else None, finish_run=claims.finish if claims else None)
         self.consumer = c.TeamsQuestionConsumer(
-            sqs=self.sqs, queue_url=Q, poster=self.poster, run_agent=run_agent, load_history=load_history,
-            record_exchange=record, resolve_customer=resolve_customer, concurrency=concurrency,
-            visibility_seconds=visibility, wait_seconds=0, heartbeat_seconds=heartbeat,
-            claim_run=claims.claim if claims else None, finish_run=claims.finish if claims else None,
-            read_freshness=read_freshness)
+            sqs=self.sqs, queue_url=Q, poster=self.poster, steps=self.steps, concurrency=concurrency,
+            visibility_seconds=visibility, wait_seconds=0, heartbeat_seconds=heartbeat)
 
     @staticmethod
     async def default_agent(code, question, history):
@@ -202,12 +204,10 @@ async def test_concurrency_is_capped():
 
 def test_constructor_guards():
     with pytest.raises(ValueError):
-        c.TeamsQuestionConsumer(sqs=FakeSqs([]), queue_url=Q, poster=FakePoster(), run_agent=None,
-                                load_history=None, record_exchange=None, resolve_customer=None,
+        c.TeamsQuestionConsumer(sqs=FakeSqs([]), queue_url=Q, poster=FakePoster(), steps=StubQuestionSteps(),
                                 concurrency=0, visibility_seconds=60)
     with pytest.raises(ValueError):
-        c.TeamsQuestionConsumer(sqs=FakeSqs([]), queue_url=Q, poster=FakePoster(), run_agent=None,
-                                load_history=None, record_exchange=None, resolve_customer=None,
+        c.TeamsQuestionConsumer(sqs=FakeSqs([]), queue_url=Q, poster=FakePoster(), steps=StubQuestionSteps(),
                                 concurrency=1, visibility_seconds=5)
 
 

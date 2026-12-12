@@ -11,7 +11,6 @@ and `app/services/teams/teams_question_steps.py` (the steps it calls).
 """
 
 import asyncio
-import functools
 import logging
 import signal
 
@@ -29,7 +28,6 @@ from app.services.tasks import mirror as tasks_mirror
 from app.services.tasks import runner as tasks_runner
 from app.services.teams import all_sites, bell, exec_home, forecast_detail, history, releases_detail, routine_reports
 from app import teams_question_steps as steps
-from app.services.teams.commands import run_command
 from app.services.teams.consumer import HttpAnswerPoster, TeamsQuestionConsumer
 from app.services.teams.home_snapshot import build_writer_from_settings
 from app.services.teams.home_snapshot import sweep_once as snapshot_sweep_once
@@ -326,17 +324,10 @@ async def _amain() -> None:
     sqs = boto3.client("sqs", region_name=settings.teams_aws_region,
                        endpoint_url=settings.teams_aws_endpoint_url or None)
     consumer = TeamsQuestionConsumer(
-        sqs=sqs, queue_url=queue_url, poster=poster,
+        sqs=sqs, queue_url=queue_url, poster=poster, steps=steps.TeamsQuestionSteps(),
         concurrency=settings.teams_consumer_concurrency,
         visibility_seconds=settings.teams_sqs_visibility_seconds, wait_seconds=settings.teams_sqs_wait_seconds,
-        run_timeout_seconds=settings.analytics_agent_run_timeout_seconds,
-        # the steps of one question, in the order the worker calls them (teams_question_steps.py)
-        claim_run=steps.claim_run, resolve_customer=steps.resolve_customer,
-        run_command=functools.partial(run_command, run_query=steps.run_task_query),
-        check_access=steps.check_access, test_view_of=steps.view_of_test_data,
-        load_history=steps.load_history, progress_factory=steps.progress_factory,
-        run_agent=steps.run_agent, read_freshness=steps.read_freshness,
-        record_exchange=steps.record_exchange, finish_run=steps.finish_run)
+        run_timeout_seconds=settings.analytics_agent_run_timeout_seconds)
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()

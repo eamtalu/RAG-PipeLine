@@ -147,7 +147,7 @@ async def test_the_consumer_carries_the_receipt_in_the_answer():
         return access_commands.CommandOutcome("created X", (access_commands.receipt("Created X", undo={"object_id": "x"}, now=NOW),))
 
     h = Harness([job(question="admin", command=Command(kind="access_set_user", by="A", payload={"object_id": "x"}))])
-    h.consumer._run_command = run_command
+    h.steps.swap(run_command=run_command)
     await h.drain()
     posted = h.poster.posted[0]
     assert posted.status == "ok" and posted.answer == "created X"
