@@ -271,7 +271,7 @@ async def test_the_consumer_refuses_before_the_agent_when_access_says_so():
         seen.append(job_.question)
         return "You have no access yet." if job_.question == "q1" else None
 
-    h.consumer._check_access = check
+    h.steps.swap(check_access=check)
     await h.drain()
     answers = {p.job_id: (p.status, p.answer) for p in h.poster.posted}
     assert answers["job-1"] == ("error", "You have no access yet.")

@@ -20,6 +20,7 @@ from app.services.teams import commands, consumer as c, home_at_risk, home_snaps
 from app.services.teams.contracts import AnswerPayload, Command, QuestionJob
 from tests import at_risk_fixtures as fx
 from tests.test_teams_consumer_chunk123 import FakePoster, FakeSqs
+from tests.teams_fakes import StubQuestionSteps
 
 CC = "test_chunk150ar"
 LONDON = fx.LONDON
@@ -222,9 +223,12 @@ class _Harness:
         async def resolve(tenant_id):
             return CC
 
-        self.consumer = c.TeamsQuestionConsumer(sqs=self.sqs, queue_url="q", poster=self.poster, run_agent=run_agent,
-                                                load_history=load_history, record_exchange=record, resolve_customer=resolve,
-                                                concurrency=1, visibility_seconds=30, wait_seconds=0, run_command=run_command)
+        self.consumer = c.TeamsQuestionConsumer(sqs=self.sqs, queue_url="q", poster=self.poster,
+                                                concurrency=1, visibility_seconds=30, wait_seconds=0,
+                                                steps=StubQuestionSteps(
+                                                    run_agent=run_agent, load_history=load_history,
+                                                    record_exchange=record, resolve_customer=resolve,
+                                                    run_command=run_command))
 
     async def drain(self):
         while self.sqs.pending:
@@ -278,8 +282,10 @@ async def test_a_refused_command_is_a_short_error_sentence_not_a_crash():
     assert h.sqs.deleted == ["r0"]
 
 
-async def test_a_consumer_without_a_command_runner_declines_politely():
+async def test_a_command_runner_that_fails_answers_with_a_sentence_and_never_asks_the_agent():
+    """Every consumer has a command runner since the steps became one object; one that cannot
+    carry the command out still answers, and the agent is never asked."""
     h = _Harness([_job()], run_command=None)
     await h.drain()
     [p] = h.poster.posted
-    assert p.status == "error" and p.answer == c.COMMAND_UNSUPPORTED and h.agent_calls == []
+    assert p.status == "error" and p.answer.startswith("Could not record that:") and h.agent_calls == []
