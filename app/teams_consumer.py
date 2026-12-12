@@ -7,7 +7,7 @@ coordinate. Scale by starting another instance.
 
 This file is only the startup: `_amain` builds the queue worker and starts it beside the background
 loops below. How one question is answered is in `app/services/teams/consumer.py` (the queue worker)
-and `app/services/teams/teams_question_steps.py` (the steps it calls).
+and `app/teams_question_steps.py` (the steps it calls).
 """
 
 import asyncio

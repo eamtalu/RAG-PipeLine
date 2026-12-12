@@ -28,6 +28,7 @@ from pydantic import ValidationError
 from app import log_context
 from app.services.agent_runs.claims import Claim
 from app.services.model_failures import classify
+from app.services.teams.command_outcome import CommandOutcome
 from app.services.teams.contracts import AnswerPayload, QuestionJob
 
 logger = logging.getLogger(__name__)
@@ -109,7 +110,7 @@ class QuestionSteps(Protocol):
         """
         ...
 
-    async def run_command(self, job: QuestionJob) -> object:
+    async def run_command(self, job: QuestionJob) -> str | CommandOutcome:
         """Carry out a job that is an action, not a question. Raises on a refused command.
 
         (add a watch) -> "Watching ..." or an outcome with `text`, `blocks` and `after_answer`

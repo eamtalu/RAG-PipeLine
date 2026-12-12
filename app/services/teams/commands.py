@@ -23,7 +23,7 @@ from app.services.triggers import commands as trigger_commands
 from app.services.watchlist import commands as watch_commands
 from app.services.preferences import commands as preference_commands
 from app.services.teams.contracts import ACCESS_COMMAND_KINDS, QuestionJob
-from app.services.teams.command_outcome import Refused
+from app.services.teams.command_outcome import CommandOutcome, Refused
 from app.services.test_mode import commands as test_commands
 from app.services.test_mode import store as test_store
 
@@ -76,7 +76,7 @@ async def refuse_in_test(job: QuestionJob) -> None:
             raise Refused(IN_TEST)
 
 
-async def run_command(job: QuestionJob, *, run_query=None) -> str:
+async def run_command(job: QuestionJob, *, run_query=None) -> str | CommandOutcome:
     """Route one command to its service; `run_query` lets a routine's "Run now" answer its question
     (step 15; the consumer passes its agent runner)."""
     command = job.command
