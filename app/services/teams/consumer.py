@@ -356,6 +356,9 @@ class TeamsQuestionConsumer:
             # Step 2: Hand the job to the handler, then store its answer before posting it, so
             # that a post the edge never received is replayed from the ledger on redelivery
             # instead of being computed again.
+            # In production `self._handler` is the `TeamsQuestionHandler()` that `_amain` in
+            # app/teams_consumer.py passes in, so this call enters
+            # `TeamsQuestionHandler.answer` in app/teams_question_steps.py; a test passes a fake.
             answered = await self._handler.answer(job)
             payload = answered.payload
             payload.duration_seconds = round(self._clock() - started, 1)
