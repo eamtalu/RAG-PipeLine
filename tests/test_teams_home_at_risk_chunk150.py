@@ -20,6 +20,7 @@ from app.services.teams import commands, consumer as c, home_at_risk, home_snaps
 from app.services.teams.contracts import AnswerPayload, Command, QuestionJob
 from tests import at_risk_fixtures as fx
 from tests.test_teams_consumer_chunk123 import FakePoster, FakeSqs
+from app.teams_question_steps import TeamsQuestionHandler
 from tests.teams_fakes import StubQuestionSteps
 
 CC = "test_chunk150ar"
@@ -223,19 +224,20 @@ class _Harness:
         async def resolve(tenant_id):
             return CC
 
+        self.steps = StubQuestionSteps(run_agent=run_agent, load_history=load_history,
+                                       record_exchange=record, resolve_customer=resolve,
+                                       run_command=run_command)
         self.consumer = c.TeamsQuestionConsumer(sqs=self.sqs, queue_url="q", poster=self.poster,
                                                 concurrency=1, visibility_seconds=30, wait_seconds=0,
-                                                steps=StubQuestionSteps(
-                                                    run_agent=run_agent, load_history=load_history,
-                                                    record_exchange=record, resolve_customer=resolve,
-                                                    run_command=run_command))
+                                                ledger=self.steps.ledger, handler=TeamsQuestionHandler())
 
     async def drain(self):
-        while self.sqs.pending:
-            await self.consumer.poll_once()
         import asyncio
-        while self.consumer.in_flight:
-            await asyncio.sleep(0.01)
+        with self.steps.applied():
+            while self.sqs.pending:
+                await self.consumer.poll_once()
+            while self.consumer.in_flight:
+                await asyncio.sleep(0.01)
 
 
 async def _sender_may_act() -> None:

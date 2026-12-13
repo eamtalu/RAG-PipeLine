@@ -31,7 +31,6 @@ from app.persistence.repositories.site_repository import SiteRepository
 from app.persistence.repositories.teams_repository import ExchangeDetails
 from app.services import scoped_data
 from app.services.access.people import users
-from app.services.teams import consumer as c
 from app.services.teams.contracts import Command, QuestionJob
 from app.services.teams.memory import ConversationMemory
 from app.services.teams.mirror import InMemoryMirrorWriter
@@ -119,12 +118,12 @@ async def _history_given(job: QuestionJob) -> list[str]:
     async def resolve(tenant_id):
         return LIVE
 
-    consumer = c.TeamsQuestionConsumer(
-        sqs=None, queue_url="q", poster=None, concurrency=1, visibility_seconds=30, wait_seconds=0,
-        steps=StubQuestionSteps(run_agent=run_agent, load_history=teams_question_steps.load_history,
-                                record_exchange=record, resolve_customer=resolve,
-                                view_of_test_data=teams_question_steps.view_of_test_data))
-    payload = await consumer._answer(job)
+    # the real history loader and test-data view, read before the stand-in replaces the others
+    steps = StubQuestionSteps(run_agent=run_agent, load_history=teams_question_steps.load_history,
+                              record_exchange=record, resolve_customer=resolve,
+                              view_of_test_data=teams_question_steps.view_of_test_data)
+    with steps.applied():
+        payload = (await teams_question_steps.TeamsQuestionHandler().answer(job)).payload
     assert payload.status == "ok", payload.answer
     return [turn["content"] for turn in seen[0]]
 

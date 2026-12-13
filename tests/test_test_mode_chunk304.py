@@ -553,18 +553,21 @@ def tab(monkeypatch):
     """A consumer wired as live (real command router), its pages going to one in-memory mirror."""
     from app.services.teams.commands import run_command
     from app.services.teams.consumer import TeamsQuestionConsumer
+    from app.teams_question_steps import TeamsQuestionHandler
 
     mirror, poster = InMemoryMirrorWriter(), _Poster()
     monkeypatch.setattr(test_commands, "build_mirror_writer_from_settings", lambda: mirror)
 
     async def bound(_tenant):
         return LIVE
+    steps = StubQuestionSteps(resolve_customer=bound, run_command=run_command)
     consumer = TeamsQuestionConsumer(sqs=_Sqs(), queue_url="q", poster=poster, concurrency=1, visibility_seconds=60,
-                                     steps=StubQuestionSteps(resolve_customer=bound, run_command=run_command))
+                                     ledger=steps.ledger, handler=TeamsQuestionHandler())
 
     async def send(sender: str, kind: str, company: str | None = None, site_id: str | None = "AAA"):
         job = _job(sender, kind, {"company": company} if company else None, site_id=site_id)
-        await consumer.process_message({"ReceiptHandle": job.job_id, "Body": job.model_dump_json()})
+        with steps.applied():
+            await consumer.process_message({"ReceiptHandle": job.job_id, "Body": job.model_dump_json()})
     return type("Tab", (), {"send": staticmethod(send), "mirror": mirror, "poster": poster})
 
 
