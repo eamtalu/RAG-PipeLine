@@ -27,7 +27,8 @@ from app.services.teams import consumer as c
 from app.services.access.tenancy.binding_mirror import InMemoryMirror
 from app.services.access.tenancy.binding_sweep import sweep_once
 from app.services.teams.contracts import AnswerPayload, QuestionJob
-from tests.teams_fakes import StubQuestionSteps
+from app.teams_question_steps import TeamsQuestionHandler
+from tests.teams_fakes import FakeQuestionHandler, StubQuestionSteps, StubRunLedger
 
 Q = "https://sqs.test/queue"
 
@@ -105,8 +106,10 @@ class Harness:
             run_agent=run_agent, load_history=load_history, record_exchange=record,
             resolve_customer=resolve_customer, read_freshness=read_freshness,
             claim_run=claims.claim if claims else None, finish_run=claims.finish if claims else None)
+        # the real handler; its step functions are this harness's fakes while `drain` runs
         self.consumer = c.TeamsQuestionConsumer(
-            sqs=self.sqs, queue_url=Q, poster=self.poster, steps=self.steps, concurrency=concurrency,
+            sqs=self.sqs, queue_url=Q, poster=self.poster, ledger=self.steps.ledger,
+            handler=TeamsQuestionHandler(), concurrency=concurrency,
             visibility_seconds=visibility, wait_seconds=0, heartbeat_seconds=heartbeat)
 
     @staticmethod
@@ -118,12 +121,13 @@ class Harness:
                                {"tool": "get_transaction", "input": {"transaction_id": "t-2"}}]}
 
     async def drain(self, timeout=2.0):
-        while self.sqs.pending:
-            await self.consumer.poll_once()
-        deadline = asyncio.get_running_loop().time() + timeout
-        while self.consumer.in_flight and asyncio.get_running_loop().time() < deadline:
-            await asyncio.sleep(0.01)
-        assert self.consumer.in_flight == 0, "consumer did not finish in time"
+        with self.steps.applied():
+            while self.sqs.pending:
+                await self.consumer.poll_once()
+            deadline = asyncio.get_running_loop().time() + timeout
+            while self.consumer.in_flight and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.01)
+            assert self.consumer.in_flight == 0, "consumer did not finish in time"
 
 
 def job(**kw) -> str:
@@ -204,10 +208,12 @@ async def test_concurrency_is_capped():
 
 def test_constructor_guards():
     with pytest.raises(ValueError):
-        c.TeamsQuestionConsumer(sqs=FakeSqs([]), queue_url=Q, poster=FakePoster(), steps=StubQuestionSteps(),
+        c.TeamsQuestionConsumer(sqs=FakeSqs([]), queue_url=Q, poster=FakePoster(), ledger=StubRunLedger(),
+                                handler=FakeQuestionHandler(),
                                 concurrency=0, visibility_seconds=60)
     with pytest.raises(ValueError):
-        c.TeamsQuestionConsumer(sqs=FakeSqs([]), queue_url=Q, poster=FakePoster(), steps=StubQuestionSteps(),
+        c.TeamsQuestionConsumer(sqs=FakeSqs([]), queue_url=Q, poster=FakePoster(), ledger=StubRunLedger(),
+                                handler=FakeQuestionHandler(),
                                 concurrency=1, visibility_seconds=5)
 
 

@@ -6,8 +6,9 @@ consumer, and the edge's job store makes answer delivery idempotent, so copies n
 coordinate. Scale by starting another instance.
 
 This file is only the startup: `_amain` builds the queue worker and starts it beside the background
-loops below. How one question is answered is in `app/services/teams/consumer.py` (the queue worker)
-and `app/teams_question_steps.py` (the steps it calls).
+loops below. How a message is delivered exactly once is in `app/services/teams/consumer.py` (the
+queue worker) and `app/services/teams/run_ledger.py`; how a question is answered is in
+`app/teams_question_steps.py` (`TeamsQuestionHandler` and the steps it calls).
 """
 
 import asyncio
@@ -30,6 +31,7 @@ from app.services.teams import all_sites, bell, exec_home, forecast_detail, hist
 from app import teams_question_steps as steps
 from app.services.teams.consumer import HttpAnswerPoster, TeamsQuestionConsumer
 from app.services.teams.home_snapshot import build_writer_from_settings
+from app.services.teams.run_ledger import TeamsRunLedger
 from app.services.teams.home_snapshot import sweep_once as snapshot_sweep_once
 from app.services.teams.mirror import ChangeTracker, build_mirror_writer_from_settings
 from app.services.test_mode import mirror as test_mirror
@@ -400,7 +402,8 @@ async def _amain() -> None:
     sqs = boto3.client("sqs", region_name=settings.teams_aws_region,
                        endpoint_url=settings.teams_aws_endpoint_url or None)
     consumer = TeamsQuestionConsumer(
-        sqs=sqs, queue_url=queue_url, poster=poster, steps=steps.TeamsQuestionSteps(),
+        sqs=sqs, queue_url=queue_url, poster=poster, ledger=TeamsRunLedger(),
+        handler=steps.TeamsQuestionHandler(),
         concurrency=settings.teams_consumer_concurrency,
         visibility_seconds=settings.teams_sqs_visibility_seconds, wait_seconds=settings.teams_sqs_wait_seconds,
         run_timeout_seconds=settings.analytics_agent_run_timeout_seconds)

@@ -6,7 +6,12 @@ worker's loops, so more than one copy can run and SQS will hand each copy differ
 One message is one question. The lifecycle of a message:
 
   receive -> parse QuestionJob -> heartbeat starts (keeps extending the SQS visibility timeout)
-          -> customer check -> history -> agent -> record memory -> post AnswerPayload -> delete
+          -> claim the run -> handler.answer(job) -> store the answer -> post AnswerPayload
+          -> delete
+
+This file is delivery only: the queue, the run ledger, the post, the delete. What the answer is
+(customer check, command, access, history, agent) is decided by the handler the worker is given;
+for Teams that is `TeamsQuestionHandler` in app/teams_question_steps.py.
 
 Every failure inside the agent still produces an answer (status=error, a short human sentence), so
 the person in Teams is never left waiting. Only a failure to REACH the edge leaves the message in
@@ -19,8 +24,8 @@ All boto3 calls run on a worker thread; the event loop is never blocked by its s
 import asyncio
 import logging
 import time
-from datetime import datetime, timezone
-from typing import Callable, Protocol
+from dataclasses import dataclass
+from typing import Awaitable, Callable, Protocol
 
 import httpx
 from pydantic import ValidationError
@@ -28,7 +33,6 @@ from pydantic import ValidationError
 from app import log_context
 from app.services.agent_runs.claims import Claim
 from app.services.model_failures import classify
-from app.services.teams.command_outcome import CommandOutcome
 from app.services.teams.contracts import AnswerPayload, QuestionJob
 
 logger = logging.getLogger(__name__)
@@ -87,90 +91,51 @@ class ProgressReporter(Protocol):
     def on_event(self, kind: str, data: dict) -> None: ...
 
 
-class QuestionSteps(Protocol):
-    """What the worker asks for while it answers one job, listed in the order it asks.
+@dataclass(frozen=True)
+class JobAnswer:
+    """What a handler gives back for one job: the answer to post, and work to start after the post.
 
-    The worker owns the queue (receive, heartbeat, post, delete); how a question is answered is
-    behind this interface, so the worker never imports the agent and runs in tests with no model.
-    Production: `TeamsQuestionSteps` in app/teams_question_steps.py. Tests: tests/teams_fakes.py.
+    (a question) -> JobAnswer(payload) ; (a command that builds pages afterwards) ->
+    JobAnswer(payload, after_answer=(build_the_pages,))
     """
 
-    async def claim_run(self, job: QuestionJob) -> Claim:
-        """Claim the job's run before any work, so that a message delivered twice is answered once.
+    payload: AnswerPayload
+    after_answer: tuple[Callable[[], Awaitable[object]], ...] = ()
+
+
+class RunLedger(Protocol):
+    """Where the worker records each job's run, so that a message delivered twice is answered once.
+
+    Production: `TeamsRunLedger` in app/services/teams/run_ledger.py (Postgres).
+    """
+
+    async def claim(self, job: QuestionJob) -> Claim:
+        """Claim the job's run before any work.
 
         (new job) -> Claim("claimed") ; (another consumer has it) -> Claim("running") ;
         (already answered) -> Claim("done", stored=the answer as posted)
         """
         ...
 
-    async def resolve_customer(self, tenant_id: str) -> str | None:
-        """The customer a Teams tenant is bound to in Postgres; the job's own claim is not trusted.
+    async def finish(self, job: QuestionJob, payload: AnswerPayload) -> None:
+        """Store the answer before it is posted, so that a redelivery replays it.
 
-        (bound, enabled, customer active) -> "acme" ; (unbound | disabled | inactive) -> None
+        (job j1, its payload) -> None, a later claim of j1 is "done" with that payload
         """
         ...
 
-    async def run_command(self, job: QuestionJob) -> str | CommandOutcome:
-        """Carry out a job that is an action, not a question. Raises on a refused command.
 
-        (add a watch) -> "Watching ..." or an outcome with `text`, `blocks` and `after_answer`
-        """
-        ...
+class QuestionHandler(Protocol):
+    """Who decides what the answer to a job is; the worker only delivers it.
 
-    async def check_access(self, job: QuestionJob) -> str | None:
-        """Whether the person may ask at the site in view: None to go on, else the refusal sentence.
+    Production: `TeamsQuestionHandler` in app/teams_question_steps.py.
+    """
 
-        (supervisor of BRI asks on BRI) -> None ; (no user row) -> "You have no access ... yet"
-        """
-        ...
+    async def answer(self, job: QuestionJob) -> JobAnswer:
+        """The answer to post for one job; whatever goes wrong becomes a sentence, never a raise.
 
-    async def view_of_test_data(self, job: QuestionJob) -> tuple[str, str] | None:
-        """The test space and its label when the asker looks at test data, else None.
-
-        (Admin in Test on company 940) -> ("acme-test", "Test · 940") ; (anyone on live data) -> None
-        """
-        ...
-
-    async def load_history(self, job: QuestionJob, *, test_label: str | None = None) -> list[dict]:
-        """The earlier turns of the conversation the question may read, oldest first.
-
-        (second question of a thread) -> [the first question, its answer] ; (first) -> []
-        """
-        ...
-
-    def progress_for(self, job: QuestionJob) -> "ProgressReporter | None":
-        """Where the run's progress goes for this job, or None when nothing shows it.
-
-        (an edge with a mirror table) -> a reporter ; (no mirror) -> None
-        """
-        ...
-
-    async def run_agent(self, job: QuestionJob, history: list[dict],
-                        progress: "ProgressReporter | None") -> dict:
-        """The agent's answer to the question, as a dict: {"answer", "tool_calls", "blocks", ...}.
-
-        (question, earlier turns) -> {"answer": "Two items were short ...", "tool_calls": [...]}
-        """
-        ...
-
-    async def read_freshness(self, customer_code: str) -> dict:
-        """How fresh the customer's figures are, for the answer's stamp.
-
-        ("acme") -> {"data_as_of": <datetime or None>, "provisional": True | False}
-        """
-        ...
-
-    async def record_exchange(self, job: QuestionJob, payload: AnswerPayload) -> None:
-        """Store the question and the answer as posted, for the agent's memory and the history.
-
-        (job j1, its payload) -> None, two turns stored
-        """
-        ...
-
-    async def finish_run(self, job: QuestionJob, payload: AnswerPayload) -> None:
-        """Store the answer in the run ledger before it is posted, so that a redelivery replays it.
-
-        (job j1, its payload) -> None, the claim of j1 is now "done"
+        (a question) -> JobAnswer(ok payload) ; (a command) -> JobAnswer(its confirmation, its
+        follow-ups) ; (no access | agent failed) -> JobAnswer(error payload with the sentence)
         """
         ...
 
@@ -252,11 +217,12 @@ class TeamsQuestionConsumer:
         then the SQS message is deleted
 
     Read the methods in this order: `run_forever` -> `poll_once` -> `process_message` ->
-    `_process_job` -> `_answer` -> one of `_answer_command` or `_answer_question`.
-    The worker owns the message; every decision about the question is a call on `self._steps`.
+    `_process_job`, which hands over with `self._handler.answer(job)`.
+    The worker owns the message and the run ledger; what the answer is, the handler decides.
     """
 
-    def __init__(self, *, sqs: SqsClient, queue_url: str, poster: AnswerPoster, steps: QuestionSteps,
+    def __init__(self, *, sqs: SqsClient, queue_url: str, poster: AnswerPoster, ledger: RunLedger,
+                 handler: QuestionHandler,
                  concurrency: int, visibility_seconds: int, wait_seconds: int = 20,
                  heartbeat_seconds: float | None = None, clock: Callable[[], float] = time.monotonic,
                  run_timeout_seconds: float | None = None):
@@ -270,7 +236,7 @@ class TeamsQuestionConsumer:
             raise ValueError(f"run_timeout_seconds ({run_timeout_seconds}) must be below "
                              f"visibility_seconds ({visibility_seconds})")
         self._sqs, self._queue_url, self._poster = sqs, queue_url, poster
-        self._steps = steps
+        self._ledger, self._handler = ledger, handler
         self._semaphore = asyncio.Semaphore(concurrency)
         self._concurrency = concurrency
         self._visibility, self._wait, self._clock = visibility_seconds, wait_seconds, clock
@@ -377,7 +343,7 @@ class TeamsQuestionConsumer:
             # Step 1: Claim the run before anything else, so that a redelivered message is never
             # answered twice: a claim another consumer holds is left for the queue to show again,
             # and a finished one is replayed from the ledger without asking the model.
-            claim = await self._steps.claim_run(job)
+            claim = await self._ledger.claim(job)
             if claim.outcome == "running":
                 logger.info("Teams job %s is being answered by another consumer; leaving it",
                             job.job_id)
@@ -387,25 +353,26 @@ class TeamsQuestionConsumer:
                 await self._delete(receipt)
                 logger.info("Teams job %s re-posted from the run ledger", job.job_id)
                 return
-            # Step 2: Run, then store the answer before posting it, so that a post the edge never
-            # received is replayed from the ledger on redelivery instead of being computed again.
-            after_answer: list = []
-            payload = await self._answer(job, after_answer)
+            # Step 2: Hand the job to the handler, then store its answer before posting it, so
+            # that a post the edge never received is replayed from the ledger on redelivery
+            # instead of being computed again.
+            answered = await self._handler.answer(job)
+            payload = answered.payload
             payload.duration_seconds = round(self._clock() - started, 1)
-            await self._steps.finish_run(job, payload)
+            await self._ledger.finish(job, payload)
             try:
                 await self._poster.post(payload)  # raises -> message stays visible for a retry
             finally:
                 # Step 3: A command's follow-up work starts only now, so it never delays the answer;
                 # even when the post failed, since a retry replays the stored answer without the command
-                await self._start_after_answer(job, after_answer)
+                await self._start_after_answer(job, answered.after_answer)
             await self._delete(receipt)
             logger.info("Teams job %s answered for %s in %.1fs (%s)", job.job_id, job.customer_code,
                         payload.duration_seconds, payload.status)
         finally:
             heartbeat.cancel()
 
-    async def _start_after_answer(self, job: QuestionJob, follow_ups: list) -> None:
+    async def _start_after_answer(self, job: QuestionJob, follow_ups: tuple) -> None:
         """Start each follow-up a command handed back; a failing one never fails the job.
 
         (a command whose outcome carries one follow-up) -> it starts after the confirmation is
@@ -417,125 +384,6 @@ class TeamsQuestionConsumer:
             except Exception:  # noqa: BLE001 - the answer is out; a follow-up's failure is only logged
                 logger.exception("Teams job %s: a follow-up of command %s failed", job.job_id,
                                  job.command.kind if job.command else "-")
-
-    async def _answer(self, job: QuestionJob, after_answer: list | None = None) -> AnswerPayload:
-        """The answer to post for one job; whatever goes wrong becomes a sentence, never a crash.
-
-        (a question) -> ok payload ; (a command) -> its confirmation ;
-        (wrong tenant | no access | agent failed) -> error payload holding the sentence to show
-        """
-        base = dict(job_id=job.job_id, conversation_id=job.conversation_id)
-        try:
-            # Step 1: Check the customer against the tenant binding in Postgres, not the job,
-            # because the edge's copy can be stale and a forged job could name any log space.
-            problem = await self._customer_problem(job)
-            if problem is not None:
-                return AnswerPayload(**base, status="error", answer=problem)
-            # Step 2: Run a command at once, because it is an action, not a question: the agent
-            # never runs for it and nothing is recorded as a turn.
-            if job.command is not None:
-                return await self._answer_command(job, base, after_answer)
-            # Step 3: Refuse before any model runs when the person may not ask here, so that a
-            # refusal costs nothing and the refusal sentence is the whole answer.
-            refusal = await self._access_refusal(job)
-            if refusal is not None:
-                return AnswerPayload(**base, status="error", answer=refusal)
-            # Step 4: Only now ask the agent, with the earlier turns the person may read.
-            return await self._answer_question(job, base)
-        except Exception as exc:
-            message = failure_message(exc)
-            log = logger.critical if message == MODEL_UNAVAILABLE else logger.exception
-            log("Teams job %s: agent failed for %s: %s", job.job_id, job.customer_code, exc,
-                exc_info=message != MODEL_UNAVAILABLE)
-            return AnswerPayload(**base, status="error", answer=message)
-
-    async def _customer_problem(self, job: QuestionJob) -> str | None:
-        """Why the job's customer cannot be trusted, as the sentence to show, or None when it can.
-
-        (tenant bound to acme, job names acme) -> None ; (tenant unbound) -> CUSTOMER_NOT_READY ;
-        (tenant bound to acme, job names other) -> CUSTOMER_MISMATCH
-        """
-        bound = await self._steps.resolve_customer(job.tenant_id)
-        if bound is None:
-            logger.warning("Teams job %s: tenant %s unbound, disabled or its customer inactive",
-                           job.job_id, job.tenant_id)
-            return CUSTOMER_NOT_READY
-        if bound != job.customer_code:
-            logger.warning("Teams job %s refused: tenant %s is bound to %s, the job names %s",
-                           job.job_id, job.tenant_id, bound, job.customer_code)
-            return CUSTOMER_MISMATCH
-        return None
-
-    async def _answer_command(self, job: QuestionJob, base: dict, after_answer: list | None) -> AnswerPayload:
-        """The confirmation of a command; its follow-up work is handed back in `after_answer`.
-
-        (add a watch) -> ok payload "Watching ..." ; (a refused command) -> error "Could not record that: ..."
-        """
-        try:
-            outcome = await self._steps.run_command(job)
-            # an access command answers with a line and a receipt, any other with a line only
-            text = outcome if isinstance(outcome, str) else outcome.text
-            blocks = [] if isinstance(outcome, str) else list(outcome.blocks)
-            if after_answer is not None and not isinstance(outcome, str):
-                after_answer.extend(outcome.after_answer)
-            return AnswerPayload(**base, status="ok", answer=text, blocks=blocks,
-                                 answered_at=datetime.now(timezone.utc))
-        except Exception as exc:  # noqa: BLE001 - a refused command is a sentence, never a crash
-            logger.warning("Teams job %s: command %s refused: %s", job.job_id, job.command.kind, exc)
-            return AnswerPayload(**base, status="error", answer=f"Could not record that: {exc}")
-
-    async def _access_refusal(self, job: QuestionJob) -> str | None:
-        """The sentence that refuses the person, or None when they may ask at the site in view.
-
-        (supervisor of BRI asks on BRI) -> None ; (no user row) -> "You have no access ... yet"
-        """
-        refusal = await self._steps.check_access(job)
-        if refusal is not None:
-            logger.info("Teams job %s refused by access control for %s", job.job_id, job.sender_object_id)
-        return refusal
-
-    async def _answer_question(self, job: QuestionJob, base: dict) -> AnswerPayload:
-        """The agent's answer to a question, stamped and recorded as the person will see it.
-
-        (question on live data) -> ok payload ; (asker in Test) -> ok payload with `test_label`
-        """
-        # Step 1: Read the earlier turns of the mode the person is in, because a person in Test
-        # reads the test space: their history holds only test turns and a live question's only
-        # live ones, so the agent never quotes one in the other. The loader takes the job, so
-        # the turns also follow the site the question reads.
-        test = await self._steps.view_of_test_data(job)
-        if test is None:
-            history = await self._steps.load_history(job)
-        else:
-            history = await self._steps.load_history(job, test_label=test[1])
-        # Step 2: Run the agent and report progress while it runs, so that the page can show
-        # what is happening; the reporter is closed even when the run fails.
-        progress = self._steps.progress_for(job)
-        if progress is not None:
-            await progress.started()
-        try:
-            result = await self._steps.run_agent(job, history, progress)
-        finally:
-            if progress is not None:
-                await progress.finished()
-        answer = (result.get("answer") or "").strip() or "I could not find anything to say about that."
-        # Step 3: Stamp the answer with its times and the figures' freshness, so that the page
-        # can say when it was asked, answered, and how settled the numbers are.
-        space = test[0] if test is not None else job.customer_code
-        fresh = await self._steps.read_freshness(space)
-        payload = AnswerPayload(**base, status="ok", answer=answer,
-                                cited_transaction_ids=cited_transaction_ids(result),
-                                tool_call_count=len(result.get("tool_calls") or []),
-                                evidence=result.get("evidence_data") or None,
-                                blocks=list(result.get("blocks") or []),
-                                asked_at=job.enqueued_at, answered_at=datetime.now(timezone.utc),
-                                data_as_of=fresh.get("data_as_of"),
-                                provisional=bool(fresh.get("provisional", False)),
-                                test_label=test[1] if test is not None else None)
-        # Step 4: Record the exchange as posted, so that the agent's memory and the history
-        # hold the same answer the person saw.
-        await self._steps.record_exchange(job, payload)
-        return payload
 
     async def _heartbeat(self, receipt: str) -> None:
         """Keep the message hidden from other workers while its question is being answered.

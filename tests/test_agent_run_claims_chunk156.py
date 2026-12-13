@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete
 
-from app import teams_question_steps
+from app.services.teams.run_ledger import TeamsRunLedger
 from app.config.database import async_session
 from app.persistence.models.agent_run import AgentRun
 from app.services.agent_runs import claims
@@ -140,9 +140,10 @@ async def test_the_consumer_process_claims_and_finishes_through_postgres():
     await _wipe()
     q = QuestionJob(job_id=_request_id(), tenant_id="t", customer_code=CC, conversation_id="c",
                     question="why?", sender_object_id="u-1")
-    assert (await teams_question_steps.claim_run(q)).outcome == "claimed"
-    assert (await teams_question_steps.claim_run(q)).outcome == "running"
-    await teams_question_steps.finish_run(q, AnswerPayload(job_id=q.job_id, conversation_id="c", answer="ok"))
-    done = await teams_question_steps.claim_run(q)
+    ledger = TeamsRunLedger()
+    assert (await ledger.claim(q)).outcome == "claimed"
+    assert (await ledger.claim(q)).outcome == "running"
+    await ledger.finish(q, AnswerPayload(job_id=q.job_id, conversation_id="c", answer="ok"))
+    done = await ledger.claim(q)
     assert done.outcome == "done" and done.stored["answer"] == "ok"
     await _wipe()
