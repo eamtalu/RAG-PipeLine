@@ -49,6 +49,9 @@ class App(_Area):
     #: Teams, Light or Dusk. None until they choose. A display choice only, like `view`; the
     #: switch wrote it from 7 Dec 2026 and every save was refused until this field existed.
     appearance: Literal["teams", "light", "dusk"] | None = None
+    #: chunk 329: the person pinned the full side menu open on the Ask page (edge step 141,
+    #: focus mode); False folds it to its icon strip there. A display choice only, like `view`.
+    is_ask_menu_full: bool = False
 
 
 #: The most days an Admin may set for a line search. A week of lines limited to a site took
