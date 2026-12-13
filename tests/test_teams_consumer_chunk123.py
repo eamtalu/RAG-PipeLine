@@ -109,7 +109,7 @@ class Harness:
         # the real handler; its step functions are this harness's fakes while `drain` runs
         self.consumer = c.TeamsQuestionConsumer(
             sqs=self.sqs, queue_url=Q, poster=self.poster, ledger=self.steps.ledger,
-            handler=TeamsQuestionHandler(), concurrency=concurrency,
+            question_handler=TeamsQuestionHandler(), concurrency=concurrency,
             visibility_seconds=visibility, wait_seconds=0, heartbeat_seconds=heartbeat)
 
     @staticmethod
@@ -209,11 +209,11 @@ async def test_concurrency_is_capped():
 def test_constructor_guards():
     with pytest.raises(ValueError):
         c.TeamsQuestionConsumer(sqs=FakeSqs([]), queue_url=Q, poster=FakePoster(), ledger=StubRunLedger(),
-                                handler=FakeQuestionHandler(),
+                                question_handler=FakeQuestionHandler(),
                                 concurrency=0, visibility_seconds=60)
     with pytest.raises(ValueError):
         c.TeamsQuestionConsumer(sqs=FakeSqs([]), queue_url=Q, poster=FakePoster(), ledger=StubRunLedger(),
-                                handler=FakeQuestionHandler(),
+                                question_handler=FakeQuestionHandler(),
                                 concurrency=1, visibility_seconds=5)
 
 

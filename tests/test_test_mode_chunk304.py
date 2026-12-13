@@ -562,7 +562,7 @@ def tab(monkeypatch):
         return LIVE
     steps = StubQuestionSteps(resolve_customer=bound, run_command=run_command)
     consumer = TeamsQuestionConsumer(sqs=_Sqs(), queue_url="q", poster=poster, concurrency=1, visibility_seconds=60,
-                                     ledger=steps.ledger, handler=TeamsQuestionHandler())
+                                     ledger=steps.ledger, question_handler=TeamsQuestionHandler())
 
     async def send(sender: str, kind: str, company: str | None = None, site_id: str | None = "AAA"):
         job = _job(sender, kind, {"company": company} if company else None, site_id=site_id)

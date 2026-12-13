@@ -229,7 +229,7 @@ class _Harness:
                                        run_command=run_command)
         self.consumer = c.TeamsQuestionConsumer(sqs=self.sqs, queue_url="q", poster=self.poster,
                                                 concurrency=1, visibility_seconds=30, wait_seconds=0,
-                                                ledger=self.steps.ledger, handler=TeamsQuestionHandler())
+                                                ledger=self.steps.ledger, question_handler=TeamsQuestionHandler())
 
     async def drain(self):
         import asyncio

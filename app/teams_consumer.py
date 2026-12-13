@@ -29,6 +29,7 @@ from app.services.tasks import mirror as tasks_mirror
 from app.services.tasks import runner as tasks_runner
 from app.services.teams import all_sites, bell, exec_home, forecast_detail, history, releases_detail, routine_reports
 from app import teams_question_steps as steps
+from app.teams_question_steps import TeamsQuestionHandler
 from app.services.teams.consumer import HttpAnswerPoster, TeamsQuestionConsumer
 from app.services.teams.home_snapshot import build_writer_from_settings
 from app.services.teams.run_ledger import TeamsRunLedger
@@ -403,7 +404,9 @@ async def _amain() -> None:
                        endpoint_url=settings.teams_aws_endpoint_url or None)
     consumer = TeamsQuestionConsumer(
         sqs=sqs, queue_url=queue_url, poster=poster, ledger=TeamsRunLedger(),
-        handler=steps.TeamsQuestionHandler(),
+        # The production handler: the worker calls its `answer(job)` once per question
+        # (`TeamsQuestionHandler.answer` in app/teams_question_steps.py).
+        question_handler=TeamsQuestionHandler(),
         concurrency=settings.teams_consumer_concurrency,
         visibility_seconds=settings.teams_sqs_visibility_seconds, wait_seconds=settings.teams_sqs_wait_seconds,
         run_timeout_seconds=settings.analytics_agent_run_timeout_seconds)
