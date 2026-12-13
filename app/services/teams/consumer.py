@@ -187,6 +187,12 @@ class HttpAnswerPoster:
         self._timeout, self._attempts, self._backoff = timeout_seconds, attempts, backoff_seconds
 
     async def post(self, payload: AnswerPayload) -> None:
+        """Deliver one answer to the edge, trying up to three times; raise when it never arrived.
+
+        (edge answers 200) -> None ; (503, 503, 200) -> None after waiting 2 s then 4 s ;
+        (404, the edge no longer has the conversation) -> None, the answer is dropped ;
+        (401 or another 4xx) -> RuntimeError at once ; (503 three times) -> RuntimeError
+        """
         last: Exception | None = None
         async with httpx.AsyncClient(timeout=self._timeout) as client:
             for attempt in range(1, self._attempts + 1):
@@ -214,7 +220,16 @@ class HttpAnswerPoster:
 
 # ------------------------------------------------------------------------------- consumer
 def cited_transaction_ids(result: dict) -> list[str]:
-    """Transaction ids the agent actually opened or filtered by, in first-seen order."""
+    """Transaction ids the agent actually opened or filtered by, in first-seen order.
+
+    >>> cited_transaction_ids({"tool_calls": [{"input": {"transaction_id": "T9"}},
+    ...                                       {"input": {"site": "BRI"}},
+    ...                                       {"input": {"transaction_id": "T2"}},
+    ...                                       {"input": {"transaction_id": "T9"}}]})
+    ['T9', 'T2']
+    >>> cited_transaction_ids({"answer": "No tools were needed"})
+    []
+    """
     seen: list[str] = []
     for call in result.get("tool_calls") or []:
         value = (call.get("input") or {}).get("transaction_id")
@@ -224,6 +239,23 @@ def cited_transaction_ids(result: dict) -> list[str]:
 
 
 class TeamsQuestionConsumer:
+    """The queue worker: takes question jobs off SQS and posts one answer per job to the edge.
+
+    Example, Sam of the customer "acme" asks a question on the site BRI:
+        SQS message body (a QuestionJob)
+            job_id="j1"  tenant_id="teams-123"  customer_code="acme"  conversation_id="c1"
+            sender_object_id="u-7"  sender_name="Sam"  site_id="BRI"
+            question="How many picks were short today?"
+        posted to the edge (an AnswerPayload)
+            job_id="j1"  conversation_id="c1"  status="ok"  answer="Two items were short ..."
+            tool_call_count=2  duration_seconds=6.4  provisional=False
+        then the SQS message is deleted
+
+    Read the methods in this order: `run_forever` -> `poll_once` -> `process_message` ->
+    `_process_job` -> `_answer` -> one of `_answer_command` or `_answer_question`.
+    The worker owns the message; every decision about the question is a call on `self._steps`.
+    """
+
     def __init__(self, *, sqs: SqsClient, queue_url: str, poster: AnswerPoster, steps: QuestionSteps,
                  concurrency: int, visibility_seconds: int, wait_seconds: int = 20,
                  heartbeat_seconds: float | None = None, clock: Callable[[], float] = time.monotonic,
@@ -249,9 +281,16 @@ class TeamsQuestionConsumer:
 
     @property
     def in_flight(self) -> int:
+        """How many questions are being answered right now: (concurrency 4, 3 running) -> 3."""
         return len(self._in_flight)
 
     async def run_forever(self, stop: asyncio.Event) -> None:
+        """Keep polling the queue until `stop` is set, then wait for the questions in flight.
+
+        (queue empty) -> the 20 s long poll returns nothing, poll again ;
+        (SQS unreachable) -> logged, 5 s pause, poll again ;
+        (stop set while 2 questions run) -> no new poll, returns when both are answered
+        """
         logger.info("Teams consumer started (concurrency=%d, visibility=%ds)", self._concurrency, self._visibility)
         while not stop.is_set():
             try:
@@ -267,7 +306,11 @@ class TeamsQuestionConsumer:
             await asyncio.gather(*self._in_flight, return_exceptions=True)
 
     async def poll_once(self) -> int:
-        """Receive up to the free slots and dispatch each message as a task. Returns how many."""
+        """Receive up to the free slots and dispatch each message as a task. Returns how many.
+
+        (concurrency 4, 1 running, 5 waiting in the queue) -> asks SQS for 3, starts 3, returns 3 ;
+        (concurrency 4, 4 running) -> sleeps half a second, returns 0 ; (queue empty) -> 0
+        """
         free = self._concurrency - len(self._in_flight)
         if free <= 0:
             await asyncio.sleep(0.5)
@@ -288,6 +331,11 @@ class TeamsQuestionConsumer:
         return len(messages)
 
     async def _guarded(self, message: dict) -> None:
+        """Process one message inside a concurrency slot; a failure is logged, never raised.
+
+        (answer posted) -> None ; (edge unreachable) -> logged, the message stays in the queue
+        and SQS shows it again after the visibility timeout
+        """
         async with self._semaphore:
             try:
                 await self.process_message(message)
@@ -299,7 +347,8 @@ class TeamsQuestionConsumer:
         """Answer one queued question exactly once; delete its message once the answer is delivered.
 
         (new job) -> runs, stores, posts, deletes ; (job done) -> re-posts the stored answer ;
-        (job running elsewhere) -> leaves the message ; (edge unreachable) -> leaves the message
+        (job running elsewhere) -> leaves the message ; (edge unreachable) -> leaves the message ;
+        (Body is not a QuestionJob, such as "{}" or broken JSON) -> logged and deleted, no answer
         """
         receipt = message["ReceiptHandle"]
         try:
@@ -315,6 +364,13 @@ class TeamsQuestionConsumer:
             await self._process_job(job, receipt)
 
     async def _process_job(self, job: QuestionJob, receipt: str) -> None:
+        """Claim, answer, store, post and delete one job, with the heartbeat running throughout.
+
+        (claim "claimed") -> answer computed, stored in the run ledger, posted, message deleted ;
+        (claim "running") -> nothing, another worker has it ;
+        (claim "done") -> the stored answer is posted again, message deleted, no model call ;
+        (post fails) -> the answer is already stored, the message stays for a retry
+        """
         heartbeat = asyncio.create_task(self._heartbeat(receipt))
         started = self._clock()
         try:
@@ -350,7 +406,11 @@ class TeamsQuestionConsumer:
             heartbeat.cancel()
 
     async def _start_after_answer(self, job: QuestionJob, follow_ups: list) -> None:
-        """Start each follow-up a command handed back; one that fails is logged and never fails the job."""
+        """Start each follow-up a command handed back; a failing one never fails the job.
+
+        (a command whose outcome carries one follow-up) -> it starts after the confirmation is
+        posted ; (a question, follow_ups=[]) -> nothing ; (a follow-up raises) -> logged only
+        """
         for follow_up in follow_ups:
             try:
                 await follow_up()
@@ -478,6 +538,11 @@ class TeamsQuestionConsumer:
         return payload
 
     async def _heartbeat(self, receipt: str) -> None:
+        """Keep the message hidden from other workers while its question is being answered.
+
+        (visibility 120 s) -> every 40 s the message's timeout is set back to 120 s ;
+        (one extension fails) -> warning, the next one retries ; (job finished) -> cancelled
+        """
         try:
             while True:
                 await asyncio.sleep(self._heartbeat_seconds)
@@ -490,4 +555,5 @@ class TeamsQuestionConsumer:
             pass
 
     async def _delete(self, receipt: str) -> None:
+        """Remove the message from the queue for good, so SQS never delivers it again."""
         await asyncio.to_thread(self._sqs.delete_message, QueueUrl=self._queue_url, ReceiptHandle=receipt)

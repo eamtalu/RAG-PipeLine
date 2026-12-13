@@ -350,13 +350,20 @@ _MIRROR: list = []  # the one mirror writer of this process, built on first use
 
 
 def mirror_writer():
+    """This process's one writer to the edge table, built on first use; None without a table.
+
+    (TEAMS_EDGE_DYNAMODB_TABLE set) -> the same writer on every call ; (not set) -> None
+    """
     if not _MIRROR:
         _MIRROR.append(build_mirror_writer_from_settings())
     return _MIRROR[0]
 
 
 def progress_factory(job: QuestionJob):
-    """A reporter writing the job's progress row, or None on an edge with no mirror table."""
+    """A reporter writing the job's progress row, or None on an edge with no mirror table.
+
+    (job j1 of acme) -> a reporter writing pk="EYE#acme" sk="JOB#j1#PROGRESS" ; (no table) -> None
+    """
     mirror = mirror_writer()
     return ProgressReporter(mirror, job.customer_code, job.job_id) if mirror is not None else None
 
@@ -376,6 +383,11 @@ async def claim_run(job: QuestionJob) -> Claim:
 
 
 async def finish_run(job: QuestionJob, payload: AnswerPayload) -> None:
+    """Store the answer in the run ledger, so that a message delivered again replays it.
+
+    (job j1, payload answer="Two items were short ...") -> the ledger row of j1 holds the payload
+    as JSON ; a later claim_run(j1) -> Claim("done", stored=that payload)
+    """
     async with async_session() as db:
         await claims.finish(db, request_id=job.job_id, result=payload.model_dump(mode="json"),
                             now=datetime.now(timezone.utc))

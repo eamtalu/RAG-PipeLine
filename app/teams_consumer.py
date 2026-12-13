@@ -42,8 +42,14 @@ from app.settings import settings
 logger = logging.getLogger(__name__)
 
 
-async def _history_loop(stop: asyncio.Event) -> None:
-    """Purge turns older than the retention (step 6), a batch at a time, every hour."""
+async def _purge_old_history_loop(stop: asyncio.Event) -> None:
+    """Delete Ask conversation turns older than the retention, a batch at a time, every hour.
+
+    Example, with a retention of 30 days and today 13 Dec:
+        turn asked 12 Nov "how many picks today?"   -> deleted (31 days old)
+        turn asked 20 Nov "which routes are late?"  -> kept
+    A batch that deletes nothing ends the hour's work (step 6).
+    """
     while not stop.is_set():
         try:
             while not stop.is_set():
@@ -61,7 +67,19 @@ async def _history_loop(stop: asyncio.Event) -> None:
             pass
 
 
-async def _sweep_loop(stop: asyncio.Event) -> None:
+async def _sync_teams_bindings_loop(stop: asyncio.Event) -> None:
+    """Copy new or changed Teams tenant bindings from Postgres to the edge, every minute.
+
+    A binding says which customer a Teams organisation belongs to; the edge reads its own copy to
+    decide whether a person may open the app at all, so a missing copy locks a new customer out.
+
+    Example, an Admin onboards the company Acme:
+        Postgres row    tenant_id="teams-123"  customer_code="acme"  enabled=True  mirrored_at=None
+        edge item       pk="TENANT#teams-123"  sk="BINDING"  customer_code="acme"  enabled=True
+        afterwards      mirrored_at=<now>, so the next minute skips the row
+    A row edited later (updated_at newer than mirrored_at) is copied again; a failed copy is
+    logged and tried again a minute later.
+    """
     mirror = access.build_binding_mirror()
     while not stop.is_set():
         try:
@@ -74,8 +92,15 @@ async def _sweep_loop(stop: asyncio.Event) -> None:
             pass
 
 
-async def _snapshot_loop(stop: asyncio.Event) -> None:
-    """The Teams tab's Home numbers, rewritten every minute per bound customer (chunk 127)."""
+async def _publish_overview_loop(stop: asyncio.Event) -> None:
+    """Rewrite the Overview page's numbers for every site of every bound customer, every minute.
+
+    Example, customer "acme" with the site BRI:
+        edge item   pk="EYE#acme"  sk="SITE#BRI#HOME"  payload=<today's figures>  ttl=1 hour
+    Unchanged figures are skipped until the row is 20 minutes old, so it never reaches its TTL.
+    The same pass builds the pages of a test company, only while someone is looking at it
+    (chunk 127, step 90). Off when TEAMS_EDGE_DYNAMODB_TABLE is not set.
+    """
     writer = build_writer_from_settings()
     if writer is None:
         logger.info("home snapshot loop off: TEAMS_EDGE_DYNAMODB_TABLE is not set")
@@ -109,13 +134,26 @@ async def _snapshot_loop(stop: asyncio.Event) -> None:
 
 
 def _require(value: str, name: str) -> str:
+    """The setting's value, or a stop at startup naming the setting that is missing.
+
+    ("https://queue", "TEAMS_SQS_QUEUE_URL") -> "https://queue" ;
+    ("", "TEAMS_SQS_QUEUE_URL") -> SystemExit "TEAMS_SQS_QUEUE_URL must be set to run ..."
+    """
     if not value:
         raise SystemExit(f"{name} must be set to run the Teams consumer")
     return value
 
 
-async def _access_loop(stop: asyncio.Event) -> None:
-    """Rewrite the access rows for the edge every minute, expire old approvals, purge old audit."""
+async def _sync_access_rows_loop(stop: asyncio.Event) -> None:
+    """Keep the edge's copy of who may do what in step with Postgres, every minute.
+
+    Example, customer "acme" where an Admin made the person u-1 a Supervisor of BRI:
+        edge items  pk="EYE#acme"  sk="USER#u-1#ACCESS" | "USERS" | "ROLES" | "APPROVALS" | "AUDIT"
+    Before writing it tidies up: approvals and invites past their date are expired, audit events
+    and agent run traces older than 90 days are deleted.
+    After writing it sends the rows that depend on access: the Ask catalogue, the notification
+    groups, each person's triggers, and who is looking at test data.
+    """
     mirror = steps.mirror_writer()
     if mirror is None:
         logger.info("access mirror loop off: TEAMS_EDGE_DYNAMODB_TABLE is not set")
@@ -152,8 +190,13 @@ async def _access_loop(stop: asyncio.Event) -> None:
             pass
 
 
-async def _exec_loop(stop: asyncio.Event) -> None:
-    """The executive Home (step 7d), rewritten every few minutes per bound customer."""
+async def _publish_executive_home_loop(stop: asyncio.Event) -> None:
+    """Rewrite the executive Home (whole customer and each site by period), every five minutes.
+
+    Example, customer "acme":
+        edge item   pk="EYE#acme"  sk="EXEC#HOME"  payload=<four periods against the one before>
+    Slower than Overview's minute because it reads 30 days of history (step 7d).
+    """
     mirror = steps.mirror_writer()
     if mirror is None:
         logger.info("executive home loop off: TEAMS_EDGE_DYNAMODB_TABLE is not set")
@@ -172,10 +215,18 @@ async def _exec_loop(stop: asyncio.Event) -> None:
             pass
 
 
-async def _detail_loop(stop: asyncio.Event) -> None:
-    """The Forecast (step 30) and Pick releases (step 31) pages opened from Overview, and Overview's
-    all-sites view (step 34) and the routine library's reports (step 38), rewritten every five minutes, on a loop of its own so a slow or failing
-    read here never delays or breaks Overview's minute; each sweep fails on its own."""
+async def _publish_detail_pages_loop(stop: asyncio.Event) -> None:
+    """Rewrite the heavier pages opened from Overview, every five minutes.
+
+    Example, customer "acme" with the site BRI; each page is one edge item under pk="EYE#acme":
+        Forecast (step 30)        sk="SITE#BRI#FORECAST"
+        Pick releases (step 31)   sk="SITE#BRI#RELEASES"
+        All sites (step 34)       sk="SITE#all#SITES"
+        Routine reports (step 38) sk="SITE#BRI#REPORTS"
+        Health check (chunk 302)  sk="SITE#BRI#CHECKS"
+    A loop of its own so a slow read here never delays Overview's minute; each page fails on
+    its own, so a broken Forecast still leaves Pick releases fresh.
+    """
     mirror = steps.mirror_writer()
     if mirror is None:
         logger.info("detail page loop off: TEAMS_EDGE_DYNAMODB_TABLE is not set")
@@ -215,9 +266,15 @@ async def _detail_loop(stop: asyncio.Event) -> None:
             pass
 
 
-async def _advisories_loop(stop: asyncio.Event) -> None:
-    """The agents of the Advisories tab (step 9): every tick runs whichever agent is due per bound
-    customer, announces new HIGH advisories, and rewrites the ADVISORIES row."""
+async def _run_advisory_agents_loop(stop: asyncio.Event) -> None:
+    """Run the advisory agents that are due and publish what they found, every 30 seconds.
+
+    Example, customer "acme" at 10:00 when the Delivery agent (every 5 min) is due:
+        the agent reads the at-risk board and opens, refreshes or clears advisories in Postgres
+        a new HIGH advisory is announced once to the notification groups that take it
+        edge item   pk="EYE#acme"  sk="ADVISORIES"  payload=<the open advisories>
+    At 10:00:30 no agent is due, so the tick does nothing (step 9).
+    """
     mirror = steps.mirror_writer()
     if mirror is None:
         logger.info("advisories loop off: TEAMS_EDGE_DYNAMODB_TABLE is not set")
@@ -236,9 +293,16 @@ async def _advisories_loop(stop: asyncio.Event) -> None:
             pass
 
 
-async def _tasks_loop(stop: asyncio.Event) -> None:
-    """The reminders and schedules (step 10): every tick fires what is due, checks the condition
-    schedules, and rewrites the task rows of the people touched; once a minute every task row."""
+async def _run_due_tasks_loop(stop: asyncio.Event) -> None:
+    """Fire the reminders and schedules that are due and hand their notifications on, every 30 s.
+
+    Example, person u-1 of "acme" has the schedule "weekdays 09:00: how many picks are open?":
+        09:00    the question is answered as u-1 and the run is written to the ledger
+        then     queued bell notifications are posted to the edge
+        edge item   pk="EYE#acme"  sk="USER#u-1#TASKS"  payload=<their tasks and what is next>
+    Once a minute every person's task row is rewritten; once an hour runs older than 30 days
+    are deleted (steps 10 and 15).
+    """
     mirror = steps.mirror_writer()
     if mirror is None:
         logger.info("tasks loop off: TEAMS_EDGE_DYNAMODB_TABLE is not set")
@@ -279,9 +343,16 @@ async def _tasks_loop(stop: asyncio.Event) -> None:
 SITES_SWEEP_SECONDS = 900.0
 
 
-async def _watches_loop(stop: asyncio.Event) -> None:
-    """The watchlist (step 14): every tick checks the watches whose cadence is due and rewrites the
-    rows of the people touched; once a minute every watch row and the customer's watchable things."""
+async def _check_due_watches_loop(stop: asyncio.Event) -> None:
+    """Check the watches that are due and publish each person's watchlist, every 30 seconds.
+
+    Example, person u-1 of "acme" watches route BRI04:
+        the route goes from on_track to at_risk -> one watch event, shown as an alert
+        edge item   pk="EYE#acme"  sk="USER#u-1#WATCHES"  payload=<their watches and changes>
+    Once a minute: every watch row, "WATCHABLES" (what can be watched) and "USER#u-1#PREFS".
+    Every 15 minutes: the Admin tab's "SITES#ADMIN" and "COMPANIES" rows, kept rare because that
+    read takes about a second on a busy customer (step 14).
+    """
     mirror = steps.mirror_writer()
     if mirror is None:
         logger.info("watches loop off: TEAMS_EDGE_DYNAMODB_TABLE is not set")
@@ -317,6 +388,11 @@ async def _watches_loop(stop: asyncio.Event) -> None:
 
 
 async def _amain() -> None:
+    """Build the queue worker and run it beside the nine background loops until a stop signal.
+
+    (SIGTERM from systemd) -> every loop ends its current pass, questions in flight are
+    finished, the database pool is closed ; (a required setting is empty) -> SystemExit
+    """
     setup_logging()
     queue_url = _require(settings.teams_sqs_queue_url, "TEAMS_SQS_QUEUE_URL")
     poster = HttpAnswerPoster(_require(settings.teams_edge_answers_url, "TEAMS_EDGE_ANSWERS_URL"),
@@ -337,9 +413,11 @@ async def _amain() -> None:
         except NotImplementedError:
             pass
     try:
-        await asyncio.gather(consumer.run_forever(stop), _sweep_loop(stop), _snapshot_loop(stop),
-                             _history_loop(stop), _access_loop(stop), _exec_loop(stop),
-                             _advisories_loop(stop), _tasks_loop(stop), _watches_loop(stop), _detail_loop(stop))
+        await asyncio.gather(consumer.run_forever(stop), _sync_teams_bindings_loop(stop),
+                             _publish_overview_loop(stop), _purge_old_history_loop(stop),
+                             _sync_access_rows_loop(stop), _publish_executive_home_loop(stop),
+                             _run_advisory_agents_loop(stop), _run_due_tasks_loop(stop),
+                             _check_due_watches_loop(stop), _publish_detail_pages_loop(stop))
     finally:
         await engine.dispose()
 
