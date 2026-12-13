@@ -9,6 +9,7 @@ ledger or a call count, never how the worker is built.
     claim "running"       nothing answered, nothing posted, nothing deleted
     one normal job        claim, answer, store, post, delete, in that order
     two workers           each answers with its own fakes, one after the other
+    reply cannot be built a command's follow-up still runs once, and an error sentence is posted
 """
 
 from app.services.teams.command_outcome import CommandOutcome
@@ -118,3 +119,23 @@ async def test_two_workers_in_one_test_each_answer_with_their_own_fakes():
     assert [p.answer for p in first.poster.posted] == ["one", "one"], "building `second` changed nothing here"
     assert [p.answer for p in second.poster.posted] == ["two"]
     assert len(first.agent_calls) == 2 and len(second.agent_calls) == 1
+
+
+async def test_a_command_whose_reply_cannot_be_built_still_runs_its_follow_up_once():
+    # the command did its work and handed back a follow-up, but its reply carries a block the
+    # answer contract refuses: the person gets the error sentence, and the follow-up still runs
+    ran: list[str] = []
+
+    async def follow_up():
+        ran.append("follow-up")
+
+    async def run_command(job_):
+        return CommandOutcome("created X", blocks=({"type": "no-such-block"},), after_answer=(follow_up,))
+
+    h = Harness([job(job_id="cmd", command=SET_USER)], claims=MemoryClaims())
+    h.steps.swap(run_command=run_command)
+    await h.drain()
+    posted = h.poster.posted[0]
+    assert posted.status == "error" and posted.answer.startswith("Could not record that")
+    assert ran == ["follow-up"], "work the command asked for is not lost with the reply"
+    assert h.sqs.deleted == ["r0"]
