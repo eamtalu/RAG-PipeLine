@@ -25,10 +25,10 @@ from tests.test_teams_consumer_chunk123 import FakePoster, FakeSqs, Harness, job
 Q = "https://sqs.test/queue"
 
 
-def worker(bodies, *, handler, ledger=None, poster=None, concurrency=2):
+def worker(bodies, *, question_handler, ledger=None, poster=None, concurrency=2):
     sqs, poster = FakeSqs(bodies), poster or FakePoster()
     built = c.TeamsQuestionConsumer(sqs=sqs, queue_url=Q, poster=poster, ledger=ledger or StubRunLedger(),
-                                    question_handler=handler, concurrency=concurrency, visibility_seconds=30,
+                                    question_handler=question_handler, concurrency=concurrency, visibility_seconds=30,
                                     wait_seconds=0)
     return built, sqs, poster
 
@@ -63,7 +63,8 @@ async def test_the_worker_needs_only_a_handler_and_a_ledger_and_calls_them_in_de
     async def finish(job_, payload):
         events.append("store")
 
-    built, sqs, poster = worker([job()], handler=Handler("done", after_answer=(follow_up,)),
+    built, sqs, poster = worker([job()],
+                                question_handler=Handler("done", after_answer=(follow_up,)),
                                 ledger=StubRunLedger(claim, finish), poster=Poster())
     await drain(built, sqs)
     assert events == ["claim", "answer", "store", "post", "follow-up"]
@@ -82,7 +83,8 @@ async def test_follow_ups_start_when_the_post_fails_and_the_message_stays():
     async def finish(job_, payload):
         stored.append(payload.answer)
 
-    built, sqs, poster = worker([job()], handler=FakeQuestionHandler("done", after_answer=(follow_up,)),
+    built, sqs, poster = worker([job()],
+                                question_handler=FakeQuestionHandler("done", after_answer=(follow_up,)),
                                 ledger=StubRunLedger(finish=finish), poster=FakePoster(fail=True))
     await drain(built, sqs)
     assert stored == ["done"] and ran == ["follow-up"]
@@ -94,7 +96,8 @@ async def test_a_claim_held_elsewhere_never_reaches_the_handler():
         return Claim("running")
 
     handler = FakeQuestionHandler()
-    built, sqs, poster = worker([job()], handler=handler, ledger=StubRunLedger(claim=running))
+    built, sqs, poster = worker([job()], question_handler=handler,
+                                ledger=StubRunLedger(claim=running))
     await drain(built, sqs)
     assert handler.jobs == [] and poster.posted == [] and sqs.deleted == []
 
@@ -104,15 +107,18 @@ async def test_a_finished_claim_is_replayed_without_the_handler():
         return Claim("done", {"job_id": "job-1", "conversation_id": "conv-1", "answer": "stored"})
 
     handler = FakeQuestionHandler()
-    built, sqs, poster = worker([job()], handler=handler, ledger=StubRunLedger(claim=done))
+    built, sqs, poster = worker([job()], question_handler=handler,
+                                ledger=StubRunLedger(claim=done))
     await drain(built, sqs)
     assert handler.jobs == []
     assert [p.answer for p in poster.posted] == ["stored"] and sqs.deleted == ["r0"]
 
 
 async def test_two_workers_running_at_the_same_time_keep_their_own_handlers():
-    one, sqs_one, poster_one = worker([job(job_id=f"a{i}") for i in range(3)], handler=FakeQuestionHandler("one"))
-    two, sqs_two, poster_two = worker([job(job_id=f"b{i}") for i in range(3)], handler=FakeQuestionHandler("two"))
+    one, sqs_one, poster_one = worker([job(job_id=f"a{i}") for i in range(3)],
+                                      question_handler=FakeQuestionHandler("one"))
+    two, sqs_two, poster_two = worker([job(job_id=f"b{i}") for i in range(3)],
+                                      question_handler=FakeQuestionHandler("two"))
     await asyncio.gather(drain(one, sqs_one), drain(two, sqs_two))
     assert [p.answer for p in poster_one.posted] == ["one"] * 3
     assert [p.answer for p in poster_two.posted] == ["two"] * 3
