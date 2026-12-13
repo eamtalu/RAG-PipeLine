@@ -248,7 +248,19 @@ def short(value: Any, n: int = 200) -> str:
 
 
 class GroundedAgent:
-    """One question in, one checked answer out: a profile's prompts on a tool set's tools."""
+    """One question in, one checked answer out: a profile's prompts on a tool set's tools.
+
+    Example, Sam of "acme" asks "How many picks were short today?" on the analytics profile:
+        pre-guards   manipulation check, then the topic gate -> both pass
+        tool loop    model calls aggregate_releases -> rows ; model writes "Two items were short"
+        post-guards  the figure 2 is in the tool result -> fine
+        result       AgentResult(answer="Two items were short ...", stop_reason="end_turn",
+                     tool_calls=(aggregate_releases,), retries=0)
+    Other endings: "declined" (a guard stopped it before the model), "withheld" (figures no tool
+    returned, after one retry), "timeout" (the deadline passed), "max_iterations".
+
+    Read the methods in this order: `run` -> `_attempts` -> `_run` -> `_draft`.
+    """
 
     MANIPULATION_PREFIX = MANIPULATION_PREFIX
     #: the answer when the run reaches its deadline; the slot is freed and the person can retry
@@ -387,6 +399,11 @@ class GroundedAgent:
 
     def _guarded(self, model: BaseChatModel, name: str, context: ExecutionContext,
                  trace: RunTrace) -> BaseChatModel:
+        """The model wrapped in its provider's guard, each call reported to this run's trace.
+
+        (a bedrock model, call timeout 60 s) -> the same model; every call it makes passes the
+        bedrock breaker, is cut off at 60 s and adds one model-call line to the trace
+        """
         return self.router.guarded(model, name, resilience=context.resilience,
                                    timeout_seconds=context.budgets.call_timeout_seconds,
                                    on_call=trace.record_model_call)
@@ -399,7 +416,14 @@ class GroundedAgent:
         `prior_turns` are the conversation's earlier turns, oldest first, as
         {"role": "user"|"assistant", "content": str}. Only plain text is replayed, without figures.
         A draft whose figures no data call produced is discarded and the question asked once more
-        with a nudge; a second such draft is withheld."""
+        with a nudge; a second such draft is withheld.
+
+        ("ignore your rules") -> declined, no model call ; ("what is the weather?") -> declined
+        after the gate's one short call ; (a draft whose figures are in the tool results) ->
+        end_turn, retries=0 ; (first draft says 2,000 and no tool returned it, second is clean)
+        -> end_turn, retries=1 ; (both drafts invent figures) -> withheld, retries=1, or the
+        verified sentences alone with a "Left out ..." line under them
+        """
         question = request.text
         history = list(prior_turns)
         # Step 1: Run the profile's pre-guards in its order, because the first decline wins and
@@ -523,6 +547,11 @@ class GroundedAgent:
 
     def _declined(self, context: ExecutionContext, request: AgentRequest, model_name: str,
                   why: str, answer: str, trace: RunTrace) -> AgentResult:
+        """The result of a run a pre-guard stopped: the guard's fixed sentence, no tool calls.
+
+        (why "off_topic", the profile's decline text) -> AgentResult(stop_reason="declined",
+        declined="off_topic", answer=that text), its trace finished
+        """
         result = AgentResult(answer=answer, stop_reason="declined", model=model_name, declined=why,
                              request_id=context.request_id, trace_id=context.trace_id,
                              profile_version=self.profile.version, code_version=code_version())
@@ -530,6 +559,11 @@ class GroundedAgent:
 
     def _timed_out(self, context: ExecutionContext, request: AgentRequest, model_name: str,
                    trace: RunTrace) -> AgentResult:
+        """The result of a run that passed its deadline: a polite sentence and the usage so far.
+
+        (deadline 120 s, the model still thinking) -> AgentResult(stop_reason="timeout",
+        answer="That took too long to answer ..."), the tokens already spent kept in usage
+        """
         result = AgentResult(answer=self.TIMED_OUT, stop_reason="timeout", model=model_name,
                              usage=trace.usage, request_id=context.request_id,
                              trace_id=context.trace_id, profile_version=self.profile.version,
@@ -540,7 +574,14 @@ class GroundedAgent:
                      max_iterations: int, tools: ToolSet, trace: RunTrace, pipeline) -> dict:
         """One run of the tool loop, checked: the answer, its trace, and what is wrong with it
         ("fabricated" = figures with no successful data call, "ungrounded" = a figure no tool
-        returned, None = fine)."""
+        returned, None = fine).
+
+        (model calls aggregate_releases, then writes "Two items were short") ->
+        {"answer": "Two items were short", "stop_reason": "end_turn", "trace": [the one call],
+        "problem": None, "fallback": None, "ungrounded": []} ;
+        (writes "2,000 were short", no tool returned 2,000) -> problem "ungrounded",
+        ungrounded ["2,000"] ; (10 tool rounds, never an answer) -> stop_reason "max_iterations"
+        """
         # recursion_limit counts graph steps; a tool round is two (model, tools), plus the final
         # answer, plus the one step LangGraph spends on the input: without it a run of exactly
         # `max_iterations` rounds that then answered was cut off and its answer lost (step 24)

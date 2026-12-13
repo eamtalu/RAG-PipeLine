@@ -82,7 +82,12 @@ class ModelRouter:
         on_call=None,
     ) -> GuardedChatModel:
         """The built model behind its provider's guard, for every call of the run; `on_call`
-        hears each attempt (provider, model, ms, ok, usage)."""
+        hears each attempt (provider, model, ms, ok, usage).
+
+        (a model named "bedrock_converse:claude", timeout 60) -> GuardedChatModel on the one
+        "bedrock" guard of this process ; two runs at once -> two wrappers, the same guard, so
+        a provider that fails for one run is skipped by the next
+        """
         adapter = adapter_for(name)
         provider = adapter.name if adapter is not None else name.partition(":")[0]
         guard = self.health.guard_for(provider, resilience)
@@ -101,6 +106,12 @@ class ModelRouter:
         settings: ModelSettings,
         resilience: ResilienceSettings,
     ) -> bool:
+        """Whether a candidate can serve this run; a skipped one is logged with the reason.
+
+        ("ollama:qwen3:8b", needs tools and 16000 tokens, its context 16384) -> True ;
+        ("nope:x") -> False, "no adapter for its prefix" ; (context 8192) -> False ;
+        (its provider's breaker is open) -> False, "breaker open"
+        """
         adapter = adapter_for(candidate)
         why = None
         if adapter is None:
