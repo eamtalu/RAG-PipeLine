@@ -27,12 +27,35 @@ def _ollama_arguments(settings: ModelSettings) -> dict[str, Any]:
     }
 
 
+def refuses_temperature(model_name: str) -> bool:
+    """Whether Bedrock rejects a call to this model when it carries a temperature.
+
+    >>> refuses_temperature("bedrock_converse:global.openai.gpt-6.2-astra")
+    True
+    >>> refuses_temperature("bedrock_converse:qwen.qwen3-235b-a22b-2507-v1:0")
+    False
+    >>> refuses_temperature("bedrock_converse:openai.gpt-oss-120b-1:0")
+    False
+    """
+    # the model id may carry an inference profile in front ("global.openai.gpt-6.2-astra")
+    model_id = model_name.partition(":")[2]
+    return "openai.gpt-" in model_id and "openai.gpt-oss" not in model_id
+
+
 def _bedrock_arguments(settings: ModelSettings) -> dict[str, Any]:
-    return {
-        "region_name": settings.bedrock_region,
-        "temperature": 0,
-        "max_tokens": settings.max_tokens,
-    }
+    """What a Bedrock chat model is built with; zero temperature wherever the model takes one.
+
+    (a Qwen model) -> {"region_name", "temperature": 0, "max_tokens"} ;
+    (an OpenAI GPT model) -> {"region_name", "max_tokens"}
+    """
+    arguments: dict[str, Any] = {"region_name": settings.bedrock_region}
+    # Step 1: Send no temperature to a model that refuses the field, otherwise Bedrock rejects
+    # every call ("This model doesn't support the temperature field") and no run can start.
+    if not refuses_temperature(settings.name):
+        # a model invents less at zero temperature, and a run can be repeated
+        arguments["temperature"] = 0
+    arguments["max_tokens"] = settings.max_tokens
+    return arguments
 
 
 def _no_arguments(settings: ModelSettings) -> dict[str, Any]:

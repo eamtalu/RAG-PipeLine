@@ -128,6 +128,25 @@ def test_the_adapters_build_todays_arguments_and_say_what_they_can_do():
     assert adapter_for("bedrock:qwen.qwen3-32b-v1:0").name == "bedrock"
     assert adapter_for("anthropic:claude-sonnet-5").arguments(settings) == {}
     assert adapter_for("openai:gpt-5").calls_tools
+
+
+@pytest.mark.parametrize("name", ["bedrock_converse:global.openai.gpt-6.2-astra",
+                                  "bedrock_converse:openai.gpt-6.2-sol"])
+def test_a_bedrock_model_that_refuses_temperature_is_built_without_it(name):
+    # Bedrock answers these models' calls with "This model doesn't support the temperature
+    # field", so every run on them failed at its first model call.
+    settings = dataclasses.replace(_model_settings(), name=name)
+    assert adapter_for(name).arguments(settings) == {
+        "region_name": settings.bedrock_region,
+        "max_tokens": settings.max_tokens,
+    }
+
+
+def test_the_open_weight_models_on_bedrock_keep_their_zero_temperature():
+    for name in ("bedrock_converse:qwen.qwen3-235b-a22b-2507-v1:0",
+                 "bedrock_converse:openai.gpt-oss-120b-1:0"):
+        settings = dataclasses.replace(_model_settings(), name=name)
+        assert adapter_for(name).arguments(settings)["temperature"] == 0
     assert adapter_for("nope:x") is None and adapter_for("no-prefix") is None
 
 
