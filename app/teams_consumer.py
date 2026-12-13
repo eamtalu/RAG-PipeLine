@@ -42,7 +42,7 @@ from app.settings import settings
 logger = logging.getLogger(__name__)
 
 
-async def _history_loop(stop: asyncio.Event) -> None:
+async def _purge_old_history_loop(stop: asyncio.Event) -> None:
     """Delete Ask conversation turns older than the retention, a batch at a time, every hour.
 
     Example, with a retention of 30 days and today 13 Dec:
@@ -92,7 +92,7 @@ async def _sync_teams_bindings_loop(stop: asyncio.Event) -> None:
             pass
 
 
-async def _snapshot_loop(stop: asyncio.Event) -> None:
+async def _publish_overview_loop(stop: asyncio.Event) -> None:
     """Rewrite the Overview page's numbers for every site of every bound customer, every minute.
 
     Example, customer "acme" with the site BRI:
@@ -134,12 +134,17 @@ async def _snapshot_loop(stop: asyncio.Event) -> None:
 
 
 def _require(value: str, name: str) -> str:
+    """The setting's value, or a stop at startup naming the setting that is missing.
+
+    ("https://queue", "TEAMS_SQS_QUEUE_URL") -> "https://queue" ;
+    ("", "TEAMS_SQS_QUEUE_URL") -> SystemExit "TEAMS_SQS_QUEUE_URL must be set to run ..."
+    """
     if not value:
         raise SystemExit(f"{name} must be set to run the Teams consumer")
     return value
 
 
-async def _access_loop(stop: asyncio.Event) -> None:
+async def _sync_access_rows_loop(stop: asyncio.Event) -> None:
     """Keep the edge's copy of who may do what in step with Postgres, every minute.
 
     Example, customer "acme" where an Admin made the person u-1 a Supervisor of BRI:
@@ -185,7 +190,7 @@ async def _access_loop(stop: asyncio.Event) -> None:
             pass
 
 
-async def _exec_loop(stop: asyncio.Event) -> None:
+async def _publish_executive_home_loop(stop: asyncio.Event) -> None:
     """Rewrite the executive Home (whole customer and each site by period), every five minutes.
 
     Example, customer "acme":
@@ -210,7 +215,7 @@ async def _exec_loop(stop: asyncio.Event) -> None:
             pass
 
 
-async def _detail_loop(stop: asyncio.Event) -> None:
+async def _publish_detail_pages_loop(stop: asyncio.Event) -> None:
     """Rewrite the heavier pages opened from Overview, every five minutes.
 
     Example, customer "acme" with the site BRI; each page is one edge item under pk="EYE#acme":
@@ -261,7 +266,7 @@ async def _detail_loop(stop: asyncio.Event) -> None:
             pass
 
 
-async def _advisories_loop(stop: asyncio.Event) -> None:
+async def _run_advisory_agents_loop(stop: asyncio.Event) -> None:
     """Run the advisory agents that are due and publish what they found, every 30 seconds.
 
     Example, customer "acme" at 10:00 when the Delivery agent (every 5 min) is due:
@@ -288,7 +293,7 @@ async def _advisories_loop(stop: asyncio.Event) -> None:
             pass
 
 
-async def _tasks_loop(stop: asyncio.Event) -> None:
+async def _run_due_tasks_loop(stop: asyncio.Event) -> None:
     """Fire the reminders and schedules that are due and hand their notifications on, every 30 s.
 
     Example, person u-1 of "acme" has the schedule "weekdays 09:00: how many picks are open?":
@@ -338,7 +343,7 @@ async def _tasks_loop(stop: asyncio.Event) -> None:
 SITES_SWEEP_SECONDS = 900.0
 
 
-async def _watches_loop(stop: asyncio.Event) -> None:
+async def _check_due_watches_loop(stop: asyncio.Event) -> None:
     """Check the watches that are due and publish each person's watchlist, every 30 seconds.
 
     Example, person u-1 of "acme" watches route BRI04:
@@ -383,6 +388,11 @@ async def _watches_loop(stop: asyncio.Event) -> None:
 
 
 async def _amain() -> None:
+    """Build the queue worker and run it beside the nine background loops until a stop signal.
+
+    (SIGTERM from systemd) -> every loop ends its current pass, questions in flight are
+    finished, the database pool is closed ; (a required setting is empty) -> SystemExit
+    """
     setup_logging()
     queue_url = _require(settings.teams_sqs_queue_url, "TEAMS_SQS_QUEUE_URL")
     poster = HttpAnswerPoster(_require(settings.teams_edge_answers_url, "TEAMS_EDGE_ANSWERS_URL"),
@@ -404,9 +414,10 @@ async def _amain() -> None:
             pass
     try:
         await asyncio.gather(consumer.run_forever(stop), _sync_teams_bindings_loop(stop),
-                             _snapshot_loop(stop), _history_loop(stop), _access_loop(stop),
-                             _exec_loop(stop), _advisories_loop(stop), _tasks_loop(stop),
-                             _watches_loop(stop), _detail_loop(stop))
+                             _publish_overview_loop(stop), _purge_old_history_loop(stop),
+                             _sync_access_rows_loop(stop), _publish_executive_home_loop(stop),
+                             _run_advisory_agents_loop(stop), _run_due_tasks_loop(stop),
+                             _check_due_watches_loop(stop), _publish_detail_pages_loop(stop))
     finally:
         await engine.dispose()
 
