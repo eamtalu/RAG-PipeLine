@@ -132,21 +132,29 @@ class TeamsQuestionHandler:
         """The confirmation of a command, with the follow-up work to start once it is posted.
 
         (add a watch) -> ok payload "Watching ..." ;
-        (a refused command) -> error payload "Could not record that: ..."
+        (a refused command) -> error payload "Could not record that: ..." ;
+        (a command that ran, but whose reply cannot be built) -> the error payload, and still
+        the follow-ups the command handed back
         """
+        # Step 1: Keep the follow-ups outside the try, so that work a command asked for is not
+        # lost when the reply itself fails afterwards (a block the answer contract refuses).
+        follow_ups: tuple = ()
         try:
             outcome = await run_command(job, run_query=run_task_query)
             # an access command answers with a line and a receipt, any other with a line only
             text = outcome if isinstance(outcome, str) else outcome.text
             blocks = [] if isinstance(outcome, str) else list(outcome.blocks)
             follow_ups = () if isinstance(outcome, str) else tuple(outcome.after_answer)
+            # Step 2: Build the reply last, because it is the one line here that can fail after
+            # the command has already done its work.
             payload = AnswerPayload(**base, status="ok", answer=text, blocks=blocks,
                                     answered_at=datetime.now(timezone.utc))
             return JobAnswer(payload, after_answer=follow_ups)
         except Exception as exc:  # noqa: BLE001 - a refused command is a sentence, never a crash
             logger.warning("Teams job %s: command %s refused: %s", job.job_id, job.command.kind, exc)
             return JobAnswer(AnswerPayload(**base, status="error",
-                                           answer=f"Could not record that: {exc}"))
+                                           answer=f"Could not record that: {exc}"),
+                             after_answer=follow_ups)
 
     async def _access_refusal(self, job: QuestionJob) -> str | None:
         """The sentence that refuses the person, or None when they may ask at the site in view.

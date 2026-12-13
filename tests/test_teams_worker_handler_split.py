@@ -150,11 +150,48 @@ async def test_the_real_handler_refuses_before_the_agent_and_returns_a_sentence(
     assert asked == [] and answered.after_answer == ()
 
 
-def test_the_entrypoint_builds_the_worker_from_the_real_ledger_and_the_real_handler():
-    # the same two objects `_amain` passes, on a fake queue: built, never started
-    built, _, _ = worker([], handler=entrypoint.steps.TeamsQuestionHandler(), ledger=entrypoint.TeamsRunLedger())
+async def test_the_real_startup_wires_the_real_ledger_and_handler_into_the_worker(monkeypatch):
+    # `_amain` itself runs, with AWS, the edge, the nine loops and the worker's polling replaced:
+    # nothing is received from a queue and nothing is posted
+    started: list = []
+    loops_started: list[str] = []
+    sqs_calls: list[tuple] = []
+
+    async def run_forever(self, stop):
+        started.append(self)
+
+    def loop_named(name):
+        async def loop(stop):
+            loops_started.append(name)
+        return loop
+
+    class Engine:
+        disposed = False
+
+        async def dispose(self):
+            Engine.disposed = True
+
+    loop_names = [name for name in vars(entrypoint) if name.startswith("_") and name.endswith("_loop")]
+    assert len(loop_names) == 9
+    for name in loop_names:
+        monkeypatch.setattr(entrypoint, name, loop_named(name))
+    monkeypatch.setattr(c.TeamsQuestionConsumer, "run_forever", run_forever)
+    monkeypatch.setattr(entrypoint, "setup_logging", lambda: None)
+    monkeypatch.setattr(entrypoint, "engine", Engine())
+    monkeypatch.setattr(entrypoint.boto3, "client", lambda *a, **kw: sqs_calls.append((a, kw)) or object())
+    monkeypatch.setattr(entrypoint.settings, "teams_sqs_queue_url", "https://sqs.test/queue")
+    monkeypatch.setattr(entrypoint.settings, "teams_edge_answers_url", "https://edge.test/internal/answers")
+    monkeypatch.setattr(entrypoint.settings, "teams_edge_shared_secret", "test-secret")
+
+    await entrypoint._amain()
+
+    assert len(started) == 1, "exactly one worker is built and started"
+    built = started[0]
     assert isinstance(built._ledger, TeamsRunLedger)
     assert isinstance(built._handler, teams_question_steps.TeamsQuestionHandler)
-    assert asyncio.iscoroutinefunction(built._handler.answer)
-    assert asyncio.iscoroutinefunction(built._ledger.claim) and asyncio.iscoroutinefunction(built._ledger.finish)
+    assert built._queue_url == "https://sqs.test/queue" and isinstance(built._poster, c.HttpAnswerPoster)
+    assert built._concurrency == entrypoint.settings.teams_consumer_concurrency
+    assert sorted(loops_started) == sorted(loop_names), "every background loop is started beside it"
+    assert len(sqs_calls) == 1 and sqs_calls[0][0] == ("sqs",)
+    assert Engine.disposed, "the database pool is closed when the process stops"
     assert callable(entrypoint.main), "python -m app.teams_consumer still has its entry"
