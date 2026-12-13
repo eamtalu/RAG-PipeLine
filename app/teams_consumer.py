@@ -406,7 +406,7 @@ async def _amain() -> None:
         sqs=sqs, queue_url=queue_url, poster=poster, ledger=TeamsRunLedger(),
         # The production handler: the worker calls its `answer(job)` once per question
         # (`TeamsQuestionHandler.answer` in app/teams_question_steps.py).
-        handler=TeamsQuestionHandler(),
+        question_handler=TeamsQuestionHandler(),
         concurrency=settings.teams_consumer_concurrency,
         visibility_seconds=settings.teams_sqs_visibility_seconds, wait_seconds=settings.teams_sqs_wait_seconds,
         run_timeout_seconds=settings.analytics_agent_run_timeout_seconds)

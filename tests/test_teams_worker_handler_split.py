@@ -28,7 +28,7 @@ Q = "https://sqs.test/queue"
 def worker(bodies, *, handler, ledger=None, poster=None, concurrency=2):
     sqs, poster = FakeSqs(bodies), poster or FakePoster()
     built = c.TeamsQuestionConsumer(sqs=sqs, queue_url=Q, poster=poster, ledger=ledger or StubRunLedger(),
-                                    handler=handler, concurrency=concurrency, visibility_seconds=30,
+                                    question_handler=handler, concurrency=concurrency, visibility_seconds=30,
                                     wait_seconds=0)
     return built, sqs, poster
 
@@ -188,7 +188,7 @@ async def test_the_real_startup_wires_the_real_ledger_and_handler_into_the_worke
     assert len(started) == 1, "exactly one worker is built and started"
     built = started[0]
     assert isinstance(built._ledger, TeamsRunLedger)
-    assert isinstance(built._handler, teams_question_steps.TeamsQuestionHandler)
+    assert isinstance(built._question_handler, teams_question_steps.TeamsQuestionHandler)
     assert built._queue_url == "https://sqs.test/queue" and isinstance(built._poster, c.HttpAnswerPoster)
     assert built._concurrency == entrypoint.settings.teams_consumer_concurrency
     assert sorted(loops_started) == sorted(loop_names), "every background loop is started beside it"

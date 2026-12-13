@@ -219,7 +219,7 @@ td:first-child{white-space:nowrap}
 
 <section class="panel">
   <h2>The one idea that unlocks it</h2>
-  <p style="max-width:72ch">Two classes, two jobs. The queue worker <b>delivers</b>: receive, claim, store, post, delete. The handler <b>decides</b>: refuse, run a command, answer directly, or run the agent. They meet in one line of the worker, <code>answered = await self._handler.answer(job)</code>. Inside the agent, <code>GroundedAgent._run()</code> is the second decision point: decline, loop over tools, retry once, or keep only what was verified.</p>
+  <p style="max-width:72ch">Two classes, two jobs. The queue worker <b>delivers</b>: receive, claim, store, post, delete. The handler <b>decides</b>: refuse, run a command, answer directly, or run the agent. They meet in one line of the worker, <code>answered = await self._question_handler.answer(job)</code>. Inside the agent, <code>GroundedAgent._run()</code> is the second decision point: decline, loop over tools, retry once, or keep only what was verified.</p>
   <h2 style="margin-top:14px">Three breakpoints that show one question end to end</h2>
   <div class="tw"><table>
     <thead><tr><th>Breakpoint</th><th>Where</th><th>What you see</th></tr></thead>
@@ -232,13 +232,13 @@ td:first-child{white-space:nowrap}
   <p class="sub" style="margin-top:8px">Line numbers are those of pull request #185 (13 Dec 2026).</p>
 
   <h2 style="margin-top:14px">The handoff, line by line: where the handler comes from</h2>
-  <p style="max-width:72ch">The worker only knows a role, <code>QuestionHandler</code> (anything with <code>answer(job)</code>). Which object plays that role is decided once, at startup. Follow these five lines in order.</p>
+  <p style="max-width:72ch">The worker only knows a role: its field <code>_question_handler</code>, typed as <code>QuestionHandler</code> (anything with <code>answer(job)</code>). Who fills the role is decided once, at startup: in production it is <code>TeamsQuestionHandler()</code>. Follow these five lines in order.</p>
   <div class="tw"><table>
     <thead><tr><th>#</th><th>Where</th><th>What the line does</th></tr></thead>
     <tbody>
       <tr><td>1</td><td><code>app/teams_consumer.py:32</code></td><td><code>from app.teams_question_steps import TeamsQuestionHandler</code>: the production handler is imported by name.</td></tr>
-      <tr><td>2</td><td><code>app/teams_consumer.py:409</code></td><td><code>handler=TeamsQuestionHandler()</code> inside <code>_amain()</code>: one handler object is built and given to the worker.</td></tr>
-      <tr><td>3</td><td><code>app/services/teams/consumer.py:362</code></td><td><code>answered = await self._handler.answer(job)</code>: the worker calls it once per question. <code>self._handler</code> is the object from line 2.</td></tr>
+      <tr><td>2</td><td><code>app/teams_consumer.py:409</code></td><td><code>question_handler=TeamsQuestionHandler()</code> inside <code>_amain()</code>: one handler object is built and given to the worker.</td></tr>
+      <tr><td>3</td><td><code>app/services/teams/consumer.py:362</code></td><td><code>answered = await self._question_handler.answer(job)</code>: the worker calls it once per question. <code>self._question_handler</code> is the object from line 2.</td></tr>
       <tr><td>4</td><td><code>app/teams_question_steps.py:82</code></td><td><code>async def answer(self, job)</code> of <code>TeamsQuestionHandler</code> (class at <code>:67</code>): where step into (F7) lands.</td></tr>
       <tr><td>5</td><td><code>app/services/teams/consumer.py:128</code></td><td><code>class QuestionHandler(Protocol)</code>: the role itself. A test passes a fake that has the same <code>answer(job)</code>, which is why the worker can be tested without the agent.</td></tr>
     </tbody>
@@ -415,7 +415,7 @@ td:first-child{white-space:nowrap}
 <!-- 1 -->
 <article class="card">
   <header><span class="num">1</span><h3>TeamsQuestionConsumer</h3><span class="file">app/services/teams/consumer.py &middot; run_ledger.py</span></header>
-  <p class="intent">The queue worker. Delivery only: it takes a message off the queue, makes sure it is answered exactly once, posts the answer and deletes the message. It does not know what a good answer is. For that it makes one call, <code>self._handler.answer(job)</code>.</p>
+  <p class="intent">The queue worker. Delivery only: it takes a message off the queue, makes sure it is answered exactly once, posts the answer and deletes the message. It does not know what a good answer is. For that it makes one call, <code>self._question_handler.answer(job)</code>.</p>
   <div class="cols">
     <div>
       <h2>Methods</h2>
@@ -447,7 +447,7 @@ td:first-child{white-space:nowrap}
   </div>
 </article>
 
-<div class="handoff">hands over with <b>answered = await self._handler.answer(job)</b> &darr;</div>
+<div class="handoff">hands over with <b>answered = await self._question_handler.answer(job)</b> &darr;</div>
 
 <!-- 2 -->
 <article class="card">

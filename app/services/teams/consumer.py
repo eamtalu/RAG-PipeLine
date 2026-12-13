@@ -217,12 +217,12 @@ class TeamsQuestionConsumer:
         then the SQS message is deleted
 
     Read the methods in this order: `run_forever` -> `poll_once` -> `process_message` ->
-    `_process_job`, which hands over with `self._handler.answer(job)`.
+    `_process_job`, which hands over with `self._question_handler.answer(job)`.
     The worker owns the message and the run ledger; what the answer is, the handler decides.
     """
 
     def __init__(self, *, sqs: SqsClient, queue_url: str, poster: AnswerPoster, ledger: RunLedger,
-                 handler: QuestionHandler,
+                 question_handler: QuestionHandler,
                  concurrency: int, visibility_seconds: int, wait_seconds: int = 20,
                  heartbeat_seconds: float | None = None, clock: Callable[[], float] = time.monotonic,
                  run_timeout_seconds: float | None = None):
@@ -236,7 +236,7 @@ class TeamsQuestionConsumer:
             raise ValueError(f"run_timeout_seconds ({run_timeout_seconds}) must be below "
                              f"visibility_seconds ({visibility_seconds})")
         self._sqs, self._queue_url, self._poster = sqs, queue_url, poster
-        self._ledger, self._handler = ledger, handler
+        self._ledger, self._question_handler = ledger, question_handler
         self._semaphore = asyncio.Semaphore(concurrency)
         self._concurrency = concurrency
         self._visibility, self._wait, self._clock = visibility_seconds, wait_seconds, clock
@@ -356,10 +356,10 @@ class TeamsQuestionConsumer:
             # Step 2: Hand the job to the handler, then store its answer before posting it, so
             # that a post the edge never received is replayed from the ledger on redelivery
             # instead of being computed again.
-            # In production `self._handler` is the `TeamsQuestionHandler()` that `_amain` in
-            # app/teams_consumer.py passes in, so this call enters
+            # `question_handler` is the role; in production `_amain` in app/teams_consumer.py
+            # fills it with `TeamsQuestionHandler()`, so this call enters
             # `TeamsQuestionHandler.answer` in app/teams_question_steps.py; a test passes a fake.
-            answered = await self._handler.answer(job)
+            answered = await self._question_handler.answer(job)
             payload = answered.payload
             payload.duration_seconds = round(self._clock() - started, 1)
             await self._ledger.finish(job, payload)
