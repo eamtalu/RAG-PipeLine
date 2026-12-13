@@ -151,6 +151,11 @@ async def _admit(admission: Admission, context: ExecutionContext) -> tuple[str |
 
 
 async def _release(admission: Admission, context: ExecutionContext) -> None:
+    """Give the run's quota slot back; a store that fails is logged, the row expires anyway.
+
+    (acme's run r1 holds 1 of 4 slots) -> acme holds 0 ; (a raising store) -> one
+    agent.release_failed line, the answer is still returned
+    """
     try:
         await admission.release(tenant=context.tenant, trace_id=context.trace_id)
     except Exception:  # noqa: BLE001 - the row expires by its deadline anyway
@@ -160,7 +165,11 @@ async def _release(admission: Admission, context: ExecutionContext) -> None:
 
 
 def _refused(context: ExecutionContext, request: AgentRequest, reason: str) -> AgentResult:
-    """The declined result of a refused run, with its trace record, built without a profile."""
+    """The declined result of a refused run, with its trace record, built without a profile.
+
+    (acme over its hourly limit, reason "tenant_per_hour") -> AgentResult(stop_reason="declined",
+    declined="quota_tenant_per_hour", answer=the fixed sentence for that limit), no model call
+    """
     result = AgentResult(
         answer=QUOTA_REFUSALS[reason],
         stop_reason="declined",

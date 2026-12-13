@@ -30,7 +30,16 @@ RETRY_BASE_SECONDS = 0.5
 
 
 class ProviderGuard:
-    """The guard of one provider; `state` is closed, open or half_open."""
+    """The guard of one provider; `state` is closed, open or half_open.
+
+    Example, the provider "bedrock" with breaker_failures=3 and a 30 s cool-down:
+        3 calls fail in a row   -> state "open", the router skips bedrock for new runs
+        30 s later              -> state "half_open", one call may probe it
+        the probe answers       -> state "closed", failures back to 0
+        the probe fails         -> "open" again for another 30 s
+    It also caps the calls in flight (the bulkhead), so one slow provider cannot hold every
+    worker slot.
+    """
 
     def __init__(
         self,
@@ -140,6 +149,11 @@ class ProviderGuard:
                     usage=usage)
 
     def _record_failure(self, kind: str, error: BaseException) -> None:
+        """Count one failed call and open the breaker when the limit is reached.
+
+        (limit 3, failures 2 -> 3) -> state "open", one agent.breaker line ;
+        (limit 3, failures 0 -> 1) -> still closed ; (a failed probe while half_open) -> open again
+        """
         self.failures += 1
         logger.warning(
             "agent.model.failed provider=%s kind=%s error=%s: %s",
@@ -155,6 +169,7 @@ class ProviderGuard:
                 logger.warning("agent.breaker provider=%s state=open", self.provider)
 
     def _record_success(self) -> None:
+        """Close the breaker and forget the failures: (half_open, the probe answered) -> closed."""
         if self.opened_at is not None:
             logger.info("agent.breaker provider=%s state=closed", self.provider)
         self.failures, self.opened_at = 0, None

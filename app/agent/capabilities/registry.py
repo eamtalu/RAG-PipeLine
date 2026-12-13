@@ -58,7 +58,15 @@ def over_limit_reply(name: str, limit: int) -> str:
 
 
 class ToolRegistry:
-    """Holds every namespace; a profile reaches only the tools of the namespaces it lists."""
+    """Holds every namespace; a profile reaches only the tools of the namespaces it lists.
+
+    Example, the registry of the Teams consumer holds five namespaces:
+        logs, analytics, logspace, presentation, actions
+    The analytics profile lists some of them; `bind` gives a run only those tools, each wrapped
+    so that the tenant comes from the run's context and every call lands on the run's trace:
+        model calls aggregate_releases(site="BRI") -> the runner reads for tenant "acme"
+        whatever the arguments say -> result returned, one trace entry, one agent.tool log line
+    """
 
     def __init__(self, namespaces: Iterable[Namespace] = ()):
         self._namespaces: dict[str, Namespace] = {}
@@ -72,6 +80,7 @@ class ToolRegistry:
         self._namespaces[namespace.name] = namespace
 
     def namespaces(self) -> tuple[str, ...]:
+        """The registered names in order: (logs, then analytics) -> ("logs", "analytics")."""
         return tuple(self._namespaces)
 
     def offered(self, selected: Sequence[str]) -> tuple[ToolSpec, ...]:
@@ -160,7 +169,13 @@ class ToolRegistry:
         counts: dict[str, int] | None = None,
     ):
         """The runner `wrap_tool` calls: tenant from the context, the spec's cap, one log line,
-        one entry on the run's trace."""
+        one entry on the run's trace.
+
+        (aggregate_releases, args site="BRI") -> the rows as a JSON string ;
+        (a tool with timeout 20 s that hangs) -> '{"error": "... did not finish within 20s ..."}' ;
+        (show_table a second time, limit 1) -> a refusal the model reads, nothing drawn ;
+        (show_table a third time) -> ToolLoopStopped, the draft ends with what was drawn
+        """
 
         async def run(name: str, args: Mapping[str, Any]) -> str:
             # Step 0: A tool with a limit is not run past it. The first call too many is told

@@ -34,6 +34,11 @@ class GuardedRunnable(Runnable[LanguageModelInput, AIMessage]):
     async def ainvoke(
         self, input: LanguageModelInput, config: RunnableConfig | None = None, **kwargs: Any
     ) -> AIMessage:
+        """One model turn of the tool loop, run under the provider's guard.
+
+        (the messages so far) -> AIMessage with the next tool call or the answer ;
+        (the provider hangs past the timeout) -> ModelCallTimeout
+        """
         return await self.guard.call(
             lambda: self.inner.ainvoke(input, config, **kwargs),
             timeout_seconds=self.timeout_seconds,
@@ -59,6 +64,11 @@ class GuardedChatModel(BaseChatModel):
         return ChatResult(generations=[ChatGeneration(message=message)])
 
     async def _agenerate(self, messages: list[BaseMessage], stop=None, run_manager=None, **kwargs):
+        """One call of the model without tools (the topic gate uses it), under the guard.
+
+        ([system prompt, "Message: thanks"]) -> ChatResult holding the reply "meta", and one
+        on_call report (provider, model, ms, ok, usage)
+        """
         message = await self.guard.call(
             lambda: self.inner.ainvoke(messages, stop=stop, **kwargs),
             timeout_seconds=self.timeout_seconds,
