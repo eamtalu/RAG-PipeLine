@@ -31,6 +31,8 @@ _ORDINAL = re.compile(r"^\s*\d+\.\s", re.M)
 _TABLE_LINE = re.compile(r"^\s*\|.*\|\s*$", re.M)
 _LIST_LINE = re.compile(r"^\s*(?:\d+\.|[-*•])\s+.*$", re.M)
 _RESULT_NUMBER = re.compile(r"-?\d+(?:\.\d+)?")
+#: A record id (a UUID); its digits are never data (chunk 332).
+_UUID = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
 #: A thousands-grouped number inside a tool result ("777 – 1,042"), read whole for the guard's pool.
 _GROUPED_NUMBER = re.compile(r"(?<![\d,])-?\d{1,3}(?:,\d{3})+(?:\.\d+)?(?![\d,])")
 
@@ -65,12 +67,17 @@ def numbers_in_results(results: list[str]) -> set[Decimal]:
 
     >>> sorted(n for n in numbers_in_results(['{"range": "777 to 1,042"}']) if n > 0)
     [Decimal('1'), Decimal('42'), Decimal('777'), Decimal('1042')]
+    >>> Decimal(4812) in numbers_in_results(['{"id": "3f4812a0-1d2c-4b5a-9e8f-0a1b2c3d4e5f"}'])
+    False
     """
     out: set[Decimal] = set()
-    for text in results:
-        # Step 1: the parts as before, so nothing that was grounded stops being grounded
+    for raw in results:
+        # Step 1: take the record ids out first (chunk 332), because the digits inside a random id
+        # ("3f4812a0-...") are not data, and counting them let an invented "4,812" through
+        text = _UUID.sub(" ", raw)
+        # Step 2: the parts as before, so nothing that was grounded stops being grounded
         tokens = [m.group(0) for m in _RESULT_NUMBER.finditer(text)]
-        # Step 2: "1,042" whole too, otherwise a figure a tool wrote for people is never grounded
+        # Step 3: "1,042" whole too, otherwise a figure a tool wrote for people is never grounded
         tokens += [m.group(0) for m in _GROUPED_NUMBER.finditer(text)]
         for token in tokens:
             d = _decimal(token)
