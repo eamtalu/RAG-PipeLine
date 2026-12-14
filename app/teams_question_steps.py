@@ -12,7 +12,9 @@ It sits beside the entrypoint, not under app/services, because it imports the ag
 only a channel may (tests/test_agent_layout_chunk153.py).
 """
 
+import asyncio
 import logging
+import re
 from datetime import datetime, timezone
 from decimal import Decimal
 
@@ -34,7 +36,7 @@ from app.services.analytics_agent.namespaces import (actions_namespace, analytic
 from app.services.groups import store as groups_store
 from app.services.logspace_agent.namespaces import logspace_namespace
 from app.services.tasks import scope as routine_scope
-from app.services.teams import history
+from app.services.teams import history, titles
 from app.services.teams.commands import run_command
 from app.services.teams.consumer import (CUSTOMER_MISMATCH, CUSTOMER_NOT_READY, MODEL_UNAVAILABLE,
                                          JobAnswer, cited_transaction_ids, failure_message)
@@ -473,9 +475,13 @@ async def record_exchange(job: QuestionJob, payload: AnswerPayload) -> None:
             job.conversation_id, job.customer_code, question=job.question, answer=payload.answer,
             job_id=job.job_id, details=history.details_from(job, payload))
         # the thread's header: created on the first question, bumped on every later one (step 6b)
-        await TeamsConversationRepository(db).touch_conversation(
+        header = await TeamsConversationRepository(db).touch_conversation(
             job.customer_code, job.conversation_id, sender_object_id=job.sender_object_id,
             title=job.question, site_id=job.site_id, now=now)
+        # chunk 330: a new conversation gets its short title once, in the background, so the
+        # answer is never held up by the extra model call
+        if header.turn_count == 1 and settings.teams_short_titles:
+            start_retitle(job, payload)
         # the mirror is a nicety: a failed write is logged, the answer is already stored and posted
         mirror = mirror_writer()
         if mirror is None:
@@ -488,6 +494,48 @@ async def record_exchange(job: QuestionJob, payload: AnswerPayload) -> None:
                 limit=settings.teams_history_entries)
         except Exception:
             logger.exception("teams.history_mirror_failed job=%s", job.job_id)
+
+
+#: chunk 330: the title tasks still running, kept so none is collected before it ends
+_TITLE_TASKS: set[asyncio.Task] = set()
+
+
+def first_sentence(answer: str) -> str:
+    """The answer's first sentence without its bold marks, for the title's prompt.
+
+    >>> first_sentence("**8 products were short today.** Mushroom was the biggest gap.")
+    '8 products were short today.'
+    """
+    plain = answer.replace("**", "").strip()
+    match = re.match(r"(.+?[.!?])(\s|$)", plain, re.S)
+    return (match.group(1) if match else plain.split("\n", 1)[0]).strip()
+
+
+def start_retitle(job: QuestionJob, payload: AnswerPayload) -> None:
+    """Start the short title of a new conversation in the background; its failure is only logged.
+
+    (first answer of conv-7) -> one task that titles conv-7 and mirrors the history again
+    """
+    async def mirror_again() -> None:
+        mirror = mirror_writer()
+        if mirror is None:
+            return
+        async with async_session() as db:
+            await history.mirror_user_history(
+                db, mirror, job.customer_code, job.sender_object_id, now=history.utc_now(),
+                retention_days=settings.teams_history_retention_days,
+                limit=settings.teams_history_entries)
+
+    async def run() -> None:
+        try:
+            await titles.retitle_conversation(job.customer_code, job.conversation_id, question=job.question,
+                                              headline=first_sentence(payload.answer), after=mirror_again)
+        except Exception:
+            logger.exception("titles.failed conversation=%s", job.conversation_id)
+
+    task = asyncio.create_task(run())
+    _TITLE_TASKS.add(task)
+    task.add_done_callback(_TITLE_TASKS.discard)
 
 
 _MIRROR: list = []  # the one mirror writer of this process, built on first use

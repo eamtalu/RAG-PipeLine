@@ -501,6 +501,7 @@ class Settings(BaseSettings):
     teams_sqs_visibility_seconds: int = 600       # must exceed the slowest agent run; extended while running
     teams_sqs_wait_seconds: int = 20              # long-poll wait (SQS max)
     teams_history_turns: int = 6                  # prior turns replayed to the agent (3 exchanges)
+    teams_short_titles: bool = True               # chunk 330: a new conversation gets a short title
     # --- Agent admission (step 16): shared counters in Postgres, enforced by the gateway for every
     # channel. The hourly numbers equal the Teams edge's, which refuses first for Teams; the web
     # has only these. Per-tenant overrides come with the tenant knowledge table.

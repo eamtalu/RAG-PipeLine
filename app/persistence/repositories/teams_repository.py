@@ -223,6 +223,21 @@ class TeamsConversationRepository:
         await self.db.commit()
         return row
 
+    async def try_set_title(self, customer_code: str, conversation_id: str, *, was: str,
+                            title: str) -> bool:
+        """Replace the conversation's title only while it is still `was`; whether it changed.
+
+        (title "whcih products…", was the same) -> True, title set ; (renamed since) -> False, untouched
+        """
+        result = await self.db.execute(
+            update(TeamsConversation)
+            .where(TeamsConversation.customer_code == customer_code,
+                   TeamsConversation.conversation_id == conversation_id,
+                   TeamsConversation.title == was)
+            .values(title=title[:200]))
+        await self.db.commit()
+        return (result.rowcount or 0) > 0
+
     async def user_conversations(self, customer_code: str, sender_object_id: str, *, since: datetime,
                                  limit: int) -> list[TeamsConversation]:
         """One person's conversations with a turn since the moment, most recent first."""
