@@ -152,10 +152,11 @@ async def test_the_stock_agent_flags_counts_that_disagree_with_the_system():
         findings = await stock_agent.run(db, CC, NOW, TZ)
     by_key = {f.dedup_key: f for f in findings}
     assert set(by_key) == {"count:104568:A-01-02:BRI", "count:200100:B-07-01:BRI"}
-    assert by_key["count:104568:A-01-02:BRI"].severity == "high"  # half the balance is gone
+    # chunk 335: half the balance is gone, but the item's unit is not known, so medium at most
+    assert by_key["count:104568:A-01-02:BRI"].severity == "medium"
     assert by_key["count:104568:A-01-02:BRI"].title == "Item 104568 at A-01-02: counted 2, system 4"
-    assert by_key["count:104568:A-01-02:BRI"].evidence == "Quick Stock Count at 08:00 · gap -2 units · 50% of the balance"
-    assert by_key["count:200100:B-07-01:BRI"].evidence == "Quick Stock Count at 08:30 · gap -13.33 units · 100% of the balance"
+    assert by_key["count:104568:A-01-02:BRI"].evidence == "Quick Stock Count at 08:00 · 2 units short · 50% of the balance"
+    assert by_key["count:200100:B-07-01:BRI"].evidence == "Quick Stock Count at 08:30 · 13.33 units short · 100% of the balance"
     assert by_key["count:200100:B-07-01:BRI"].title == "Item 200100 at B-07-01 counted empty, system has 13.33"
     # chunk 325: a recount comes first; a correction only if the recount confirms the gap
     assert by_key["count:200100:B-07-01:BRI"].recommended == (
@@ -164,10 +165,12 @@ async def test_the_stock_agent_flags_counts_that_disagree_with_the_system():
     # carries its own sign and the share is None when the balance is zero.
     assert by_key["count:104568:A-01-02:BRI"].source == {
         "kind": "count", "item": "104568", "location": "A-01-02",
-        "counted": "2", "balance": "4", "gap": "-2", "share": "0.5", "empty": False}
+        "counted": "2", "balance": "4", "gap": "-2", "share": "0.5", "empty": False,
+        "unit": None, "level_reason": "Medium at most: the unit of this item is not known"}
     assert by_key["count:200100:B-07-01:BRI"].source == {
         "kind": "count", "item": "200100", "location": "B-07-01",
-        "counted": "0", "balance": "13.33", "gap": "-13.33", "share": "1", "empty": True}
+        "counted": "0", "balance": "13.33", "gap": "-13.33", "share": "1", "empty": True,
+        "unit": None, "level_reason": "High: counted empty, the system has 13.33 units"}
 
 
 async def test_the_location_agent_counts_the_picks_that_found_a_slot_empty_today():

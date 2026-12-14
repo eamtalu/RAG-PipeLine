@@ -131,7 +131,8 @@ async def test_brighton_and_london_counts_at_the_same_location_code_are_two_find
         # Step 1: both are stored, each on its own row at its own site, so neither overwrites the other
         await store.reconcile(db, CC, "stock", findings, now=NOW)
         rows = (await db.execute(select(Advisory).where(Advisory.customer_code == CC, Advisory.kind == "count_gap"))).scalars().all()
-        assert sorted((r.site_id, r.severity) for r in rows) == [("BRI", "high"), ("LON", "high")]
+        # chunk 335: BRI is 2 of 4 with no known unit, so medium at most; LON counted empty
+        assert sorted((r.site_id, r.severity) for r in rows) == [("BRI", "medium"), ("LON", "high")]
         await db.rollback()
 
 

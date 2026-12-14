@@ -1,0 +1,115 @@
+"""Chunk 335: a stock issue's level follows the size of the gap in the item's own unit.
+
+Pinned here
+-----------
+    unit      the basic unit comes from the item description lookup of the count's own company
+    levels    two cases short is high, 2 kg medium, a small each gap low, rounding dust nothing
+    empty     a location counted empty with real stock stays high in any unit
+    unknown   an item with no known unit is medium at most, unless it counted empty
+    reason    every finding carries its unit and the sentence that explains its level
+    releases  an item short on several releases is levelled by how many
+"""
+import uuid
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+import pytest
+from sqlalchemy import delete
+
+from app.config.database import async_session
+from app.persistence.models.analytics_fact import AnalyticsFact
+from app.persistence.models.analytics_lookup import AnalyticsLookupValue
+from app.persistence.models.customer import Customer
+from app.services.advisories.agents import stock as stock_agent
+
+CC = "test_c335"
+TZ = ZoneInfo("Europe/London")
+NOW = datetime(2026, 12, 14, 9, 0, tzinfo=timezone.utc)
+BEGINNING = datetime(2000, 1, 1, tzinfo=timezone.utc)
+
+
+async def _wipe() -> None:
+    async with async_session() as db:
+        for model in (AnalyticsFact, AnalyticsLookupValue):
+            await db.execute(delete(model).where(model.customer_code == CC))
+        await db.execute(delete(Customer).where(Customer.customer_code == CC))
+        await db.commit()
+
+
+@pytest.fixture(autouse=True)
+async def _customer():
+    await _wipe()
+    async with async_session() as db:
+        db.add(Customer(customer_code=CC, display_name="C335", timezone="Europe/London"))
+        await db.commit()
+    yield
+    await _wipe()
+
+
+def _count(item: str, location: str, counted: str, balance: str, company: str = "915") -> AnalyticsFact:
+    when = NOW - timedelta(minutes=30)
+    return AnalyticsFact(
+        id=uuid.uuid4(), customer_code=CC, source_transaction_id=uuid.uuid4(),
+        source_started_at=when, source_version_hash=uuid.uuid4().hex[:8], revision=1,
+        event_time=when, business_date=when.astimezone(TZ).date(), method="ReportCount",
+        status="success", transaction_name="Quick Stock Count", company=company, warehouse="BRI",
+        item_number=item, user_name="COUNTER1", created_at=when,
+        attributes={"Location": location, "CountedQuantity": counted, "BalanceQuantity": balance})
+
+
+def _unit(item: str, unit: str, company: str = "915") -> AnalyticsLookupValue:
+    return AnalyticsLookupValue(customer_code=CC, company=company, lookup="item description", key=item,
+                                attribute="basic_uom", value=unit, valid_from=BEGINNING,
+                                first_seen_at=BEGINNING, last_seen_at=BEGINNING)
+
+
+async def _findings(*rows) -> dict[str, object]:
+    async with async_session() as db:
+        db.add_all(rows)
+        await db.commit()
+        found = await stock_agent.run(db, CC, NOW, TZ)
+    return {f.source["item"]: f for f in found if f.kind == "count_gap"}
+
+
+async def test_the_gap_is_judged_in_the_items_own_unit():
+    found = await _findings(
+        _count("1", "A01A", "8", "10"), _unit("1", "CS"),       # 2 cases short
+        _count("2", "A02A", "8", "10"), _unit("2", "KG"),       # 2 kg short
+        _count("3", "A03A", "7", "10"), _unit("3", "EA"),       # 3 each short
+        _count("4", "A04A", "199", "200"), _unit("4", "CS"))    # 1 case short of 200
+    assert {item: f.severity for item, f in found.items()} == {
+        "1": "high", "2": "medium", "3": "low", "4": "medium"}
+    assert found["1"].source["unit"] == "CS"
+    assert found["1"].source["level_reason"] == "High: 2 cases or more"
+    assert "2 cases short" in found["1"].evidence
+
+
+async def test_rounding_dust_is_not_an_issue_and_an_empty_location_is_high_in_any_unit():
+    found = await _findings(
+        _count("5", "B01A", "0", "0.000001"), _unit("5", "KG"),
+        _count("6", "B02A", "0", "1"), _unit("6", "EA"))
+    assert "5" not in found
+    assert (found["6"].severity, found["6"].source["level_reason"]) == (
+        "high", "High: counted empty, the system has 1 each")
+
+
+async def test_an_item_with_no_known_unit_is_medium_at_most():
+    found = await _findings(
+        _count("7", "C01A", "2", "40"),                         # 95% short, unit unknown
+        _count("8", "C02A", "40", "2", company="920"), _unit("8", "EA", company="915"))
+    assert (found["7"].severity, found["7"].source["unit"]) == ("medium", None)
+    assert found["7"].source["level_reason"] == "Medium at most: the unit of this item is not known"
+    # another company's unit for the same item number is not this company's
+    assert found["8"].source["unit"] is None
+
+
+async def test_an_item_short_on_several_releases_is_levelled_by_how_many(monkeypatch):
+    async def releases(_db, _spec, _customer):
+        return {"rows": [{"dimensions": ["104568", "Ginger", "BRI", "915"], "rows": 26, "shortfall": "-30"},
+                         {"dimensions": ["104569", "Basil", "BRI", "915"], "rows": 3, "shortfall": "-2"}]}
+
+    monkeypatch.setattr(stock_agent, "aggregate_releases", releases)
+    async with async_session() as db:
+        found = {f.source["item"]: f for f in await stock_agent.run(db, CC, NOW, TZ)}
+    assert (found["104568"].severity, found["104569"].severity) == ("high", "low")
+    assert found["104568"].source["level_reason"] == "High: short on 10 releases or more"

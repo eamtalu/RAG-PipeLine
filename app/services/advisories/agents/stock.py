@@ -1,9 +1,10 @@
 """The Stock controller agent (step 9): the stock counts the handhelds report (Quick Stock Count,
 `ReportCount`) carry the counted quantity and the system balance; a count that disagrees with
-the system by at least two units and a tenth is a finding (HIGH when the location counted empty
-or the gap is a quarter or more; a one-unit slip is noise, the first live run showed fifty of
-them). An item short on several releases this week is a second kind of finding, per site. Both
-read the facts the pipeline already keeps; nothing is estimated.
+the system is a finding. Its level follows the size of the gap in the item's basic unit, learned
+by the item description lookup (chunk 335, `advisories/levels.py`): 2 cases short is high, 2 kg
+medium, a few each low, rounding dust nothing, and a location counted empty with real stock is
+high in any unit. An item short on several releases this week is a second kind of finding, per
+site, levelled by how many releases. Both read the facts the pipeline already keeps.
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.persistence.models.analytics_fact import AnalyticsFact
-from app.services.advisories import kinds
+from app.services.advisories import kinds, levels
 from app.services.advisories.registry import Finding
 from app.services.analytics import lookup_store
 from app.services.analytics.settle_reads import ReadProblem, UnknownSettlement
@@ -26,7 +27,6 @@ COUNT_METHOD = "ReportCount"
 LOOKBACK_HOURS = 24
 MIN_GAP_UNITS = Decimal("2")
 MIN_GAP_SHARE = Decimal("0.10")
-HIGH_GAP_SHARE = Decimal("0.25")
 CHRONIC_RELEASES = 3
 #: A release short by less than this many units is rounding dust, not a short (chunk 325: on live
 #: data LIME was short by 0.00004 on each of 9 releases and raised as an item short this week).
@@ -34,6 +34,8 @@ SHORT_TOLERANCE = "0.01"
 #: The company comes last, so the positions the existing readers use do not move (chunk 231).
 ITEM_GROUP = ["item_number", "lookup:item description.ItemDescription", "warehouse", "company"]
 DESCRIPTION_LOOKUP, DESCRIPTION_ATTRIBUTE = "item description", "ItemDescription"
+#: chunk 335: the item's basic unit (CS, EA, KG), learned from the live balance calls
+UNIT_ATTRIBUTE = "basic_uom"
 
 
 def _dec(value) -> Decimal | None:
@@ -169,6 +171,28 @@ async def descriptions_of(db: AsyncSession, customer_code: str, items: set[str],
     return out
 
 
+async def units_of(db: AsyncSession, customer_code: str, counts: list[dict], at: datetime) -> dict[tuple, str]:
+    """The basic unit of each counted item, by (company, item); items without a known unit are absent.
+
+    (counts of 104568 at 915 and at 920, lookup knows 915's 104568 = KG) -> {("915", "104568"): "KG"}
+    """
+    out: dict[tuple, str] = {}
+    by_company: dict[str | None, set[str]] = {}
+    for c in counts:
+        by_company.setdefault(c["company"], set()).add(str(c["item"]))
+    # Step 1: Ask per company, because an item number is a company's own and another company's
+    # unit for the same number would judge the gap in the wrong unit (chunk 292)
+    for company, items in by_company.items():
+        resolver = await lookup_store.resolver(db, customer_code, {DESCRIPTION_LOOKUP: items},
+                                               attributes=[(DESCRIPTION_LOOKUP, UNIT_ATTRIBUTE)],
+                                               company=company)
+        for item in items:
+            unit = resolver.value(DESCRIPTION_LOOKUP, item, UNIT_ATTRIBUTE, at)
+            if unit:
+                out[(company, item)] = unit.strip().upper()
+    return out
+
+
 async def run(db: AsyncSession, customer_code: str, now: datetime, tz: ZoneInfo) -> list[Finding]:
     findings: list[Finding] = []
     # Step 1: Count variances, from the latest count per warehouse, item and location in the last
@@ -177,42 +201,53 @@ async def run(db: AsyncSession, customer_code: str, now: datetime, tz: ZoneInfo)
     # because a supervisor reads "Ginger (104568)" and not a number
     counts = await latest_counts(db, customer_code, now - timedelta(hours=LOOKBACK_HOURS))
     names = await descriptions_of(db, customer_code, {str(c["item"]) for c in counts}, now)
+    # Step 2: Level each gap in the item's own unit (chunk 335), because 2 kg of loose apples
+    # and 2 missing cases are not the same problem; a gap the rule calls noise or dust is skipped
+    units = await units_of(db, customer_code, counts, now)
     for c in counts:
-        v = variance_of(c["counted"], c["balance"])
-        if v is None:
-            continue
-        gap, share = v
         counted, balance = _dec(c["counted"]), _dec(c["balance"])
-        empty = counted == 0 and (balance or 0) > 0
-        severity = "high" if empty or (share is not None and share >= HIGH_GAP_SHARE) else "medium"
+        if counted is None or balance is None:
+            continue
+        unit = units.get((c["company"], str(c["item"])))
+        level = levels.count_level(counted, balance, unit)
+        if level is None:
+            continue
+        gap = counted - balance
+        share = (abs(gap) / balance) if balance > 0 else None
+        empty = counted == 0 and balance > 0
         when = c["at"].astimezone(tz).strftime("%H:%M")
         about = kinds.about_item(str(c["item"]), names.get(str(c["item"])), where=c["location"])
+        size = levels.amount(abs(gap), unit)
         findings.append(Finding(
             dedup_key=count_key(c),
-            severity=severity,
+            severity=level.severity,
             title=(f"{about['label']} at {c['location']} counted empty, system has {plain(balance)}" if empty
                    else f"{about['label']} at {c['location']}: counted {plain(counted)}, system {plain(balance)}"),
-            evidence=f"Quick Stock Count at {when} · gap {'+' if gap > 0 else '-'}{plain(abs(gap))} units"
+            evidence=f"Quick Stock Count at {when} · {size} {'over' if gap > 0 else 'short'}"
                      + (f" · {share * 100:.0f}% of the balance" if share is not None else ""),
             impact="Picks from this location will be short until the balance is corrected"
                    if gap < 0 else "More stock here than the system knows; a pick may be sent elsewhere",
             recommended=recount_advice(names.get(str(c["item"])), c["location"], item=str(c["item"])),
             site_id=c["warehouse"], company=c["company"],
             # chunk 321: the figures the words are made of, so a page can draw "counted 54,
-            # system 33" and a signed "+21" from fields instead of reading the sentence back.
-            # The delivery agent has carried lines_picked and lines_expected this way since
-            # chunk 179; nothing is computed here that the words above did not already use.
+            # system 33" and a signed "+21" from fields instead of reading the sentence back;
+            # chunk 335 adds the unit they are in and the sentence that explains the level
             source={"kind": "count", "item": c["item"], "location": c["location"],
                     "counted": plain(counted), "balance": plain(balance), "gap": plain(gap),
-                    "share": None if share is None else plain(share), "empty": empty},
+                    "share": None if share is None else plain(share), "empty": empty,
+                    "unit": unit, "level_reason": level.reason},
             kind="count_gap", about=about,
         ))
-    # Step 2: Items short on several releases this week
+    # Step 3: Items short on several releases this week, levelled by how many releases, because
+    # an item short on 26 of them is not the same problem as one short on 3
     for s in await chronic_shorts(db, customer_code, now):
+        level = levels.release_level(s["releases"])
+        if level is None:
+            continue
         label = f"{s['description']} ({s['item']})" if s["description"] else f"Item {s['item']}"
         findings.append(Finding(
             dedup_key=f"chronic:{s['item']}:{s['warehouse'] or 'all'}",
-            severity="medium",
+            severity=level.severity,
             title=f"{label} short on {s['releases']} releases this week",
             evidence=f"{plain(s['units_short'])} units short over 7 days",
             site_id=s["warehouse"], company=s["company"],
@@ -221,7 +256,7 @@ async def run(db: AsyncSession, customer_code: str, now: datetime, tz: ZoneInfo)
             # chunk 321: as above. "Releases this week" and "last short" would each need another
             # read, so they are not here; the page says "short on 26 releases" without a total.
             source={"kind": "item", "item": s["item"], "releases": s["releases"],
-                    "units_short": plain(s["units_short"])},
+                    "units_short": plain(s["units_short"]), "level_reason": level.reason},
             kind="chronic_short", about=kinds.about_item(str(s["item"]), s["description"] or None),
         ))
     return findings

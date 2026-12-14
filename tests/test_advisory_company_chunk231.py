@@ -110,7 +110,8 @@ async def test_the_stock_agent_carries_the_company_of_a_chronic_short(monkeypatc
     assert finding.dedup_key == "chronic:104568:BRI"  # unchanged, so open advisories stay open
     # chunk 321: the figures as fields. "Releases this week" would need another read, so the
     # page says "short on 9 releases" without a total rather than invent one.
-    assert finding.source == {"kind": "item", "item": "104568", "releases": 9, "units_short": "12"}
+    assert finding.source == {"kind": "item", "item": "104568", "releases": 9, "units_short": "12",
+                              "level_reason": "Medium: short on 5 to 9 releases"}
 
 
 async def test_the_location_agent_carries_the_company_of_the_picks():

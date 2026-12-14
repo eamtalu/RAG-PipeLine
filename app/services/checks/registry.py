@@ -115,7 +115,8 @@ CHECKS: tuple[Check, ...] = (
     Check(
         id="counts_match", area="Stock", name="Counts match the system", kind="count_gap", agent="stock",
         what="Compares every stock count taken in the last 24 hours with what the system expects in that "
-             "location. It fails when a location was counted empty or a count is a quarter or more away.",
+             "location. It fails when a location was counted empty or a gap is large for its unit: 2 cases, "
+             "12 each or 10 kg by default.",
         has_data=lambda f: f.has_counts,
         found=lambda n: _plural(n, "location doesn't match", "locations don't match"),
         clear=lambda f: "All counts match", empty="No counts in the last 24 hours"),
