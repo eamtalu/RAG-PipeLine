@@ -27,6 +27,41 @@ TITLE_TIMEOUT_SECONDS = 15.0
 Invoke = Callable[[str], Awaitable[str]]
 
 
+class TitleSlots:
+    """How many title calls may reach the model at once, and how long one waits for its turn.
+
+    A counter rather than an `asyncio.Semaphore`, as in `app/agent/router/health.py`: a semaphore
+    binds to the first event loop that waits on it, and the tests run one loop each; the loop is
+    single-threaded, so a counter changed between awaits is race-free.
+    """
+
+    def __init__(self, *, limit: int = 1, max_wait_seconds: float = 30.0, poll_seconds: float = 0.25):
+        self.limit, self.max_wait_seconds, self.poll_seconds = limit, max_wait_seconds, poll_seconds
+        self.running = 0
+
+    async def try_take(self) -> bool:
+        """Wait for a free slot and take it; False when none came free in time.
+
+        (no title running) -> True at once ; (one running for longer than the wait) -> False
+        """
+        waited = 0.0
+        while self.running >= self.limit:
+            if waited >= self.max_wait_seconds:
+                return False
+            await asyncio.sleep(self.poll_seconds)
+            waited += self.poll_seconds
+        self.running += 1
+        return True
+
+    def release(self) -> None:
+        self.running = max(0, self.running - 1)
+
+
+#: Chunk 331: title calls reach the model one at a time, so a burst of new conversations adds one
+#: small call beside the answers, not one per conversation.
+TITLE_SLOTS = TitleSlots()
+
+
 def fallback_title(question: str) -> str:
     """The question tidied into a title: one line, capitalised, no question mark, cut at a word.
 
@@ -82,16 +117,27 @@ def title_prompt(question: str, headline: str) -> str:
 
 
 async def short_title(question: str, headline: str, *, invoke: Invoke,
-                      timeout_seconds: float = TITLE_TIMEOUT_SECONDS) -> str:
+                      timeout_seconds: float = TITLE_TIMEOUT_SECONDS,
+                      slots: TitleSlots | None = None) -> str:
     """The conversation's short title from one model call; the question's own form on any failure.
 
-    (question "whcih products were short today", model says "Products short today") -> that ; (model fails) -> question tidied
+    (question "whcih products were short today", model says "Products short today") -> that ;
+    (model fails, or no title slot came free in time) -> question tidied
     """
+    slots = slots or TITLE_SLOTS
+    # Step 1: Wait for the one title slot, so a burst never sends many title calls to the model
+    # beside the calls that answer questions; a long wait keeps the question as the title
+    if not await slots.try_take():
+        logger.info("titles.fallback reason=busy")
+        return fallback_title(question)
+    # Step 2: One bounded call; the slot is freed however it ends
     try:
         reply = await asyncio.wait_for(invoke(title_prompt(question, headline)), timeout=timeout_seconds)
     except Exception as error:  # a title is a nicety: any failure keeps the question
         logger.info("titles.fallback reason=%s", type(error).__name__)
         return fallback_title(question)
+    finally:
+        slots.release()
     return clean_title(reply, question)
 
 
