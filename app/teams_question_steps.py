@@ -511,6 +511,31 @@ def first_sentence(answer: str) -> str:
     return (match.group(1) if match else plain.split("\n", 1)[0]).strip()
 
 
+def title_model_call() -> titles.Invoke:
+    """The small model call the short titles use: the topic gate's model when one is set, else the pinned one.
+
+    () -> an async call taking the prompt and giving the model's words ; built on each use, so a
+    changed setting is followed without a restart
+    """
+    from dataclasses import replace
+
+    from langchain_core.messages import HumanMessage
+
+    from app.agent.gateway.context import snapshot_settings
+    from app.agent.runtime.grounded import make_model
+
+    model = snapshot_settings().model
+    chat = make_model(replace(model, name=model.gate_model or model.name, max_tokens=40, think=False))
+
+    async def invoke(prompt: str) -> str:
+        content = (await chat.ainvoke([HumanMessage(content=prompt)])).content
+        if isinstance(content, str):
+            return content
+        return " ".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
+
+    return invoke
+
+
 def start_retitle(job: QuestionJob, payload: AnswerPayload) -> None:
     """Start the short title of a new conversation in the background; its failure is only logged.
 
@@ -529,7 +554,8 @@ def start_retitle(job: QuestionJob, payload: AnswerPayload) -> None:
     async def run() -> None:
         try:
             await titles.retitle_conversation(job.customer_code, job.conversation_id, question=job.question,
-                                              headline=first_sentence(payload.answer), after=mirror_again)
+                                              headline=first_sentence(payload.answer), invoke=title_model_call(),
+                                              after=mirror_again)
         except Exception:
             logger.exception("titles.failed conversation=%s", job.conversation_id)
 

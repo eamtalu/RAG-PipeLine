@@ -114,11 +114,13 @@ async def test_only_the_first_answer_of_a_conversation_starts_the_title(monkeypa
 
     started: list[str] = []
 
-    async def fake_retitle(customer_code, conversation_id, *, question, headline, after=None, invoke=None):
+    async def fake_retitle(customer_code, conversation_id, *, question, headline, invoke, after=None):
         started.append(f"{conversation_id}|{question}|{headline}")
         return True
 
     monkeypatch.setattr(titles, "retitle_conversation", fake_retitle)
+    # no model is built in a test: CI has no provider keys
+    monkeypatch.setattr(steps, "title_model_call", lambda: (lambda prompt: None))
     monkeypatch.setattr(steps, "_MIRROR", [None])
     customer, me = f"t330-{uuid.uuid4().hex[:6]}", f"u-{uuid.uuid4().hex[:6]}"
     conversation_id = f"tab:T:{me}:k1"

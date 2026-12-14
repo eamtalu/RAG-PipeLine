@@ -2,7 +2,8 @@
 
 The Ask page lists conversations by a short name, such as "Products short today", rather than the
 raw first question (edge step 142, SPEC section 3). One small model call writes it; a failed, slow or
-rambling reply keeps a tidied form of the question. `retitle_conversation` stores it in the
+rambling reply keeps a tidied form of the question. The model call itself is the channel's
+(app/teams_question_steps.py title_model_call), because only channels may import the agent package. `retitle_conversation` stores it in the
 conversation's existing `title` column and mirrors the person's history again; a title changed
 since (a later rename) is never overwritten. Used by app/teams_question_steps.py.
 """
@@ -10,7 +11,6 @@ since (a later rename) is never overwritten. Used by app/teams_question_steps.py
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import logging
 import re
 from collections.abc import Awaitable, Callable
@@ -95,28 +95,9 @@ async def short_title(question: str, headline: str, *, invoke: Invoke,
     return clean_title(reply, question)
 
 
-def default_invoke() -> Invoke:
-    """The small model call the titles use: the topic gate's model when one is set, else the pinned one."""
-    from langchain_core.messages import HumanMessage
-
-    from app.agent.gateway.context import snapshot_settings
-    from app.agent.runtime.grounded import make_model
-
-    model = snapshot_settings().model
-    small = dataclasses.replace(model, name=model.gate_model or model.name, max_tokens=40, think=False)
-    chat = make_model(small)
-
-    async def invoke(prompt: str) -> str:
-        reply = await chat.ainvoke([HumanMessage(content=prompt)])
-        content = reply.content
-        return content if isinstance(content, str) else " ".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
-
-    return invoke
-
-
 async def retitle_conversation(customer_code: str, conversation_id: str, *, question: str,
-                               headline: str, after: Callable[[], Awaitable[None]] | None = None,
-                               invoke: Invoke | None = None) -> bool:
+                               headline: str, invoke: Invoke,
+                               after: Callable[[], Awaitable[None]] | None = None) -> bool:
     """Give a new conversation its short title once, then let `after` mirror the history again.
 
     (new conversation titled by its question) -> True, title "Products short today" ; (renamed since) -> False
@@ -125,7 +106,7 @@ async def retitle_conversation(customer_code: str, conversation_id: str, *, ques
     from app.persistence.repositories.teams_repository import TeamsConversationRepository
 
     # Step 1: Ask for the title first, outside any transaction, because the call can take seconds
-    title = await short_title(question, headline, invoke=invoke or default_invoke())
+    title = await short_title(question, headline, invoke=invoke)
     if title == question[:200]:
         return False
     # Step 2: Store it only over the question it replaces, so a rename made meanwhile wins
