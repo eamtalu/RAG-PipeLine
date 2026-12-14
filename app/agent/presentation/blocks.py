@@ -300,6 +300,29 @@ def strip_followup_lines(text: str, trace: list[dict]) -> str:
     return re.sub(r"\n{3,}", "\n\n", kept).strip()
 
 
+# a markdown image: "![](chart)", "![Units short](https://...)"; a plain [link](...) is not one
+_IMAGE_MARK = re.compile(r"!\[[^\]\n]*\]\([^)\n]*\)")
+
+
+def strip_image_marks(text: str) -> str:
+    """The answer without markdown image marks, which nothing draws (chunk 333: the model wrote
+    "![](chart)" for the chart beside it, and the screen and the PDF showed it as text).
+
+    >>> strip_image_marks("Two short.\\n\\n![](chart)\\n\\nLeft out.")
+    'Two short.\\n\\nLeft out.'
+    >>> strip_image_marks("A [link](https://example.invalid) stays.")
+    'A [link](https://example.invalid) stays.'
+    """
+    if "![" not in text:
+        return text
+    # Step 1: Take each mark off with the spaces before it, so "short. ![x](y) See" keeps one space
+    cleaned = re.sub(r"[ \t]*" + _IMAGE_MARK.pattern, "", text)
+    # Step 2: Close the gap a mark on its own line leaves, otherwise the text shows an empty
+    # paragraph where the mark was
+    lines = [line.rstrip() for line in cleaned.split("\n")]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
 def drop_followup_lead(text: str) -> str:
     """The text without a closing line that only introduces follow-ups ("Suggested follow-ups:"),
     left behind when the table stripper removed the list under it (step 24); a plain lead such
