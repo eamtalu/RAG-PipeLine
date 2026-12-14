@@ -52,7 +52,7 @@ from app.agent.router.providers import adapter_for
 from app.agent.router.router import ModelRouter
 from app.agent.presentation import evidence
 from app.agent.presentation.blocks import (DRAWING_TOOL_NAMES, data_trace, drop_followup_lead,
-                                            presentation_figures, strip_followup_lines,
+                                            presentation_figures, strip_followup_lines, strip_image_marks,
                                             verified_trace)
 from app.agent.runtime.pipeline import grounding_results
 from app.agent.presentation.written_calls import (lift_written_calls, strip_instruction_echoes,
@@ -504,7 +504,7 @@ class GroundedAgent:
                         "The chart below is drawn from the data itself.",
                     )
         result = AgentResult(
-            answer=redact_secrets(answer), stop_reason=stop_reason, model=model_name,
+            answer=redact_secrets(strip_image_marks(answer)), stop_reason=stop_reason, model=model_name,
             tool_calls=tuple(ToolCall(t["tool"], t["input"]) for t in calls),
             iterations=len(calls), retries=retries, evidence=table, evidence_data=data,
             withheld_figures=tuple(withheld_figures), blocks=tuple(blocks), usage=trace.usage,
