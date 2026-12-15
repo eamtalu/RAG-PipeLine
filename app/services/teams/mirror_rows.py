@@ -57,6 +57,12 @@ Row types so far:
   [{item, name, unit, count?, noise?, release?}], not_raised: {total, rows: [{kind, item, location, reason,
   figures, judged_at}]}}; count is {unit: {high, medium}} for the site and {high, medium} for an item,
   noise shares are in percent. Rewritten on every advisories tick and after every stock level command.
+- site_stock (step 159, 3.49, backend chunk 344): the Stock page for one site or "all", {as_of, cutoff,
+  units_note, late_load_hours, incomplete, windows: {today, week: {start, tiles}}, queue_totals, queue:
+  {shortages, overages, recording_errors, posted, waste, late}, locations, locations_total,
+  investigate: {tie_out: {pairs, ties, with_receipt, open, rows}, not_counted: {total,
+  counted_locations, rows}}}. Quantities
+  are strings in the item's own unit; the row never holds a money figure or a sample figure.
 - routine_templates (step 85, 3.43): one company's live templates, {company, as_of, templates:
   [{id, title, kind, query_text, note, show_as, when, when_text, company, site_ids (null = every
   site), scope_label, published_by_name, published_at}]}. Rewritten after every template command
@@ -265,6 +271,14 @@ KEY_LAYOUT: dict[str, KeySpec] = {
     "site_releases": KeySpec(
         pk=f"{KEY_PREFIX}#{{customer_code}}",
         sk="SITE#{site_id}#RELEASES",
+        ttl_seconds=3600,
+        is_company_keyed=True,
+    ),
+    #: step 159: the Stock page, per site and for "all": counts, picks, loads, waste and receipts in
+    #: units, the exception groups and where stock was last seen, rewritten every five minutes
+    "site_stock": KeySpec(
+        pk=f"{KEY_PREFIX}#{{customer_code}}",
+        sk="SITE#{site_id}#STOCK",
         ttl_seconds=3600,
         is_company_keyed=True,
     ),

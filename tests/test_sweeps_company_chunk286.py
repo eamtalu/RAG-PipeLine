@@ -28,7 +28,7 @@ from app.persistence.models.tenant_company import TenantCompany
 from app.persistence.repositories.site_repository import SiteRepository
 from app.services import scoped_data
 from app.services.teams import (all_sites, exec_home, forecast_detail, home_snapshot, releases_detail,
-                                routine_reports, sites)
+                                routine_reports, sites, stock_page)
 from app.services.teams.mirror import InMemoryMirrorWriter
 from tests import forecast_fixtures as fx
 from tests.company_fixtures import enabled_company
@@ -94,7 +94,7 @@ class _Writer:
 
 
 @pytest.mark.parametrize("module", [home_snapshot, exec_home, all_sites, releases_detail, forecast_detail,
-                                    routine_reports], ids=lambda m: m.__name__.rsplit(".", 1)[-1])
+                                    routine_reports, stock_page], ids=lambda m: m.__name__.rsplit(".", 1)[-1])
 async def test_each_page_sweep_hands_its_builder_a_session_of_the_enabled_company(module, monkeypatch):
     await _enable("701")
     seen = []
