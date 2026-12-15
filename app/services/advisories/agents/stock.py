@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.persistence.models.analytics_fact import AnalyticsFact
@@ -79,32 +79,70 @@ def variance_of(counted, balance) -> tuple[Decimal, Decimal | None] | None:
     return gap, share
 
 
+#: The most count lines one read takes in; a day's counts at a busy logspace are about 1,500
+#: lines, so this only guards against a runaway read (CLAUDE.md, bound every read)
+MAX_COUNT_LINES = 50_000
+
+
 async def latest_counts(db: AsyncSession, customer_code: str, since: datetime) -> list[dict]:
-    """The latest count per company, warehouse, item and location since the moment.
+    """The latest count session per company, warehouse, item and location since the moment, its lots
+    added up (chunk 338), with quantities as plain strings.
 
     (A-01-02 of 104568 counted at BRI 10:00 and at LON 10:30) -> both, BRI's and LON's ;
-    (A-01-02 of 104568 counted twice at BRI) -> the later one only
+    (K04B of 104562, one session, lots 0 of 7 and 28 of 40) -> one count, 28 of 47, lots 2
     """
     f = AnalyticsFact
-    loc = f.attributes["Location"].astext
-    # Step 1: Find the latest moment per company, warehouse, item and location, because a location
-    # code is a warehouse's own: London's newer count of A-01-02 must not hide Brighton's (chunk 316)
-    latest = (select(f.company, f.warehouse, f.item_number, loc.label("location"), func.max(f.event_time).label("at"))
-              .where(f.customer_code == customer_code, f.method == COUNT_METHOD, f.event_time >= since,
-                     f.attributes.has_key("CountedQuantity"), f.attributes.has_key("BalanceQuantity"))
-              .group_by(f.company, f.warehouse, f.item_number, loc).subquery())
-    # Step 2: Join back on all four keys, null-safe for the older facts with no company or
-    # warehouse, so each place reads its own count's quantities and never another's; oldest first,
-    # so a reader that folds every warehouse together (an old watch with no site) ends on the latest
+    # Step 1: Read the lines of the window once, with only the fields the sessions need, because
+    # the lots of a session are folded together in Python and a line per lot is a few hundred a day
     rows = (await db.execute(
-        select(f.item_number, loc, f.attributes["CountedQuantity"].astext, f.attributes["BalanceQuantity"].astext,
-               f.event_time, f.warehouse, f.company)
-        .join(latest, f.company.is_not_distinct_from(latest.c.company) & f.warehouse.is_not_distinct_from(latest.c.warehouse)
-              & (f.item_number == latest.c.item_number) & (loc == latest.c.location) & (f.event_time == latest.c.at))
-        .where(f.customer_code == customer_code, f.method == COUNT_METHOD).order_by(f.event_time)
-    )).all()
-    return [{"item": r[0], "location": r[1], "counted": r[2], "balance": r[3], "at": r[4],
-             "warehouse": r[5], "company": r[6]} for r in rows]
+        select(f.company, f.warehouse, f.item_number, f.attributes["Location"].astext,
+               f.attributes["InventoryNumber"].astext, f.attributes["LotNumber"].astext,
+               f.attributes["CountedQuantity"].astext, f.attributes["BalanceQuantity"].astext, f.event_time)
+        .where(f.customer_code == customer_code, f.method == COUNT_METHOD, f.event_time >= since,
+               f.attributes.has_key("CountedQuantity"), f.attributes.has_key("BalanceQuantity"))
+        .order_by(f.event_time).limit(MAX_COUNT_LINES))).all()
+    # Step 2: Group per place, because a location code is a warehouse's own: London's newer count
+    # of A-01-02 must not hide Brighton's (chunk 316)
+    places: dict[tuple, list] = {}
+    for company, warehouse, item, location, count_no, lot, counted, balance, at in rows:
+        places.setdefault((company, warehouse, item, location), []).append((at, count_no, lot, counted, balance))
+    out = []
+    for (company, warehouse, item, location), lines in places.items():
+        count = _session_total(lines)
+        if count is not None:
+            out.append({"item": item, "location": location, "warehouse": warehouse, "company": company, **count})
+    # Step 3: Oldest first, so a reader that folds every warehouse together (an old watch with no
+    # site) ends on the latest
+    out.sort(key=lambda c: c["at"])
+    return out
+
+
+def _session_total(lines: list[tuple]) -> dict | None:
+    """The latest session of one place, its lots added up; None when a quantity is not a number.
+
+    >>> from datetime import datetime as d
+    >>> _session_total([(d(2026, 12, 14, 12), "541", "L1", "0", "7"), (d(2026, 12, 14, 12), "541", "L2", "28", "40"),
+    ...                 (d(2026, 12, 12, 12), "540", "L1", "7", "21")])["counted"]
+    '28'
+    """
+    latest = max(lines, key=lambda line: line[0])
+    # Step 1: The session is the latest line's count number; without one (older facts) it is the
+    # latest moment, so a location is never judged on lines from two different counts
+    if latest[1]:
+        session = [line for line in lines if line[1] == latest[1]]
+    else:
+        session = [line for line in lines if not line[1] and line[0] == latest[0]]
+    # Step 2: One line per lot, the later one, because a lot recounted within the session
+    # replaces its first count rather than adding to it
+    by_lot: dict = {}
+    for line in sorted(session, key=lambda line: line[0]):
+        by_lot[line[2] or ""] = line
+    counted = [_dec(line[3]) for line in by_lot.values()]
+    balance = [_dec(line[4]) for line in by_lot.values()]
+    if any(v is None for v in counted + balance):
+        return None
+    return {"counted": plain(sum(counted, Decimal(0))), "balance": plain(sum(balance, Decimal(0))),
+            "at": max(line[0] for line in by_lot.values()), "lots": len(by_lot)}
 
 
 def count_key(count: dict) -> str:
@@ -238,7 +276,7 @@ async def run(db: AsyncSession, customer_code: str, now: datetime, tz: ZoneInfo)
             source={"kind": "count", "item": c["item"], "location": c["location"],
                     "counted": plain(counted), "balance": plain(balance), "gap": plain(gap),
                     "share": None if share is None else plain(share), "empty": empty,
-                    "unit": unit, "level_reason": level.reason},
+                    "unit": unit, "level_reason": level.reason, "lots": c.get("lots", 1)},
             kind="count_gap", about=about,
         ))
     # Step 3: Items short on several releases this week, levelled by how many releases, because

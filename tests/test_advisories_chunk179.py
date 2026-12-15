@@ -166,11 +166,12 @@ async def test_the_stock_agent_flags_counts_that_disagree_with_the_system():
     assert by_key["count:104568:A-01-02:BRI"].source == {
         "kind": "count", "item": "104568", "location": "A-01-02",
         "counted": "2", "balance": "4", "gap": "-2", "share": "0.5", "empty": False,
-        "unit": None, "level_reason": "Medium at most: the unit of this item is not known"}
+        "unit": None, "level_reason": "Medium at most: the unit of this item is not known", "lots": 1}
     assert by_key["count:200100:B-07-01:BRI"].source == {
         "kind": "count", "item": "200100", "location": "B-07-01",
         "counted": "0", "balance": "13.33", "gap": "-13.33", "share": "1", "empty": True,
-        "unit": None, "level_reason": "Medium: counted empty, unit unknown, so the size cannot be judged"}
+        "unit": None, "level_reason": "Medium: counted empty, unit unknown, so the size cannot be judged",
+        "lots": 1}
 
 
 async def test_the_location_agent_counts_the_picks_that_found_a_slot_empty_today():
