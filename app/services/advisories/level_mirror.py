@@ -64,12 +64,11 @@ def defaults() -> dict:
 
 
 async def site_payload(db: AsyncSession, customer_code: str, site_id: str, settings: dict, *, company: str | None,
-                       now: datetime) -> dict:
+                       hidden: list, total: int, now: datetime) -> dict:
     """One site's LEVELS row: the defaults, its own settings, its items' settings, its hidden gaps."""
     items = sorted(item for (site, item) in settings if site == site_id and item)
     names = await stock.descriptions_of(db, customer_code, set(items), now)
     units = await stock.units_of(db, customer_code, [{"company": company, "item": i} for i in items], now)
-    hidden, total = await not_raised.for_site(db, customer_code, site_id, limit=NOT_RAISED_LIMIT)
     return {
         "site_id": site_id, "as_of": now.isoformat(), "defaults": defaults(),
         "site": group_values(dict(settings.get((site_id, None), {})), scope="site"),
@@ -89,10 +88,13 @@ async def mirror_customer(db: AsyncSession, mirror: MirrorWriter, customer_code:
     async with company_reader(db, customer_code) as reader:
         company = scoped_data.company_of(reader)
     # Step 2: The settings once, every site from them, so two sites cannot read different settings
-    settings = await level_settings.settings_of(db, customer_code)
+    settings = await level_settings.settings_of(db, customer_code, company)
+    hidden = await not_raised.by_site(db, customer_code, company, limit=NOT_RAISED_LIMIT)
     written = []
     for site in await list_sites(db, customer_code):
-        payload = await site_payload(db, customer_code, site.site_id, settings, company=company, now=now)
+        rows, total = hidden.get(site.site_id, ([], 0))
+        payload = await site_payload(db, customer_code, site.site_id, settings, company=company, hidden=rows,
+                                     total=total, now=now)
         if await write_company_row(mirror, tracker, ROW_TYPE, customer_code, site_id=site.site_id, company=company,
                                    payload=payload, as_of=payload["as_of"], now=now.timestamp()):
             written.append(site.site_id)

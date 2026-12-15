@@ -73,12 +73,10 @@ async def run_agent(db: AsyncSession, customer_code: str, switch: AdvisoryAgent,
             reannounce_after=timedelta(hours=settings.teams_advisories_reannounce_hours),
             company=None if reader is None else scoped_data.company_of(reader),
             keep_kinds=getattr(findings, "incomplete", frozenset()))
-        # chunk 336: what the rules hid, kept per kind like the open issues: a cut read keeps its last list
-        if getattr(findings, "not_raised", None) is not None:
-            await not_raised.replace(db, customer_code, findings.not_raised, now=now,
-                                     keep_kinds=getattr(findings, "incomplete", frozenset()))
+        hidden_error = await _keep_not_raised(db, customer_code, findings, now=now)
         switch.last_result = {"opened": run.opened, "resolved": run.resolved, "found": len(findings), "error": None,
-                              "incomplete": sorted(getattr(findings, "incomplete", ()))}
+                              "incomplete": sorted(getattr(findings, "incomplete", ())),
+                              **({"not_raised_error": hidden_error} if hidden_error else {})}
     except Exception as exc:  # noqa: BLE001 - the ledger keeps the reason
         logger.exception("advisory agent %s failed for %s", spec.name, customer_code)
         run.error = f"{type(exc).__name__}: {exc}"[:2000]
@@ -90,6 +88,26 @@ async def run_agent(db: AsyncSession, customer_code: str, switch: AdvisoryAgent,
     switch.next_run_at = now + timedelta(seconds=switch.cadence_seconds)
     await db.flush()
     return run
+
+
+async def _keep_not_raised(db: AsyncSession, customer_code: str, findings, *, now: datetime) -> str | None:
+    """Store what the rules hid, per kind like the open issues (a cut read keeps its last list), in
+    its own savepoint, so a list that cannot be written never undoes the run's issues (Codex review
+    of PR #204); the error's type when it failed.
+
+    (stock findings with 113 hidden) -> None ; (an agent with no list) -> None ; (write fails) -> "DataError"
+    """
+    hidden = getattr(findings, "not_raised", None)
+    if hidden is None:
+        return None
+    try:
+        async with db.begin_nested():
+            await not_raised.replace(db, customer_code, hidden, now=now,
+                                     keep_kinds=getattr(findings, "incomplete", frozenset()))
+    except Exception as exc:  # noqa: BLE001 - the list is a view; the issues must still land
+        logger.warning("stock.not_raised_failed customer=%s error=%s", customer_code, type(exc).__name__, exc_info=True)
+        return type(exc).__name__
+    return None
 
 
 def notification_for(row, customer_code: str, *, route: Route | None = None) -> NotificationEvent:

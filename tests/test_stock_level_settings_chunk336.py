@@ -355,3 +355,80 @@ def test_a_share_just_under_its_rule_shows_enough_decimals_not_to_read_as_equal(
     # 1.96% would round to 2.0%, which reads as if it met the 2% rule
     assert levels.judge_count(Decimal("98.04"), Decimal("100"), "KG", levels.LevelRules(
         count_limits={"KG": (Decimal("1"), Decimal("0.5"))})).reason == "Not raised: 1.96% of the balance, under 2%"
+
+
+# ==================================================== 5. Codex review of PR #204
+
+
+def test_the_high_share_rule_decides_only_high_so_raising_it_never_hides_a_medium_gap():
+    strict = levels.LevelRules(high_share=Decimal("0.30"), sources={"noise.high_share": "site"})
+    # 5 kg short of 25 kg (20%): under the 10 kg high limit, over the 2 kg medium limit and the 10% rule
+    assert levels.judge_count(Decimal("20"), Decimal("25"), "KG", strict).severity == "medium"
+    # 12 kg short of 60 kg (20%): big enough for high, but under the 30% high rule, so medium
+    judged = levels.judge_count(Decimal("48"), Decimal("60"), "KG", strict)
+    assert (judged.severity, judged.reason) == (
+        "medium", "Medium: 10 kg or more, but under 30% of the balance for high (this site)")
+    # with the defaults nothing moves: 13 lemons of 1,353 is still hidden by the 2% rule
+    assert levels.judge_count(Decimal("1340"), Decimal("1353"), "EA").reason == "Not raised: 1.0% of the balance, under 2%"
+
+
+async def test_a_long_item_number_and_location_are_kept_in_the_not_raised_list(people):
+    from app.services.advisories import not_raised as hidden_store
+    long_item, long_location = "9" * 60, "BAY-" + "X" * 80
+    async with async_session() as db:
+        written = await hidden_store.replace(db, CC, [hidden_store.Hidden(
+            kind="count_gap", site_id="BRI", company=COMPANY, item=long_item, location=long_location,
+            reason="Not raised: under 2 kg", nearness=0.5)], now=NOW)
+        await db.commit()
+    assert written == 1
+
+
+async def test_the_not_raised_list_and_the_settings_belong_to_the_company_they_were_made_in(people):
+    from app.services.advisories import not_raised as hidden_store
+    async with async_session() as db:
+        await hidden_store.replace(db, CC, [
+            hidden_store.Hidden(kind="count_gap", site_id="BRI", company=COMPANY, item="104562", location="K04B",
+                                reason="Not raised: under 2 kg", nearness=0.5),
+            hidden_store.Hidden(kind="count_gap", site_id="BRI", company="999", item="555555", location="K04B",
+                                reason="Not raised: under 2 kg", nearness=0.9)], now=NOW)
+        db.add(StockLevelSetting(customer_code=CC, company="999", site_id="BRI", item_number=None,
+                                 setting="release.high", value=Decimal("7"), updated_at=NOW))
+        db.add(StockLevelSetting(customer_code=CC, company="999", site_id="BRI", item_number=None,
+                                 setting="release.medium", value=Decimal("2"), updated_at=NOW))
+        await db.commit()
+    mirror = InMemoryMirrorWriter()
+    async with async_session() as db:
+        await level_mirror.mirror_customer(db, mirror, CC, now=NOW)
+    import json
+    row = json.loads(mirror.items[(f"EYE#{CC}", f"CO#{COMPANY}#SITE#BRI#LEVELS")].payload_json)
+    assert [r["item"] for r in row["not_raised"]["rows"]] == ["104562"] and row["not_raised"]["total"] == 1
+    assert row["site"] == {}
+
+
+async def test_resetting_every_unit_of_a_sites_size_limits_names_each_unit(people):
+    for unit, high, medium in (("KG", "25", "5"), ("CS", "4", "2")):
+        await level_commands.run(_job("u-sup", "stock_levels_set", {
+            "site_id": "BRI", "group": "count", "unit": unit, "values": {"high": high, "medium": medium}}),
+            mirror=InMemoryMirrorWriter(), now=NOW)
+    out = await level_commands.run(_job("u-sup", "stock_levels_reset", {"site_id": "BRI", "group": "count"}),
+                                   mirror=InMemoryMirrorWriter(), now=NOW)
+    assert out.text == "Brighton size limits back to the default (CS 2 cases and 1 case, EA 12 each and 4 each, KG 10 kg and 2 kg)"
+    assert await _settings() == {}
+
+
+async def test_a_not_raised_list_that_cannot_be_written_never_takes_the_advisory_run_down(counted, monkeypatch):
+    from app.services.advisories import not_raised as hidden_store
+    real = hidden_store.replace
+
+    async def too_long(db, cc, hidden, **kwargs):
+        # a real database refusal: an item longer than the column, as Codex reproduced with 33 characters
+        return await real(db, cc, [hidden_store.Hidden(kind="count_gap", site_id="BRI", company=COMPANY,
+                                                       item="9" * 300, location="K04B", reason="x", nearness=0.1)],
+                          **kwargs)
+
+    monkeypatch.setattr(runner.not_raised, "replace", too_long)
+    found = await _run(monkeypatch)
+    assert found["count:205001:M05A:BRI"][0] == "high"
+    async with async_session() as db:
+        switch = (await db.execute(select(AdvisoryAgent).where(AdvisoryAgent.customer_code == CC))).scalar_one()
+    assert switch.last_result["error"] is None and switch.last_result["not_raised_error"] == "DBAPIError"

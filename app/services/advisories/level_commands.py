@@ -104,7 +104,9 @@ async def _apply(db: AsyncSession, job: QuestionJob, kind: str, payload: dict, s
     if group == "count" and item and unit is None:
         raise Refused(f"the unit of item {item} is not known yet, so its size limits cannot be set")
     keys = _keys(group, scope, unit)
-    settings = await level_settings.settings_of(db, job.customer_code)
+    # the settings belong to the company they are made in, as an item number does (chunk 292)
+    company = await company_for(db, job.customer_code)
+    settings = await level_settings.settings_of(db, job.customer_code, company)
     was = levels.rules_for(settings, site_id, item, unit)
     label = f"{site.name}, {name} ({item})" if item else site.name
     if kind == "stock_levels_set":
@@ -112,15 +114,22 @@ async def _apply(db: AsyncSession, job: QuestionJob, kind: str, payload: dict, s
             values = levels.checked_values(group, dict(payload.get("values") or {}), unit=unit, scope=scope)
         except ValueError as exc:
             raise Refused(str(exc)) from None
-        before = await level_settings.set_values(db, job.customer_code, site_id, item, values,
+        before = await level_settings.set_values(db, job.customer_code, company, site_id, item, values,
                                                  actor=job.sender_name or job.sender_object_id, now=now)
-        now_rules = levels.rules_for(await level_settings.settings_of(db, job.customer_code), site_id, item, unit)
+        now_rules = levels.rules_for(await level_settings.settings_of(db, job.customer_code, company), site_id, item, unit)
         text = f"{label}{_unit_words(group, scope, unit)}: {_describe(group, now_rules, unit, values)} " \
                f"(was {_describe(group, was, unit, values, plain=True)}, {_source(group, was, unit, values)})"
         return text, {"group": group, "unit": unit, "item": item, "before": _plain(before), "after": _plain(values)}
-    before = await level_settings.reset(db, job.customer_code, site_id, item, keys)
-    now_rules = levels.rules_for(await level_settings.settings_of(db, job.customer_code), site_id, item, unit)
-    shown = {k: v for k, v in zip(keys, keys)}
+    before = await level_settings.reset(db, job.customer_code, company, site_id, item, keys)
+    after = await level_settings.settings_of(db, job.customer_code, company)
+    shown = dict.fromkeys(keys)
+    if group == "count" and scope == "site" and unit is None:
+        # every unit of the site went back, so each is named (Codex review of PR #204)
+        rules = levels.rules_for(after, site_id, None, None)
+        units = ", ".join(f"{u} {_describe(group, rules, u, shown, plain=True)}" for u in levels.COUNT_UNITS)
+        return f"{label} size limits back to the default ({units})", \
+            {"group": group, "unit": None, "item": item, "before": _plain(before), "after": {}}
+    now_rules = levels.rules_for(after, site_id, item, unit)
     text = f"{label}{_unit_words(group, scope, unit)} {_group_words(group)} back to the " \
            f"{_source(group, now_rules, unit, shown)} ({_describe(group, now_rules, unit, shown, plain=True)})"
     return text, {"group": group, "unit": unit, "item": item, "before": _plain(before), "after": {}}

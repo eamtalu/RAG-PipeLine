@@ -252,11 +252,20 @@ def judge_count(counted: Decimal, balance: Decimal, unit: str | None, rules: Lev
     high, medium = limits[unit]
     tag = rules.tag(f"count.{unit}")
     high_tag = rules.tag("noise.high_share")
-    if share is not None and share < rules.high_share:
-        return _under_share(share, rules.high_share, "noise.high_share", rules)
+    # The high share rule decides high only (Codex review of PR #204): a site that raises it to 30%
+    # must not hide a 5 kg gap on 25 kg that still meets the medium size and the 10% rule
     if size >= high:
-        return Judgement(HIGH, f"High: {amount(high, unit)} or more{tag}, and {_rule(rules.high_share)} of the "
-                               f"balance or more{high_tag}", _share_text(size, unit, share, "high", rules.high_share))
+        if share is None or share >= rules.high_share:
+            return Judgement(HIGH, f"High: {amount(high, unit)} or more{tag}, and {_rule(rules.high_share)} of the "
+                                   f"balance or more{high_tag}", _share_text(size, unit, share, "high", rules.high_share))
+        if share >= rules.gap_share:
+            return Judgement(MEDIUM, f"Medium: {amount(high, unit)} or more{tag}, but under {_rule(rules.high_share)} "
+                                     f"of the balance for high{high_tag}",
+                             _share_text(size, unit, share, "medium", rules.gap_share))
+        # under both share lines: the lower one is the line it missed by least
+        if rules.high_share <= rules.gap_share:
+            return _under_share(share, rules.high_share, "noise.high_share", rules)
+        return _under_share(share, rules.gap_share, "noise.gap_share", rules)
     if share is not None and share < rules.gap_share:
         return _under_share(share, rules.gap_share, "noise.gap_share", rules)
     if size >= medium:

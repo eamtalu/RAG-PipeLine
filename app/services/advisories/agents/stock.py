@@ -394,7 +394,7 @@ async def run(db: AsyncSession, customer_code: str, now: datetime, tz: ZoneInfo,
         if judged.severity is None:
             if s["releases"] >= levels.NOT_RAISED_FROM_RELEASES:
                 hidden.append(not_raised.Hidden(
-                    kind="chronic_short", site_id=s["warehouse"], item=str(s["item"]), location=None,
+                    kind="chronic_short", site_id=s["warehouse"], company=s["company"], item=str(s["item"]), location=None,
                     reason=judged.reason, nearness=judged.nearness,
                     figures={"name": s["description"] or None, "releases": s["releases"],
                              "units_short": plain(s["units_short"])}))
@@ -433,7 +433,7 @@ def _hidden_count(c: dict, name: str | None, counted: Decimal, balance: Decimal,
                   share: Decimal | None, judged: levels.Judgement) -> not_raised.Hidden:
     """A count gap the rules hid, with how near it was to the line of the rule that hid it."""
     return not_raised.Hidden(
-        kind="count_gap", site_id=c["warehouse"], item=str(c["item"]), location=c["location"],
+        kind="count_gap", site_id=c["warehouse"], company=c["company"], item=str(c["item"]), location=c["location"],
         reason=judged.reason, nearness=judged.nearness,
         figures={"name": name, "counted": plain(counted), "balance": plain(balance), "gap": plain(counted - balance),
                  "unit": unit, "share": None if share is None else plain(share)})

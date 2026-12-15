@@ -142,17 +142,20 @@ class StockLevelSetting(Base):
     __tablename__ = "stock_level_settings"
     __table_args__ = (
         # One value per setting of a scope; NULLS NOT DISTINCT keeps a site's own (no item) unique too.
-        UniqueConstraint("customer_code", "site_id", "item_number", "setting",
+        UniqueConstraint("customer_code", "company", "site_id", "item_number", "setting",
                          name="uq_stock_level_settings_scope", postgresql_nulls_not_distinct=True),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     customer_code: Mapped[str] = mapped_column(
         String(64), ForeignKey("customers.customer_code", ondelete="CASCADE"), nullable=False)
+    #: The WMS company the setting was made in (the data space's enabled company), because an item
+    #: number is a company's own (chunk 292); NULL in a data space with no company.
+    company: Mapped[str | None] = mapped_column(String(16), nullable=True)
     #: The site the setting is for, as the issues carry it.
     site_id: Mapped[str] = mapped_column(String(16), nullable=False)
-    #: The item the setting is for at that site; NULL is the whole site.
-    item_number: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    #: The item the setting is for at that site; NULL is the whole site. As long as a fact's item.
+    item_number: Mapped[str | None] = mapped_column(String(128), nullable=True)
     #: The key in levels.py: count.KG.high (a site, per unit), count.high (an item, its own unit),
     #: noise.high_share, noise.gap_share, noise.gap_units, release.high, release.medium.
     setting: Mapped[str] = mapped_column(String(32), nullable=False)
@@ -167,17 +170,21 @@ class StockNotRaised(Base):
     sees what was hidden and can change the setting that hid it."""
 
     __tablename__ = "stock_not_raised"
-    __table_args__ = (Index("ix_stock_not_raised_customer_site", "customer_code", "site_id"),)
+    __table_args__ = (Index("ix_stock_not_raised_customer_site", "customer_code", "company", "site_id"),)
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     customer_code: Mapped[str] = mapped_column(
         String(64), ForeignKey("customers.customer_code", ondelete="CASCADE"), nullable=False)
+    #: The WMS company of the count or the release read, so a newly enabled company never shows
+    #: another company's gaps (Codex review of PR #204).
+    company: Mapped[str | None] = mapped_column(String(16), nullable=True)
     site_id: Mapped[str | None] = mapped_column(String(16), nullable=True)
     #: The issue kind it would have been: count_gap or chronic_short.
     kind: Mapped[str] = mapped_column(String(32), nullable=False)
-    item_number: Mapped[str] = mapped_column(String(32), nullable=False)
-    #: The counted location; NULL for an item short on releases.
-    location: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    #: As long as a fact's item, so no item a count names can fail the run (Codex review of PR #204).
+    item_number: Mapped[str] = mapped_column(String(128), nullable=False)
+    #: The counted location, free text on the facts; NULL for an item short on releases.
+    location: Mapped[str | None] = mapped_column(Text, nullable=True)
     #: The figures the page draws (counted, balance, gap, unit, share or releases) and the item's name.
     figures: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
     reason: Mapped[str] = mapped_column(String(240), nullable=False)

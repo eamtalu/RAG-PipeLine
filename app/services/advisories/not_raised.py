@@ -23,6 +23,7 @@ class Hidden:
 
     kind: str
     site_id: str | None
+    company: str | None
     item: str
     location: str | None
     reason: str
@@ -41,18 +42,34 @@ async def replace(db: AsyncSession, customer_code: str, hidden: Iterable[Hidden]
     # Step 1: Drop the kinds this run read whole, even when none is hidden now, so a list empties
     await db.execute(delete(StockNotRaised).where(StockNotRaised.customer_code == customer_code,
                                                   StockNotRaised.kind.in_(sorted(kinds))))
-    db.add_all([StockNotRaised(customer_code=customer_code, site_id=h.site_id, kind=h.kind, item_number=h.item,
+    db.add_all([StockNotRaised(customer_code=customer_code, company=h.company, site_id=h.site_id, kind=h.kind,
+                               item_number=h.item,
                                location=h.location, figures=h.figures, reason=h.reason[:240],
                                nearness=h.nearness, judged_at=now) for h in rows])
     await db.flush()
     return len(rows)
 
 
-async def for_site(db: AsyncSession, customer_code: str, site_id: str, *, limit: int) -> tuple[list[StockNotRaised], int]:
-    """A site's hidden gaps and items, nearest to the line first, at most `limit`, and how many there are."""
-    where = [StockNotRaised.customer_code == customer_code, StockNotRaised.site_id == site_id]
-    total = (await db.execute(select(func.count()).select_from(StockNotRaised).where(*where))).scalar_one()
-    rows = list((await db.execute(select(StockNotRaised).where(*where)
-                                  .order_by(StockNotRaised.nearness.desc(), StockNotRaised.item_number)
-                                  .limit(limit))).scalars())
-    return rows, int(total)
+async def by_site(db: AsyncSession, customer_code: str, company: str | None, *,
+                  limit: int) -> dict[str | None, tuple[list[StockNotRaised], int]]:
+    """Each site's hidden gaps and items of one company, nearest to the line first, at most `limit`
+    a site, and how many there are; one read for every site.
+
+    (BRI with 89 count gaps and 24 short items, limit 200) -> {"BRI": (113 rows, 113)}
+    """
+    t = StockNotRaised
+    # Step 1: Only the company the row is built for, because another company's gap at the same site
+    # code is not this company's stock (Codex review of PR #204)
+    where = [t.customer_code == customer_code,
+             t.company.is_(None) if company is None else t.company == company]
+    rank = func.row_number().over(partition_by=t.site_id, order_by=(t.nearness.desc(), t.item_number)).label("rank")
+    total = func.count().over(partition_by=t.site_id).label("total")
+    ranked = select(t.id, rank, total).where(*where).subquery()
+    # Step 2: Rank inside the database, so a site with thousands of hidden gaps sends only its nearest
+    rows = (await db.execute(select(t, ranked.c.total).join(ranked, ranked.c.id == t.id)
+                             .where(ranked.c.rank <= limit).order_by(t.site_id, ranked.c.rank))).all()
+    out: dict[str | None, tuple[list[StockNotRaised], int]] = {}
+    for row, count in rows:
+        listed, _ = out.get(row.site_id, ([], 0))
+        out[row.site_id] = ([*listed, row], int(count))
+    return out
