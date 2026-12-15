@@ -130,9 +130,10 @@ def place_events(sessions: list[dict], has_gap: Callable[[Decimal, Decimal], boo
 TIE_TOLERANCE = Decimal("0.01")
 
 
-def tie_outs(sessions: list[dict], moves: list[dict]) -> list[dict]:
+def tie_outs(sessions: list[dict], moves: list[dict], covered_from: datetime | None = None) -> list[dict]:
     """Each pair of consecutive counts of one place, and whether the movements between them explain
     the change in the system balance; a first count with a gap ties whether or not it was posted.
+    A pair whose first count is older than covered_from, the moment the movements start, is left out.
 
     (30 of 30, then 6 picked and 12 moved in, then system 36) -> tie, moved 6, expected 36 ;
     (the same, then system 30) -> not a tie, unexplained -6 ;
@@ -141,7 +142,11 @@ def tie_outs(sessions: list[dict], moves: list[dict]) -> list[dict]:
     """
     pairs = []
     for before, after in zip(sessions, sessions[1:]):
-        # Step 1: Add up what the handhelds moved between the two counts, because only a change
+        # Step 1: Leave out a pair the movements do not cover from its first count on, otherwise
+        # the missing movements read as a change nothing explains
+        if covered_from and before["at"] < covered_from:
+            continue
+        # Step 2: Add up what the handhelds moved between the two counts, because only a change
         # they do not explain is worth a supervisor's time
         moved = Decimal(0)
         has_receipt = False
@@ -154,7 +159,7 @@ def tie_outs(sessions: list[dict], moves: list[dict]) -> list[dict]:
                     continue
                 quantity = dec(move["quantity"]) or Decimal(0)
                 moved += quantity if move["what"] == "moved in" else -quantity
-        # Step 2: Compare with what the system held at the second count, from the first count's
+        # Step 3: Compare with what the system held at the second count, from the first count's
         # figure and from its balance, because a count is posted hours later or not at all
         system_now = after["first_balance"]
         on_count, on_balance = before["counted"] + moved, before["balance"] + moved
