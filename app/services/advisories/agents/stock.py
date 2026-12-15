@@ -15,8 +15,9 @@ from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import and_, func, literal_column, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.persistence.models.analytics_fact import AnalyticsFact
 from app.services.advisories import kinds, levels
@@ -83,14 +84,10 @@ def variance_of(counted, balance) -> tuple[Decimal, Decimal | None] | None:
     return gap, share
 
 
-#: The most count lines one read takes in; a day's counts at a busy logspace are about 1,500
-#: lines, so this only guards against a runaway read (CLAUDE.md, bound every read)
-#: The most count lines one read takes; live has a few hundred a day (952 at most in 30 days, 15 Dec
-#: 2026). A read that reaches it is reported as incomplete rather than judged (chunk 340).
+#: The most lines of the chosen count sessions one read takes; live has a few hundred a day (1,124
+#: at most in 90 days, 15 Dec 2026). A read that reaches it is reported as incomplete rather than
+#: judged (chunk 340); only lines of the sessions being judged count toward it (chunk 343).
 MAX_COUNT_LINES = 50_000
-#: How far before the window the lines are read, so a session whose first lots fall just outside
-#: it is still added up whole (chunk 342); the longest live session spans about 2 hours.
-SESSION_MARGIN = timedelta(hours=24)
 
 
 @dataclass(frozen=True)
@@ -115,44 +112,79 @@ async def count_read(db: AsyncSession, customer_code: str, since: datetime) -> S
     """The latest counts since the moment, as `latest_counts` gives them, and whether all were read.
 
     (574 lines in the window) -> their counts, complete ; (more than MAX_COUNT_LINES) -> [], incomplete ;
-    (K04B lots at since-10s and since+10s) -> one count of both lots (chunk 342)
+    (K04B lots 8 days before the window and inside it, one session) -> one count of both lots
     """
-    f = AnalyticsFact
-    location = f.attributes["Location"].astext
-    # Step 1: Read the lines of the window and a margin before it once, with only the fields the
-    # sessions need, because the lots of a session are folded together in Python and a line per lot
-    # is a few hundred a day; the margin keeps a session that straddles the cutoff whole, otherwise
-    # its older lots fall out first and 28 of 47 reads 0 of 7 (chunk 342).
-    # A count with no location or no item is left out, as before chunk 338, because "recount at
-    # None" or "Item None" gives the supervisor nowhere to go (chunk 341)
-    rows = (await db.execute(
-        select(f.company, f.warehouse, f.item_number, location,
-               f.attributes["InventoryNumber"].astext, f.attributes["LotNumber"].astext,
-               f.attributes["CountedQuantity"].astext, f.attributes["BalanceQuantity"].astext, f.event_time)
-        .where(f.customer_code == customer_code, f.method == COUNT_METHOD, f.event_time >= since - SESSION_MARGIN,
-               f.attributes.has_key("CountedQuantity"), f.attributes.has_key("BalanceQuantity"),
-               location.is_not(None), location != "", f.item_number.is_not(None), f.item_number != "")
-        .limit(MAX_COUNT_LINES + 1))).all()
+    # Step 1: Read the lots of each place's latest session in one statement, joined on the full
+    # session key in Postgres, so every lot of the session counts however early it was counted and
+    # no line of another place or session reaches the cap (chunk 343)
+    rows = (await db.execute(_session_lines_query(customer_code, since).limit(MAX_COUNT_LINES + 1))).all()
     # Step 2: A read past the cap judges nothing, because a session cut in two would show a gap
     # that is not there or hide one that is; the caller keeps the open gaps as they were
     if len(rows) > MAX_COUNT_LINES:
         logger.warning("stock.count_read_capped customer=%s lines>%s", customer_code, MAX_COUNT_LINES)
         return StockRead(rows=[], is_complete=False)
-    # Step 3: Group per place, because a location code is a warehouse's own: London's newer count
-    # of A-01-02 must not hide Brighton's (chunk 316)
+    # Step 3: Add up each place's lots, because a location code is a warehouse's own: London's
+    # newer count of A-01-02 must not hide Brighton's (chunk 316)
     places: dict[tuple, list] = {}
     for company, warehouse, item, location, count_no, lot, counted, balance, at in rows:
         places.setdefault((company, warehouse, item, location), []).append((at, count_no, lot, counted, balance))
     out = []
     for (company, warehouse, item, location), lines in places.items():
         count = _session_total(lines)
-        # a place whose latest session ended before the window says nothing about now
-        if count is not None and count["at"] >= since:
+        if count is not None:
             out.append({"item": item, "location": location, "warehouse": warehouse, "company": company, **count})
     # Step 4: Oldest first, so a reader that folds every warehouse together (an old watch with no
     # site) ends on the latest
     out.sort(key=lambda c: c["at"])
     return StockRead(rows=out, is_complete=True)
+
+
+def _count_filters(f, customer_code: str) -> list:
+    """The lines a count read considers: counts with both quantities, a location and an item.
+
+    A count with no location or no item is left out, as before chunk 338, because "recount at None"
+    or "Item None" gives the supervisor nowhere to go (chunk 341); one with no warehouse too, because
+    a session is found by its warehouse through the session index (none on live, 15 Dec 2026).
+    """
+    location = f.attributes["Location"].astext
+    return [f.customer_code == customer_code, f.method == COUNT_METHOD,
+            f.attributes.has_key("CountedQuantity"), f.attributes.has_key("BalanceQuantity"),
+            location.is_not(None), location != "", f.item_number.is_not(None), f.item_number != "",
+            f.warehouse.is_not(None)]
+
+
+def _session_lines_query(customer_code: str, since: datetime):
+    """The lot lines of each place's latest count session in the window, every lot however early.
+
+    (K04B in session 540 at 08:00 and 541 at 10:00, 541 begun yesterday) -> every line of 541 at K04B
+    """
+    # Step 1: Each place's latest session inside the window: its count number and latest moment,
+    # because only that session says what is in the location now
+    w = aliased(AnalyticsFact)
+    w_location, w_number = w.attributes["Location"].astext, w.attributes["InventoryNumber"].astext
+    grouped = (select(w.company, w.warehouse, w.item_number, w_location.label("location"),
+                      func.coalesce(w_number, "").label("number"), func.max(w.event_time).label("at"))
+               .where(*_count_filters(w, customer_code), w.event_time >= since)
+               # by position, because each JSON key is its own bound parameter and Postgres would not
+               # see the select's expression and the group's as the same
+               .group_by(*(literal_column(str(n)) for n in range(1, 6)))
+               .subquery("grouped"))
+    g = grouped.c
+    chosen = (select(grouped).distinct(g.company, g.warehouse, g.item_number, g.location)
+              .order_by(g.company, g.warehouse, g.item_number, g.location, g.at.desc()).subquery("chosen"))
+    c = chosen.c
+    # Step 2: Every line of those sessions, matched on the whole key and read through the session
+    # index; an older fact without a count number is the lines of its latest moment, so a location is
+    # never judged on lines from two different counts
+    f = AnalyticsFact
+    location, number = f.attributes["Location"].astext, f.attributes["InventoryNumber"].astext
+    same_session = or_(and_(c.number != "", number == c.number),
+                       and_(c.number == "", func.coalesce(number, "") == "", f.event_time == c.at))
+    return (select(f.company, f.warehouse, f.item_number, location, number, f.attributes["LotNumber"].astext,
+                   f.attributes["CountedQuantity"].astext, f.attributes["BalanceQuantity"].astext, f.event_time)
+            .join(chosen, and_(f.warehouse == c.warehouse, f.item_number == c.item_number,
+                               location == c.location, f.company.is_not_distinct_from(c.company), same_session))
+            .where(*_count_filters(f, customer_code)))
 
 
 def _session_total(lines: list[tuple]) -> dict | None:

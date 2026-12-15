@@ -26,7 +26,7 @@ import uuid
 from datetime import date as date_type, datetime, timezone
 
 from sqlalchemy import (BigInteger, Date, DateTime, Index, Integer, Numeric, String, Text,
-                        UniqueConstraint)
+                        UniqueConstraint, text)
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -145,6 +145,11 @@ class AnalyticsFact(FactColumns, Base):
         # event-time span; without this, that is a full per-partition scan of the tenant's facts.
         Index("ix_analytics_facts_customer_txn_event",
               "customer_code", "transaction_name", "event_time"),
+        # Chunk 343: the stock agent reads a count session's lots by their full key with no time
+        # limit, so a session counted over any span is added up whole; partial on the count method.
+        Index("ix_analytics_facts_count_session", "customer_code", "warehouse", "item_number",
+              text("(attributes ->> 'Location')"), text("(attributes ->> 'InventoryNumber')"),
+              postgresql_where=text("method = 'ReportCount'")),
         # The retention cursor (F6) tracks the maximum created_at among fully processed rows.
         Index("ix_analytics_facts_created", "created_at"),
         {"postgresql_partition_by": "RANGE (event_time)"},
