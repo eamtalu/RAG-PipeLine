@@ -31,17 +31,26 @@ class Hidden:
     figures: dict = field(default_factory=dict)
 
 
-async def replace(db: AsyncSession, customer_code: str, hidden: Iterable[Hidden], *, now: datetime,
-                  keep_kinds: Collection[str] = frozenset()) -> int:
-    """Replace the list of every kind not in `keep_kinds`; how many rows were written. The caller commits.
+#: Replace every company's rows: a run read with no company of its own (a test without a reader).
+EVERY_COMPANY = object()
 
-    (count read whole, release read cut) -> the count gaps replaced, the release items kept as they were
+
+async def replace(db: AsyncSession, customer_code: str, hidden: Iterable[Hidden], *, now: datetime,
+                  keep_kinds: Collection[str] = frozenset(), company=EVERY_COMPANY) -> int:
+    """Replace one company's list of every kind not in `keep_kinds`; how many rows were written. The
+    caller commits.
+
+    (count read whole, release read cut) -> the count gaps replaced, the release items kept as they were ;
+    (company 701) -> 701's rows replaced, 915's kept (Codex review of step 158)
     """
     rows = [h for h in hidden if h.kind not in keep_kinds]
     kinds = {h.kind for h in rows} | ({"count_gap", "chronic_short"} - set(keep_kinds))
-    # Step 1: Drop the kinds this run read whole, even when none is hidden now, so a list empties
-    await db.execute(delete(StockNotRaised).where(StockNotRaised.customer_code == customer_code,
-                                                  StockNotRaised.kind.in_(sorted(kinds))))
+    # Step 1: Drop the kinds this run read whole, even when none is hidden now, so a list empties;
+    # only the run's own company, because another company's list was not read by this run
+    where = [StockNotRaised.customer_code == customer_code, StockNotRaised.kind.in_(sorted(kinds))]
+    if company is not EVERY_COMPANY:
+        where.append(StockNotRaised.company.is_(None) if company is None else StockNotRaised.company == company)
+    await db.execute(delete(StockNotRaised).where(*where))
     db.add_all([StockNotRaised(customer_code=customer_code, company=h.company, site_id=h.site_id, kind=h.kind,
                                item_number=h.item,
                                location=h.location, figures=h.figures, reason=h.reason[:240],

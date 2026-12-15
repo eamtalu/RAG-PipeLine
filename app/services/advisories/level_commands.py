@@ -37,7 +37,7 @@ KINDS = ("stock_levels_set", "stock_levels_reset")
 CAPABILITY = "set_stock_levels"
 #: How a noise rule reads in a receipt.
 NOISE_WORDS = {"noise.high_share": "high noise rule", "noise.gap_share": "medium and low noise rule",
-               "noise.gap_units": "fewest units"}
+               "noise.gap_units": "fewest units for a low gap"}
 #: How the level a value came from reads after "was" or "back to".
 FROM_WORDS = {None: "default", "site": "this site", "item": "this item"}
 

@@ -73,7 +73,8 @@ async def run_agent(db: AsyncSession, customer_code: str, switch: AdvisoryAgent,
             reannounce_after=timedelta(hours=settings.teams_advisories_reannounce_hours),
             company=None if reader is None else scoped_data.company_of(reader),
             keep_kinds=getattr(findings, "incomplete", frozenset()))
-        hidden_error = await _keep_not_raised(db, customer_code, findings, now=now)
+        hidden_error = await _keep_not_raised(db, customer_code, findings, now=now,
+                                              company=None if reader is None else scoped_data.company_of(reader))
         switch.last_result = {"opened": run.opened, "resolved": run.resolved, "found": len(findings), "error": None,
                               "incomplete": sorted(getattr(findings, "incomplete", ())),
                               **({"not_raised_error": hidden_error} if hidden_error else {})}
@@ -90,7 +91,8 @@ async def run_agent(db: AsyncSession, customer_code: str, switch: AdvisoryAgent,
     return run
 
 
-async def _keep_not_raised(db: AsyncSession, customer_code: str, findings, *, now: datetime) -> str | None:
+async def _keep_not_raised(db: AsyncSession, customer_code: str, findings, *, now: datetime,
+                           company: str | None) -> str | None:
     """Store what the rules hid, per kind like the open issues (a cut read keeps its last list), in
     its own savepoint, so a list that cannot be written never undoes the run's issues (Codex review
     of PR #204); the error's type when it failed.
@@ -102,8 +104,10 @@ async def _keep_not_raised(db: AsyncSession, customer_code: str, findings, *, no
         return None
     try:
         async with db.begin_nested():
+            # the run's company, or every company for a run read without one (tests)
             await not_raised.replace(db, customer_code, hidden, now=now,
-                                     keep_kinds=getattr(findings, "incomplete", frozenset()))
+                                     keep_kinds=getattr(findings, "incomplete", frozenset()),
+                                     **({} if company is None else {"company": company}))
     except Exception as exc:  # noqa: BLE001 - the list is a view; the issues must still land
         logger.warning("stock.not_raised_failed customer=%s error=%s", customer_code, type(exc).__name__, exc_info=True)
         return type(exc).__name__
