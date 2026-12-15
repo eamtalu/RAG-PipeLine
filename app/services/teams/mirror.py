@@ -23,7 +23,10 @@ logger = logging.getLogger(__name__)
 
 
 class MirrorWriter(Protocol):
-    async def put(self, envelope: MirrorEnvelope) -> None: ...
+    async def put(self, envelope: MirrorEnvelope) -> bool | None:
+        """Write the row; False when a versioned row (source_version > 0) was refused because the
+        stored one is newer (chunk 336e), anything else when it was written."""
+        ...
     async def remove(self, pk: str, sk: str) -> None: ...
 
 
@@ -87,9 +90,21 @@ class DynamoMirrorWriter:
         import boto3  # local import: boto3 is only needed when the Teams integration is configured
         self._table = boto3.resource("dynamodb", region_name=region_name, endpoint_url=endpoint_url).Table(table_name)
 
-    async def put(self, envelope: MirrorEnvelope) -> None:
+    async def put(self, envelope: MirrorEnvelope) -> bool:
         item = envelope.model_dump(exclude_none=True)
-        await asyncio.to_thread(lambda: self._table.put_item(Item=item))
+        # Step 1: A versioned row (chunk 336e) is written only over an older or equal one, checked by
+        # DynamoDB itself, so a snapshot read before a save can never put the old numbers back
+        condition = {}
+        if envelope.source_version > 0:
+            condition = {"ConditionExpression": "attribute_not_exists(source_version) OR source_version <= :v",
+                         "ExpressionAttributeValues": {":v": envelope.source_version}}
+        try:
+            await asyncio.to_thread(lambda: self._table.put_item(Item=item, **condition))
+        except Exception as exc:  # noqa: BLE001 - only the refused condition is expected here
+            if getattr(exc, "response", {}).get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return False
+            raise
+        return True
 
     async def remove(self, pk: str, sk: str) -> None:
         await asyncio.to_thread(lambda: self._table.delete_item(Key={"pk": pk, "sk": sk}))
@@ -101,11 +116,16 @@ class InMemoryMirrorWriter:
         self.put_count = 0
         self.fail = fail
 
-    async def put(self, envelope: MirrorEnvelope) -> None:
+    async def put(self, envelope: MirrorEnvelope) -> bool:
         if self.fail:
             raise RuntimeError("mirror down")
+        # the same rule DynamoDB applies to a versioned row (chunk 336e)
+        held = self.items.get((envelope.pk, envelope.sk))
+        if envelope.source_version > 0 and held is not None and held.source_version > envelope.source_version:
+            return False
         self.items[(envelope.pk, envelope.sk)] = envelope
         self.put_count += 1
+        return True
 
     async def remove(self, pk: str, sk: str) -> None:
         self.items.pop((pk, sk), None)
@@ -121,7 +141,9 @@ async def write_if_changed(writer: MirrorWriter, tracker: ChangeTracker | None, 
     digest = payload_digest(json.loads(env.payload_json))
     if tracker is not None and not tracker.should_write(key, digest, now=now):
         return False
-    await writer.put(env)
+    # a versioned row refused as older is not written, so the tracker must not remember it
+    if await writer.put(env) is False:
+        return False
     if tracker is not None:
         tracker.wrote(key, digest, now=now)
     return True
@@ -137,7 +159,7 @@ def build_mirror_writer_from_settings() -> MirrorWriter | None:
 
 async def write_company_row(writer: MirrorWriter, tracker: ChangeTracker | None, row_type: str, customer_code: str,
                             *, company: str | None, payload: dict, as_of: str, now: float,
-                            site_id: str | None = None, with_plain: bool = True) -> bool:
+                            site_id: str | None = None, with_plain: bool = True, source_version: int = 0) -> bool:
     """Write a row that holds one company's figures: under the company's key, which the edge
     reads, and under the key without a company, which stays as the way back until the edge has
     switched. With no company (no enabled company in the data space) only the old key is
@@ -148,11 +170,12 @@ async def write_company_row(writer: MirrorWriter, tracker: ChangeTracker | None,
     """
     if company:
         keyed = envelope(row_type, customer_code, site_id=site_id, company_id=company, payload=payload,
-                         as_of=as_of, now=now)
+                         as_of=as_of, now=now, source_version=source_version)
         changed = await write_if_changed(writer, tracker, keyed, now=now)
         # a test space can have several companies: one key without a company would hold whichever
         # company was written last, so its rows are written under the company's key only (step 90)
         if not with_plain:
             return changed
-    plain = envelope(row_type, customer_code, site_id=site_id, payload=payload, as_of=as_of, now=now)
+    plain = envelope(row_type, customer_code, site_id=site_id, payload=payload, as_of=as_of, now=now,
+                     source_version=source_version)
     return await write_if_changed(writer, tracker, plain, now=now)

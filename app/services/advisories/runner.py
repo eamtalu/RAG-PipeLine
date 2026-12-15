@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.persistence.models.advisory import AdvisoryAgent, AdvisoryAgentRun
 from app.persistence.repositories.customer_repository import get_customer_timezone
-from app.services.advisories import level_mirror, not_raised, registry, store
+from app.services.advisories import level_mirror, level_settings, not_raised, registry, store
 from app.services.advisories import mirror as advisories_mirror
 from app.services.groups import caps, routing
 from app.services.groups import store as groups_store
@@ -25,7 +25,7 @@ from app.services.groups.store import Route
 from app.services.notifications.events import NotificationEvent
 from app.services.teams.mirror import ChangeTracker, MirrorWriter
 from app.services import scoped_data
-from app.services.teams.sites import company_reader
+from app.services.teams.sites import company_reader, list_sites
 from app.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -109,6 +109,10 @@ async def _judge(db: AsyncSession, customer_code: str, spec: registry.AgentSpec,
                           **({"not_raised_error": hidden_error} if hidden_error else {})}
 
 
+#: The kinds a stock run's Not raised list holds; a kind read whole replaces its list.
+REPLACED_KINDS = frozenset({"count_gap", "chronic_short"})
+
+
 async def _keep_not_raised(db: AsyncSession, customer_code: str, findings, *, now: datetime,
                            company: str | None) -> str | None:
     """Store what the rules hid, per kind like the open issues (a cut read keeps its last list), in
@@ -126,6 +130,13 @@ async def _keep_not_raised(db: AsyncSession, customer_code: str, findings, *, no
             await not_raised.replace(db, customer_code, hidden, now=now,
                                      keep_kinds=getattr(findings, "incomplete", frozenset()),
                                      **({} if company is None else {"company": company}))
+            # every site's LEVELS version moves on with its new list, in the same savepoint, so a row
+            # built before this run (a late save publish) is refused and the tick rewrites it; when
+            # both reads were cut off no list was replaced and nothing needs rewriting. A complete read
+            # that clears a list (nothing hidden now) still replaced it, so that moves them on too
+            if REPLACED_KINDS - set(getattr(findings, "incomplete", ())):
+                await level_settings.bump_versions(
+                    db, customer_code, company, [s.site_id for s in await list_sites(db, customer_code)], now=now)
     except Exception as exc:  # noqa: BLE001 - the list is a view; the issues must still land
         logger.warning("stock.not_raised_failed customer=%s error=%s", customer_code, type(exc).__name__, exc_info=True)
         return type(exc).__name__

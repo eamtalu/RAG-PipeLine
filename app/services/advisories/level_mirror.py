@@ -20,6 +20,10 @@ from app.services.teams.mirror import ChangeTracker, MirrorWriter, write_company
 from app.services.teams.sites import company_reader, list_sites
 
 ROW_TYPE = "site_levels"
+#: A LEVELS row is written under its company's key only, never also under the shared key without a
+#: company: its version belongs to one company, so a shared row would refuse the next company's rows
+#: after a switch (Codex review of chunk 336e). The edge reads it by company even in legacy mode.
+WITH_PLAIN = False
 #: The most hidden gaps one row carries; the total is always the whole number.
 NOT_RAISED_LIMIT = 200
 
@@ -93,21 +97,25 @@ async def mirror_customer(db: AsyncSession, mirror: MirrorWriter, customer_code:
     # Step 1: The company the rows are keyed by, as every other company row is
     async with company_reader(db, customer_code) as reader:
         company = scoped_data.company_of(reader)
-    # Step 2: The settings once, every site from them, so two sites cannot read different settings
-    settings = await level_settings.settings_of(db, customer_code, company)
-    hidden = await not_raised.by_site(db, customer_code, company, limit=NOT_RAISED_LIMIT)
+    # Step 2: The versions first, then the settings once (every site, or only the site that changed),
+    # so a row built from settings read before a later change carries the older version and the
+    # edge's table refuses it (chunk 336e)
+    versions = await level_settings.versions_of(db, customer_code, company)
+    if site_id is None:
+        settings = await level_settings.settings_of(db, customer_code, company)
+    else:
+        settings = await level_settings.site_settings_of(db, customer_code, company, site_id)
+    hidden = await not_raised.by_site(db, customer_code, company, limit=NOT_RAISED_LIMIT, site_id=site_id)
     written = []
     for site in [s for s in await list_sites(db, customer_code) if site_id is None or s.site_id == site_id]:
         rows, total = hidden.get(site.site_id, ([], 0))
         payload = await site_payload(db, customer_code, site.site_id, settings, company=company, hidden=rows,
                                      total=total, now=now)
-        # Step 3: A tick skips a site whose levels changed after it read them (a save or a reset),
-        # because the change has published its own fresher row and an unconditional write would put
-        # the old one back (Codex review of step 158); the next tick writes it from fresh settings
-        if site_id is None and await level_settings.site_settings_of(db, customer_code, company, site.site_id) \
-                != level_settings.of_site(settings, site.site_id):
-            continue
+        # Step 3: Write with the site's version (counter + 1, so even a site never changed is written
+        # under the condition); a row older than the one the table holds is refused there
         if await write_company_row(mirror, tracker, ROW_TYPE, customer_code, site_id=site.site_id, company=company,
-                                   payload=payload, as_of=payload["as_of"], now=now.timestamp()):
+                                   payload={**payload, "version": versions.get(site.site_id, 0) + 1},
+                                   as_of=payload["as_of"], now=now.timestamp(), with_plain=WITH_PLAIN,
+                                   source_version=versions.get(site.site_id, 0) + 1):
             written.append(site.site_id)
     return written
