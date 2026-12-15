@@ -31,8 +31,8 @@ COUNT_LIMITS: dict[str, tuple[Decimal, Decimal]] = {
 RELEASE_BANDS: tuple[int, int] = (10, 5)
 #: The unit as a person reads it after a number.
 UNIT_WORDS = {"CS": ("case", "cases"), "EA": ("each", "each"), "KG": ("kg", "kg")}
-#: The old noise floor: a gap under 2 units or under a tenth of the balance is not raised, unless
-#: it already reaches medium in its own unit (one missing case is not noise).
+#: The noise floor: below the high limit a gap under a tenth of the balance is not raised, and a
+#: low one under 2 units neither (one missing case of four is not noise; 2.8 kg of 161 kg is).
 MIN_GAP_UNITS = Decimal("2")
 MIN_GAP_SHARE = Decimal("0.10")
 
@@ -71,6 +71,8 @@ def count_level(counted: Decimal, balance: Decimal, unit: str | None,
     Level(severity='high', reason='High: 2 cases or more')
     >>> count_level(Decimal("8"), Decimal("10"), "KG")
     Level(severity='medium', reason='Medium: from 2 kg, under 10 kg')
+    >>> count_level(Decimal("158"), Decimal("160.8"), "KG") is None
+    True
     >>> count_level(Decimal("7"), Decimal("10"), "EA")
     Level(severity='low', reason='Low: under 4 each')
     >>> count_level(Decimal("0"), Decimal("0.000001"), "KG") is None
@@ -108,12 +110,16 @@ def count_level(counted: Decimal, balance: Decimal, unit: str | None,
         if _is_noise(gap, balance):
             return None
         return Level(MEDIUM, "Medium at most: the unit of this item is not known")
-    # Step 4: Judge the size in the item's own unit; a small gap that is also under the old noise
-    # floor is not raised, so the list does not fill with one-each differences
+    # Step 4: Judge the size in the item's own unit. High is by size alone. Below it a gap must
+    # also be a tenth of the balance (chunk 337, owner 15 Dec 2026), because 2.8 kg on 161 kg of
+    # squash is weighing error; and a small gap under the old noise floor is not raised, so the
+    # list does not fill with one-each differences
     high, medium = limits[unit]
     size = abs(gap)
     if size >= high:
         return Level(HIGH, f"High: {amount(high, unit)} or more")
+    if balance > 0 and size / balance < MIN_GAP_SHARE:
+        return None
     if size >= medium:
         return Level(MEDIUM, f"Medium: from {amount(medium, unit)}, under {amount(high, unit)}")
     if _is_noise(gap, balance):

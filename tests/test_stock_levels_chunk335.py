@@ -76,7 +76,8 @@ async def test_the_gap_is_judged_in_the_items_own_unit():
         _count("1", "A01A", "8", "10"), _unit("1", "CS"),       # 2 cases short
         _count("2", "A02A", "8", "10"), _unit("2", "KG"),       # 2 kg short
         _count("3", "A03A", "7", "10"), _unit("3", "EA"),       # 3 each short
-        _count("4", "A04A", "199", "200"), _unit("4", "CS"))    # 1 case short of 200
+        _count("4", "A04A", "3", "4"), _unit("4", "CS"),        # 1 case short of 4
+        _count("13", "A05A", "199", "200"), _unit("13", "CS"))  # 1 case of 200: under a tenth
     assert {item: f.severity for item, f in found.items()} == {
         "1": "high", "2": "medium", "3": "low", "4": "medium"}
     assert found["1"].source["unit"] == "CS"
@@ -138,3 +139,15 @@ async def test_an_item_short_on_several_releases_is_raised_from_five_with_no_top
     assert found["104568"].source["level_reason"] == "High: short on 10 releases or more"
     assert "104569" not in found
     assert sum(f.severity == "medium" for f in found.values()) == 14
+
+
+async def test_a_medium_gap_must_also_be_a_tenth_of_the_balance():
+    # chunk 337, owner 15 Dec 2026: 2.8 kg on 161 kg of squash is weighing error, not an issue;
+    # high stays by size alone, so 12 kg on 500 kg is still high
+    found = await _findings(
+        _count("20", "E01A", "158", "160.8"), _unit("20", "KG"),    # 2.8 kg, 1.7%
+        _count("21", "E02A", "5", "4"), _unit("21", "CS"),           # 1 case, 25%
+        _count("22", "E03A", "488", "500"), _unit("22", "KG"),       # 12 kg, 2.4%
+        _count("23", "E04A", "23.5", "26"), _unit("23", "KG"))       # 2.5 kg, 9.6%
+    assert "20" not in found and "23" not in found
+    assert (found["21"].severity, found["22"].severity) == ("medium", "high")
