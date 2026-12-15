@@ -9,6 +9,8 @@ site, raised from 5 releases in 7 days and levelled by how many. Both read the f
 
 from __future__ import annotations
 
+import logging
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
@@ -18,10 +20,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.persistence.models.analytics_fact import AnalyticsFact
 from app.services.advisories import kinds, levels
-from app.services.advisories.registry import Finding
+from app.services.advisories.registry import Finding, Findings
 from app.services.analytics import lookup_store
 from app.services.analytics.settle_reads import ReadProblem, UnknownSettlement
 from app.services.analytics_agent.tools import aggregate_releases
+
+logger = logging.getLogger(__name__)
 
 COUNT_METHOD = "ReportCount"
 LOOKBACK_HOURS = 24
@@ -81,27 +85,54 @@ def variance_of(counted, balance) -> tuple[Decimal, Decimal | None] | None:
 
 #: The most count lines one read takes in; a day's counts at a busy logspace are about 1,500
 #: lines, so this only guards against a runaway read (CLAUDE.md, bound every read)
+#: The most count lines one read takes; live has a few hundred a day (952 at most in 30 days, 15 Dec
+#: 2026). A read that reaches it is reported as incomplete rather than judged (chunk 340).
 MAX_COUNT_LINES = 50_000
+
+
+@dataclass(frozen=True)
+class StockRead:
+    """The rows read for one kind of finding, and whether the read saw all of them (chunk 340)."""
+
+    rows: list[dict]
+    is_complete: bool
 
 
 async def latest_counts(db: AsyncSession, customer_code: str, since: datetime) -> list[dict]:
     """The latest count session per company, warehouse, item and location since the moment, its lots
-    added up (chunk 338), with quantities as plain strings.
+    added up (chunk 338), with quantities as plain strings; empty when the read was cut off.
 
     (A-01-02 of 104568 counted at BRI 10:00 and at LON 10:30) -> both, BRI's and LON's ;
     (K04B of 104562, one session, lots 0 of 7 and 28 of 40) -> one count, 28 of 47, lots 2
     """
+    return (await count_read(db, customer_code, since)).rows
+
+
+async def count_read(db: AsyncSession, customer_code: str, since: datetime) -> StockRead:
+    """The latest counts since the moment, as `latest_counts` gives them, and whether all were read.
+
+    (574 lines in the window) -> their counts, complete ; (more than MAX_COUNT_LINES) -> [], incomplete
+    """
     f = AnalyticsFact
+    location = f.attributes["Location"].astext
     # Step 1: Read the lines of the window once, with only the fields the sessions need, because
-    # the lots of a session are folded together in Python and a line per lot is a few hundred a day
+    # the lots of a session are folded together in Python and a line per lot is a few hundred a day.
+    # A count with no location is left out, as before chunk 338, because "recount at None" gives
+    # the supervisor nowhere to go
     rows = (await db.execute(
-        select(f.company, f.warehouse, f.item_number, f.attributes["Location"].astext,
+        select(f.company, f.warehouse, f.item_number, location,
                f.attributes["InventoryNumber"].astext, f.attributes["LotNumber"].astext,
                f.attributes["CountedQuantity"].astext, f.attributes["BalanceQuantity"].astext, f.event_time)
         .where(f.customer_code == customer_code, f.method == COUNT_METHOD, f.event_time >= since,
-               f.attributes.has_key("CountedQuantity"), f.attributes.has_key("BalanceQuantity"))
-        .order_by(f.event_time).limit(MAX_COUNT_LINES))).all()
-    # Step 2: Group per place, because a location code is a warehouse's own: London's newer count
+               f.attributes.has_key("CountedQuantity"), f.attributes.has_key("BalanceQuantity"),
+               location.is_not(None), location != "")
+        .limit(MAX_COUNT_LINES + 1))).all()
+    # Step 2: A read past the cap judges nothing, because a session cut in two would show a gap
+    # that is not there or hide one that is; the caller keeps the open gaps as they were
+    if len(rows) > MAX_COUNT_LINES:
+        logger.warning("stock.count_read_capped customer=%s lines>%s", customer_code, MAX_COUNT_LINES)
+        return StockRead(rows=[], is_complete=False)
+    # Step 3: Group per place, because a location code is a warehouse's own: London's newer count
     # of A-01-02 must not hide Brighton's (chunk 316)
     places: dict[tuple, list] = {}
     for company, warehouse, item, location, count_no, lot, counted, balance, at in rows:
@@ -111,10 +142,10 @@ async def latest_counts(db: AsyncSession, customer_code: str, since: datetime) -
         count = _session_total(lines)
         if count is not None:
             out.append({"item": item, "location": location, "warehouse": warehouse, "company": company, **count})
-    # Step 3: Oldest first, so a reader that folds every warehouse together (an old watch with no
+    # Step 4: Oldest first, so a reader that folds every warehouse together (an old watch with no
     # site) ends on the latest
     out.sort(key=lambda c: c["at"])
-    return out
+    return StockRead(rows=out, is_complete=True)
 
 
 def _session_total(lines: list[tuple]) -> dict | None:
@@ -157,14 +188,24 @@ def count_key(count: dict) -> str:
     return f"{base}:{count['warehouse']}" if count.get("warehouse") else base
 
 
-async def chronic_shorts(db: AsyncSession, customer_code: str, now: datetime) -> list[dict]:
-    """Every item short on at least CHRONIC_RELEASES releases in the last 7 days, worst first."""
+async def chronic_shorts(db: AsyncSession, customer_code: str, now: datetime) -> StockRead:
+    """Every item short on at least CHRONIC_RELEASES releases in the last 7 days, worst first, and
+    whether the read saw every item.
+
+    (23 items, read whole) -> 23 rows, complete ; (cut at 500) -> the worst 500, incomplete ;
+    (read fails) -> [], incomplete
+    """
+    # Step 1: Read the items short this week, worst first; a failed read is incomplete, not empty,
+    # otherwise every open release short would be cleared at once
     try:
         result = await aggregate_releases(db, {
             "start": (now - timedelta(days=7)).isoformat(), "end": now.isoformat(), "where": [f"shortfall<-{SHORT_TOLERANCE}"],
             "group_by": ITEM_GROUP, "sort": "rows", "limit": CHRONIC_READ_LIMIT}, customer_code)
     except (UnknownSettlement, ReadProblem):
-        return []
+        logger.warning("stock.release_read_failed customer=%s", customer_code)
+        return StockRead(rows=[], is_complete=False)
+    # Step 2: Keep the items at or above the medium band; the rows read are whole per item, so they
+    # are judged even when the list was cut, and the cut is reported so the rest stay open
     out = []
     for row in result.get("rows") or []:
         dims = row.get("dimensions") or []
@@ -175,7 +216,7 @@ async def chronic_shorts(db: AsyncSession, customer_code: str, now: datetime) ->
                         "warehouse": str(dims[2]) if len(dims) > 2 and dims[2] else None,
                         "company": str(dims[3]) if len(dims) > 3 and dims[3] else None,
                         "releases": releases, "units_short": units})
-    return out
+    return StockRead(rows=out, is_complete=not result.get("truncated"))
 
 
 def recount_advice(name: str | None, location: str, *, item: str = "") -> str:
@@ -234,13 +275,18 @@ async def units_of(db: AsyncSession, customer_code: str, counts: list[dict], at:
     return out
 
 
-async def run(db: AsyncSession, customer_code: str, now: datetime, tz: ZoneInfo) -> list[Finding]:
+async def run(db: AsyncSession, customer_code: str, now: datetime, tz: ZoneInfo) -> Findings:
     findings: list[Finding] = []
+    incomplete: set[str] = set()
     # Step 1: Count variances, from the latest count per warehouse, item and location in the last
     # day, one finding per warehouse so Brighton's and London's gaps at the same location code
     # keep a row each; the items are named in words where the description lookup knows them,
-    # because a supervisor reads "Ginger (104568)" and not a number
-    counts = await latest_counts(db, customer_code, now - timedelta(hours=LOOKBACK_HOURS))
+    # because a supervisor reads "Ginger (104568)" and not a number. A cut-off read is reported,
+    # so the store keeps the open gaps rather than clearing them (chunk 340)
+    read = await count_read(db, customer_code, now - timedelta(hours=LOOKBACK_HOURS))
+    if not read.is_complete:
+        incomplete.add("count_gap")
+    counts = read.rows
     names = await descriptions_of(db, customer_code, {str(c["item"]) for c in counts}, now)
     # Step 2: Level each gap in the item's own unit (chunk 335), because 2 kg of loose apples
     # and 2 missing cases are not the same problem; a gap the rule calls noise or dust is skipped
@@ -280,8 +326,12 @@ async def run(db: AsyncSession, customer_code: str, now: datetime, tz: ZoneInfo)
             kind="count_gap", about=about,
         ))
     # Step 3: Items short on several releases this week, levelled by how many releases, because
-    # an item short on 26 of them is not the same problem as one short on 3
-    for s in await chronic_shorts(db, customer_code, now):
+    # an item short on 26 of them is not the same problem as one short on 3; a cut or failed read
+    # is reported like the count read's
+    shorts = await chronic_shorts(db, customer_code, now)
+    if not shorts.is_complete:
+        incomplete.add("chronic_short")
+    for s in shorts.rows:
         level = levels.release_level(s["releases"])
         if level is None:
             continue
@@ -300,5 +350,5 @@ async def run(db: AsyncSession, customer_code: str, now: datetime, tz: ZoneInfo)
                     "units_short": plain(s["units_short"]), "level_reason": level.reason},
             kind="chronic_short", about=kinds.about_item(str(s["item"]), s["description"] or None),
         ))
-    return findings
+    return Findings(findings, incomplete=incomplete)
 

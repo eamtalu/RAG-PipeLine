@@ -6,6 +6,7 @@ Used by runner.py (findings in), actions.py (people acting) and mirror.py (the r
 from __future__ import annotations
 
 import uuid
+from collections.abc import Collection
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
@@ -21,12 +22,14 @@ SEVERITY_RANK = {s: i for i, s in enumerate(SEVERITIES)}
 
 async def reconcile(db: AsyncSession, customer_code: str, agent: str, findings: list[Finding], *,
                     now: datetime, reannounce_after: timedelta | None = None,
-                    company: str | None = None) -> tuple[int, int]:
+                    company: str | None = None, keep_kinds: Collection[str] = frozenset()) -> tuple[int, int]:
     """Apply one run's findings: new ones open, repeated ones stay open and refresh, absent ones
     resolve; how many opened and resolved. A finding back within `reannounce_after` of its last
     announcement keeps its stamp (step 13), so a count that flaps is not a card every time.
     `company` is the company the run read within (chunk 290): only that company's rows are
     refreshed, reopened or resolved; without one the run owns every row of the agent, as before.
+    `keep_kinds` are the kinds the run could not read in full (chunk 340): their rows not found
+    stay open, because a cut-off read does not prove a problem gone.
 
     (2 findings, 1 already open, 1 other open row) -> (1, 1) ; (same findings again) -> (0, 0)
     ; (a run of 702 that found nothing, 701 has an open row) -> (0, 0), 701's row stays open
@@ -79,10 +82,11 @@ async def reconcile(db: AsyncSession, customer_code: str, agent: str, findings: 
         if row.status == "snoozed" and f.severity == "high" and row.snoozed_until and row.snoozed_until > now:
             row.status, row.snoozed_until = "open", None
     # Step 5: Everything the agent no longer finds is cleared, with the reason, so the tab's
-    # history says the agent resolved it rather than a person
+    # history says the agent resolved it rather than a person; except the kinds it could not read
+    # in full, otherwise an item past a read's limit would be "resolved" while still short
     resolved = 0
     for key, row in live.items():
-        if key not in seen:
+        if key not in seen and row.kind not in keep_kinds:
             row.status, row.resolved_at, row.resolved_reason, row.updated_at = "resolved", now, RESOLVED_BY_AGENT, now
             resolved += 1
     await db.flush()

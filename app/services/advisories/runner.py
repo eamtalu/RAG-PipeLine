@@ -70,8 +70,10 @@ async def run_agent(db: AsyncSession, customer_code: str, switch: AdvisoryAgent,
         run.opened, run.resolved = await store.reconcile(
             db, customer_code, spec.name, findings, now=now,
             reannounce_after=timedelta(hours=settings.teams_advisories_reannounce_hours),
-            company=None if reader is None else scoped_data.company_of(reader))
-        switch.last_result = {"opened": run.opened, "resolved": run.resolved, "found": len(findings), "error": None}
+            company=None if reader is None else scoped_data.company_of(reader),
+            keep_kinds=getattr(findings, "incomplete", frozenset()))
+        switch.last_result = {"opened": run.opened, "resolved": run.resolved, "found": len(findings), "error": None,
+                              "incomplete": sorted(getattr(findings, "incomplete", ()))}
     except Exception as exc:  # noqa: BLE001 - the ledger keeps the reason
         logger.exception("advisory agent %s failed for %s", spec.name, customer_code)
         run.error = f"{type(exc).__name__}: {exc}"[:2000]

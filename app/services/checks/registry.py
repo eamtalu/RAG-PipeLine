@@ -142,8 +142,8 @@ CHECKS: tuple[Check, ...] = (
     Check(
         id="short_again", area="Picking", name="No item is short again and again", kind="chronic_short",
         agent="stock",
-        what="Looks for an item that was short on three or more releases in the last seven days. "
-             "It is one to keep an eye on; it does not fail.",
+        what="Looks for an item that was short on five or more releases in the last seven days. "
+             "It fails when one is high: short on ten releases or more.",
         has_data=lambda f: f.lines_week > 0,
         found=lambda n: _plural(n, "item short again this week", "items short again this week"),
         clear=lambda f: "None this week", empty="Nothing picked this week"),
