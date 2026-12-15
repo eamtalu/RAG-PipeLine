@@ -152,6 +152,11 @@ async def latest_counts(db: AsyncSession, customer_code: str, since: datetime) -
     return await stock_agent.latest_counts(db, customer_code, since)
 
 
+async def count_read(db: AsyncSession, customer_code: str, since: datetime) -> stock_agent.StockRead:
+    """The latest counts since the moment and whether the read saw all of them (chunk 341)."""
+    return await stock_agent.count_read(db, customer_code, since)
+
+
 def count_signals(counts: list[dict]) -> tuple[dict[str, dict], dict[str, dict]]:
     """Per item and per location: whether the latest count found it empty, or disagrees with the
     system, with the count's words.

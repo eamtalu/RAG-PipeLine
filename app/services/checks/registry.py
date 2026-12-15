@@ -20,6 +20,8 @@ FAILING, WATCH, PASSING, NO_DATA, NOT_SET_UP = "failing", "watch", "passing", "n
 JUDGED = (FAILING, WATCH, PASSING)
 #: The words of an agent's check whose agent has not looked lately (step 90).
 NOT_LOOKED = "Not checked lately"
+#: The words of a check whose last read was cut off or failed, so nothing it says is known (chunk 341).
+NOT_FINISHED = "The last read did not finish"
 #: The most issues one check carries to the page; the count is always the whole number.
 MAX_LISTED = 10
 
@@ -55,6 +57,8 @@ class Facts:
     share_limit: float
     #: The agents that looked at this space lately (step 90); None when not known, as in old callers.
     agents_ran: frozenset[str] | None = None
+    #: The issue kinds whose last read was cut off or failed (chunk 341): such a check never passes.
+    incomplete_kinds: frozenset[str] = frozenset()
 
 
 def _plural(n: int, one: str, many: str) -> str:
@@ -177,6 +181,7 @@ def judge(check: Check, facts: Facts) -> dict:
 
     (counts_match, one open HIGH count gap) -> failing, "1 location doesn't match" ;
     (only a snoozed issue) -> watch, "1 snoozed" ; (no counts taken, no issue) -> no_data ;
+    (short_again, release read failed, no issue) -> no_data, "The last read did not finish" ;
     (a check with an off reason) -> not_set_up
     """
     head = {"id": check.id, "area": check.area, "name": check.name, "what": check.what, "kind": check.kind,
@@ -207,6 +212,11 @@ def judge(check: Check, facts: Facts) -> dict:
     # or an agent switched off, must never read "All counts match")
     if check.agent and facts.agents_ran is not None and check.agent not in facts.agents_ran:
         return {**head, **listed, "status": NO_DATA, "result": NOT_LOOKED}
+    # Step 5: A read that did not finish proves nothing, otherwise a failed release read would read
+    # "None this week" (chunk 341); an open issue above still decides first
+    if check.kind and check.kind in facts.incomplete_kinds:
+        return {**head, **listed, "status": NO_DATA, "result": NOT_FINISHED}
+    # Step 6: Only a check that was read whole and has something to judge may pass
     if not check.has_data(facts):
         return {**head, **listed, "status": NO_DATA, "result": check.empty}
     return {**head, **listed, "status": PASSING, "result": check.clear(facts)}

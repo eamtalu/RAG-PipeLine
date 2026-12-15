@@ -117,15 +117,15 @@ async def count_read(db: AsyncSession, customer_code: str, since: datetime) -> S
     location = f.attributes["Location"].astext
     # Step 1: Read the lines of the window once, with only the fields the sessions need, because
     # the lots of a session are folded together in Python and a line per lot is a few hundred a day.
-    # A count with no location is left out, as before chunk 338, because "recount at None" gives
-    # the supervisor nowhere to go
+    # A count with no location or no item is left out, as before chunk 338, because "recount at
+    # None" or "Item None" gives the supervisor nowhere to go (chunk 341)
     rows = (await db.execute(
         select(f.company, f.warehouse, f.item_number, location,
                f.attributes["InventoryNumber"].astext, f.attributes["LotNumber"].astext,
                f.attributes["CountedQuantity"].astext, f.attributes["BalanceQuantity"].astext, f.event_time)
         .where(f.customer_code == customer_code, f.method == COUNT_METHOD, f.event_time >= since,
                f.attributes.has_key("CountedQuantity"), f.attributes.has_key("BalanceQuantity"),
-               location.is_not(None), location != "")
+               location.is_not(None), location != "", f.item_number.is_not(None), f.item_number != "")
         .limit(MAX_COUNT_LINES + 1))).all()
     # Step 2: A read past the cap judges nothing, because a session cut in two would show a gap
     # that is not there or hide one that is; the caller keeps the open gaps as they were
