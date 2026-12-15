@@ -1,0 +1,181 @@
+"""The Stock page's arithmetic (chunk 344): count sessions, what each one means, loads and unit sums.
+
+Pure: no database, no clock. `stock_page.py` reads the facts and calls these; the tests pin each rule
+on the live case that taught it (a 55 each "shortage" at A01B on 14 Dec 2026 was a miscount the
+recount cleared 24 minutes later).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
+from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
+
+#: One count line of a place: (at, count number, lot, counted, balance, who counted).
+Line = tuple
+
+WASTE_LOCATION = "WASTE"
+UNKNOWN_UNIT = "unknown"
+
+
+def dec(value) -> Decimal | None:
+    """A quantity as a Decimal, or None when it is empty or not a number.
+
+    >>> dec("59.788000"), dec(""), dec("x"), dec(None)
+    (Decimal('59.788000'), None, None, None)
+    """
+    try:
+        return Decimal(str(value)) if value not in (None, "") else None
+    except InvalidOperation:
+        return None
+
+
+def plain(value: Decimal) -> str:
+    """A quantity as a person writes it: no trailing zeros, no exponent.
+
+    >>> plain(Decimal("7.000000")), plain(Decimal("1E+1")), plain(Decimal("-20")), plain(Decimal("0.0"))
+    ('7', '10', '-20', '0')
+    """
+    text = format(value.normalize(), "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def _total(lines: Iterable[Line], index: int) -> Decimal | None:
+    values = [dec(line[index]) for line in lines]
+    return None if any(v is None for v in values) else sum(values, Decimal(0))
+
+
+def place_sessions(lines: list[Line]) -> list[dict]:
+    """The count sessions of one place, oldest first, each with its first figures and its latest.
+
+    A lot counted twice in a session is a recount: the later line replaces the first in the total,
+    and the first is kept beside it so a cleared miscount can be told from a shortage.
+
+    >>> from datetime import datetime as d
+    >>> s = place_sessions([(d(2026, 12, 14, 13, 1), "543", "L1", "15", "34", "A"),
+    ...                     (d(2026, 12, 14, 13, 25), "543", "L1", "34", "34", "A")])[0]
+    >>> s["first_counted"], s["counted"], s["balance"]
+    (Decimal('15'), Decimal('34'), Decimal('34'))
+    """
+    # Step 1: Group the lines by count number, because a session is one count of the location; an
+    # older fact without a number is its own session per moment, so two counts are never mixed
+    groups: dict[tuple, list[Line]] = {}
+    for line in sorted(lines, key=lambda line: line[0]):
+        groups.setdefault((line[1], None) if line[1] else ("", line[0]), []).append(line)
+    sessions = []
+    for (number, _moment), session in groups.items():
+        # Step 2: Keep the first and the later line of each lot, so the total is the recount's
+        # and the first count is still there to compare it with
+        first: dict[str, Line] = {}
+        last: dict[str, Line] = {}
+        for line in session:
+            first.setdefault(line[2] or "", line)
+            last[line[2] or ""] = line
+        counted, balance = _total(last.values(), 3), _total(last.values(), 4)
+        if counted is None or balance is None:
+            continue
+        latest = max(last.values(), key=lambda line: line[0])
+        sessions.append({
+            "number": number, "at": latest[0], "who": latest[5], "lots": len(last),
+            "counted": counted, "balance": balance,
+            "first_at": min(line[0] for line in first.values()),
+            "first_counted": _total(first.values(), 3) or Decimal(0),
+            "first_balance": _total(first.values(), 4) or Decimal(0),
+            "is_recounted": any(first[lot] is not last[lot] for lot in last),
+            "lot_lines": [{"lot": lot, "counted": dec(line[3]), "balance": dec(line[4])} for lot, line in last.items()],
+        })
+    return sorted(sessions, key=lambda s: s["at"])
+
+
+def place_events(sessions: list[dict], has_gap: Callable[[Decimal, Decimal], bool]) -> list[dict]:
+    """What the counts of one place mean now: a shortage, an overage, a recording error or a posted
+    adjustment; nothing when the latest count simply agrees.
+
+    (first 15 of 70, recount 70 of 70) -> recording_error / cleared_by_recount ;
+    (10 of 30, recount 10 of 30) -> shortage, is_recounted ;
+    (lots 0 of 7 and 47 of 40) -> recording_error / wrong_lot ;
+    (yesterday 10 of 30, today 10 of 10) -> posted
+    """
+    if not sessions:
+        return []
+    latest = sessions[-1]
+    base = {"at": latest["at"], "who": latest["who"], "lots": latest["lots"], "counted": latest["counted"],
+            "balance": latest["balance"], "gap": latest["counted"] - latest["balance"],
+            "is_recounted": latest["is_recounted"]}
+    # Step 1: A gap in the latest count stands, because nothing later has spoken against it
+    if has_gap(latest["counted"], latest["balance"]):
+        return [{**base, "group": "shortage" if base["gap"] < 0 else "overage", "reason": None}]
+    # Step 2: The latest count agrees; a first count in the same session that did not was a
+    # miscount, otherwise it would be shown as stock that went missing
+    if latest["is_recounted"] and has_gap(latest["first_counted"], latest["first_balance"]):
+        return [{**base, "group": "recording_error", "reason": "cleared_by_recount",
+                 "first_counted": latest["first_counted"], "first_balance": latest["first_balance"],
+                 "first_gap": latest["first_counted"] - latest["first_balance"], "first_at": latest["first_at"],
+                 "minutes": int((latest["at"] - latest["first_at"]).total_seconds() // 60)}]
+    # Step 3: The total agrees but a lot does not: stock counted against the wrong lot, because
+    # what one lot lacks another holds
+    if is_wrong_lot(latest["lot_lines"], has_gap):
+        return [{**base, "group": "recording_error", "reason": "wrong_lot"}]
+    # Step 4: The count before had a gap and the system now holds what was counted then: the count
+    # was posted, which is the nearest thing this data has to a confirmed write-off or write-on
+    if len(sessions) > 1:
+        before = sessions[-2]
+        if has_gap(before["counted"], before["balance"]) and latest["balance"] == before["counted"]:
+            return [{**base, "group": "posted", "reason": None, "at": before["at"], "who": before["who"],
+                     "counted": before["counted"], "balance": before["balance"],
+                     "gap": before["counted"] - before["balance"], "posted_by": latest["at"]}]
+    return []
+
+
+def is_wrong_lot(lot_lines: list[dict], has_gap: Callable[[Decimal, Decimal], bool]) -> bool:
+    """Whether a session's lots show stock counted against the wrong lot: one lot short by a real
+    gap while another is over, or the other way round.
+
+    (lots 0 of 7 and 47 of 40) -> True ; (lots 45 of 50 and 45.9 of 50) -> False, nothing holds the rest
+    """
+    known = [lot for lot in lot_lines if lot["counted"] is not None and lot["balance"] is not None]
+    has_short = any(lot["counted"] < lot["balance"] for lot in known)
+    has_over = any(lot["counted"] > lot["balance"] for lot in known)
+    return has_short and has_over and any(has_gap(lot["counted"], lot["balance"]) for lot in known)
+
+
+def load_gaps(picks: list[dict], loaded: set[str], now: datetime, *, late_hours: int) -> dict:
+    """Packages picked against packages load-scanned, and the ones late for their scan.
+
+    (P1 picked 30 h ago and never scanned, P2 scanned, P3 picked 1 h ago) -> picked 3, loaded 1,
+    not_loaded 2, late [P1] ; a pick line with no package number is counted on its own
+    """
+    packages: dict[str, dict] = {}
+    no_package = 0
+    # Step 1: One entry per package with its latest pick, because a package is late from the
+    # moment its last line went in, not its first
+    for pick in picks:
+        if not pick["package"]:
+            no_package += 1
+            continue
+        entry = packages.setdefault(pick["package"], {"package": pick["package"], "delivery": pick["delivery"],
+                                                      "staging": pick["staging"], "at": pick["at"], "lines": 0})
+        entry["lines"] += 1
+        entry["at"] = max(entry["at"], pick["at"])
+    missing = [p for p in packages.values() if p["package"] not in loaded]
+    # Step 2: Late only after the allowance, otherwise every package still on the dock at the
+    # time of the sweep would be an exception
+    late = [{**p, "hours": int((now - p["at"]).total_seconds() // 3600)}
+            for p in missing if now - p["at"] >= timedelta(hours=late_hours)]
+    return {"picked": len(packages), "loaded": len(packages) - len(missing), "not_loaded": len(missing),
+            "no_package_lines": no_package, "late": sorted(late, key=lambda p: p["at"])}
+
+
+def unit_totals(pairs: Iterable[tuple[str | None, object]]) -> dict[str, str]:
+    """Quantities added per unit, never across units; a quantity that is not a number is left out.
+
+    >>> unit_totals([("EA", "3"), ("KG", "1.5"), ("EA", "4"), (None, "2"), ("KG", "x")])
+    {'EA': '7', 'KG': '1.5', 'unknown': '2'}
+    """
+    totals: dict[str, Decimal] = {}
+    for unit, quantity in pairs:
+        value = dec(quantity)
+        if value is not None:
+            key = unit or UNKNOWN_UNIT
+            totals[key] = totals.get(key, Decimal(0)) + value
+    return {unit: plain(total) for unit, total in totals.items()}

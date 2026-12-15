@@ -126,6 +126,12 @@
       "sk": "SITE#{site_id}#REPORTS",
       "ttl_seconds": 3600
     },
+    "site_stock": {
+      "is_company_keyed": true,
+      "pk": "EYE#{customer_code}",
+      "sk": "SITE#{site_id}#STOCK",
+      "ttl_seconds": 3600
+    },
     "sites": {
       "is_company_keyed": false,
       "pk": "EYE#{customer_code}",
@@ -1933,5 +1939,5 @@
       "type": "object"
     }
   },
-  "revision": "3.48"
+  "revision": "3.49"
 }

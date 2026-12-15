@@ -1,0 +1,250 @@
+"""Chunk 344: the Stock page's row, mirrored per site for the Teams tab.
+
+The page shows what the handheld stream can prove in units, in groups that are never netted:
+unresolved shortages, unresolved overages, recording errors, posted count adjustments, recorded
+waste, and missing or late records. It holds no pounds and no sample figures: those are the tab's
+own marked placeholders (plan 2026-12-15_20-44_stock-page-live-views-and-ledger-placeholders).
+
+Pinned here
+-----------
+    sessions   a lot counted twice in one session keeps its first figures beside its latest
+    recount    a gap the recount cleared is a recording error, never a shortage (live, 14 Dec 2026)
+    wrong lot  a location whose lots disagree but whose total agrees is a recording error
+    posted     a gap the system later took as its balance is a posted adjustment
+    loads      a package picked a day ago with no load scan is late; one picked an hour ago is not
+    units      quantities are added per unit and never across units
+    agree      the page's latest session is the stock agent's, so Issues and Stock cannot disagree
+    row        the worked example of 14 Dec, read from facts, lands in the right groups
+"""
+import uuid
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from zoneinfo import ZoneInfo
+
+import pytest
+from sqlalchemy import delete
+
+from app.config.database import async_session
+from app.persistence.models.analytics_fact import AnalyticsFact
+from app.persistence.models.customer import Customer
+from app.services.advisories.agents import stock as stock_agent
+from app.services.teams import stock_page, stock_stats as ss
+from app.services.teams.sites import Site
+
+CC = "test_c344"
+TZ = ZoneInfo("Europe/London")
+NOW = datetime(2026, 12, 14, 18, 0, tzinfo=timezone.utc)
+
+
+def at(hour: int, minute: int = 0, *, day: int = 14) -> datetime:
+    return datetime(2026, 12, day, hour, minute, tzinfo=timezone.utc)
+
+
+def gap_of_two(counted: Decimal, balance: Decimal) -> bool:
+    return abs(counted - balance) >= 2
+
+
+# ------------------------------------------------------------------ pure: sessions and events
+
+YOGHURT = [
+    (at(13, 1), "543", "L-OLD", "15", "34", "HWORREL"),
+    (at(13, 1), "543", "L-NEW", "0", "36", "HWORREL"),
+    (at(13, 25), "543", "L-OLD", "34", "34", "HWORREL"),
+    (at(13, 25), "543", "L-NEW", "36", "36", "HWORREL"),
+]
+
+
+def test_a_lot_counted_twice_in_a_session_keeps_its_first_figures_beside_its_latest():
+    (session,) = ss.place_sessions(YOGHURT)
+    assert (session["counted"], session["balance"]) == (Decimal("70"), Decimal("70"))
+    assert (session["first_counted"], session["first_balance"]) == (Decimal("15"), Decimal("70"))
+    assert session["first_at"] == at(13, 1) and session["at"] == at(13, 25) and session["lots"] == 2
+
+
+def test_a_gap_the_recount_cleared_is_a_recording_error_never_a_shortage():
+    events = ss.place_events(ss.place_sessions(YOGHURT), gap_of_two)
+    assert [(e["group"], e["reason"]) for e in events] == [("recording_error", "cleared_by_recount")]
+    assert events[0]["first_gap"] == Decimal("-55") and events[0]["minutes"] == 24
+
+
+def test_a_gap_the_recount_repeats_is_a_shortage_confirmed_by_recount():
+    lines = [(at(9), "541", "L1", "10", "30", "A"), (at(9, 30), "541", "L1", "10", "30", "B")]
+    (event,) = ss.place_events(ss.place_sessions(lines), gap_of_two)
+    assert (event["group"], event["gap"], event["is_recounted"]) == ("shortage", Decimal("-20"), True)
+
+
+def test_more_counted_than_the_system_holds_is_an_overage():
+    (event,) = ss.place_events(ss.place_sessions([(at(9), "541", "L1", "54", "33", "A")]), gap_of_two)
+    assert (event["group"], event["gap"], event["is_recounted"]) == ("overage", Decimal("21"), False)
+
+
+def test_lots_that_disagree_while_the_total_agrees_are_a_wrong_lot_recording_error():
+    lines = [(at(9), "541", "L1", "0", "7", "A"), (at(9), "541", "L2", "47", "40", "A")]
+    (event,) = ss.place_events(ss.place_sessions(lines), gap_of_two)
+    assert (event["group"], event["reason"]) == ("recording_error", "wrong_lot")
+
+
+def test_lots_all_a_little_short_are_not_a_wrong_lot_because_nothing_holds_what_they_lack():
+    # live, 15 Dec 2026: cabbage at M02A, 90.9 of 100 over two lots, was listed as "the total agrees"
+    lines = [(at(9), "541", "L1", "45", "50", "A"), (at(9), "541", "L2", "45.9", "50", "A")]
+    assert ss.place_events(ss.place_sessions(lines), lambda c, b: abs(c - b) >= 2 and abs(c - b) / b >= Decimal("0.1")) == []
+
+
+def test_a_gap_the_system_later_took_as_its_balance_is_a_posted_adjustment():
+    lines = [(at(9, day=13), "540", "L1", "10", "30", "A"), (at(9), "541", "L1", "10", "10", "B")]
+    (event,) = ss.place_events(ss.place_sessions(lines), gap_of_two)
+    assert (event["group"], event["gap"], event["posted_by"]) == ("posted", Decimal("-20"), at(9))
+
+
+def test_a_count_that_agrees_raises_nothing():
+    assert ss.place_events(ss.place_sessions([(at(9), "541", "L1", "30", "30", "A")]), gap_of_two) == []
+
+
+def test_the_latest_session_is_the_stock_agents_so_the_two_pages_cannot_disagree():
+    lines = [(at(9, day=12), "540", "L1", "7", "21", "A"), (at(12), "541", "L1", "0", "7", "A"),
+             (at(12, 5), "541", "L2", "28", "40", "A"), (at(12, 9), "541", "L1", "1", "7", "A")]
+    agent = stock_agent._session_total([line[:5] for line in lines])
+    latest = ss.place_sessions(lines)[-1]
+    assert (stock_agent.plain(latest["counted"]), stock_agent.plain(latest["balance"]), latest["lots"]) == (
+        agent["counted"], agent["balance"], agent["lots"])
+
+
+# ------------------------------------------------------------------ pure: loads and units
+
+def test_a_package_picked_a_day_ago_with_no_load_scan_is_late_and_a_fresh_one_is_not():
+    picks = [{"package": "P1", "delivery": "D1", "at": NOW - timedelta(hours=30), "staging": "BRI06-P"},
+             {"package": "P1", "delivery": "D1", "at": NOW - timedelta(hours=29), "staging": "BRI06-P"},
+             {"package": "P2", "delivery": "D1", "at": NOW - timedelta(hours=30), "staging": "BRI06-P"},
+             {"package": "P3", "delivery": "D2", "at": NOW - timedelta(hours=1), "staging": "BRI08-P"},
+             {"package": "", "delivery": "D2", "at": NOW - timedelta(hours=1), "staging": "BRI08-P"}]
+    gaps = ss.load_gaps(picks, {"P2"}, NOW, late_hours=24)
+    assert (gaps["picked"], gaps["loaded"], gaps["not_loaded"], gaps["no_package_lines"]) == (3, 1, 2, 1)
+    assert [(late["package"], late["lines"], late["hours"]) for late in gaps["late"]] == [("P1", 2, 29)]
+
+
+def test_quantities_are_added_per_unit_and_never_across_units():
+    totals = ss.unit_totals([("EA", "3"), ("KG", "1.5"), ("EA", "4"), (None, "2"), ("KG", "x")])
+    assert totals == {"EA": "7", "KG": "1.5", "unknown": "2"}
+
+
+# ------------------------------------------------------------------ the row, read from facts
+
+def _fact(method: str, when: datetime, item: str | None = "100647", *, lot: str | None = None, quantity=None,
+          from_location=None, to_location=None, delivery=None, classification=None, status="success",
+          **attributes) -> AnalyticsFact:
+    return AnalyticsFact(
+        id=uuid.uuid4(), customer_code=CC, source_transaction_id=uuid.uuid4(), source_started_at=when,
+        source_version_hash=uuid.uuid4().hex[:8], revision=1, event_time=when,
+        business_date=when.astimezone(TZ).date(), method=method, status=status, company="915", warehouse="BRI",
+        item_number=item, lot_number=lot, quantity=quantity, from_location=from_location, to_location=to_location,
+        delivery_number=delivery, quantity_classification=classification, user_name="HWORREL", created_at=when,
+        attributes={k: v for k, v in attributes.items() if v is not None})
+
+
+def _count(when, lot, counted, balance, *, item="100647", location="A01B", number="543") -> AnalyticsFact:
+    return _fact("ReportCount", when, item, lot=lot, Location=location, LotNumber=lot, CountedQuantity=counted,
+                 BalanceQuantity=balance, InventoryNumber=number, EmployeeName="H Worrel")
+
+
+def _pick(when, package, *, delivery="35954", quantity="1", expected="1", item="100647") -> AnalyticsFact:
+    return _fact("ConfirmPickLine", when, item, lot="L-OLD", quantity=Decimal(quantity), from_location="A01B",
+                 to_location="BRI06-P", delivery=delivery, classification="pick", PackageNumber=package,
+                 ExpectedQuantity=expected, QuantityPicked=quantity)
+
+
+async def _wipe() -> None:
+    async with async_session() as db:
+        await db.execute(delete(AnalyticsFact).where(AnalyticsFact.customer_code == CC))
+        await db.execute(delete(Customer).where(Customer.customer_code == CC))
+        await db.commit()
+
+
+@pytest.fixture
+async def facts():
+    await _wipe()
+    async with async_session() as db:
+        db.add(Customer(customer_code=CC, display_name="C344", timezone="Europe/London"))
+        db.add_all([
+            # the worked example: a miscount of 55 that the recount cleared 24 minutes later
+            _pick(at(0, 54), "PK1"),
+            _fact("ReceiptPO", at(5), Location="JIT", Quantity="36", PurchaseOrderUoM="EA"),
+            _fact("StockMove", at(8, 33), lot="L-NEW", to_location="A01B", Location="JIT", Quantity="36"),
+            _count(at(13, 1), "L-OLD", "15", "34"), _count(at(13, 1), "L-NEW", "0", "36"),
+            _count(at(13, 25), "L-OLD", "34", "34"), _count(at(13, 25), "L-NEW", "36", "36"),
+            _fact("GetSummarisedBalanceDetails", at(16, 26), Location="A01B",
+                  **{"resp.QuantityOnHand": "70.0", "resp.StockZone": "CH"}),
+            # a real shortage and a real overage at other locations
+            _count(at(11), "L1", "10", "30", item="200", location="K03C", number="541"),
+            _count(at(11, 5), "L1", "54", "33", item="201", location="H01B", number="541"),
+            # a package picked 40 hours ago that nobody load-scanned, and one that was
+            _pick(at(2, day=13), "PK9", delivery="35001", item="200"),
+            _pick(at(3, day=13), "PK8", delivery="35001", item="200"),
+            _fact("LoadDeliveryPackage", at(6, day=13), None, delivery="35001", PackageNumber="PK8"),
+            # waste: one to WASTE, one sent to an ordinary location through the waste screen
+            _fact("StockMoveToWaste", at(10), "200", lot="L1", to_location="WASTE", Location="K03C", Quantity="4"),
+            _fact("StockMoveToWaste", at(10, 5), "201", lot="L1", to_location="K03A", Location="H01B", Quantity="74"),
+            # refused and attempted calls move no stock
+            _fact("StockMoveToWaste", at(10, 6), "200", lot="L1", to_location="WASTE", Location="K03C",
+                  Quantity="9", status="error"),
+        ])
+        await db.commit()
+    yield
+    await _wipe()
+
+
+async def _row(site: Site | None = None) -> dict:
+    async with async_session() as db:
+        return await stock_page.compute(db, CC, site, now=NOW)
+
+
+async def test_the_worked_example_lands_in_recording_errors_and_not_in_shortages(facts):
+    row = await _row(Site("BRI", "Brighton"))
+    queue = row["queue"]
+    assert [(e["item"], e["location"], e["reason"]) for e in queue["recording_errors"]] == [
+        ("100647", "A01B", "cleared_by_recount")]
+    assert [(e["item"], e["gap"]) for e in queue["shortages"]] == [("200", "-20")]
+    assert [(e["item"], e["gap"]) for e in queue["overages"]] == [("201", "21")]
+    assert row["queue_totals"] == {"shortages": 1, "overages": 1, "recording_errors": 1, "posted": 0,
+                                   "waste": 2, "late": 1}
+
+
+async def test_an_exception_carries_its_movement_trail_and_its_next_check(facts):
+    row = await _row(Site("BRI", "Brighton"))
+    (cleared,) = row["queue"]["recording_errors"]
+    assert [(t["what"], t["quantity"]) for t in cleared["trail"]] == [("picked", "1"), ("moved in", "36")]
+    assert cleared["next_check"].startswith("No action")
+    (short,) = row["queue"]["shortages"]
+    assert short["next_check"].startswith("Recount") and short["expected"] == "30" and short["counted"] == "10"
+
+
+async def test_the_tiles_count_in_units_and_keep_refused_calls_out(facts):
+    row = await _row(Site("BRI", "Brighton"))
+    week = row["windows"]["week"]["tiles"]
+    assert week["counts"] == {"places": 3, "agree": 1, "short": 1, "over": 1}
+    assert week["packages"] == {"picked": 3, "loaded": 1, "not_loaded": 2, "no_package_lines": 0}
+    assert week["waste"] == {"lines": 2, "units": {"unknown": "78"}}
+    assert week["received"] == {"lines": 1, "units": {"EA": "36"}}
+    assert row["windows"]["today"]["tiles"]["packages"]["picked"] == 1
+    assert "pounds" not in str(row).lower() and "sample" not in str(row).lower()
+
+
+async def test_a_late_package_names_where_to_look_and_waste_to_a_shelf_is_flagged(facts):
+    row = await _row(Site("BRI", "Brighton"))
+    (late,) = row["queue"]["late"]
+    assert (late["package"], late["delivery"], late["staging"], late["hours"]) == ("PK9", "35001", "BRI06-P", 40)
+    flagged = [w for w in row["queue"]["waste"] if w["is_to_ordinary_location"]]
+    assert [(w["item"], w["to_location"], w["quantity"]) for w in flagged] == [("201", "K03A", "74")]
+
+
+async def test_the_locations_show_the_last_sighting_and_its_age(facts):
+    row = await _row(Site("BRI", "Brighton"))
+    (location,) = row["locations"]
+    assert (location["location"], location["stock_zone"], location["items_seen"]) == ("A01B", "CH", 1)
+    assert location["items"][0]["on_hand"] == "70" and row["cutoff"] == at(16, 26).astimezone(TZ).isoformat()
+
+
+async def test_another_site_sees_none_of_brightons_stock(facts):
+    row = await _row(Site("LON", "London"))
+    assert row["queue_totals"] == {"shortages": 0, "overages": 0, "recording_errors": 0, "posted": 0,
+                                   "waste": 0, "late": 0}
+    assert row["locations"] == [] and row["cutoff"] is None
