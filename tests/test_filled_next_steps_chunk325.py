@@ -32,7 +32,7 @@ async def test_chronic_shorts_ignore_releases_short_only_by_rounding(monkeypatch
 
     monkeypatch.setattr(stock, "aggregate_releases", reading)
     from datetime import datetime, timezone
-    found = await stock.chronic_shorts(None, "cc", datetime(2026, 12, 10, tzinfo=timezone.utc))
+    found = (await stock.chronic_shorts(None, "cc", datetime(2026, 12, 10, tzinfo=timezone.utc))).rows
     assert asked["where"] == ["shortfall<-0.01"]
     assert [(f["item"], f["releases"]) for f in found] == [("100944", 66)]
 

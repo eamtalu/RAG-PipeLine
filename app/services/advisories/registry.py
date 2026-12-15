@@ -37,6 +37,15 @@ class Finding:
     about: dict[str, Any] = field(default_factory=dict)
 
 
+class Findings(list):
+    """One run's findings, and the kinds whose read was cut off or failed (chunk 340), so the store
+    keeps those kinds' open rows instead of reading "not found" as "fixed"."""
+
+    def __init__(self, items=(), incomplete=()):
+        super().__init__(items)
+        self.incomplete: frozenset[str] = frozenset(incomplete)
+
+
 AgentFn = Callable[[AsyncSession, str, datetime, ZoneInfo], Awaitable[list[Finding]]]
 
 

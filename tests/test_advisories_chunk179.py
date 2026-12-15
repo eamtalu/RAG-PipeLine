@@ -287,7 +287,8 @@ async def test_the_runner_seeds_the_switches_runs_what_is_due_announces_high_onc
         assert set(switches) == {a.name for a in registry.AGENTS}
         assert switches["delivery"].enabled and switches["delivery"].cadence_seconds == 300
         assert switches["delivery"].next_run_at == NOW + timedelta(seconds=300)
-        assert switches["delivery"].last_result == {"opened": 1, "resolved": 0, "found": 1, "error": None}
+        assert switches["delivery"].last_result == {"opened": 1, "resolved": 0, "found": 1, "error": None,
+                                                   "incomplete": []}
         assert not switches["forecast"].enabled and switches["forecast"].last_run_at is None
         runs = list((await db.execute(select(AdvisoryAgentRun).where(AdvisoryAgentRun.customer_code == CC))).scalars())
         assert sorted(r.agent for r in runs) == ["delivery", "location", "stock"] and all(r.error is None for r in runs)
