@@ -431,4 +431,5 @@ async def test_a_not_raised_list_that_cannot_be_written_never_takes_the_advisory
     assert found["count:205001:M05A:BRI"][0] == "high"
     async with async_session() as db:
         switch = (await db.execute(select(AdvisoryAgent).where(AdvisoryAgent.customer_code == CC))).scalar_one()
-    assert switch.last_result["error"] is None and switch.last_result["not_raised_error"] == "DBAPIError"
+    # the driver names the refusal DataError or DBAPIError depending on the version; either way it is kept
+    assert switch.last_result["error"] is None and switch.last_result["not_raised_error"] in ("DataError", "DBAPIError")
