@@ -144,6 +144,12 @@ def test_a_receipt_between_two_counts_is_set_aside_because_it_is_in_purchase_uni
     assert (pair["has_receipt"], pair["is_tie"], pair["moved"]) == (True, False, Decimal("0"))
 
 
+def test_a_pair_is_judged_only_when_movements_were_read_from_its_first_count_on():
+    sessions = ss.place_sessions([(at(9, day=13), "540", "L1", "30", "30", "A"), (at(9), "541", "L1", "36", "36", "B")])
+    assert ss.tie_outs(sessions, MOVES, covered_from=at(12, day=13)) == []
+    assert len(ss.tie_outs(sessions, MOVES, covered_from=at(9, day=13))) == 1
+
+
 # ------------------------------------------------------------------ pure: loads and units
 
 def test_a_package_picked_a_day_ago_with_no_load_scan_is_late_and_a_fresh_one_is_not():
@@ -300,6 +306,18 @@ async def test_counts_a_day_apart_that_no_movement_explains_are_listed_to_invest
     (pair,) = tie_out["rows"]
     assert (pair["item"], pair["location"], pair["expected"], pair["system_now"], pair["unexplained"]) == (
         "500", "B02B", "50", "44", "-6")
+
+
+async def test_a_pair_that_starts_before_the_movements_were_read_is_not_judged(facts):
+    # live, 15 Dec 2026: counts are read 2 days further back than movements, so a pair that began in
+    # those 2 days lost its movements and read as unexplained (646 of 2,220 pairs, half of them "open")
+    async with async_session() as db:
+        db.add_all([_count(at(9, day=6), "L1", "40", "40", item="600", location="C03C", number="520"),
+                    _fact("StockMove", at(10, day=6), "600", lot="L1", to_location="C03C", Location="JIT", Quantity="10"),
+                    _count(at(9, day=8), "L1", "50", "50", item="600", location="C03C", number="525")])
+        await db.commit()
+    tie_out = (await _row(Site("BRI", "Brighton")))["investigate"]["tie_out"]
+    assert (tie_out["pairs"], tie_out["open"], tie_out["rows"]) == (0, 0, [])
 
 
 async def test_another_site_sees_none_of_brightons_stock(facts):

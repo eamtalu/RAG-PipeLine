@@ -189,7 +189,9 @@ def _count_groups(counts: list[dict], week_start: datetime, names: dict, units: 
             continue
         latest_sessions.append({**sessions[-1], "location": location})
         unit = units.get((company, str(item)))
-        for pair in ss.tie_outs(sessions, moves.get((item, location), [])):
+        # counts are read COUNT_MARGIN_DAYS further back than movements, so week_start is where
+        # the movements begin
+        for pair in ss.tie_outs(sessions, moves.get((item, location), []), covered_from=week_start):
             pairs.append({
                 "key": f"tie:{item}:{location}:{warehouse}:{pair['to_at'].isoformat()}", "item": item,
                 "name": _name(names, item), "location": location, "site_id": warehouse, "unit": unit,
