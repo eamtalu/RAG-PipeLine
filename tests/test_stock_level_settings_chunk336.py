@@ -467,3 +467,42 @@ def test_the_fewest_units_rule_decides_low_only_and_says_so():
     assert levels.judge_count(Decimal("20"), Decimal("25"), "KG", fewest).severity == "medium"
     assert levels.judge_count(Decimal("8.5"), Decimal("10"), "KG", fewest).reason == "Not raised: under 8 kg (this site)"
     assert level_commands.NOISE_WORDS["noise.gap_units"] == "fewest units for a low gap"
+
+
+# ==================================================== 8. publishing and wording (Codex review, chunk 336d)
+
+
+def test_a_share_that_rounds_to_its_rule_is_rounded_down_so_it_reads_below_it():
+    assert levels.judge_count(Decimal("2940.001"), Decimal("3000"), "KG").reason == \
+        "Not raised: 1.99% of the balance, under 2%"
+    assert levels.judge_count(Decimal("1340"), Decimal("1353"), "EA").reason == "Not raised: 1.0% of the balance, under 2%"
+
+
+async def test_a_save_publishes_only_its_own_sites_row(people):
+    mirror = InMemoryMirrorWriter()
+    await level_commands.run(_job("u-adm", "stock_levels_set", {
+        "site_id": "LON", "group": "count", "unit": "KG", "values": {"high": "20", "medium": "4"}}), mirror=mirror, now=NOW)
+    assert [sk for (_pk, sk) in mirror.items] == [f"CO#{COMPANY}#SITE#LON#LEVELS", "SITE#LON#LEVELS"]
+
+
+async def test_an_older_snapshot_never_overwrites_a_save_made_while_it_was_built(people, monkeypatch):
+    import json
+    mirror = InMemoryMirrorWriter()
+    real = level_mirror.site_payload
+    saved = []
+
+    async def save_midway(db, cc, site_id, settings, **kwargs):
+        # the tick has read the settings; London is saved and published before the tick writes London
+        if site_id == "LON" and not saved:
+            saved.append(True)
+            await level_commands.run(_job("u-adm", "stock_levels_set", {
+                "site_id": "LON", "group": "count", "unit": "KG", "values": {"high": "20", "medium": "4"}}),
+                mirror=mirror, now=datetime.now(timezone.utc))
+        return await real(db, cc, site_id, settings, **kwargs)
+
+    monkeypatch.setattr(level_mirror, "site_payload", save_midway)
+    async with async_session() as db:
+        written = await level_mirror.mirror_customer(db, mirror, CC)
+    assert written == ["BRI"]
+    row = json.loads(mirror.items[(f"EYE#{CC}", f"CO#{COMPANY}#SITE#LON#LEVELS")].payload_json)
+    assert row["site"] == {"count": {"KG": {"high": "20", "medium": "4"}}}

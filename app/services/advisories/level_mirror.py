@@ -81,8 +81,14 @@ async def site_payload(db: AsyncSession, customer_code: str, site_id: str, setti
 
 
 async def mirror_customer(db: AsyncSession, mirror: MirrorWriter, customer_code: str, *,
-                          tracker: ChangeTracker | None = None, now: datetime | None = None) -> list[str]:
-    """Rewrite every site's LEVELS row of one customer; the sites whose row changed."""
+                          tracker: ChangeTracker | None = None, now: datetime | None = None,
+                          site_id: str | None = None) -> list[str]:
+    """Rewrite every site's LEVELS row of one customer, or one site's after a change; the sites
+    whose row was written.
+
+    (tick, nothing changed meanwhile) -> ["BRI", "BIC", "LON"] ; (site_id "LON") -> ["LON"] ;
+    (tick, London saved while the rows were built) -> ["BRI", "BIC"], London's fresh row kept
+    """
     now = now or datetime.now(timezone.utc)
     # Step 1: The company the rows are keyed by, as every other company row is
     async with company_reader(db, customer_code) as reader:
@@ -91,10 +97,16 @@ async def mirror_customer(db: AsyncSession, mirror: MirrorWriter, customer_code:
     settings = await level_settings.settings_of(db, customer_code, company)
     hidden = await not_raised.by_site(db, customer_code, company, limit=NOT_RAISED_LIMIT)
     written = []
-    for site in await list_sites(db, customer_code):
+    for site in [s for s in await list_sites(db, customer_code) if site_id is None or s.site_id == site_id]:
         rows, total = hidden.get(site.site_id, ([], 0))
         payload = await site_payload(db, customer_code, site.site_id, settings, company=company, hidden=rows,
                                      total=total, now=now)
+        # Step 3: A tick skips a site whose levels changed after it read them (a save or a reset),
+        # because the change has published its own fresher row and an unconditional write would put
+        # the old one back (Codex review of step 158); the next tick writes it from fresh settings
+        if site_id is None and await level_settings.site_settings_of(db, customer_code, company, site.site_id) \
+                != level_settings.of_site(settings, site.site_id):
+            continue
         if await write_company_row(mirror, tracker, ROW_TYPE, customer_code, site_id=site.site_id, company=company,
                                    payload=payload, as_of=payload["as_of"], now=now.timestamp()):
             written.append(site.site_id)
