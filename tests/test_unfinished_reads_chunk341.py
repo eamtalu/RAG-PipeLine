@@ -191,12 +191,23 @@ async def test_old_lines_of_other_sessions_never_use_up_the_cap(customer, monkey
     assert read.is_complete and [(c["item"], c["counted"]) for c in read.rows] == [("104562", "0")]
 
 
-async def test_a_session_reaching_the_oldest_line_read_is_not_judged(customer):
+async def test_a_lot_counted_more_than_a_week_before_the_window_still_counts(customer):
     since = NOW - timedelta(hours=24)
     async with async_session() as db:
-        db.add_all([_count("104562", "K04B", "10", "20", lot="L1",
-                           when=since - stock_agent.MAX_SESSION_SPAN + timedelta(minutes=10)),
+        db.add_all([_count("104562", "K04B", "10", "20", lot="L1", when=since - timedelta(days=8)),
                     _count("104562", "K04B", "0", "10", lot="L2", when=since + timedelta(hours=1))])
         await db.commit()
         read = await stock_agent.count_read(db, CC, since)
-    assert (read.rows, read.is_complete) == ([], False)
+    assert read.is_complete and [(c["counted"], c["balance"]) for c in read.rows] == [("10", "30")]
+
+
+async def test_a_line_of_the_same_count_number_at_another_place_never_uses_up_the_cap(customer, monkeypatch):
+    since = NOW - timedelta(hours=24)
+    async with async_session() as db:
+        db.add_all([_count("104568", "A01A", "5", "5", when=since - timedelta(hours=3)),
+                    _count("104562", "K04B", "0", "13", when=since + timedelta(hours=20))])
+        await db.commit()
+    monkeypatch.setattr(stock_agent, "MAX_COUNT_LINES", 1)
+    async with async_session() as db:
+        read = await stock_agent.count_read(db, CC, since)
+    assert read.is_complete and [(c["item"], c["counted"]) for c in read.rows] == [("104562", "0")]
