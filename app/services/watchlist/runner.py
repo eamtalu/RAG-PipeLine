@@ -143,11 +143,17 @@ async def assess_stock(db: AsyncSession, customer_code: str, watches: list[Watch
     """Products, locations and zones, one site at a time (chunk 313): a Brighton watch reads
     Brighton's picks and counts only; an old watch with no site reads every warehouse, as before.
 
-    ([33330 at BRI, 33330 at LON]) -> two assessments, each from its own warehouse's picks
+    ([33330 at BRI, 33330 at LON]) -> two assessments, each from its own warehouse's picks ;
+    (the count read cut off at its cap) -> {}, so every stock watch keeps its last status (chunk 341)
     """
     # Step 1: One counts read for every site, because the counts carry their warehouse and the
-    # facts table is the expensive read
-    counts = await readers.latest_counts(db, customer_code, now - timedelta(hours=24))
+    # facts table is the expensive read. A read cut off assesses nothing, otherwise "no counts"
+    # would step a watch on 104562 down from counted empty although the count is still there
+    read = await readers.count_read(db, customer_code, now - timedelta(hours=24))
+    if not read.is_complete:
+        logger.warning("watchlist.stock_skipped customer=%s reason=count_read_incomplete", customer_code)
+        return {}
+    counts = read.rows
     by_site: dict[str | None, list[Watch]] = {}
     for w in watches:
         by_site.setdefault(w.site_id, []).append(w)

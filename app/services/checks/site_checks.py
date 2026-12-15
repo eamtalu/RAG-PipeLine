@@ -73,14 +73,15 @@ async def gather(db: AsyncSession, cc: str, site: Site | None, *, now: datetime,
         logger.debug("checks.no_pick_figures customer=%s site=%s", cc, site.site_id if site else ALL_SITES_ID)
     deliveries = await delivery_store.board_rows(db, cc, dates=[midnight.date()], include_closed=True, limit=5000,
                                                  warehouse=site.site_id if site else None)
-    counts = [c for c in await stock.latest_counts(db, cc, now - COUNT_WINDOW)
-              if site is None or c["warehouse"] == site.site_id]
+    read = await stock.count_read(db, cc, now - COUNT_WINDOW)
+    counts = [c for c in read.rows if site is None or c["warehouse"] == site.site_id]
     # Step 3: The calls themselves for "Data is arriving", read within the site like every figure
     calls, still_open = await calls_arriving(db, cc, site, now=now)
     return registry.Facts(
         issues=issues, has_counts=bool(counts), lines_today=lines_today, lines_week=lines_week,
         deliveries_today=len(deliveries), fill_rate=fill_rate, fill_target=target,
-        unsealed_share=still_open / calls if calls else None, calls_last_day=calls, share_limit=share_limit)
+        unsealed_share=still_open / calls if calls else None, calls_last_day=calls, share_limit=share_limit,
+        incomplete_kinds=frozenset() if read.is_complete else frozenset({"count_gap"}))
 
 
 async def last_runs(db: AsyncSession, cc: str) -> dict[str, datetime | None]:
@@ -88,6 +89,31 @@ async def last_runs(db: AsyncSession, cc: str) -> dict[str, datetime | None]:
     rows = (await db.execute(select(AdvisoryAgent.agent, AdvisoryAgent.last_run_at)
                              .where(AdvisoryAgent.customer_code == cc))).all()
     return {agent: at for agent, at in rows}
+
+
+async def unfinished_kinds(db: AsyncSession, cc: str) -> frozenset[str]:
+    """The issue kinds whose agent's last run did not read everything: {"chronic_short"}."""
+    rows = (await db.execute(select(AdvisoryAgent.agent, AdvisoryAgent.last_result)
+                             .where(AdvisoryAgent.customer_code == cc))).all()
+    return unfinished_from({agent: result for agent, result in rows})
+
+
+def unfinished_from(results: dict[str, dict | None]) -> frozenset[str]:
+    """The issue kinds not finished, from each agent's last result (chunk 341).
+
+    >>> sorted(unfinished_from({"stock": {"error": None, "incomplete": ["chronic_short"]},
+    ...                         "delivery": {"error": "ReadProblem"}, "location": None}))
+    ['chronic_short', 'delivery_at_risk']
+    """
+    kinds: set[str] = set()
+    for agent, result in results.items():
+        result = result or {}
+        # Step 1: An agent that failed reconciled nothing, so none of its checks knows anything new
+        if result.get("error"):
+            kinds |= {c.kind for c in registry.CHECKS if c.agent == agent and c.kind}
+        # Step 2: A run that finished names the kinds it could not read whole (chunk 340)
+        kinds |= set(result.get("incomplete") or ())
+    return frozenset(kinds)
 
 
 def ran_lately(runs: dict[str, datetime | None], now: datetime) -> frozenset[str]:
@@ -130,7 +156,8 @@ async def compute(db: AsyncSession, customer_code: str, site: Site | None, *, no
     # Step 2: The facts once, every check from them, so two checks cannot disagree
     facts = await gather(db, customer_code, site, now=now, midnight=midnight, target=target, share_limit=share_limit)
     runs = await last_runs(db, customer_code)
-    facts = replace(facts, agents_ran=ran_lately(runs, now))
+    facts = replace(facts, agents_ran=ran_lately(runs, now),
+                    incomplete_kinds=facts.incomplete_kinds | await unfinished_kinds(db, customer_code))
     checks = []
     for check, judged in zip(registry.CHECKS, registry.judge_all(facts)):
         was_looked_at = judged["status"] in registry.JUDGED
