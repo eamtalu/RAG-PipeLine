@@ -61,6 +61,24 @@ def _company_is(company: str | None):
     return StockLevelSetting.company.is_(None) if company is None else StockLevelSetting.company == company
 
 
+def of_site(settings: Settings, site_id: str) -> dict:
+    """One site's settings, its own and its items', from a store of settings by scope.
+
+    >>> of_site({("BRI", None): {"release.high": Decimal("8")}, ("LON", None): {}}, "BRI")
+    {('BRI', None): {'release.high': Decimal('8')}}
+    """
+    return {scope: dict(values) for scope, values in settings.items() if scope[0] == site_id and values}
+
+
+async def site_settings_of(db: AsyncSession, customer_code: str, company: str | None, site_id: str) -> dict:
+    """One site's settings as they are now, in the shape of_site gives, for a writer that must not
+    publish an older snapshot. (BRI with KG 25 / 5) -> {("BRI", None): {"count.KG.high": 25, ...}}"""
+    rows = (await db.execute(select(StockLevelSetting).where(
+        StockLevelSetting.customer_code == customer_code, _company_is(company),
+        StockLevelSetting.site_id == site_id))).scalars()
+    return of_site(by_scope(rows), site_id)
+
+
 def keys_of(group: str, *, scope: str, unit: str | None = None) -> tuple[str, ...]:
     """The keys one group covers at a scope; a site's size limits of every unit when no unit is named.
 

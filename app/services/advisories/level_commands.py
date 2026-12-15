@@ -72,7 +72,7 @@ async def run(job: QuestionJob, *, session_factory=None, mirror: MirrorWriter | 
         writer = mirror if mirror is not None else build_mirror_writer_from_settings()
         if writer is not None:
             try:
-                await level_mirror.mirror_customer(db, writer, job.customer_code, now=now)
+                await level_mirror.mirror_customer(db, writer, job.customer_code, now=now, site_id=site_id)
             except Exception:
                 logger.warning("stock_levels.mirror_failed customer=%s", job.customer_code, exc_info=True)
         return CommandOutcome(text, (receipt(text, reference=site_id, now=now),))
