@@ -194,7 +194,13 @@ def _near(value: Decimal, line: Decimal) -> float:
 
 
 def _under_share(share: Decimal, line: Decimal, key: str, rules: LevelRules) -> Judgement:
-    return Judgement(None, f"Not raised: {percent(share)} of the balance, under {_rule(line)}{rules.tag(key)}",
+    """A gap hidden by a share rule; a share that rounds up to the rule shows two decimals, so
+    1.96% never reads "2.0%, under 2%"."""
+    places = 1
+    while places < 4 and round(share * 100, places) >= line * 100:
+        places += 1
+    shown = percent(share, places=places) if places > 1 else percent(share)
+    return Judgement(None, f"Not raised: {shown} of the balance, under {_rule(line)}{rules.tag(key)}",
                      hidden_by=key, nearness=_near(share, line))
 
 

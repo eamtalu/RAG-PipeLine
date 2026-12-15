@@ -349,3 +349,9 @@ def test_a_hidden_gap_says_which_rule_hid_it_and_how_near_the_line_it_was():
     # 1.5 kg short, under the 2 units rule: 0.75
     small = levels.judge_count(Decimal("8.5"), Decimal("10"), "KG", levels.LevelRules(gap_share=Decimal("0.01")))
     assert (small.hidden_by, small.nearness) == ("noise.gap_units", 0.75)
+
+
+def test_a_share_just_under_its_rule_shows_enough_decimals_not_to_read_as_equal():
+    # 1.96% would round to 2.0%, which reads as if it met the 2% rule
+    assert levels.judge_count(Decimal("98.04"), Decimal("100"), "KG", levels.LevelRules(
+        count_limits={"KG": (Decimal("1"), Decimal("0.5"))})).reason == "Not raised: 1.96% of the balance, under 2%"
