@@ -77,6 +77,14 @@ async def bump_version(db: AsyncSession, customer_code: str, company: str | None
     return int((await db.execute(stmt.returning(StockLevelVersion.version))).scalar_one())
 
 
+async def bump_versions(db: AsyncSession, customer_code: str, company: str | None, site_ids: list[str], *,
+                        now: datetime) -> None:
+    """Move every listed site's version on (a stock run replaced the Not raised lists), so a LEVELS row
+    built before the run carries an older version and is refused (Codex review of chunk 336e)."""
+    for site_id in site_ids:
+        await bump_version(db, customer_code, company, site_id, now=now)
+
+
 async def versions_of(db: AsyncSession, customer_code: str, company: str | None) -> dict[str, int]:
     """Each changed site's stock level version for one company: {"BRI": 3}; a site never changed is absent."""
     rows = (await db.execute(select(StockLevelVersion.site_id, StockLevelVersion.version).where(

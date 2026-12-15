@@ -20,6 +20,10 @@ from app.services.teams.mirror import ChangeTracker, MirrorWriter, write_company
 from app.services.teams.sites import company_reader, list_sites
 
 ROW_TYPE = "site_levels"
+#: A LEVELS row is written under its company's key only, never also under the shared key without a
+#: company: its version belongs to one company, so a shared row would refuse the next company's rows
+#: after a switch (Codex review of chunk 336e). The edge reads it by company even in legacy mode.
+WITH_PLAIN = False
 #: The most hidden gaps one row carries; the total is always the whole number.
 NOT_RAISED_LIMIT = 200
 
@@ -110,7 +114,8 @@ async def mirror_customer(db: AsyncSession, mirror: MirrorWriter, customer_code:
         # Step 3: Write with the site's version (counter + 1, so even a site never changed is written
         # under the condition); a row older than the one the table holds is refused there
         if await write_company_row(mirror, tracker, ROW_TYPE, customer_code, site_id=site.site_id, company=company,
-                                   payload=payload, as_of=payload["as_of"], now=now.timestamp(),
+                                   payload={**payload, "version": versions.get(site.site_id, 0) + 1},
+                                   as_of=payload["as_of"], now=now.timestamp(), with_plain=WITH_PLAIN,
                                    source_version=versions.get(site.site_id, 0) + 1):
             written.append(site.site_id)
     return written

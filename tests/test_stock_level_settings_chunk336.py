@@ -526,7 +526,8 @@ async def test_a_save_publishes_only_its_own_sites_row(people):
     mirror = InMemoryMirrorWriter()
     await level_commands.run(_job("u-adm", "stock_levels_set", {
         "site_id": "LON", "group": "count", "unit": "KG", "values": {"high": "20", "medium": "4"}}), mirror=mirror, now=NOW)
-    assert [sk for (_pk, sk) in mirror.items] == [f"CO#{COMPANY}#SITE#LON#LEVELS", "SITE#LON#LEVELS"]
+    # under the company's key only: the shared key would mix companies' versions (chunk 336e)
+    assert [sk for (_pk, sk) in mirror.items] == [f"CO#{COMPANY}#SITE#LON#LEVELS"]
 
 
 async def test_an_older_snapshot_never_overwrites_a_save_made_while_it_was_built(people, monkeypatch):
@@ -606,3 +607,44 @@ async def test_a_tick_paused_after_its_reads_never_puts_an_older_row_back(people
     assert "LON" not in written
     row = json.loads(mirror.items[(f"EYE#{CC}", f"CO#{COMPANY}#SITE#LON#LEVELS")].payload_json)
     assert row["site"] == {"count": {"KG": {"high": "20", "medium": "4"}}}
+
+
+async def test_a_company_switch_never_leaves_the_last_companys_levels_on_a_shared_row(people):
+    # company 701 at version 8, then the space switches to 940 at version 1: each company's row is its
+    # own, and no row without a company holds 701's numbers for 940 to be refused against (Codex review)
+    mirror = InMemoryMirrorWriter()
+    from app.services.teams.mirror import write_company_row
+    for company, version, high in (("701", 8, "20"), ("940", 1, "10")):
+        await write_company_row(mirror, None, level_mirror.ROW_TYPE, CC, site_id="LON", company=company,
+                                payload={"high": high}, as_of="", now=1000, source_version=version,
+                                with_plain=level_mirror.WITH_PLAIN)
+    assert sorted(sk for (_pk, sk) in mirror.items) == ["CO#701#SITE#LON#LEVELS", "CO#940#SITE#LON#LEVELS"]
+
+
+async def test_a_save_published_late_never_puts_back_a_not_raised_list_a_stock_run_replaced(people, monkeypatch):
+    import json
+    from app.services.advisories import level_settings, not_raised as hidden_store
+    from app.services.teams.mirror import ChangeTracker
+    mirror, tick = InMemoryMirrorWriter(), ChangeTracker(max_age_seconds=3600)
+    real = level_mirror.write_company_row
+    ran = []
+
+    async def stock_run_first(writer, tracker, row_type, cc, **kwargs):
+        # the save built London's row (old list); a stock run replaces the list and its tick publishes
+        # before the save's write goes out (Codex review of chunk 336e)
+        if tracker is None and kwargs.get("site_id") == "LON" and not ran:
+            ran.append(True)
+            async with async_session() as db:
+                await hidden_store.replace(db, CC, [hidden_store.Hidden(
+                    kind="count_gap", site_id="LON", company=COMPANY, item="777777", location="Z01A",
+                    reason="Not raised: under 2 kg", nearness=0.4)], now=NOW, company=COMPANY)
+                await level_settings.bump_versions(db, CC, COMPANY, ["BRI", "LON"], now=NOW)
+                await db.commit()
+                await level_mirror.mirror_customer(db, mirror, CC, tracker=tick)
+        return await real(writer, tracker, row_type, cc, **kwargs)
+
+    monkeypatch.setattr(level_mirror, "write_company_row", stock_run_first)
+    await level_commands.run(_job("u-adm", "stock_levels_set", {
+        "site_id": "LON", "group": "release", "values": {"high": "8", "medium": "3"}}), mirror=mirror, now=NOW)
+    row = json.loads(mirror.items[(f"EYE#{CC}", f"CO#{COMPANY}#SITE#LON#LEVELS")].payload_json)
+    assert [r["item"] for r in row["not_raised"]["rows"]] == ["777777"]
