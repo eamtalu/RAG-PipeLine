@@ -59,8 +59,8 @@ async def replace(db: AsyncSession, customer_code: str, hidden: Iterable[Hidden]
     return len(rows)
 
 
-async def by_site(db: AsyncSession, customer_code: str, company: str | None, *,
-                  limit: int) -> dict[str | None, tuple[list[StockNotRaised], int]]:
+async def by_site(db: AsyncSession, customer_code: str, company: str | None, *, limit: int,
+                  site_id: str | None = None) -> dict[str | None, tuple[list[StockNotRaised], int]]:
     """Each site's hidden gaps and items of one company, nearest to the line first, at most `limit`
     a site, and how many there are; one read for every site.
 
@@ -70,7 +70,8 @@ async def by_site(db: AsyncSession, customer_code: str, company: str | None, *,
     # Step 1: Only the company the row is built for, because another company's gap at the same site
     # code is not this company's stock (Codex review of PR #204)
     where = [t.customer_code == customer_code,
-             t.company.is_(None) if company is None else t.company == company]
+             t.company.is_(None) if company is None else t.company == company,
+             *([t.site_id == site_id] if site_id is not None else [])]
     rank = func.row_number().over(partition_by=t.site_id, order_by=(t.nearness.desc(), t.item_number)).label("rank")
     total = func.count().over(partition_by=t.site_id).label("total")
     ranked = select(t.id, rank, total).where(*where).subquery()

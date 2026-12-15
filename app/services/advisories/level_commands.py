@@ -116,11 +116,14 @@ async def _apply(db: AsyncSession, job: QuestionJob, kind: str, payload: dict, s
             raise Refused(str(exc)) from None
         before = await level_settings.set_values(db, job.customer_code, company, site_id, item, values,
                                                  actor=job.sender_name or job.sender_object_id, now=now)
+        # the site's version moves on with the change, so an older LEVELS row is refused (chunk 336e)
+        await level_settings.bump_version(db, job.customer_code, company, site_id, now=now)
         now_rules = levels.rules_for(await level_settings.settings_of(db, job.customer_code, company), site_id, item, unit)
         text = f"{label}{_unit_words(group, scope, unit)}: {_describe(group, now_rules, unit, values)} " \
                f"(was {_describe(group, was, unit, values, plain=True)}, {_source(group, was, unit, values)})"
         return text, {"group": group, "unit": unit, "item": item, "before": _plain(before), "after": _plain(values)}
     before = await level_settings.reset(db, job.customer_code, company, site_id, item, keys)
+    await level_settings.bump_version(db, job.customer_code, company, site_id, now=now)
     after = await level_settings.settings_of(db, job.customer_code, company)
     shown = dict.fromkeys(keys)
     if group == "count" and scope == "site" and unit is None:

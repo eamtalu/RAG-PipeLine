@@ -191,3 +191,23 @@ class StockNotRaised(Base):
     #: How near the line it was, 0 to 1 (its share of the rule that hid it), so the nearest come first.
     nearness: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     judged_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class StockLevelVersion(Base):
+    """How many times a site's stock levels changed (chunk 336e): moved on with every save or reset,
+    in the same transaction, and written with the site's LEVELS row, so the edge's table keeps the
+    newest row and refuses one built from settings read before a later change."""
+
+    __tablename__ = "stock_level_versions"
+    __table_args__ = (
+        UniqueConstraint("customer_code", "company", "site_id", name="uq_stock_level_versions_site",
+                         postgresql_nulls_not_distinct=True),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    customer_code: Mapped[str] = mapped_column(
+        String(64), ForeignKey("customers.customer_code", ondelete="CASCADE"), nullable=False)
+    company: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    site_id: Mapped[str] = mapped_column(String(16), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, onupdate=_now, nullable=False)

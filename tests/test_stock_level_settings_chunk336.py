@@ -550,3 +550,59 @@ async def test_an_older_snapshot_never_overwrites_a_save_made_while_it_was_built
     assert written == ["BRI"]
     row = json.loads(mirror.items[(f"EYE#{CC}", f"CO#{COMPANY}#SITE#LON#LEVELS")].payload_json)
     assert row["site"] == {"count": {"KG": {"high": "20", "medium": "4"}}}
+
+
+# ==================================================== 9. versioned LEVELS rows (Codex review, chunk 336e)
+
+
+async def test_the_mirror_refuses_a_row_older_than_the_one_it_holds():
+    from app.services.teams.mirror import envelope
+
+    def row(version: int, high: str):
+        return envelope("site_levels", CC, site_id="LON", company_id=COMPANY, payload={"high": high},
+                        as_of="", now=1000, source_version=version)
+
+    mirror = InMemoryMirrorWriter()
+    assert await mirror.put(row(2, "20")) is not False
+    assert await mirror.put(row(1, "10")) is False            # an older snapshot is refused
+    assert await mirror.put(row(2, "20")) is not False        # the same version is written again
+    plain = envelope("site_home", CC, site_id="LON", payload={}, as_of="", now=1000)
+    assert await mirror.put(plain) is not False and await mirror.put(plain) is not False  # unversioned rows as today
+    import json
+    assert json.loads(mirror.items[(f"EYE#{CC}", f"CO#{COMPANY}#SITE#LON#LEVELS")].payload_json) == {"high": "20"}
+
+
+async def test_every_change_moves_its_sites_version_on(people):
+    from app.services.advisories import level_settings
+    for payload in ({"site_id": "LON", "group": "release", "values": {"high": "8", "medium": "3"}},
+                    {"site_id": "LON", "group": "release"}):
+        kind = "stock_levels_set" if "values" in payload else "stock_levels_reset"
+        await level_commands.run(_job("u-adm", kind, payload), mirror=InMemoryMirrorWriter(), now=NOW)
+    async with async_session() as db:
+        assert await level_settings.versions_of(db, CC, COMPANY) == {"LON": 2}
+
+
+async def test_a_tick_paused_after_its_reads_never_puts_an_older_row_back(people, monkeypatch):
+    import json
+    mirror = InMemoryMirrorWriter()
+    real = level_mirror.write_company_row
+    saved = []
+
+    async def save_before_the_write(writer, tracker, row_type, cc, **kwargs):
+        # the tick has read London and passed every check; London is saved and published, then the
+        # tick's write goes out (the window Codex found after chunk 336d's recheck)
+        if kwargs.get("site_id") == "LON" and not saved and tracker is TICK:
+            saved.append(True)
+            await level_commands.run(_job("u-adm", "stock_levels_set", {
+                "site_id": "LON", "group": "count", "unit": "KG", "values": {"high": "20", "medium": "4"}}),
+                mirror=mirror, now=datetime.now(timezone.utc))
+        return await real(writer, tracker, row_type, cc, **kwargs)
+
+    from app.services.teams.mirror import ChangeTracker
+    TICK = ChangeTracker(max_age_seconds=3600)
+    monkeypatch.setattr(level_mirror, "write_company_row", save_before_the_write)
+    async with async_session() as db:
+        written = await level_mirror.mirror_customer(db, mirror, CC, tracker=TICK)
+    assert "LON" not in written
+    row = json.loads(mirror.items[(f"EYE#{CC}", f"CO#{COMPANY}#SITE#LON#LEVELS")].payload_json)
+    assert row["site"] == {"count": {"KG": {"high": "20", "medium": "4"}}}

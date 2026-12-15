@@ -9,13 +9,16 @@ runner), level_commands.py and the LEVELS mirror row.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+import uuid
 from datetime import datetime
 from decimal import Decimal
 
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.persistence.models.advisory import StockLevelSetting
+from sqlalchemy.dialects.postgresql import insert
+
+from app.persistence.models.advisory import StockLevelSetting, StockLevelVersion
 from app.services.advisories import levels
 from app.services.scoped_data import company_for
 
@@ -59,6 +62,27 @@ async def settings_of(db: AsyncSession, customer_code: str,
 
 def _company_is(company: str | None):
     return StockLevelSetting.company.is_(None) if company is None else StockLevelSetting.company == company
+
+
+async def bump_version(db: AsyncSession, customer_code: str, company: str | None, site_id: str, *,
+                       now: datetime) -> int:
+    """Move a site's stock level version on, in the caller's transaction; the new version.
+
+    (BRI never changed) -> 1 ; (BRI changed twice before) -> 3
+    """
+    stmt = insert(StockLevelVersion).values(id=uuid.uuid4(), customer_code=customer_code, company=company,
+                                            site_id=site_id, version=1, updated_at=now)
+    stmt = stmt.on_conflict_do_update(constraint="uq_stock_level_versions_site",
+                                      set_={"version": StockLevelVersion.version + 1, "updated_at": now})
+    return int((await db.execute(stmt.returning(StockLevelVersion.version))).scalar_one())
+
+
+async def versions_of(db: AsyncSession, customer_code: str, company: str | None) -> dict[str, int]:
+    """Each changed site's stock level version for one company: {"BRI": 3}; a site never changed is absent."""
+    rows = (await db.execute(select(StockLevelVersion.site_id, StockLevelVersion.version).where(
+        StockLevelVersion.customer_code == customer_code,
+        StockLevelVersion.company.is_(None) if company is None else StockLevelVersion.company == company))).all()
+    return {site: int(version) for site, version in rows}
 
 
 def of_site(settings: Settings, site_id: str) -> dict:

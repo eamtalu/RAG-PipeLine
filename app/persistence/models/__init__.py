@@ -72,7 +72,7 @@ from app.persistence.models.access import (  # noqa: F401
     AccessCustomerRole,
 )
 from app.persistence.models.advisory import (  # noqa: F401
-    Advisory, AdvisoryAgent, AdvisoryAgentRun, IssueNextStep, StockLevelSetting, StockNotRaised)
+    Advisory, AdvisoryAgent, AdvisoryAgentRun, IssueNextStep, StockLevelSetting, StockLevelVersion, StockNotRaised)
 from app.persistence.models.watch import Watch, WatchEvent, WatchNotNow  # noqa: F401
 from app.persistence.models.preference import Preference  # noqa: F401
 from app.persistence.models.task import (  # noqa: F401
