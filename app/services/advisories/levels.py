@@ -111,6 +111,10 @@ class Judgement:
     severity: str | None
     reason: str
     share_text: str | None = None
+    #: For a hidden gap: the setting that hid it, and how near its line it was (0 to 1), so the Not
+    #: raised list shows the nearest first (chunk 336).
+    hidden_by: str | None = None
+    nearness: float = 0.0
 
     @property
     def level(self) -> Level | None:
@@ -175,13 +179,23 @@ def rules_for(settings: Mapping[tuple[str, str | None], Mapping[str, Decimal]], 
                       gap_units=values.get("noise.gap_units", MIN_GAP_UNITS), release_bands=bands, sources=sources)
 
 
-def _noise_reason(size: Decimal, share: Decimal | None, unit: str | None, rules: LevelRules) -> str | None:
+def _noise(size: Decimal, share: Decimal | None, unit: str | None, rules: LevelRules) -> Judgement | None:
     """Why a small gap is noise, or None when it is not: under the fewest units, or under the share."""
     if size < rules.gap_units:
-        return f"Not raised: under {amount(rules.gap_units, unit)}{rules.tag('noise.gap_units')}"
+        return Judgement(None, f"Not raised: under {amount(rules.gap_units, unit)}{rules.tag('noise.gap_units')}",
+                         hidden_by="noise.gap_units", nearness=_near(size, rules.gap_units))
     if share is not None and share < rules.gap_share:
-        return f"Not raised: {percent(share)} of the balance, under {_rule(rules.gap_share)}{rules.tag('noise.gap_share')}"
+        return _under_share(share, rules.gap_share, "noise.gap_share", rules)
     return None
+
+
+def _near(value: Decimal, line: Decimal) -> float:
+    return float(min(Decimal(1), value / line)) if line > 0 else 1.0
+
+
+def _under_share(share: Decimal, line: Decimal, key: str, rules: LevelRules) -> Judgement:
+    return Judgement(None, f"Not raised: {percent(share)} of the balance, under {_rule(line)}{rules.tag(key)}",
+                     hidden_by=key, nearness=_near(share, line))
 
 
 def judge_count(counted: Decimal, balance: Decimal, unit: str | None, rules: LevelRules = DEFAULT_RULES) -> Judgement:
@@ -220,9 +234,9 @@ def judge_count(counted: Decimal, balance: Decimal, unit: str | None, rules: Lev
     # Step 3: Without a known unit the size cannot be judged, so keep the noise floor and go no
     # higher than medium rather than guess
     if unit not in limits:
-        noise = _noise_reason(size, share, unit, rules)
+        noise = _noise(size, share, unit, rules)
         if noise:
-            return Judgement(None, noise)
+            return noise
         return Judgement(MEDIUM, "Medium at most: the unit of this item is not known")
     # Step 4: Judge the size in the item's own unit, and its share of the balance too, because a
     # big balance carries a big counting error: high needs 2% of the balance (chunk 339), so 13
@@ -233,19 +247,18 @@ def judge_count(counted: Decimal, balance: Decimal, unit: str | None, rules: Lev
     tag = rules.tag(f"count.{unit}")
     high_tag = rules.tag("noise.high_share")
     if share is not None and share < rules.high_share:
-        return Judgement(None, f"Not raised: {percent(share)} of the balance, under {_rule(rules.high_share)}{high_tag}")
+        return _under_share(share, rules.high_share, "noise.high_share", rules)
     if size >= high:
         return Judgement(HIGH, f"High: {amount(high, unit)} or more{tag}, and {_rule(rules.high_share)} of the "
                                f"balance or more{high_tag}", _share_text(size, unit, share, "high", rules.high_share))
     if share is not None and share < rules.gap_share:
-        return Judgement(None, f"Not raised: {percent(share)} of the balance, under {_rule(rules.gap_share)}"
-                               f"{rules.tag('noise.gap_share')}")
+        return _under_share(share, rules.gap_share, "noise.gap_share", rules)
     if size >= medium:
         return Judgement(MEDIUM, f"Medium: from {amount(medium, unit)}, under {amount(high, unit)}{tag}",
                          _share_text(size, unit, share, "medium", rules.gap_share))
-    noise = _noise_reason(size, share, unit, rules)
+    noise = _noise(size, share, unit, rules)
     if noise:
-        return Judgement(None, noise)
+        return noise
     return Judgement(LOW, f"Low: under {amount(medium, unit)}{tag}", _share_text(size, unit, share, "low", rules.gap_share))
 
 
@@ -302,7 +315,8 @@ def judge_release(releases: int, rules: LevelRules = DEFAULT_RULES) -> Judgement
         return Judgement(HIGH, f"High: short on {high} releases or more{tag}")
     if releases >= medium:
         return Judgement(MEDIUM, f"Medium: short on {medium} to {high - 1} releases{tag}")
-    return Judgement(None, f"Not raised: short on {releases} releases, medium needs {medium}{tag}")
+    return Judgement(None, f"Not raised: short on {releases} releases, medium needs {medium}{tag}",
+                     hidden_by="release.medium", nearness=_near(Decimal(releases), Decimal(medium)))
 
 
 def release_level(releases: int, bands: tuple[int, int] = RELEASE_BANDS) -> Level | None:

@@ -336,3 +336,16 @@ async def test_each_sites_levels_row_carries_its_settings_and_its_hidden_gaps(co
     assert row["items"] == [{"item": "300120", "name": "Lemon", "unit": "EA", "noise": {"high_share": "1.5"}}]
     assert row["not_raised"]["total"] == 2
     assert {r["item"] for r in row["not_raised"]["rows"]} == {"300120", "400200"}
+
+
+def test_a_hidden_gap_says_which_rule_hid_it_and_how_near_the_line_it_was():
+    # 6.1% of the balance, hidden by the 10% rule below high: 0.61 of the way to the line
+    judged = levels.judge_count(Decimal("62"), Decimal("66"), "EA")
+    assert (judged.severity, judged.hidden_by) == (None, "noise.gap_share")
+    assert judged.nearness == pytest.approx(0.606, abs=0.001)
+    # 1.0% of 1,353 lemons, hidden by the 2% high rule: half way
+    lemon = levels.judge_count(Decimal("1340"), Decimal("1353"), "EA")
+    assert (lemon.hidden_by, round(lemon.nearness, 2)) == ("noise.high_share", 0.48)
+    # 1.5 kg short, under the 2 units rule: 0.75
+    small = levels.judge_count(Decimal("8.5"), Decimal("10"), "KG", levels.LevelRules(gap_share=Decimal("0.01")))
+    assert (small.hidden_by, small.nearness) == ("noise.gap_units", 0.75)
