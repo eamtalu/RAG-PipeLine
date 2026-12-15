@@ -95,8 +95,8 @@ async def customer():
     await _wipe()
 
 
-def _count(item: str | None, location: str, counted: str, balance: str) -> AnalyticsFact:
-    when = NOW - timedelta(minutes=30)
+def _count(item: str | None, location: str, counted: str, balance: str, *, lot: str = "L1",
+           when: datetime = NOW - timedelta(minutes=30)) -> AnalyticsFact:
     return AnalyticsFact(
         id=uuid.uuid4(), customer_code=CC, source_transaction_id=uuid.uuid4(),
         source_started_at=when, source_version_hash=uuid.uuid4().hex[:8], revision=1,
@@ -104,7 +104,7 @@ def _count(item: str | None, location: str, counted: str, balance: str) -> Analy
         status="success", transaction_name="Quick Stock Count", company="915", warehouse="BRI",
         item_number=item, user_name="COUNTER1", created_at=when,
         attributes={"CountedQuantity": counted, "BalanceQuantity": balance, "InventoryNumber": "541",
-                    "Location": location})
+                    "Location": location, "LotNumber": lot})
 
 
 async def test_the_health_check_says_not_finished_after_a_capped_count_and_a_failed_release_read(
@@ -138,4 +138,26 @@ async def test_a_count_with_no_item_number_raises_nothing(customer):
         db.add_all([_count(None, "A01A", "0", "40"), _count("", "A02A", "0", "40")])
         await db.commit()
         counts = await stock_agent.latest_counts(db, CC, NOW - timedelta(hours=24))
+    assert counts == []
+
+
+# ==================================================== 3. whole sessions (chunk 342)
+
+
+async def test_a_session_that_straddles_the_cutoff_reads_its_whole_total(customer):
+    since = NOW - timedelta(hours=24)
+    async with async_session() as db:
+        db.add_all([_count("104562", "K04B", "0", "7", lot="L1", when=since - timedelta(seconds=10)),
+                    _count("104562", "K04B", "28", "40", lot="L2", when=since + timedelta(seconds=10))])
+        await db.commit()
+        counts = await stock_agent.latest_counts(db, CC, since)
+    assert [(c["counted"], c["balance"], c["lots"]) for c in counts] == [("28", "47", 2)]
+
+
+async def test_a_place_whose_latest_session_is_older_than_the_window_gives_nothing(customer):
+    since = NOW - timedelta(hours=24)
+    async with async_session() as db:
+        db.add(_count("104568", "A01A", "0", "9", when=since - timedelta(hours=6)))
+        await db.commit()
+        counts = await stock_agent.latest_counts(db, CC, since)
     assert counts == []

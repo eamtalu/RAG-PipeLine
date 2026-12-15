@@ -319,6 +319,8 @@ async def evaluate_customer(db: AsyncSession, customer_code: str, watches: list[
             owners.add(w.owner_object_id)
         else:
             alive.append(w)
+    # Step 2: Assess each kind with one read for all its watches, because the reads are the
+    # expensive part and a kind with no watch needs none
     by_kind: dict[str, list[Watch]] = {}
     for w in alive:
         by_kind.setdefault(w.kind, []).append(w)
@@ -333,9 +335,13 @@ async def evaluate_customer(db: AsyncSession, customer_code: str, watches: list[
     stock = [w for k in ("product", "location", "zone") for w in by_kind.get(k, [])]
     if stock:
         found.update(await assess_stock(reads, customer_code, stock, now=now, tz=tz))
+    # Step 3: Move each watch to what was found. A watch the round could not assess keeps its
+    # status and checked time but waits one cadence, otherwise it is claimed again on every tick
+    # and enough of them would crowd other watches out of the batch (chunk 342)
     for w in alive:
         a = found.get(w.id)
         if a is None:
+            w.next_check_at = now + store.cadence_of(w.kind)
             continue
         if await apply(db, w, a, now=now, settle=settle):
             events += 1

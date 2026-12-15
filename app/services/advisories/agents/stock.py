@@ -88,6 +88,9 @@ def variance_of(counted, balance) -> tuple[Decimal, Decimal | None] | None:
 #: The most count lines one read takes; live has a few hundred a day (952 at most in 30 days, 15 Dec
 #: 2026). A read that reaches it is reported as incomplete rather than judged (chunk 340).
 MAX_COUNT_LINES = 50_000
+#: How far before the window the lines are read, so a session whose first lots fall just outside
+#: it is still added up whole (chunk 342); the longest live session spans about 2 hours.
+SESSION_MARGIN = timedelta(hours=24)
 
 
 @dataclass(frozen=True)
@@ -111,19 +114,22 @@ async def latest_counts(db: AsyncSession, customer_code: str, since: datetime) -
 async def count_read(db: AsyncSession, customer_code: str, since: datetime) -> StockRead:
     """The latest counts since the moment, as `latest_counts` gives them, and whether all were read.
 
-    (574 lines in the window) -> their counts, complete ; (more than MAX_COUNT_LINES) -> [], incomplete
+    (574 lines in the window) -> their counts, complete ; (more than MAX_COUNT_LINES) -> [], incomplete ;
+    (K04B lots at since-10s and since+10s) -> one count of both lots (chunk 342)
     """
     f = AnalyticsFact
     location = f.attributes["Location"].astext
-    # Step 1: Read the lines of the window once, with only the fields the sessions need, because
-    # the lots of a session are folded together in Python and a line per lot is a few hundred a day.
+    # Step 1: Read the lines of the window and a margin before it once, with only the fields the
+    # sessions need, because the lots of a session are folded together in Python and a line per lot
+    # is a few hundred a day; the margin keeps a session that straddles the cutoff whole, otherwise
+    # its older lots fall out first and 28 of 47 reads 0 of 7 (chunk 342).
     # A count with no location or no item is left out, as before chunk 338, because "recount at
     # None" or "Item None" gives the supervisor nowhere to go (chunk 341)
     rows = (await db.execute(
         select(f.company, f.warehouse, f.item_number, location,
                f.attributes["InventoryNumber"].astext, f.attributes["LotNumber"].astext,
                f.attributes["CountedQuantity"].astext, f.attributes["BalanceQuantity"].astext, f.event_time)
-        .where(f.customer_code == customer_code, f.method == COUNT_METHOD, f.event_time >= since,
+        .where(f.customer_code == customer_code, f.method == COUNT_METHOD, f.event_time >= since - SESSION_MARGIN,
                f.attributes.has_key("CountedQuantity"), f.attributes.has_key("BalanceQuantity"),
                location.is_not(None), location != "", f.item_number.is_not(None), f.item_number != "")
         .limit(MAX_COUNT_LINES + 1))).all()
@@ -140,7 +146,8 @@ async def count_read(db: AsyncSession, customer_code: str, since: datetime) -> S
     out = []
     for (company, warehouse, item, location), lines in places.items():
         count = _session_total(lines)
-        if count is not None:
+        # a place whose latest session ended before the window says nothing about now
+        if count is not None and count["at"] >= since:
             out.append({"item": item, "location": location, "warehouse": warehouse, "company": company, **count})
     # Step 4: Oldest first, so a reader that folds every warehouse together (an old watch with no
     # site) ends on the latest
