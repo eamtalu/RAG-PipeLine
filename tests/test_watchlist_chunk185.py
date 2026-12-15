@@ -346,6 +346,32 @@ async def test_a_newer_london_count_at_the_same_location_code_never_hides_bright
     assert product["summary"] == "counted empty at A-12-03 · counted 0 against 13.33 at A-12-03"
 
 
+async def test_a_watch_the_round_could_not_assess_keeps_its_status_and_waits_one_cycle(monkeypatch):
+    """Chunk 342: a capped count read assesses no stock watch (chunk 341); the watch keeps its
+    warning, and is checked again one cadence later instead of on every tick."""
+    mirror = InMemoryMirrorWriter()
+    async with async_session() as db:
+        db.add_all([_lookup("item description", "104562", "ItemDescription", "Garlic"),
+                    _count("104562", "K04B", "0", "13", when=NOW - timedelta(minutes=10))])
+        await db.commit()
+    await commands.run(_command("u-sup", "watch_add", {"kind": "product", "entity_id": "104562"}, "Sam"),
+                       mirror=mirror, now=NOW)
+    await _tick(NOW + timedelta(seconds=5), mirror)
+
+    async def capped(_db, _cc, _since):
+        return runner.readers.stock_agent.StockRead(rows=[], is_complete=False)
+
+    monkeypatch.setattr(readers, "count_read", capped)
+    for minutes in (6, 12):
+        tick = NOW + timedelta(minutes=minutes)
+        await _tick(tick, mirror)
+        async with async_session() as db:
+            watch = (await db.execute(select(Watch).where(Watch.customer_code == CC))).scalar_one()
+        assert watch.last_status == "counted_empty"
+        assert watch.last_checked_at == NOW + timedelta(seconds=5)
+        assert watch.next_check_at == tick + store.cadence_of("product")
+
+
 # ==================================================== 6. stop and undo, the alert, Not now, the rows
 
 async def test_stop_undo_change_alert_not_now_and_the_rows_the_edge_reads():
