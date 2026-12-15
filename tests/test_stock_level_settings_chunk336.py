@@ -469,6 +469,50 @@ def test_the_fewest_units_rule_decides_low_only_and_says_so():
     assert level_commands.NOISE_WORDS["noise.gap_units"] == "fewest units for a low gap"
 
 
+# ==================================================== 7. a closed scope judges nothing (owner, 15 Dec 2026)
+
+CLOSED = "test_c336_closed"
+
+
+async def test_a_stock_run_in_a_closed_scope_keeps_the_open_issues_and_the_not_raised_lists():
+    from app.persistence.models.advisory import AdvisoryAgentRun
+    from app.services.teams.sites import company_reader
+
+    async def wipe():
+        async with async_session() as db:
+            for model in (Advisory, AdvisoryAgent, AdvisoryAgentRun, StockNotRaised):
+                await db.execute(delete(model).where(model.customer_code == CLOSED))
+            await db.execute(delete(Customer).where(Customer.customer_code == CLOSED))
+            await db.commit()
+
+    await wipe()
+    try:
+        async with async_session() as db:
+            # a data space with no company enabled: its reader is closed and reads no row at all
+            db.add(Customer(customer_code=CLOSED, display_name="Closed", timezone="Europe/London"))
+            await db.flush()
+            db.add(AdvisoryAgent(customer_code=CLOSED, agent="stock", enabled=True, cadence_seconds=900, updated_by="t"))
+            db.add(Advisory(id=uuid.uuid4(), customer_code=CLOSED, agent="stock", dedup_key="count:1:A01A:BRI",
+                            severity="high", title="Item 1 at A01A counted empty", status="open", site_id="BRI",
+                            kind="count_gap", source={"kind": "count"}, opened_at=NOW, updated_at=NOW, last_seen_at=NOW))
+            db.add(StockNotRaised(customer_code=CLOSED, company="701", site_id="BRI", kind="count_gap", item_number="2",
+                                  location="A02A", figures={}, reason="Not raised: under 2 kg", nearness=0.5, judged_at=NOW))
+            await db.commit()
+        async with async_session() as db:
+            switch = (await db.execute(select(AdvisoryAgent).where(AdvisoryAgent.customer_code == CLOSED))).scalar_one()
+            async with company_reader(db, CLOSED) as reader:
+                await runner.run_agent(db, CLOSED, switch, now=NOW, tz=TZ, reader=reader)
+            await db.commit()
+        async with async_session() as db:
+            status = (await db.execute(select(Advisory.status).where(Advisory.customer_code == CLOSED))).scalar_one()
+            hidden = (await db.execute(select(StockNotRaised).where(StockNotRaised.customer_code == CLOSED))).scalars().all()
+            switch = (await db.execute(select(AdvisoryAgent).where(AdvisoryAgent.customer_code == CLOSED))).scalar_one()
+        assert status == "open" and len(hidden) == 1
+        assert switch.last_result["error"].startswith("skipped: ")
+    finally:
+        await wipe()
+
+
 # ==================================================== 8. publishing and wording (Codex review, chunk 336d)
 
 

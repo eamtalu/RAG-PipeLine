@@ -13,7 +13,8 @@ Pinned here
     alerts    a delivery at risk opens an advisory only when it is the enabled company's, even
               where another company uses the same warehouse code; one with no company opens none
     row       the ADVISORIES row lists the enabled company's advisories only
-    closed    with no company enabled nothing is found, and what was open is resolved
+    closed    with no company enabled the agents judge nothing, and what was open stays open
+              (owner, 15 Dec 2026; chunk 287 resolved it all)
 """
 import json
 from dataclasses import replace
@@ -22,7 +23,7 @@ from datetime import timedelta
 from sqlalchemy import delete, select
 
 from app.config.database import async_session
-from app.persistence.models.advisory import Advisory
+from app.persistence.models.advisory import Advisory, AdvisoryAgent
 from app.persistence.models.tenant_company import TenantCompany
 from app.services import scoped_data
 from app.services.advisories import mirror as advisories_mirror
@@ -100,7 +101,10 @@ async def test_the_advisories_row_lists_the_enabled_companys_advisories_only():
     assert payload["counts"]["open"] == 1 and payload["by_site"] == {"BRI": {"open": 1, "high": 1}}
 
 
-async def test_with_no_company_enabled_nothing_is_found_and_what_was_open_is_resolved():
+async def test_with_no_company_enabled_the_agents_judge_nothing_and_what_was_open_stays_open():
+    """Owner, 15 Dec 2026 (Codex review of step 158), replacing chunk 287's rule: a closed scope reads
+    nothing, so "found nothing" is not news; resolving everything would reopen it all, with new channel
+    posts, once a company is enabled again."""
     await _plant(_delivery("D-1", COMPANY, "R14"))
     await runner.sweep_once(None, only=[CC], now=NOW)
     assert len(await _open_titles()) == 1
@@ -108,4 +112,7 @@ async def test_with_no_company_enabled_nothing_is_found_and_what_was_open_is_res
         await db.execute(delete(TenantCompany).where(TenantCompany.customer_code == CC))
         await db.commit()
     await runner.sweep_once(None, only=[CC], now=NOW + timedelta(hours=1))
-    assert await _open_titles() == []
+    assert len(await _open_titles()) == 1
+    async with async_session() as db:
+        results = (await db.execute(select(AdvisoryAgent.last_result).where(AdvisoryAgent.customer_code == CC))).scalars()
+        assert all(r["error"].startswith("skipped: ") for r in results if r)
