@@ -59,7 +59,8 @@ Row types so far:
   noise shares are in percent. Rewritten on every advisories tick and after every stock level command.
 - site_stock (step 159, 3.49, backend chunk 344): the Stock page for one site or "all", {as_of, cutoff,
   units_note, late_load_hours, incomplete, windows: {today, week: {start, tiles}}, queue_totals, queue:
-  {shortages, overages, recording_errors, posted, waste, late}, locations, locations_total}. Quantities
+  {shortages, overages, recording_errors, posted, waste, late}, locations, locations_total, investigate:
+  {tie_out: {pairs, ties, with_receipt, open, rows}, not_counted: {total, counted_locations, rows}}}. Quantities
   are strings in the item's own unit; the row never holds a money figure or a sample figure.
 - routine_templates (step 85, 3.43): one company's live templates, {company, as_of, templates:
   [{id, title, kind, query_text, note, show_as, when, when_text, company, site_ids (null = every
