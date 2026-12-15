@@ -58,30 +58,29 @@ async def run_agent(db: AsyncSession, customer_code: str, switch: AdvisoryAgent,
     agent reads through `reader` when one is given (the enabled company's session, chunk 287);
     its findings are reconciled through `db`, because that is a write.
 
-    (delivery agent, a reader of company 701) -> advisories for 701's deliveries only
+    (delivery agent, a reader of company 701) -> advisories for 701's deliveries only ;
+    (a reader whose scope is closed, no company enabled) -> nothing judged, "skipped: ..." on the ledger
     """
     spec = registry.spec(switch.agent)
     run = AdvisoryAgentRun(id=uuid.uuid4(), customer_code=customer_code, agent=spec.name, started_at=now)
     db.add(run)
-    try:
-        # Step 1: The agent reads the customer's data and returns findings; an agent that raises
-        # must not take the others down, so the error lands on its ledger row instead
-        extra = {"settings": await spec.load_settings(db, customer_code)} if spec.load_settings else {}
-        findings = await spec.run(reader or db, customer_code, now, tz, **extra)
-        run.opened, run.resolved = await store.reconcile(
-            db, customer_code, spec.name, findings, now=now,
-            reannounce_after=timedelta(hours=settings.teams_advisories_reannounce_hours),
-            company=None if reader is None else scoped_data.company_of(reader),
-            keep_kinds=getattr(findings, "incomplete", frozenset()))
-        hidden_error = await _keep_not_raised(db, customer_code, findings, now=now,
-                                              company=None if reader is None else scoped_data.company_of(reader))
-        switch.last_result = {"opened": run.opened, "resolved": run.resolved, "found": len(findings), "error": None,
-                              "incomplete": sorted(getattr(findings, "incomplete", ())),
-                              **({"not_raised_error": hidden_error} if hidden_error else {})}
-    except Exception as exc:  # noqa: BLE001 - the ledger keeps the reason
-        logger.exception("advisory agent %s failed for %s", spec.name, customer_code)
-        run.error = f"{type(exc).__name__}: {exc}"[:2000]
+    closed = scoped_data.closed_note(reader) if reader is not None else ""
+    if closed:
+        # Step 1: A closed scope reads no row at all, so "found nothing" is not news: judging it
+        # would resolve every open issue and reopen them all, with new posts, once a company is
+        # enabled again (owner, 15 Dec 2026). The Health check reads the ledger as not finished
+        run.error = f"skipped: {closed}"[:2000]
         switch.last_result = {"opened": 0, "resolved": 0, "found": 0, "error": run.error[:200]}
+        logger.warning("advisories.run_skipped agent=%s customer=%s reason=closed_scope", spec.name, customer_code)
+    else:
+        # Step 1: The agent reads and its findings are reconciled; an agent that raises must not
+        # take the others down, so the error lands on its ledger row instead
+        try:
+            await _judge(db, customer_code, spec, switch, run, now=now, tz=tz, reader=reader)
+        except Exception as exc:  # noqa: BLE001 - the ledger keeps the reason
+            logger.exception("advisory agent %s failed for %s", spec.name, customer_code)
+            run.error = f"{type(exc).__name__}: {exc}"[:2000]
+            switch.last_result = {"opened": 0, "resolved": 0, "found": 0, "error": run.error[:200]}
     # Step 2: Book the next run from now, not from the planned time, so a slow run does not
     # make the next one fire at once
     run.finished_at = datetime.now(timezone.utc)
@@ -89,6 +88,25 @@ async def run_agent(db: AsyncSession, customer_code: str, switch: AdvisoryAgent,
     switch.next_run_at = now + timedelta(seconds=switch.cadence_seconds)
     await db.flush()
     return run
+
+
+async def _judge(db: AsyncSession, customer_code: str, spec: registry.AgentSpec, switch: AdvisoryAgent,
+                 run: AdvisoryAgentRun, *, now: datetime, tz: ZoneInfo, reader: AsyncSession | None) -> None:
+    """Read with the agent, reconcile its findings and keep what the rules hid; the ledger and the
+    switch carry the counts. (stock, 49 found, 0 new) -> run.opened 0, last_result found 49"""
+    # Step 1: The agent reads the customer's data, with its settings read through the plain session
+    extra = {"settings": await spec.load_settings(db, customer_code)} if spec.load_settings else {}
+    findings = await spec.run(reader or db, customer_code, now, tz, **extra)
+    # Step 2: Reconcile within the reader's company, keeping the kinds whose read did not finish
+    company = None if reader is None else scoped_data.company_of(reader)
+    run.opened, run.resolved = await store.reconcile(
+        db, customer_code, spec.name, findings, now=now,
+        reannounce_after=timedelta(hours=settings.teams_advisories_reannounce_hours),
+        company=company, keep_kinds=getattr(findings, "incomplete", frozenset()))
+    hidden_error = await _keep_not_raised(db, customer_code, findings, now=now, company=company)
+    switch.last_result = {"opened": run.opened, "resolved": run.resolved, "found": len(findings), "error": None,
+                          "incomplete": sorted(getattr(findings, "incomplete", ())),
+                          **({"not_raised_error": hidden_error} if hidden_error else {})}
 
 
 async def _keep_not_raised(db: AsyncSession, customer_code: str, findings, *, now: datetime,
