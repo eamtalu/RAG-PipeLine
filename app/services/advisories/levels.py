@@ -75,7 +75,9 @@ def count_level(counted: Decimal, balance: Decimal, unit: str | None,
     >>> count_level(Decimal("0"), Decimal("0.000001"), "KG") is None
     True
     >>> count_level(Decimal("0"), Decimal("3"), "EA")
-    Level(severity='high', reason='High: counted empty, the system has 3 each')
+    Level(severity='medium', reason='Medium: counted empty, the system had 3 each, under 4 each')
+    >>> count_level(Decimal("0"), Decimal("6"), "EA")
+    Level(severity='high', reason='High: counted empty, the system has 6 each')
     >>> count_level(Decimal("0"), Decimal("2"), None)
     Level(severity='high', reason='High: counted empty, the system has 2 units')
     >>> count_level(Decimal("2"), Decimal("8"), None)
@@ -87,9 +89,14 @@ def count_level(counted: Decimal, balance: Decimal, unit: str | None,
     # the system makes an empty location look like missing stock
     if abs(gap) < DUST:
         return None
-    # Step 2: An empty location with real stock on the system is always high, because every pick
-    # sent there comes back short, whatever the unit
+    # Step 2: An empty location is always raised, because every pick sent there comes back short;
+    # it is high from the unit's medium limit and medium below it (owner 15 Dec 2026), so 0.2 kg
+    # expected and none found is investigated without the urgency of 2 kg or more. Without a
+    # known unit the size cannot be judged, so it stays high, as it was before units were known
     if counted == 0 and balance >= DUST:
+        if unit in limits and balance < limits[unit][1]:
+            return Level(MEDIUM, f"Medium: counted empty, the system had {amount(balance, unit)}, "
+                                 f"under {amount(limits[unit][1], unit)}")
         return Level(HIGH, f"High: counted empty, the system has {amount(balance, unit)}")
     # Step 3: Without a known unit the size cannot be judged, so keep the old noise floor and go
     # no higher than medium rather than guess

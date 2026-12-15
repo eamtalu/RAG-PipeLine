@@ -84,13 +84,20 @@ async def test_the_gap_is_judged_in_the_items_own_unit():
     assert "2 cases short" in found["1"].evidence
 
 
-async def test_rounding_dust_is_not_an_issue_and_an_empty_location_is_high_in_any_unit():
+async def test_rounding_dust_is_not_an_issue_and_an_empty_location_is_high_from_the_medium_limit():
+    # owner 15 Dec 2026 (option b): an empty location is high only when the system expected at
+    # least the medium limit; 0.2 kg expected and none found is worth a look, not the same urgency
     found = await _findings(
         _count("5", "B01A", "0", "0.000001"), _unit("5", "KG"),
-        _count("6", "B02A", "0", "1"), _unit("6", "EA"))
+        _count("6", "B02A", "0", "1"), _unit("6", "EA"),
+        _count("9", "B03A", "0", "0.2"), _unit("9", "KG"),
+        _count("10", "B04A", "0", "2"), _unit("10", "KG"),
+        _count("11", "B05A", "0", "1"), _unit("11", "CS"))
     assert "5" not in found
-    assert (found["6"].severity, found["6"].source["level_reason"]) == (
-        "high", "High: counted empty, the system has 1 each")
+    assert {item: found[item].severity for item in ("6", "9", "10", "11")} == {
+        "6": "medium", "9": "medium", "10": "high", "11": "high"}
+    assert found["9"].source["level_reason"] == "Medium: counted empty, the system had 0.2 kg, under 2 kg"
+    assert found["10"].source["level_reason"] == "High: counted empty, the system has 2 kg"
 
 
 async def test_an_item_with_no_known_unit_is_medium_at_most():

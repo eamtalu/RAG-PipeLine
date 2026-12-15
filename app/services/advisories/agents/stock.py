@@ -2,8 +2,8 @@
 `ReportCount`) carry the counted quantity and the system balance; a count that disagrees with
 the system is a finding. Its level follows the size of the gap in the item's basic unit, learned
 by the item description lookup (chunk 335, `advisories/levels.py`): 2 cases short is high, 2 kg
-medium, a few each low, rounding dust nothing, and a location counted empty with real stock is
-high in any unit. An item short on several releases this week is a second kind of finding, per
+medium, a few each low, rounding dust nothing, and a location counted empty is high when the
+system expected at least the unit's medium limit and medium below it. An item short on several releases this week is a second kind of finding, per
 site, levelled by how many releases. Both read the facts the pipeline already keeps.
 """
 
