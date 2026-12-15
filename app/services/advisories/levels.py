@@ -35,6 +35,9 @@ UNIT_WORDS = {"CS": ("case", "cases"), "EA": ("each", "each"), "KG": ("kg", "kg"
 #: low one under 2 units neither (one missing case of four is not noise; 2.8 kg of 161 kg is).
 MIN_GAP_UNITS = Decimal("2")
 MIN_GAP_SHARE = Decimal("0.10")
+#: A high gap must also be this share of the balance (chunk 339, owner 15 Dec 2026): 13 lemons
+#: short of 1,353 is counting error on a big balance, while 10.5 kg on 193.5 kg is not.
+MIN_HIGH_SHARE = Decimal("0.02")
 
 
 @dataclass(frozen=True)
@@ -68,7 +71,9 @@ def count_level(counted: Decimal, balance: Decimal, unit: str | None,
     """The level of a count gap in the item's basic unit, or None when it is not an issue.
 
     >>> count_level(Decimal("8"), Decimal("10"), "CS")
-    Level(severity='high', reason='High: 2 cases or more')
+    Level(severity='high', reason='High: 2 cases or more, and 2% of the balance or more')
+    >>> count_level(Decimal("1340"), Decimal("1353"), "EA") is None
+    True
     >>> count_level(Decimal("8"), Decimal("10"), "KG")
     Level(severity='medium', reason='Medium: from 2 kg, under 10 kg')
     >>> count_level(Decimal("158"), Decimal("160.8"), "KG") is None
@@ -110,15 +115,19 @@ def count_level(counted: Decimal, balance: Decimal, unit: str | None,
         if _is_noise(gap, balance):
             return None
         return Level(MEDIUM, "Medium at most: the unit of this item is not known")
-    # Step 4: Judge the size in the item's own unit. High is by size alone. Below it a gap must
-    # also be a tenth of the balance (chunk 337, owner 15 Dec 2026), because 2.8 kg on 161 kg of
-    # squash is weighing error; and a small gap under the old noise floor is not raised, so the
+    # Step 4: Judge the size in the item's own unit, and its share of the balance too, because a
+    # big balance carries a big counting error: high needs 2% of the balance (chunk 339), so 13
+    # lemons of 1,353 is not raised; medium and low need a tenth (chunk 337), so 2.8 kg on 161 kg
+    # of squash is not raised; and a small gap under the old noise floor is not raised, so the
     # list does not fill with one-each differences
     high, medium = limits[unit]
     size = abs(gap)
+    share = size / balance if balance > 0 else None
+    if share is not None and share < MIN_HIGH_SHARE:
+        return None
     if size >= high:
-        return Level(HIGH, f"High: {amount(high, unit)} or more")
-    if balance > 0 and size / balance < MIN_GAP_SHARE:
+        return Level(HIGH, f"High: {amount(high, unit)} or more, and 2% of the balance or more")
+    if share is not None and share < MIN_GAP_SHARE:
         return None
     if size >= medium:
         return Level(MEDIUM, f"Medium: from {amount(medium, unit)}, under {amount(high, unit)}")

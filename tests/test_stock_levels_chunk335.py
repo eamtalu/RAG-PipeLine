@@ -4,6 +4,7 @@ Pinned here
 -----------
     unit      the basic unit comes from the item description lookup of the count's own company
     levels    two cases short is high, 2 kg medium, a small each gap low, rounding dust nothing
+    share     high needs 2% of the balance, medium and low a tenth (chunks 337 and 339)
     empty     a location counted empty with real stock stays high in any unit
     unknown   an item with no known unit is medium at most, unless it counted empty
     reason    every finding carries its unit and the sentence that explains its level
@@ -81,7 +82,7 @@ async def test_the_gap_is_judged_in_the_items_own_unit():
     assert {item: f.severity for item, f in found.items()} == {
         "1": "high", "2": "medium", "3": "low", "4": "medium"}
     assert found["1"].source["unit"] == "CS"
-    assert found["1"].source["level_reason"] == "High: 2 cases or more"
+    assert found["1"].source["level_reason"] == "High: 2 cases or more, and 2% of the balance or more"
     assert "2 cases short" in found["1"].evidence
 
 
@@ -151,3 +152,16 @@ async def test_a_medium_gap_must_also_be_a_tenth_of_the_balance():
         _count("23", "E04A", "23.5", "26"), _unit("23", "KG"))       # 2.5 kg, 9.6%
     assert "20" not in found and "23" not in found
     assert (found["21"].severity, found["22"].severity) == ("medium", "high")
+
+
+async def test_a_high_gap_must_also_be_two_percent_of_the_balance():
+    # chunk 339, owner 15 Dec 2026 (option c): 13 lemons short of 1,353 (1%) is counting error on
+    # a big balance, not an issue; 10.5 kg over on 193.5 kg of pineapple (5%) stays high
+    found = await _findings(
+        _count("30", "F01A", "1340", "1353"), _unit("30", "EA"),     # 13 each, 1.0%
+        _count("31", "F02A", "820", "835"), _unit("31", "KG"),       # 15 kg, 1.8%
+        _count("32", "F03A", "204", "193.5"), _unit("32", "KG"),     # 10.5 kg over, 5.4%
+        _count("33", "F04A", "490", "500"), _unit("33", "KG"))       # 10 kg, exactly 2%
+    assert "30" not in found and "31" not in found
+    assert (found["32"].severity, found["33"].severity) == ("high", "high")
+    assert found["32"].source["level_reason"] == "High: 10 kg or more, and 2% of the balance or more"
