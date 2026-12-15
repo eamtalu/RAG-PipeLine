@@ -127,6 +127,47 @@ def place_events(sessions: list[dict], has_gap: Callable[[Decimal, Decimal], boo
     return []
 
 
+TIE_TOLERANCE = Decimal("0.01")
+
+
+def tie_outs(sessions: list[dict], moves: list[dict]) -> list[dict]:
+    """Each pair of consecutive counts of one place, and whether the movements between them explain
+    the change in the system balance; a first count with a gap ties whether or not it was posted.
+
+    (30 of 30, then 6 picked and 12 moved in, then system 36) -> tie, moved 6, expected 36 ;
+    (the same, then system 30) -> not a tie, unexplained -6 ;
+    (10 of 30, nothing moved, then system 10) -> tie on the count ; (then system 30) -> tie on the balance ;
+    (a receipt in between) -> has_receipt, never a tie and never unexplained: receipts are in purchase units
+    """
+    pairs = []
+    for before, after in zip(sessions, sessions[1:]):
+        # Step 1: Add up what the handhelds moved between the two counts, because only a change
+        # they do not explain is worth a supervisor's time
+        moved = Decimal(0)
+        has_receipt = False
+        for move in moves:
+            if before["at"] < move["at"] < after["first_at"]:
+                if move["what"] == "received":
+                    # a receipt is in the purchase unit (cases of an item kept in each), so it cannot
+                    # be added to the balance here; the pair is set aside instead of guessed at
+                    has_receipt = True
+                    continue
+                quantity = dec(move["quantity"]) or Decimal(0)
+                moved += quantity if move["what"] == "moved in" else -quantity
+        # Step 2: Compare with what the system held at the second count, from the first count's
+        # figure and from its balance, because a count is posted hours later or not at all
+        system_now = after["first_balance"]
+        on_count, on_balance = before["counted"] + moved, before["balance"] + moved
+        gap_count, gap_balance = system_now - on_count, system_now - on_balance
+        basis = "count" if abs(gap_count) <= abs(gap_balance) else "balance"
+        unexplained = gap_count if basis == "count" else gap_balance
+        pairs.append({"from_at": before["at"], "to_at": after["first_at"], "counted_then": before["counted"],
+                      "moved": moved, "expected": on_count if basis == "count" else on_balance,
+                      "system_now": system_now, "unexplained": unexplained, "basis": basis,
+                      "has_receipt": has_receipt, "is_tie": not has_receipt and abs(unexplained) < TIE_TOLERANCE})
+    return pairs
+
+
 def is_wrong_lot(lot_lines: list[dict], has_gap: Callable[[Decimal, Decimal], bool]) -> bool:
     """Whether a session's lots show stock counted against the wrong lot: one lot short by a real
     gap while another is over, or the other way round.

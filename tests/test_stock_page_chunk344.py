@@ -109,6 +109,41 @@ def test_the_latest_session_is_the_stock_agents_so_the_two_pages_cannot_disagree
         agent["counted"], agent["balance"], agent["lots"])
 
 
+# ------------------------------------------------------------------ pure: count-to-count tie-out
+
+def _pair(first: tuple, second: tuple, moves: list[dict]) -> dict:
+    sessions = ss.place_sessions([(at(9, day=13), "540", "L1", *first, "A"), (at(9), "541", "L1", *second, "B")])
+    (pair,) = ss.tie_outs(sessions, moves)
+    return pair
+
+
+MOVES = [{"at": at(10, day=13), "what": "picked", "quantity": "6"}, {"at": at(11, day=13), "what": "moved in", "quantity": "12"},
+         {"at": at(12), "what": "picked", "quantity": "99"}]  # the last one is after the second count
+
+
+def test_two_counts_tie_when_the_movements_between_them_explain_the_change():
+    pair = _pair(("30", "30"), ("36", "36"), MOVES)
+    assert (pair["is_tie"], pair["moved"], pair["expected"], pair["unexplained"]) == (True, Decimal("6"), Decimal("36"), Decimal("0"))
+
+
+def test_a_change_no_movement_explains_is_the_unexplained_amount():
+    pair = _pair(("30", "30"), ("30", "30"), MOVES)
+    assert (pair["is_tie"], pair["expected"], pair["system_now"], pair["unexplained"]) == (False, Decimal("36"), Decimal("30"), Decimal("-6"))
+
+
+def test_a_gap_ties_whether_or_not_the_first_count_was_posted():
+    # the count of 10 was posted: the system went from 30 to 10 ; or it was not: the system still says 30
+    assert _pair(("10", "30"), ("10", "10"), [])["basis"] == "count"
+    assert _pair(("10", "30"), ("30", "30"), [])["basis"] == "balance"
+    assert _pair(("10", "30"), ("22", "22"), [])["is_tie"] is False
+
+
+def test_a_receipt_between_two_counts_is_set_aside_because_it_is_in_purchase_units():
+    # a receipt is in cases while the balance may be in each, so its quantity cannot be added here
+    pair = _pair(("30", "30"), ("150", "150"), [{"at": at(10, day=13), "what": "received", "quantity": "10"}])
+    assert (pair["has_receipt"], pair["is_tie"], pair["moved"]) == (True, False, Decimal("0"))
+
+
 # ------------------------------------------------------------------ pure: loads and units
 
 def test_a_package_picked_a_day_ago_with_no_load_scan_is_late_and_a_fresh_one_is_not():
@@ -241,6 +276,30 @@ async def test_the_locations_show_the_last_sighting_and_its_age(facts):
     (location,) = row["locations"]
     assert (location["location"], location["stock_zone"], location["items_seen"]) == ("A01B", "CH", 1)
     assert location["items"][0]["on_hand"] == "70" and row["cutoff"] == at(16, 26).astimezone(TZ).isoformat()
+
+
+async def test_a_location_looked_at_but_not_counted_is_listed_for_a_count(facts):
+    async with async_session() as db:
+        db.add(_fact("GetSummarisedBalanceDetails", at(15), "300", Location="Z09Z",
+                     **{"resp.QuantityOnHand": "5", "resp.StockZone": "ZZ"}))
+        await db.commit()
+    row = await _row(Site("BRI", "Brighton"))
+    coverage = row["investigate"]["not_counted"]
+    assert coverage["total"] == 1 and [(r["location"], r["stock_zone"]) for r in coverage["rows"]] == [("Z09Z", "ZZ")]
+    assert coverage["counted_locations"] == 3
+
+
+async def test_counts_a_day_apart_that_no_movement_explains_are_listed_to_investigate(facts):
+    async with async_session() as db:
+        db.add_all([_count(at(9, day=12), "L1", "40", "40", item="500", location="B02B", number="530"),
+                    _fact("StockMove", at(10, day=12), "500", lot="L1", to_location="B02B", Location="JIT", Quantity="10"),
+                    _count(at(9, day=13), "L1", "44", "44", item="500", location="B02B", number="535")])
+        await db.commit()
+    tie_out = (await _row(Site("BRI", "Brighton")))["investigate"]["tie_out"]
+    assert (tie_out["pairs"], tie_out["ties"], tie_out["with_receipt"]) == (1, 0, 0)
+    (pair,) = tie_out["rows"]
+    assert (pair["item"], pair["location"], pair["expected"], pair["system_now"], pair["unexplained"]) == (
+        "500", "B02B", "50", "44", "-6")
 
 
 async def test_another_site_sees_none_of_brightons_stock(facts):

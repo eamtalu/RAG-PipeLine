@@ -51,6 +51,8 @@ LATE_LOAD_HOURS = 24
 TRAIL_DAYS = 2
 TRAIL_SHOWN = 12
 GROUP_ROWS = 100
+#: The count pairs and the uncounted locations listed to investigate, largest first.
+INVESTIGATE_ROWS = 50
 LOCATION_ROWS = 200
 ITEMS_PER_LOCATION = 8
 #: Below DynamoDB's 400 KB item limit, with room for the key and the envelope.
@@ -68,7 +70,7 @@ KEYS = {
     "LoadDeliveryPackage": ("PackageNumber",),
     "StockMove": ("Location", "Quantity"),
     "StockMoveToWaste": ("Location", "Quantity"),
-    "ReceiptPO": ("Quantity", "PurchaseOrderUoM"),
+    "ReceiptPO": ("Quantity", "PurchaseOrderUoM", "Location"),
     "GetSummarisedBalanceDetails": ("Location", "resp.QuantityOnHand", "resp.StockZone"),
 }
 
@@ -129,7 +131,8 @@ def _trail(moves: dict[tuple, list[dict]], item: str, location: str, until: date
             for m in lines[-TRAIL_SHOWN:]]
 
 
-def _movement_index(picks: list[dict], moves: list[dict], waste: list[dict]) -> dict[tuple, list[dict]]:
+def _movement_index(picks: list[dict], moves: list[dict], waste: list[dict],
+                    receipts: list[dict]) -> dict[tuple, list[dict]]:
     """Every movement by the (item, location) it touched, oldest first."""
     index: dict[tuple, list[dict]] = {}
 
@@ -146,6 +149,9 @@ def _movement_index(picks: list[dict], moves: list[dict], waste: list[dict]) -> 
         add(m["item"], m["to_location"], m["at"], "moved in", m["Quantity"], m["lot"], m["Location"])
     for w in waste:
         add(w["item"], w["Location"], w["at"], "wasted", w["Quantity"], w["lot"], w["to_location"])
+    for r in receipts:
+        # in the purchase unit, named beside it, because it may not be the unit the balance is kept in
+        add(r["item"], r["Location"], r["at"], "received", r["Quantity"], None, r["PurchaseOrderUoM"])
     for lines in index.values():
         lines.sort(key=lambda line: line["at"])
     return index
@@ -163,8 +169,9 @@ def _next_check(event: dict, name: str | None, item: str, location: str, tz: Zon
 
 
 def _count_groups(counts: list[dict], week_start: datetime, names: dict, units: dict, settings: dict,
-                  moves: dict, tz: ZoneInfo) -> tuple[dict[str, list[dict]], list[dict]]:
-    """The count exceptions by group, worst first, and the latest session of every place counted."""
+                  moves: dict, tz: ZoneInfo) -> tuple[dict[str, list[dict]], list[dict], list[dict]]:
+    """The count exceptions by group, worst first, the latest session of every place counted, and
+    every pair of consecutive counts with whether the movements between them explain the change."""
     places: dict[tuple, list] = {}
     for c in counts:
         if c["item"] and c["Location"] and c["warehouse"]:
@@ -173,16 +180,30 @@ def _count_groups(counts: list[dict], week_start: datetime, names: dict, units: 
                  c["BalanceQuantity"], c["EmployeeName"] or c["user"]))
     groups: dict[str, list[dict]] = {"shortages": [], "overages": [], "recording_errors": [], "posted": []}
     latest_sessions = []
+    pairs = []
     for (company, warehouse, item, location), lines in places.items():
         sessions = ss.place_sessions(lines)
         # Step 1: Only a place counted inside the window is on the page; the margin before it is
         # there to complete a session, not to bring older counts in
         if not sessions or sessions[-1]["at"] < week_start:
             continue
-        latest_sessions.append(sessions[-1])
+        latest_sessions.append({**sessions[-1], "location": location})
+        unit = units.get((company, str(item)))
+        for pair in ss.tie_outs(sessions, moves.get((item, location), [])):
+            pairs.append({
+                "key": f"tie:{item}:{location}:{warehouse}:{pair['to_at'].isoformat()}", "item": item,
+                "name": _name(names, item), "location": location, "site_id": warehouse, "unit": unit,
+                "from_at": _iso(pair["from_at"], tz), "to_at": _iso(pair["to_at"], tz), "basis": pair["basis"],
+                "counted_then": ss.plain(pair["counted_then"]), "moved": ss.plain(pair["moved"]),
+                "expected": ss.plain(pair["expected"]), "system_now": ss.plain(pair["system_now"]),
+                "unexplained": ss.plain(pair["unexplained"]), "is_tie": pair["is_tie"],
+                "has_receipt": pair["has_receipt"],
+                "trail": _trail(moves, item, location, pair["to_at"], tz),
+                "next_check": "Ask what changed this balance away from a handheld: a desk adjustment, a transfer "
+                              "or a count approval.",
+            })
         # Step 2: Judge with the stock agent's rules in the item's unit, because a gap the Issues
         # page calls noise must not be an exception here
-        unit = units.get((company, str(item)))
         rules = levels.rules_for(settings, warehouse, str(item), unit)
 
         def judged(counted: Decimal, balance: Decimal, unit=unit, rules=rules):
@@ -211,7 +232,27 @@ def _count_groups(counts: list[dict], week_start: datetime, names: dict, units: 
             groups[GROUP_OF[event["group"]]].append(row)
     for rows in groups.values():
         rows.sort(key=lambda r: (SEVERITY_ORDER[r["level"]], -abs(Decimal(r["gap"]))))
-    return groups, latest_sessions
+    return groups, latest_sessions, pairs
+
+
+def _investigate(pairs: list[dict], locations: list[dict], sessions: list[dict]) -> dict:
+    """What deserves a closer look but is not an exception yet: count pairs the handheld movements do
+    not explain, and locations a handheld looked at that nobody counted in the window.
+
+    (1 pair of 1 unexplained by 6, Z09Z seen and not counted) -> tie_out 1 pair 0 ties, not_counted [Z09Z]
+    """
+    with_receipt = sum(1 for p in pairs if p["has_receipt"])
+    open_pairs = sorted((p for p in pairs if not p["is_tie"] and not p["has_receipt"]),
+                        key=lambda p: -abs(Decimal(p["unexplained"])))
+    counted = {s["location"] for s in sessions}
+    not_counted = [{"location": row["location"], "stock_zone": row["stock_zone"], "items_seen": row["items_seen"],
+                    "last_seen_at": row["last_seen_at"]} for row in locations if row["location"] not in counted]
+    return {
+        "tie_out": {"pairs": len(pairs), "ties": len(pairs) - len(open_pairs) - with_receipt,
+                    "with_receipt": with_receipt, "open": len(open_pairs), "rows": open_pairs[:INVESTIGATE_ROWS]},
+        "not_counted": {"total": len(not_counted), "counted_locations": len(counted),
+                        "rows": not_counted[:INVESTIGATE_ROWS]},
+    }
 
 
 def _waste_rows(waste: list[dict], names: dict, units: dict, tz: ZoneInfo) -> list[dict]:
@@ -304,9 +345,10 @@ def panels(reads: dict[str, list[dict]], names: dict, units: dict, settings: dic
     week_start = now - timedelta(days=WINDOW_DAYS)
     today_start = now.astimezone(tz).replace(hour=0, minute=0, second=0, microsecond=0)
     # Step 1: The movements by place, so each exception can show what happened before its count
-    moves = _movement_index(reads["ConfirmPickLine"], reads["StockMove"], reads["StockMoveToWaste"])
+    moves = _movement_index(reads["ConfirmPickLine"], reads["StockMove"], reads["StockMoveToWaste"],
+                            reads["ReceiptPO"])
     # Step 2: The groups, each from its own facts, so a gap is in one group and counted once
-    queue, sessions = _count_groups(reads["ReportCount"], week_start, names, units, settings, moves, tz)
+    queue, sessions, pairs = _count_groups(reads["ReportCount"], week_start, names, units, settings, moves, tz)
     loaded = {r["PackageNumber"] for r in reads["LoadDeliveryPackage"] if r["PackageNumber"]}
     gaps = ss.load_gaps(_pick_dicts(reads["ConfirmPickLine"]), loaded, now, late_hours=LATE_LOAD_HOURS)
     queue["waste"] = _waste_rows(reads["StockMoveToWaste"], names, units, tz)
@@ -318,6 +360,7 @@ def panels(reads: dict[str, list[dict]], names: dict, units: dict, settings: dic
         "queue_totals": {group: len(queue[group]) for group in GROUPS},
         "queue": {group: queue[group][:GROUP_ROWS] for group in GROUPS},
         "locations": locations[:LOCATION_ROWS], "locations_total": len(locations),
+        "investigate": _investigate(pairs, locations, sessions),
     }
 
 
@@ -338,6 +381,8 @@ def fit(row: dict, *, max_bytes: int = MAX_ROW_BYTES) -> dict:
         return row
     row["queue"] = {group: rows[:25] for group, rows in row.get("queue", {}).items()}
     row["locations"] = row.get("locations", [])[:25]
+    for part in row.get("investigate", {}).values():
+        part["rows"] = part["rows"][:25]
     row["trimmed"] = ["long lists cut to 25 rows"]
     return row
 
