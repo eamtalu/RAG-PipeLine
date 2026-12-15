@@ -433,3 +433,37 @@ async def test_a_not_raised_list_that_cannot_be_written_never_takes_the_advisory
         switch = (await db.execute(select(AdvisoryAgent).where(AdvisoryAgent.customer_code == CC))).scalar_one()
     # the driver names the refusal DataError or DBAPIError depending on the version; either way it is kept
     assert switch.last_result["error"] is None and switch.last_result["not_raised_error"] in ("DataError", "DBAPIError")
+
+
+# ==================================================== 6. Codex review of edge step 158
+
+
+async def test_a_runs_not_raised_list_replaces_only_its_own_companys_rows(people):
+    from app.services.advisories import not_raised as hidden_store
+    other = hidden_store.Hidden(kind="count_gap", site_id="BRI", company="999", item="555555", location="K04B",
+                                reason="Not raised: under 2 kg", nearness=0.9)
+    mine = hidden_store.Hidden(kind="count_gap", site_id="BRI", company=COMPANY, item="104562", location="K04B",
+                               reason="Not raised: under 2 kg", nearness=0.5)
+    async with async_session() as db:
+        await hidden_store.replace(db, CC, [other], now=NOW, company="999")
+        await hidden_store.replace(db, CC, [mine], now=NOW, company=COMPANY)
+        await hidden_store.replace(db, CC, [], now=NOW, company=COMPANY)
+        await db.commit()
+        rows = (await db.execute(select(StockNotRaised).where(StockNotRaised.customer_code == CC))).scalars()
+        assert [(r.company, r.item_number) for r in rows] == [("999", "555555")]
+
+
+def test_a_share_with_more_decimals_than_can_be_kept_is_refused_not_rounded():
+    with pytest.raises(ValueError, match="at most 2 decimals"):
+        levels.checked_values("noise", {"high_share": "2.005"}, unit=None, scope="site")
+    assert levels.checked_values("noise", {"high_share": "2.05"}, unit=None, scope="site") == {
+        "noise.high_share": Decimal("0.0205")}
+
+
+def test_the_fewest_units_rule_decides_low_only_and_says_so():
+    # 5 kg short of 25 kg with at least 8 units asked: still medium, as with 2 units, because the
+    # rule keeps one-unit differences out of the low band and never hides a medium gap
+    fewest = levels.LevelRules(gap_units=Decimal("8"), sources={"noise.gap_units": "site"})
+    assert levels.judge_count(Decimal("20"), Decimal("25"), "KG", fewest).severity == "medium"
+    assert levels.judge_count(Decimal("8.5"), Decimal("10"), "KG", fewest).reason == "Not raised: under 8 kg (this site)"
+    assert level_commands.NOISE_WORDS["noise.gap_units"] == "fewest units for a low gap"

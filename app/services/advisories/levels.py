@@ -33,7 +33,8 @@ RELEASE_BANDS: tuple[int, int] = (10, 5)
 #: The unit as a person reads it after a number.
 UNIT_WORDS = {"CS": ("case", "cases"), "EA": ("each", "each"), "KG": ("kg", "kg")}
 #: The noise floor: below the high limit a gap under a tenth of the balance is not raised, and a
-#: low one under 2 units neither (one missing case of four is not noise; 2.8 kg of 161 kg is).
+#: low one under 2 units neither (the units rule decides low only: a medium gap is already over the
+#: unit's medium limit, and an item whose unit is unknown is held to both) (one missing case of four is not noise; 2.8 kg of 161 kg is).
 MIN_GAP_UNITS = Decimal("2")
 MIN_GAP_SHARE = Decimal("0.10")
 #: A high gap must also be this share of the balance (chunk 339, owner 15 Dec 2026): 13 lemons
@@ -417,9 +418,14 @@ def checked_values(group: str, values: Mapping[str, object], *, unit: str | None
         if name.endswith("_share"):
             if not Decimal("0.1") <= value <= Decimal("100"):
                 raise ValueError(f"{name} must be between 0.1% and 100%")
+            # a share is kept as a fraction with 4 decimals, so 2.005% would be stored as 2.01%
+            if value.as_tuple().exponent < -2:
+                raise ValueError(f"{name} takes at most 2 decimals")
             out[f"noise.{name}"] = value / 100
         else:
             if not Decimal("0") <= value <= MAX_LIMIT:
                 raise ValueError(f"{name} must be between 0 and {plain_amount(MAX_LIMIT)}")
+            if value.as_tuple().exponent < -3:
+                raise ValueError(f"{name} takes at most 3 decimals")
             out[f"noise.{name}"] = value
     return out
