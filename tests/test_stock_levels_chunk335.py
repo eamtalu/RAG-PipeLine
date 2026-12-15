@@ -110,13 +110,31 @@ async def test_an_item_with_no_known_unit_is_medium_at_most():
     assert found["8"].source["unit"] is None
 
 
-async def test_an_item_short_on_several_releases_is_levelled_by_how_many(monkeypatch):
-    async def releases(_db, _spec, _customer):
-        return {"rows": [{"dimensions": ["104568", "Ginger", "BRI", "915"], "rows": 26, "shortfall": "-30"},
-                         {"dimensions": ["104569", "Basil", "BRI", "915"], "rows": 3, "shortfall": "-2"}]}
+async def test_an_empty_location_with_no_known_unit_is_medium_and_says_so():
+    # owner 15 Dec 2026: the empty count is real, but a missing unit is not proof of urgency
+    found = await _findings(_count("12", "D01A", "0", "40"))
+    assert (found["12"].severity, found["12"].source["unit"]) == ("medium", None)
+    assert found["12"].source["level_reason"] == "Medium: counted empty, unit unknown, so the size cannot be judged"
+
+
+async def test_an_item_short_on_several_releases_is_raised_from_five_with_no_top_ten(monkeypatch):
+    # owner 15 Dec 2026: raise from 5 releases in 7 days, every such item, not only the top 10;
+    # an item short on 3 or 4 is for a report, not the issue queue
+    asked = {}
+
+    async def releases(_db, spec, _customer):
+        asked.update(spec)
+        rows = [{"dimensions": ["104568", "Ginger", "BRI", "915"], "rows": 26, "shortfall": "-30"},
+                {"dimensions": ["104569", "Basil", "BRI", "915"], "rows": 3, "shortfall": "-2"}]
+        rows += [{"dimensions": [str(200000 + i), f"Item {i}", "BRI", "915"], "rows": 6, "shortfall": "-1"}
+                 for i in range(14)]
+        return {"rows": rows}
 
     monkeypatch.setattr(stock_agent, "aggregate_releases", releases)
     async with async_session() as db:
         found = {f.source["item"]: f for f in await stock_agent.run(db, CC, NOW, TZ)}
-    assert (found["104568"].severity, found["104569"].severity) == ("high", "low")
+    assert asked["limit"] > 10
+    assert found["104568"].severity == "high"
     assert found["104568"].source["level_reason"] == "High: short on 10 releases or more"
+    assert "104569" not in found
+    assert sum(f.severity == "medium" for f in found.values()) == 14

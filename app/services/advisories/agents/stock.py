@@ -4,7 +4,7 @@ the system is a finding. Its level follows the size of the gap in the item's bas
 by the item description lookup (chunk 335, `advisories/levels.py`): 2 cases short is high, 2 kg
 medium, a few each low, rounding dust nothing, and a location counted empty is high when the
 system expected at least the unit's medium limit and medium below it. An item short on several releases this week is a second kind of finding, per
-site, levelled by how many releases. Both read the facts the pipeline already keeps.
+site, raised from 5 releases in 7 days and levelled by how many. Both read the facts the pipeline already keeps.
 """
 
 from __future__ import annotations
@@ -27,7 +27,10 @@ COUNT_METHOD = "ReportCount"
 LOOKBACK_HOURS = 24
 MIN_GAP_UNITS = Decimal("2")
 MIN_GAP_SHARE = Decimal("0.10")
-CHRONIC_RELEASES = 3
+#: chunk 335 (owner 15 Dec 2026): raised from 5 short releases in 7 days, the medium band
+CHRONIC_RELEASES = levels.RELEASE_BANDS[1]
+#: Every qualifying item is raised, not only the top ten; this only bounds the read
+CHRONIC_READ_LIMIT = 500
 #: A release short by less than this many units is rounding dust, not a short (chunk 325: on live
 #: data LIME was short by 0.00004 on each of 9 releases and raised as an item short this week).
 SHORT_TOLERANCE = "0.01"
@@ -117,11 +120,11 @@ def count_key(count: dict) -> str:
 
 
 async def chronic_shorts(db: AsyncSession, customer_code: str, now: datetime) -> list[dict]:
-    """Items short on at least CHRONIC_RELEASES releases in the last 7 days, worst first."""
+    """Every item short on at least CHRONIC_RELEASES releases in the last 7 days, worst first."""
     try:
         result = await aggregate_releases(db, {
             "start": (now - timedelta(days=7)).isoformat(), "end": now.isoformat(), "where": [f"shortfall<-{SHORT_TOLERANCE}"],
-            "group_by": ITEM_GROUP, "sort": "rows", "limit": 10}, customer_code)
+            "group_by": ITEM_GROUP, "sort": "rows", "limit": CHRONIC_READ_LIMIT}, customer_code)
     except (UnknownSettlement, ReadProblem):
         return []
     out = []

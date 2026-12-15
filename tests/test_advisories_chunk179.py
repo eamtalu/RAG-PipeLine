@@ -135,7 +135,7 @@ async def test_the_stock_agent_flags_counts_that_disagree_with_the_system():
             # one unit out: noise, not a finding
             _fact("ReportCount", NOW - timedelta(minutes=40), item="600600",
                   attributes={"Location": "E-01-01", "CountedQuantity": "8", "BalanceQuantity": "7"}),
-            # counted empty against 13.33: HIGH
+            # counted empty against 13.33, unit unknown: medium (chunk 335)
             _fact("ReportCount", NOW - timedelta(minutes=30), item="200100",
                   attributes={"Location": "B-07-01", "CountedQuantity": "0", "BalanceQuantity": "13.33"}),
             # agrees: nothing
@@ -170,7 +170,7 @@ async def test_the_stock_agent_flags_counts_that_disagree_with_the_system():
     assert by_key["count:200100:B-07-01:BRI"].source == {
         "kind": "count", "item": "200100", "location": "B-07-01",
         "counted": "0", "balance": "13.33", "gap": "-13.33", "share": "1", "empty": True,
-        "unit": None, "level_reason": "High: counted empty, the system has 13.33 units"}
+        "unit": None, "level_reason": "Medium: counted empty, unit unknown, so the size cannot be judged"}
 
 
 async def test_the_location_agent_counts_the_picks_that_found_a_slot_empty_today():

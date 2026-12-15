@@ -6,7 +6,7 @@ judged by its size in the item's basic unit, which the "item description" lookup
 live balance calls: a case (CS), an each (EA) or a kilogram (KG). Every level carries the sentence
 that explains it, so the page can say why a row is high without reading the rule back.
 
-Items short on several releases are levelled by how many releases they were short on.
+Items short on several releases are raised from 5 releases in 7 days and levelled by how many.
 The limits here are the defaults every site starts with; the stock agent hands in a site's own.
 Pure: no database, no clock. Used by `agents/stock.py`.
 """
@@ -26,8 +26,9 @@ COUNT_LIMITS: dict[str, tuple[Decimal, Decimal]] = {
     "EA": (Decimal("12"), Decimal("4")),
     "KG": (Decimal("10"), Decimal("2")),
 }
-#: Where high, medium and low start, in releases short over the last 7 days.
-RELEASE_BANDS: tuple[int, int, int] = (10, 5, 3)
+#: Where high and medium start, in releases short over the last 7 days. Below medium an item
+#: is not raised (owner 15 Dec 2026): 3 or 4 short releases belong in a report, not the queue.
+RELEASE_BANDS: tuple[int, int] = (10, 5)
 #: The unit as a person reads it after a number.
 UNIT_WORDS = {"CS": ("case", "cases"), "EA": ("each", "each"), "KG": ("kg", "kg")}
 #: The old noise floor: a gap under 2 units or under a tenth of the balance is not raised, unless
@@ -79,7 +80,7 @@ def count_level(counted: Decimal, balance: Decimal, unit: str | None,
     >>> count_level(Decimal("0"), Decimal("6"), "EA")
     Level(severity='high', reason='High: counted empty, the system has 6 each')
     >>> count_level(Decimal("0"), Decimal("2"), None)
-    Level(severity='high', reason='High: counted empty, the system has 2 units')
+    Level(severity='medium', reason='Medium: counted empty, unit unknown, so the size cannot be judged')
     >>> count_level(Decimal("2"), Decimal("8"), None)
     Level(severity='medium', reason='Medium at most: the unit of this item is not known')
     """
@@ -92,9 +93,12 @@ def count_level(counted: Decimal, balance: Decimal, unit: str | None,
     # Step 2: An empty location is always raised, because every pick sent there comes back short;
     # it is high from the unit's medium limit and medium below it (owner 15 Dec 2026), so 0.2 kg
     # expected and none found is investigated without the urgency of 2 kg or more. Without a
-    # known unit the size cannot be judged, so it stays high, as it was before units were known
+    # known unit the size cannot be judged, so it is medium and says so: missing data is not
+    # proof of urgency (owner 15 Dec 2026)
     if counted == 0 and balance >= DUST:
-        if unit in limits and balance < limits[unit][1]:
+        if unit not in limits:
+            return Level(MEDIUM, "Medium: counted empty, unit unknown, so the size cannot be judged")
+        if balance < limits[unit][1]:
             return Level(MEDIUM, f"Medium: counted empty, the system had {amount(balance, unit)}, "
                                  f"under {amount(limits[unit][1], unit)}")
         return Level(HIGH, f"High: counted empty, the system has {amount(balance, unit)}")
@@ -117,19 +121,18 @@ def count_level(counted: Decimal, balance: Decimal, unit: str | None,
     return Level(LOW, f"Low: under {amount(medium, unit)}")
 
 
-def release_level(releases: int, bands: tuple[int, int, int] = RELEASE_BANDS) -> Level | None:
-    """The level of an item short on several releases this week, or None below the low band.
+def release_level(releases: int, bands: tuple[int, int] = RELEASE_BANDS) -> Level | None:
+    """The level of an item short on several releases this week, or None below the medium band.
 
-    >>> release_level(26), release_level(5), release_level(3), release_level(2)
+    >>> release_level(26), release_level(5)
     (Level(severity='high', reason='High: short on 10 releases or more'), \
-Level(severity='medium', reason='Medium: short on 5 to 9 releases'), \
-Level(severity='low', reason='Low: short on 3 to 4 releases'), None)
+Level(severity='medium', reason='Medium: short on 5 to 9 releases'))
+    >>> release_level(4) is None
+    True
     """
-    high, medium, low = bands
+    high, medium = bands
     if releases >= high:
         return Level(HIGH, f"High: short on {high} releases or more")
     if releases >= medium:
         return Level(MEDIUM, f"Medium: short on {medium} to {high - 1} releases")
-    if releases >= low:
-        return Level(LOW, f"Low: short on {low} to {medium - 1} releases")
     return None
