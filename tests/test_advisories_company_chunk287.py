@@ -57,7 +57,7 @@ async def test_every_agent_is_handed_a_session_of_the_enabled_company(monkeypatc
     seen = {}
 
     def spying(spec):
-        async def run(db, cc, now, tz):
+        async def run(db, cc, now, tz, **_settings):
             seen[spec.name] = scoped_data.company_of(db)
             return []
         return replace(spec, run=run) if spec.run is not None else spec

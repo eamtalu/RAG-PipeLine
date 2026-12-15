@@ -1431,6 +1431,10 @@ Since step 43 a person can be invited by email before they sign in: a `teams_use
 Emails are stored lower case and are unique per customer, and an invite must be to one of the `email_domains` on the customer's `teams_tenant_bindings`.
 Advisories (stage D, step 9) are what the agents found: `advisories` holds one row per thing (unique on `customer_code` + `company` + `dedup_key`, NULLS NOT DISTINCT, since chunk 290), kept open while the agent keeps finding it, resolved with reason `cleared` when it stops, reopened on the same row when it returns, and moved by people to `acknowledged`, `snoozed`, `dismissed` or `resolved` with an `audit_events` line each (`advisory.<action>`; since step 17 one command may act on up to 50 at once, one line each); since step 17 each row says its `kind` and what it is `about` in words (`app/services/advisories/kinds.py`), so the tab groups the feed without parsing titles; `advisory_agents` is each agent's switch and cadence per customer, seeded from `app/services/advisories/registry.py` on the first tick (Delivery, Stock controller and Location on; the others off with a reason); `advisory_agent_runs` the ledger of every run with what it opened, resolved or raised.
 Since chunk 324 `issue_next_steps` holds each kind's "What to do next" list, one row per step in order, for one company and one site or the whole company (`site_id` NULL; unique on `customer_code` + `company` + `site_id` + `kind` + `position`, NULLS NOT DISTINCT); each step names an action from `app/services/advisories/next_steps.py`, and a kind with no list of its own shows the default there (`docs/issue-next-steps.md`).
+
+Since chunk 336 `stock_level_settings` holds the numbers that decide a stock level (size limits, noise rules, release limits) for a site or one item at a site (unique on `customer_code` + `site_id` + `item_number` + `setting`, NULLS NOT DISTINCT); a setting not stored is the site's, then the default in `app/services/advisories/levels.py`.
+`stock_not_raised` holds the count gaps and short items the rules hid, with the reason, replaced after each complete stock run.
+Both are read with the application's own session and are not in the scoped reader's registry.
 All three are real foreign keys to the customer; the agents read `analytics_at_risk_deliveries` and `analytics_facts`, never a table of their own.
 Notification groups (stage D, step 12) route what the agents and the schedules produce: `notification_groups` is a named route per customer (the topics it takes as a JSON list, the lowest severity it takes, enabled), `notification_group_channels` the Teams channels it posts to (`customer_notification_channels`, by webhook), `notification_group_members` the people who see it in the app; `teams_tasks.target_group_id` names the group a schedule posts to.
 Since chunk 247 (28 Nov 2026, migration `c5f0a8b2d4e9`, program step 3) a group is about some sites: every site of the customer (`notification_groups.all_sites`) or the ones listed in `notification_group_sites`.
@@ -1743,6 +1747,30 @@ erDiagram
         string action "next_steps.ACTIONS key; null is read-only"
         datetime updated_at
         string updated_by
+    }
+
+    stock_level_settings {
+        uuid id PK
+        string customer_code FK "customers; unique with site_id, item_number, setting"
+        string site_id "the site the issues carry"
+        string item_number "null is the whole site"
+        string setting "count.KG.high | count.high | noise.high_share | release.medium | ..."
+        numeric value
+        datetime updated_at
+        string updated_by
+    }
+
+    stock_not_raised {
+        uuid id PK
+        string customer_code FK "customers; indexed with site_id"
+        string site_id
+        string kind "count_gap | chronic_short"
+        string item_number
+        string location "null for an item short on releases"
+        jsonb figures
+        string reason
+        float nearness "share of the rule that hid it, 0 to 1"
+        datetime judged_at
     }
 
     teams_tasks {
@@ -2058,6 +2086,8 @@ erDiagram
     customers ||--o{ advisory_agents : "switches of"
     customers ||--o{ advisory_agent_runs : "agent runs of"
     customers ||--o{ issue_next_steps : "what to do next lists of"
+    customers ||--o{ stock_level_settings : "stock level settings of"
+    customers ||--o{ stock_not_raised : "gaps not raised of"
     advisories ||..o{ audit_events : "acted on (subject_kind advisory)"
     customers ||--o{ teams_tasks : "tasks of"
     customers ||--o{ teams_task_runs : "task firings of"
@@ -2202,6 +2232,8 @@ No table or column changed.
 | `customers.customer_code` | `advisory_agents.customer_code` | CASCADE |
 | `customers.customer_code` | `advisory_agent_runs.customer_code` | CASCADE |
 | `customers.customer_code` | `issue_next_steps.customer_code` | CASCADE |
+| `customers.customer_code` | `stock_level_settings.customer_code` | CASCADE |
+| `customers.customer_code` | `stock_not_raised.customer_code` | CASCADE |
 | `customers.customer_code` | `teams_tasks.customer_code` | CASCADE |
 | `customers.customer_code` | `teams_task_runs.customer_code` | CASCADE |
 | `teams_tasks.id` | `teams_task_runs.task_id` | CASCADE |

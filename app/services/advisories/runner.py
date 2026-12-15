@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.persistence.models.advisory import AdvisoryAgent, AdvisoryAgentRun
 from app.persistence.repositories.customer_repository import get_customer_timezone
-from app.services.advisories import registry, store
+from app.services.advisories import level_mirror, not_raised, registry, store
 from app.services.advisories import mirror as advisories_mirror
 from app.services.groups import caps, routing
 from app.services.groups import store as groups_store
@@ -66,12 +66,17 @@ async def run_agent(db: AsyncSession, customer_code: str, switch: AdvisoryAgent,
     try:
         # Step 1: The agent reads the customer's data and returns findings; an agent that raises
         # must not take the others down, so the error lands on its ledger row instead
-        findings = await spec.run(reader or db, customer_code, now, tz)
+        extra = {"settings": await spec.load_settings(db, customer_code)} if spec.load_settings else {}
+        findings = await spec.run(reader or db, customer_code, now, tz, **extra)
         run.opened, run.resolved = await store.reconcile(
             db, customer_code, spec.name, findings, now=now,
             reannounce_after=timedelta(hours=settings.teams_advisories_reannounce_hours),
             company=None if reader is None else scoped_data.company_of(reader),
             keep_kinds=getattr(findings, "incomplete", frozenset()))
+        # chunk 336: what the rules hid, kept per kind like the open issues: a cut read keeps its last list
+        if getattr(findings, "not_raised", None) is not None:
+            await not_raised.replace(db, customer_code, findings.not_raised, now=now,
+                                     keep_kinds=getattr(findings, "incomplete", frozenset()))
         switch.last_result = {"opened": run.opened, "resolved": run.resolved, "found": len(findings), "error": None,
                               "incomplete": sorted(getattr(findings, "incomplete", ()))}
     except Exception as exc:  # noqa: BLE001 - the ledger keeps the reason
@@ -223,6 +228,8 @@ async def sweep_once(mirror: MirrorWriter | None, *, only: list[str] | None = No
                 ran[code] = len(runs)
                 if mirror is not None:
                     await advisories_mirror.mirror_customer(db, mirror, code, tracker=tracker, now=now)
+                    # chunk 336: each site's stock level settings and the gaps they hid
+                    await level_mirror.mirror_customer(db, mirror, code, tracker=tracker, now=now)
             except Exception:
                 logger.exception("advisories tick failed for %s", code)
                 await db.rollback()

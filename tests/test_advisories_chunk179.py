@@ -166,12 +166,14 @@ async def test_the_stock_agent_flags_counts_that_disagree_with_the_system():
     assert by_key["count:104568:A-01-02:BRI"].source == {
         "kind": "count", "item": "104568", "location": "A-01-02",
         "counted": "2", "balance": "4", "gap": "-2", "share": "0.5", "empty": False,
-        "unit": None, "level_reason": "Medium at most: the unit of this item is not known", "lots": 1}
+        "unit": None, "level_reason": "Medium at most: the unit of this item is not known", "lots": 1,
+        # chunk 336: no share line without a unit, and every number from the defaults
+        "share_text": None, "rule_from": {}}
     assert by_key["count:200100:B-07-01:BRI"].source == {
         "kind": "count", "item": "200100", "location": "B-07-01",
         "counted": "0", "balance": "13.33", "gap": "-13.33", "share": "1", "empty": True,
         "unit": None, "level_reason": "Medium: counted empty, unit unknown, so the size cannot be judged",
-        "lots": 1}
+        "lots": 1, "share_text": None, "rule_from": {}}
 
 
 async def test_the_location_agent_counts_the_picks_that_found_a_slot_empty_today():
@@ -319,7 +321,7 @@ async def test_the_runner_seeds_the_switches_runs_what_is_due_announces_high_onc
 
 
 async def test_an_agent_that_raises_lands_on_its_ledger_row_and_the_others_still_run(monkeypatch):
-    async def broken(db, cc, now, tz):
+    async def broken(db, cc, now, tz, **_settings):
         raise RuntimeError("the facts table is on fire")
 
     monkeypatch.setattr(stock_agent, "run", broken)

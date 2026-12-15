@@ -43,6 +43,10 @@ capabilities:
     name: Post to Teams channels
   - code: export
     name: Export data & board packs
+  # chunk 336: the numbers that decide a stock level, for a site or one item at a site; a
+  # Supervisor at their own sites, an Ops manager or Admin at every site they see.
+  - code: set_stock_levels
+    name: Set stock levels
 
 # allowed | no, one row per capability in the order above, one column per role in the order
 # above (chunk 277, 4 Dec 2026: "with approval" was removed; its cells start as no).
@@ -57,3 +61,4 @@ matrix:
   manage_groups:    ["no", "no", "no", allowed, "no", allowed]
   post_to_teams_channels: ["no", "no", "no", "no", "no", "no"]
   export:           ["no", "no", "no", allowed, allowed, allowed]
+  set_stock_levels: ["no", "no", allowed, allowed, "no", allowed]

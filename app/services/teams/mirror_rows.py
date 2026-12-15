@@ -25,7 +25,7 @@ Row types so far:
 - approvals (step 7): the pending and recent approvals, for the queue and the badge.
 - audit (step 7): the latest audit events, for the Admin tab's list.
 - access_request (chunk 265): one person's newest access request and its state (pending,
-  approved, declined, withdrawn, expired), keyed by their object id, for the person to read
+  approved, declined, withdrawn, expired, ended), keyed by their object id, for the person to read
   before they have a record; never the email.
 - invite_access (step 43): one pending invite, keyed by the hash of the invited email (never the
   email itself), so the edge can tell a first sign-in that it has been invited. Removed when the
@@ -53,6 +53,10 @@ Row types so far:
   checks: [{id, area, name, what, status, result, reason?, last_checked, runs, issue_count,
   snoozed_count, issues: [{id, title, severity, status}], snoozed: [...]}]}. A check that is not
   set up or has no data is not counted in `judged`, which the pass rate is taken over.
+- site_levels (chunk 336, 3.48): one site's stock level settings, {site_id, as_of, defaults, site, items:
+  [{item, name, unit, count?, noise?, release?}], not_raised: {total, rows: [{kind, item, location, reason,
+  figures, judged_at}]}}; count is {unit: {high, medium}} for the site and {high, medium} for an item,
+  noise shares are in percent. Rewritten on every advisories tick and after every stock level command.
 - routine_templates (step 85, 3.43): one company's live templates, {company, as_of, templates:
   [{id, title, kind, query_text, note, show_as, when, when_text, company, site_ids (null = every
   site), scope_label, published_by_name, published_at}]}. Rewritten after every template command
@@ -185,6 +189,14 @@ KEY_LAYOUT: dict[str, KeySpec] = {
     "site_checks": KeySpec(
         pk=f"{KEY_PREFIX}#{{customer_code}}",
         sk="SITE#{site_id}#CHECKS",
+        ttl_seconds=3600,
+        is_company_keyed=True,
+    ),
+    #: chunk 336: one site's stock level settings (defaults, the site's own, its items' own) and the
+    #: gaps the rules did not raise; rewritten on every advisories tick and after every change
+    "site_levels": KeySpec(
+        pk=f"{KEY_PREFIX}#{{customer_code}}",
+        sk="SITE#{site_id}#LEVELS",
         ttl_seconds=3600,
         is_company_keyed=True,
     ),

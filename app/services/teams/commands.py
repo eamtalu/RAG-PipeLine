@@ -15,6 +15,7 @@ from app.config.database import async_session
 from app.services.analytics_at_risk import check_store
 from app.services import access, scoped_data
 from app.services.advisories import actions as advisory_actions
+from app.services.advisories import level_commands
 from app.services.ask import demo as demo_actions
 from app.services.ask import forms as ask_forms
 from app.services.tasks import commands as task_commands
@@ -53,7 +54,8 @@ def unwrap_form(job: QuestionJob) -> QuestionJob:
 
 #: step 90: the commands that act on data, refused while the sender is in Test.
 #: chunk 306a: group, channel and trigger changes too (they slipped through before).
-DATA_ACTION_PREFIXES = ("watch_", "task_", "template_", "at_risk_", "group_", "channel_", "trigger_")
+DATA_ACTION_PREFIXES = ("watch_", "task_", "template_", "at_risk_", "group_", "channel_", "trigger_",
+                        "stock_levels_")
 DATA_ACTIONS = ("advisory_act",)
 IN_TEST = "Not available on test data: go back to Live to do this"
 
@@ -118,6 +120,9 @@ async def run_command(job: QuestionJob, *, run_query=None) -> str | CommandOutco
     # a confirmed demo form (step 18) is recorded as a demo and changes nothing
     if command.kind == "demo_act":
         return await demo_actions.run(job)  # a CommandOutcome: the demo line and its receipt
+    # the numbers that decide a stock level (chunk 336) live with the advisories service
+    if command.kind in level_commands.KINDS:
+        return await level_commands.run(job)  # a CommandOutcome: the line and the receipt
     # the Admin tab's actions (step 7c) live with the access service
     if command.kind in ACCESS_COMMAND_KINDS:
         return await access.run_admin_command(job)  # a CommandOutcome: the line and the receipt

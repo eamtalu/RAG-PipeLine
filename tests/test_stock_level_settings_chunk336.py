@@ -1,0 +1,338 @@
+"""Chunk 336: stock level settings per site and per item, and the gaps not raised.
+
+Every number that decides a stock level was a constant: the size limits per unit, the noise rules
+(2% for high, 10% and 2 units below it) and the release limits (10 high, 5 medium). A site can now
+set its own, and so can one item at a site; the item's setting wins over the site's, the site's
+over the default. Every raised row names the numbers it used, and every gap the rules hid is
+listed with its reason (owner, 15 Dec 2026).
+
+Pinned here
+-----------
+    rules      item over site over default, one setting at a time, a size or release pair whole
+    words      a raised row names a site's or an item's number; a hidden gap says why
+    checks     a setting outside its bounds is refused with words a person can act on
+"""
+from decimal import Decimal
+
+import pytest
+
+from app.services.advisories import levels
+
+
+# ==================================================== 1. the rules
+
+
+def test_an_items_setting_wins_over_its_sites_and_the_sites_over_the_default():
+    settings = {("BRI", None): {"count.KG.high": Decimal("25"), "count.KG.medium": Decimal("5"),
+                                "noise.high_share": Decimal("0.03")},
+                ("BRI", "104562"): {"noise.high_share": Decimal("0.05")}}
+    garlic = levels.rules_for(settings, "BRI", "104562", "KG")
+    potato = levels.rules_for(settings, "BRI", "205001", "KG")
+    london = levels.rules_for(settings, "LON", "104562", "KG")
+    assert (garlic.count_limits["KG"], garlic.high_share) == ((Decimal("25"), Decimal("5")), Decimal("0.05"))
+    assert (potato.count_limits["KG"], potato.high_share) == ((Decimal("25"), Decimal("5")), Decimal("0.03"))
+    assert london == levels.DEFAULT_RULES
+
+
+def test_the_same_gap_is_high_at_london_and_medium_at_brighton_with_its_own_kg_limits():
+    brighton = levels.rules_for({("BRI", None): {"count.KG.high": Decimal("25"), "count.KG.medium": Decimal("5")}},
+                                "BRI", "205001", "KG")
+    assert levels.judge_count(Decimal("85"), Decimal("100"), "KG").severity == "high"
+    judged = levels.judge_count(Decimal("85"), Decimal("100"), "KG", brighton)
+    assert (judged.severity, judged.reason) == ("medium", "Medium: from 5 kg, under 25 kg (this site)")
+
+
+def test_a_hidden_gap_says_why_and_an_items_own_rule_can_raise_it():
+    assert levels.judge_count(Decimal("1340"), Decimal("1353"), "EA").reason == \
+        "Not raised: 1.0% of the balance, under 2%"
+    lemon = levels.rules_for({("BRI", "300120"): {"noise.high_share": Decimal("0.005")}}, "BRI", "300120", "EA")
+    judged = levels.judge_count(Decimal("1340"), Decimal("1353"), "EA", lemon)
+    assert judged.severity == "high"
+    assert judged.reason == "High: 12 each or more, and 0.5% of the balance or more (this item)"
+    assert judged.share_text == "13 each, 1.0% of the balance, high needs 0.5%"
+
+
+def test_release_limits_follow_the_item_then_the_site_then_the_default():
+    rocket = levels.rules_for({("BRI", "400200"): {"release.high": Decimal("6"), "release.medium": Decimal("3")}},
+                              "BRI", "400200", None)
+    assert levels.judge_release(4).reason == "Not raised: short on 4 releases, medium needs 5"
+    assert levels.judge_release(4, rocket).reason == "Medium: short on 3 to 5 releases (this item)"
+
+
+# ==================================================== 2. the checks
+
+
+@pytest.mark.parametrize("group, unit, scope, values, words", [
+    ("count", "KG", "site", {"high": "5", "medium": "25"}, "high must be above medium"),
+    ("count", "KG", "site", {"high": "5", "medium": "0"}, "medium must be above 0"),
+    ("count", "CS", "site", {"high": "2.5", "medium": "1"}, "whole number"),
+    ("count", "LB", "site", {"high": "5", "medium": "1"}, "unit must be one of CS, EA, KG"),
+    ("count", "KG", "site", {"high": "20000", "medium": "1"}, "at most 10000"),
+    ("noise", None, "item", {"high_share": "0"}, "between 0.1% and 100%"),
+    ("noise", None, "item", {"loudness": "3"}, "unknown setting loudness"),
+    ("release", None, "site", {"high": "5", "medium": "5"}, "high must be above medium"),
+    ("release", None, "site", {"high": "6", "medium": "2.5"}, "whole number"),
+])
+def test_a_setting_outside_its_bounds_is_refused_with_words_a_person_can_act_on(group, unit, scope, values, words):
+    with pytest.raises(ValueError, match=words):
+        levels.checked_values(group, values, unit=unit, scope=scope)
+
+
+def test_checked_values_are_stored_under_their_keys_with_shares_as_fractions():
+    assert levels.checked_values("count", {"high": "25", "medium": "5"}, unit="KG", scope="site") == {
+        "count.KG.high": Decimal("25"), "count.KG.medium": Decimal("5")}
+    assert levels.checked_values("count", {"high": "3", "medium": "1"}, unit="CS", scope="item") == {
+        "count.high": Decimal("3"), "count.medium": Decimal("1")}
+    assert levels.checked_values("noise", {"high_share": "0.5", "gap_units": "1"}, unit=None, scope="item") == {
+        "noise.high_share": Decimal("0.005"), "noise.gap_units": Decimal("1")}
+    assert levels.checked_values("release", {"high": "8", "medium": "3"}, unit=None, scope="site") == {
+        "release.high": Decimal("8"), "release.medium": Decimal("3")}
+
+
+# ==================================================== 3. the commands
+
+import uuid  # noqa: E402
+from datetime import datetime, timedelta, timezone  # noqa: E402
+
+from sqlalchemy import delete, select  # noqa: E402
+
+from app.config.database import async_session  # noqa: E402
+from app.persistence.models.access import AuditEvent  # noqa: E402
+from app.persistence.models.advisory import StockLevelSetting  # noqa: E402
+from app.persistence.models.analytics_lookup import AnalyticsLookupValue  # noqa: E402
+from app.persistence.models.customer import Customer  # noqa: E402
+from app.persistence.models.tenant_site import TenantSite  # noqa: E402
+from app.services.access.people import users  # noqa: E402
+from app.services.advisories import level_commands  # noqa: E402
+from app.services.teams.command_outcome import Refused  # noqa: E402
+from app.services.teams.commands import is_data_action  # noqa: E402
+from app.services.teams.contracts import Command, QuestionJob  # noqa: E402
+from app.services.teams.mirror import InMemoryMirrorWriter  # noqa: E402
+from tests.company_fixtures import COMPANY, enabled_company  # noqa: E402
+
+CC = "test_c336"
+NOW = datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc)
+SUPER = users.Actor.system("superadmin")
+
+
+async def _wipe() -> None:
+    async with async_session() as db:
+        for model in (AnalyticsLookupValue, AuditEvent, StockLevelSetting):
+            await db.execute(delete(model).where(model.customer_code == CC))
+        await db.execute(delete(Customer).where(Customer.customer_code == CC))
+        await db.commit()
+
+
+@pytest.fixture
+async def people():
+    await _wipe()
+    async with async_session() as db:
+        db.add(Customer(customer_code=CC, display_name="C336", timezone="Europe/London"))
+        await db.flush()
+        db.add(enabled_company(CC))
+        db.add_all([TenantSite(customer_code=CC, site_id="BRI", name="Brighton", sort_order=1),
+                    TenantSite(customer_code=CC, site_id="LON", name="London", sort_order=2)])
+        db.add_all([AnalyticsLookupValue(customer_code=CC, lookup="item description", key="104562", company=COMPANY,
+                                         attribute=attr, value=value, valid_from=NOW - timedelta(days=30), valid_to=None)
+                    for attr, value in (("ItemDescription", "Garlic"), ("basic_uom", "KG"))])
+        await db.commit()
+        for object_id, name, role, sites in (("u-sup", "Sam", "supervisor", ("BRI",)), ("u-ops", "Olu", "ops_manager", None),
+                                             ("u-adm", "Ada", "admin", None), ("u-pick", "Pat", "picker", ("BRI",))):
+            await users.create_user(db, CC, object_id, actor=SUPER, now=NOW, send_welcome=False, change=users.UserChange(
+                display_name=name, role_code=role, site_ids=sites or (), all_sites=sites is None))
+        await db.commit()
+    yield
+    await _wipe()
+
+
+def _job(sender: str, kind: str, payload: dict) -> QuestionJob:
+    return QuestionJob(job_id=f"j-{uuid.uuid4()}", tenant_id="t", customer_code=CC, conversation_id="c",
+                       sender_object_id=sender, sender_name=sender, question=kind, source="tab", site_id="BRI",
+                       command=Command(kind=kind, by=sender, payload=payload))
+
+
+async def _settings() -> dict:
+    async with async_session() as db:
+        rows = (await db.execute(select(StockLevelSetting).where(StockLevelSetting.customer_code == CC))).scalars()
+        return {(r.site_id, r.item_number, r.setting): r.value for r in rows}
+
+
+async def test_a_supervisor_sets_their_own_site_and_the_receipt_says_what_changed(people):
+    mirror = InMemoryMirrorWriter()
+    out = await level_commands.run(_job("u-sup", "stock_levels_set", {
+        "site_id": "BRI", "group": "count", "unit": "KG", "values": {"high": "25", "medium": "5"}}), mirror=mirror, now=NOW)
+    assert out.text == "Brighton KG: high 25 kg, medium 5 kg (was 10 kg and 2 kg, default)"
+    assert await _settings() == {("BRI", None, "count.KG.high"): Decimal("25"), ("BRI", None, "count.KG.medium"): Decimal("5")}
+    async with async_session() as db:
+        audit = (await db.execute(select(AuditEvent).where(AuditEvent.customer_code == CC,
+                                                           AuditEvent.action == "stock_levels.set"))).scalar_one()
+    assert (audit.decision, audit.site_id, audit.capability_code) == ("allowed", "BRI", "set_stock_levels")
+    assert audit.detail["before"] == {} and audit.detail["after"] == {"count.KG.high": "25", "count.KG.medium": "5"}
+
+
+async def test_a_supervisor_is_refused_on_another_site_and_the_refusal_is_audited(people):
+    with pytest.raises(Refused, match="London is not one of your sites"):
+        await level_commands.run(_job("u-sup", "stock_levels_set", {
+            "site_id": "LON", "group": "release", "values": {"high": "8", "medium": "3"}}), mirror=InMemoryMirrorWriter(), now=NOW)
+    assert await _settings() == {}
+    async with async_session() as db:
+        audit = (await db.execute(select(AuditEvent).where(AuditEvent.customer_code == CC,
+                                                           AuditEvent.action == "stock_levels.set"))).scalar_one()
+    assert (audit.decision, audit.site_id) == ("refused", "LON")
+
+
+async def test_an_ops_manager_and_an_admin_set_any_site_and_a_picker_sets_none(people):
+    for sender in ("u-ops", "u-adm"):
+        await level_commands.run(_job(sender, "stock_levels_set", {
+            "site_id": "LON", "group": "noise", "values": {"high_share": "3"}}), mirror=InMemoryMirrorWriter(), now=NOW)
+    assert await _settings() == {("LON", None, "noise.high_share"): Decimal("0.03")}
+    with pytest.raises(Refused, match="may not set stock levels"):
+        await level_commands.run(_job("u-pick", "stock_levels_set", {
+            "site_id": "BRI", "group": "noise", "values": {"high_share": "3"}}), mirror=InMemoryMirrorWriter(), now=NOW)
+
+
+async def test_an_items_settings_use_its_own_unit_and_an_unknown_item_is_refused(people):
+    out = await level_commands.run(_job("u-sup", "stock_levels_set", {
+        "site_id": "BRI", "item": "104562", "group": "count", "values": {"high": "4", "medium": "1.5"}}),
+        mirror=InMemoryMirrorWriter(), now=NOW)
+    assert out.text == "Brighton, Garlic (104562): high 4 kg, medium 1.5 kg (was 10 kg and 2 kg, default)"
+    assert await _settings() == {("BRI", "104562", "count.high"): Decimal("4"), ("BRI", "104562", "count.medium"): Decimal("1.5")}
+    with pytest.raises(Refused, match="item 999999 is not known"):
+        await level_commands.run(_job("u-sup", "stock_levels_set", {
+            "site_id": "BRI", "item": "999999", "group": "release", "values": {"high": "8", "medium": "3"}}),
+            mirror=InMemoryMirrorWriter(), now=NOW)
+
+
+async def test_a_bad_value_is_refused_and_nothing_is_stored(people):
+    with pytest.raises(Refused, match="high must be above medium"):
+        await level_commands.run(_job("u-sup", "stock_levels_set", {
+            "site_id": "BRI", "group": "count", "unit": "KG", "values": {"high": "5", "medium": "25"}}),
+            mirror=InMemoryMirrorWriter(), now=NOW)
+    assert await _settings() == {}
+
+
+async def test_reset_takes_a_group_back_to_the_level_above(people):
+    for payload in ({"site_id": "BRI", "group": "release", "values": {"high": "8", "medium": "3"}},
+                    {"site_id": "BRI", "group": "noise", "values": {"high_share": "3"}}):
+        await level_commands.run(_job("u-sup", "stock_levels_set", payload), mirror=InMemoryMirrorWriter(), now=NOW)
+    out = await level_commands.run(_job("u-sup", "stock_levels_reset", {"site_id": "BRI", "group": "release"}),
+                                   mirror=InMemoryMirrorWriter(), now=NOW)
+    assert out.text == "Brighton release limits back to the default (10 and 5)"
+    assert await _settings() == {("BRI", None, "noise.high_share"): Decimal("0.03")}
+
+
+def test_stock_level_changes_are_refused_on_test_data():
+    assert is_data_action("stock_levels_set") and is_data_action("stock_levels_reset")
+
+
+# ==================================================== 4. the stock agent and the Not raised list
+
+from zoneinfo import ZoneInfo  # noqa: E402
+
+from app.persistence.models.advisory import Advisory, AdvisoryAgent, StockNotRaised  # noqa: E402
+from app.persistence.models.analytics_fact import AnalyticsFact  # noqa: E402
+from app.services.advisories import level_mirror, runner  # noqa: E402
+from app.services.advisories.agents import stock as stock_agent  # noqa: E402
+
+TZ = ZoneInfo("Europe/London")
+
+
+def _count(item: str, location: str, counted: str, balance: str, warehouse: str = "BRI") -> AnalyticsFact:
+    when = NOW - timedelta(minutes=30)
+    return AnalyticsFact(
+        id=uuid.uuid4(), customer_code=CC, source_transaction_id=uuid.uuid4(), source_started_at=when,
+        source_version_hash=uuid.uuid4().hex[:8], revision=1, event_time=when, business_date=when.astimezone(TZ).date(),
+        method="ReportCount", status="success", transaction_name="Quick Stock Count", company=COMPANY,
+        warehouse=warehouse, item_number=item, user_name="COUNTER1", created_at=when,
+        attributes={"CountedQuantity": counted, "BalanceQuantity": balance, "InventoryNumber": f"5{warehouse}",
+                    "Location": location, "LotNumber": "L1"})
+
+
+def _releases(*rows, truncated: bool = False):
+    async def read(_db, _spec, _customer):
+        return {"truncated": truncated, "rows": [
+            {"dimensions": [item, f"Item {item}", "BRI", COMPANY], "rows": n, "shortfall": "-5"} for item, n in rows]}
+    return read
+
+
+@pytest.fixture
+async def counted(people):
+    async with async_session() as db:
+        for item, name, unit in (("205001", "Agria", "KG"), ("300120", "Lemon", "EA"), ("400200", "Rocket", "EA")):
+            db.add_all([AnalyticsLookupValue(customer_code=CC, lookup="item description", key=item, company=COMPANY,
+                                             attribute=attr, value=value, valid_from=NOW - timedelta(days=30), valid_to=None)
+                        for attr, value in (("ItemDescription", name), ("basic_uom", unit))])
+        db.add_all([_count("205001", "M05A", "85", "100", "BRI"), _count("205001", "M05A", "85", "100", "LON"),
+                    _count("300120", "H01A", "1340", "1353", "BRI")])
+        db.add(AdvisoryAgent(customer_code=CC, agent="stock", enabled=True, cadence_seconds=900, updated_by="t"))
+        await db.commit()
+    yield
+    async with async_session() as db:
+        for model in (AnalyticsFact, Advisory, AdvisoryAgent, StockNotRaised):
+            await db.execute(delete(model).where(model.customer_code == CC))
+        await db.commit()
+
+
+async def _run(monkeypatch, releases=None) -> dict:
+    monkeypatch.setattr(stock_agent, "aggregate_releases", releases or _releases(("400200", 4), ("104568", 26)))
+    async with async_session() as db:
+        switch = (await db.execute(select(AdvisoryAgent).where(AdvisoryAgent.customer_code == CC))).scalar_one()
+        await runner.run_agent(db, CC, switch, now=NOW, tz=TZ)
+        await db.commit()
+        rows = (await db.execute(select(Advisory).where(Advisory.customer_code == CC, Advisory.status != "resolved"))).scalars()
+        return {row.dedup_key: (row.severity, row.source.get("level_reason")) for row in rows}
+
+
+async def _hidden() -> dict:
+    async with async_session() as db:
+        rows = (await db.execute(select(StockNotRaised).where(StockNotRaised.customer_code == CC))).scalars()
+        return {(r.site_id, r.item_number, r.location): r.reason for r in rows}
+
+
+async def _set(payload: dict) -> None:
+    await level_commands.run(_job("u-adm", "stock_levels_set", payload), mirror=InMemoryMirrorWriter(), now=NOW)
+
+
+async def test_the_agent_judges_each_site_by_its_own_settings(counted, monkeypatch):
+    before = await _run(monkeypatch)
+    assert before["count:205001:M05A:BRI"][0] == "high" and before["count:205001:M05A:LON"][0] == "high"
+    await _set({"site_id": "BRI", "group": "count", "unit": "KG", "values": {"high": "25", "medium": "5"}})
+    after = await _run(monkeypatch)
+    assert after["count:205001:M05A:BRI"] == ("medium", "Medium: from 5 kg, under 25 kg (this site)")
+    assert after["count:205001:M05A:LON"][0] == "high"
+
+
+async def test_hidden_gaps_and_short_items_are_listed_with_why_and_an_items_rule_raises_one(counted, monkeypatch):
+    found = await _run(monkeypatch)
+    assert "count:300120:H01A:BRI" not in found and "chronic:400200:BRI" not in found
+    assert await _hidden() == {
+        ("BRI", "300120", "H01A"): "Not raised: 1.0% of the balance, under 2%",
+        ("BRI", "400200", None): "Not raised: short on 4 releases, medium needs 5"}
+    await _set({"site_id": "BRI", "item": "300120", "group": "noise", "values": {"high_share": "0.5"}})
+    await _set({"site_id": "BRI", "item": "400200", "group": "release", "values": {"high": "6", "medium": "3"}})
+    found = await _run(monkeypatch)
+    assert found["count:300120:H01A:BRI"][0] == "high"
+    assert found["chronic:400200:BRI"] == ("medium", "Medium: short on 3 to 5 releases (this item)")
+    assert await _hidden() == {}
+
+
+async def test_a_release_read_cut_off_keeps_the_last_list_of_short_items(counted, monkeypatch):
+    await _run(monkeypatch)
+    await _run(monkeypatch, _releases(("104568", 26), truncated=True))
+    assert ("BRI", "400200", None) in await _hidden()
+
+
+async def test_each_sites_levels_row_carries_its_settings_and_its_hidden_gaps(counted, monkeypatch):
+    await _run(monkeypatch)
+    await _set({"site_id": "BRI", "group": "count", "unit": "KG", "values": {"high": "25", "medium": "5"}})
+    await _set({"site_id": "BRI", "item": "300120", "group": "noise", "values": {"high_share": "1.5"}})
+    mirror = InMemoryMirrorWriter()
+    async with async_session() as db:
+        assert sorted(await level_mirror.mirror_customer(db, mirror, CC, now=NOW)) == ["BRI", "LON"]
+    import json
+    row = json.loads(mirror.items[(f"EYE#{CC}", f"CO#{COMPANY}#SITE#BRI#LEVELS")].payload_json)
+    assert row["defaults"]["count"]["KG"] == {"high": "10", "medium": "2"} and row["defaults"]["noise"]["high_share"] == "2"
+    assert row["site"] == {"count": {"KG": {"high": "25", "medium": "5"}}}
+    assert row["items"] == [{"item": "300120", "name": "Lemon", "unit": "EA", "noise": {"high_share": "1.5"}}]
+    assert row["not_raised"]["total"] == 2
+    assert {r["item"] for r in row["not_raised"]["rows"]} == {"300120", "400200"}

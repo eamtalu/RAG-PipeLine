@@ -41,9 +41,11 @@ class Findings(list):
     """One run's findings, and the kinds whose read was cut off or failed (chunk 340), so the store
     keeps those kinds' open rows instead of reading "not found" as "fixed"."""
 
-    def __init__(self, items=(), incomplete=()):
+    def __init__(self, items=(), incomplete=(), not_raised=None):
         super().__init__(items)
         self.incomplete: frozenset[str] = frozenset(incomplete)
+        #: what the rules judged and did not raise, with why (chunk 336); None for an agent that keeps no such list
+        self.not_raised = None if not_raised is None else list(not_raised)
 
 
 AgentFn = Callable[[AsyncSession, str, datetime, ZoneInfo], Awaitable[list[Finding]]]
@@ -59,13 +61,25 @@ class AgentSpec:
     off_reason: str | None  # why it stays off, when it does
     run: AgentFn | None
     routing: str  # how its findings reach people, as the roster says it (step 12: through the groups)
+    #: chunk 336: settings the agent judges by, read with the application's session (the agent reads
+    #: through a scoped one, which may not read settings) and handed in as `settings=`
+    load_settings: Callable[[AsyncSession, str], Awaitable[object]] | None = None
 
 
 def _lazy(module: str, attr: str) -> AgentFn:
-    async def call(db, customer_code, now, tz):
+    async def call(db, customer_code, now, tz, **extra):
         import importlib
 
-        return await getattr(importlib.import_module(module), attr)(db, customer_code, now, tz)
+        return await getattr(importlib.import_module(module), attr)(db, customer_code, now, tz, **extra)
+
+    return call
+
+
+def _lazy_settings(module: str, attr: str) -> Callable[[AsyncSession, str], Awaitable[object]]:
+    async def call(db, customer_code):
+        import importlib
+
+        return await getattr(importlib.import_module(module), attr)(db, customer_code)
 
     return call
 
@@ -84,6 +98,7 @@ AGENTS: tuple[AgentSpec, ...] = (
         cadence_seconds=900, enabled_by_default=True, off_reason=None,
         run=_lazy("app.services.advisories.agents.stock", "run"),
         routing="Goes to the groups that take stock",
+        load_settings=_lazy_settings("app.services.advisories.level_settings", "settings_of"),
     ),
     AgentSpec(
         name="location", label="Location",
