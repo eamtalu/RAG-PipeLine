@@ -47,10 +47,10 @@ def gap_of_two(counted: Decimal, balance: Decimal) -> bool:
 # ------------------------------------------------------------------ pure: sessions and events
 
 YOGHURT = [
-    (at(13, 1), "543", "L-OLD", "15", "34", "HWORREL"),
-    (at(13, 1), "543", "L-NEW", "0", "36", "HWORREL"),
-    (at(13, 25), "543", "L-OLD", "34", "34", "HWORREL"),
-    (at(13, 25), "543", "L-NEW", "36", "36", "HWORREL"),
+    (at(13, 1), "543", "L-OLD", "15", "34", "COUNTER1"),
+    (at(13, 1), "543", "L-NEW", "0", "36", "COUNTER1"),
+    (at(13, 25), "543", "L-OLD", "34", "34", "COUNTER1"),
+    (at(13, 25), "543", "L-NEW", "36", "36", "COUNTER1"),
 ]
 
 
@@ -137,13 +137,13 @@ def _fact(method: str, when: datetime, item: str | None = "100647", *, lot: str 
         source_version_hash=uuid.uuid4().hex[:8], revision=1, event_time=when,
         business_date=when.astimezone(TZ).date(), method=method, status=status, company="915", warehouse="BRI",
         item_number=item, lot_number=lot, quantity=quantity, from_location=from_location, to_location=to_location,
-        delivery_number=delivery, quantity_classification=classification, user_name="HWORREL", created_at=when,
+        delivery_number=delivery, quantity_classification=classification, user_name="COUNTER1", created_at=when,
         attributes={k: v for k, v in attributes.items() if v is not None})
 
 
 def _count(when, lot, counted, balance, *, item="100647", location="A01B", number="543") -> AnalyticsFact:
     return _fact("ReportCount", when, item, lot=lot, Location=location, LotNumber=lot, CountedQuantity=counted,
-                 BalanceQuantity=balance, InventoryNumber=number, EmployeeName="H Worrel")
+                 BalanceQuantity=balance, InventoryNumber=number, EmployeeName="A Counter")
 
 
 def _pick(when, package, *, delivery="35954", quantity="1", expected="1", item="100647") -> AnalyticsFact:
