@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, model_validator
 #: Logged by both sides at start-up, so an operator can see which revision each runs. The
 #: schema_version fields below stay: every addition since v2 is optional, so an older side
 #: ignores what it does not know and a newer side fills in defaults.
-CONTRACT_REVISION = "3.47"
+CONTRACT_REVISION = "3.48"
 
 
 def _now() -> datetime:
@@ -110,6 +110,13 @@ def _now() -> datetime:
 #:   much every page shows; unset until they choose. And area `notify` is accepted by the edge.
 #:   3.39, chunk 273: area `app` takes inbox_seen_at (ISO time), when the person last opened the
 #:   in-app bell; the bell counts the items newer than it.
+#:   step 126 / chunk 323: area `issues_board` is a person's own, {boards: {"<company>|<site>":
+#:   {kinds: [kind, ...]}}}, the cards their Issues board shows; a scope with no board was never
+#:   customized. And area `app` takes appearance (teams | light | dusk), the theme they chose.
+#:   step 130 / chunk 326: area `watching_board` is a person's own, the same shape and rules as
+#:   `issues_board`, for the cards their Watching board shows (kinds are watch kinds: zone, ...).
+#:   step 132 / chunk 327: area `health_board`, the same shape and rules, for the sections their
+#:   Health check shows (kinds are section keys: glance, issues, checks_stock, forecast, ...).
 #: site_set {site_id, name?, active?, sort_order?} ; site_places_set {site_id, places: [{company?,
 #:   warehouse}]} (3.27, program step 4: an Admin adds, renames or retires a site and says which
 #:   WMS company and warehouse pairs it stands for; needs manage_users)
@@ -123,13 +130,18 @@ def _now() -> datetime:
 #:   nothing else changes, the receipt's status is "demo"). A confirmed form of any kind may also
 #:   arrive as {form_id, values, via}: the service unwraps it into its own fields (step 18).
 #: test_mode_set {company} (step 90: look at the linked test space's company, an Admin or a
-#:   Supervisor only (chunk 314: a Supervisor reads only their own sites there), the company enabled
+#:   Supervisor only (step 110: a Supervisor sees only their own sites there), the company enabled
 #:   there; stays until test_mode_clear) and test_mode_clear {} (back to live data).
 #:   Each is one audit line; the backend rewrites the person's user_test_mode row.
 #: trigger_set {trigger_id?, check_id, min_severity (high | medium), days (any | weekdays), all_sites,
 #:   site_ids, notify_me, channel_id (null = Post to Teams off), enabled}, trigger_switch {trigger_id,
 #:   enabled}, trigger_delete {trigger_id} (Phase 4, 3.47: a person's check triggers; refused in Test;
 #:   the backend checks the check, the sites and the channel and rewrites user_triggers).
+#: stock_levels_set {site_id, item?, group (count | noise | release), unit? (CS | EA | KG, a site's
+#:   size limits), values} and stock_levels_reset {site_id, item?, group, unit?} (3.48, chunk 336:
+#:   the numbers that decide a stock level for a site or one item at a site; values are high and
+#:   medium, or high_share and gap_share in percent and gap_units; needs set_stock_levels and the
+#:   site; refused in Test; the backend rewrites stock_level_settings and the site's LEVELS row).
 ACCESS_COMMAND_KINDS = (
     "access_set_user",
     "access_deactivate_user",
@@ -177,6 +189,8 @@ ACCESS_COMMAND_KINDS = (
     "trigger_set",
     "trigger_switch",
     "trigger_delete",
+    "stock_levels_set",
+    "stock_levels_reset",
 )
 
 
@@ -238,6 +252,8 @@ class Command(BaseModel):
         "trigger_set",
         "trigger_switch",
         "trigger_delete",
+        "stock_levels_set",
+        "stock_levels_reset",
     ]
     #: The at-risk fields; required for the two at-risk kinds, checked by the backend's runner.
     delivery_number: str | None = Field(default=None, max_length=64)

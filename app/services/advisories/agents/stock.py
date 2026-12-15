@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from app.persistence.models.analytics_fact import AnalyticsFact
-from app.services.advisories import kinds, levels
+from app.services.advisories import kinds, level_settings, levels, not_raised
 from app.services.advisories.registry import Finding, Findings
 from app.services.analytics import lookup_store
 from app.services.analytics.settle_reads import ReadProblem, UnknownSettlement
@@ -227,7 +227,8 @@ def count_key(count: dict) -> str:
     return f"{base}:{count['warehouse']}" if count.get("warehouse") else base
 
 
-async def chronic_shorts(db: AsyncSession, customer_code: str, now: datetime) -> StockRead:
+async def chronic_shorts(db: AsyncSession, customer_code: str, now: datetime, *,
+                         min_releases: int = CHRONIC_RELEASES) -> StockRead:
     """Every item short on at least CHRONIC_RELEASES releases in the last 7 days, worst first, and
     whether the read saw every item.
 
@@ -249,7 +250,7 @@ async def chronic_shorts(db: AsyncSession, customer_code: str, now: datetime) ->
     for row in result.get("rows") or []:
         dims = row.get("dimensions") or []
         releases = int(row.get("rows") or 0)
-        if releases >= CHRONIC_RELEASES and dims:
+        if releases >= min_releases and dims:
             units = -(_dec(row.get("shortfall")) or Decimal(0))
             out.append({"item": str(dims[0]), "description": str(dims[1]) if len(dims) > 1 and dims[1] else "",
                         "warehouse": str(dims[2]) if len(dims) > 2 and dims[2] else None,
@@ -314,9 +315,18 @@ async def units_of(db: AsyncSession, customer_code: str, counts: list[dict], at:
     return out
 
 
-async def run(db: AsyncSession, customer_code: str, now: datetime, tz: ZoneInfo) -> Findings:
+async def run(db: AsyncSession, customer_code: str, now: datetime, tz: ZoneInfo, *,
+              settings: level_settings.Settings | None = None) -> Findings:
+    """The stock agent's findings: count gaps and items short on several releases, each judged by
+    its site's and item's own settings (chunk 336), with what the rules hid and why.
+
+    (BRI KG set to 25 / 5, Agria 15 kg short at BRI and LON) -> medium at BRI, high at LON ;
+    (lemon 13 of 1,353) -> not raised, listed "1.0% of the balance, under 2%"
+    """
     findings: list[Finding] = []
+    hidden: list[not_raised.Hidden] = []
     incomplete: set[str] = set()
+    settings = settings or {}
     # Step 1: Count variances, from the latest count per warehouse, item and location in the last
     # day, one finding per warehouse so Brighton's and London's gaps at the same location code
     # keep a row each; the items are named in words where the description lookup knows them,
@@ -335,11 +345,16 @@ async def run(db: AsyncSession, customer_code: str, now: datetime, tz: ZoneInfo)
         if counted is None or balance is None:
             continue
         unit = units.get((c["company"], str(c["item"])))
-        level = levels.count_level(counted, balance, unit)
-        if level is None:
-            continue
+        rules = levels.rules_for(settings, c["warehouse"], str(c["item"]), unit)
+        judged = levels.judge_count(counted, balance, unit, rules)
         gap = counted - balance
         share = (abs(gap) / balance) if balance > 0 else None
+        if judged.severity is None:
+            # what the rules hid is listed with why, except rounding dust, which is not stock
+            if abs(gap) >= levels.DUST:
+                hidden.append(_hidden_count(c, names.get(str(c["item"])), counted, balance, unit, share, judged))
+            continue
+        level = judged.level
         empty = counted == 0 and balance > 0
         when = c["at"].astimezone(tz).strftime("%H:%M")
         about = kinds.about_item(str(c["item"]), names.get(str(c["item"])), where=c["location"])
@@ -361,19 +376,30 @@ async def run(db: AsyncSession, customer_code: str, now: datetime, tz: ZoneInfo)
             source={"kind": "count", "item": c["item"], "location": c["location"],
                     "counted": plain(counted), "balance": plain(balance), "gap": plain(gap),
                     "share": None if share is None else plain(share), "empty": empty,
-                    "unit": unit, "level_reason": level.reason, "lots": c.get("lots", 1)},
+                    "unit": unit, "level_reason": level.reason, "lots": c.get("lots", 1),
+                    # chunk 336: the share the level was judged on, beside the rule ("10.5 kg, 5.4% of
+                    # the balance, high needs 2%"), and where each number came from
+                    "share_text": judged.share_text, "rule_from": dict(rules.sources)},
             kind="count_gap", about=about,
         ))
     # Step 3: Items short on several releases this week, levelled by how many releases, because
     # an item short on 26 of them is not the same problem as one short on 3; a cut or failed read
     # is reported like the count read's
-    shorts = await chronic_shorts(db, customer_code, now)
+    shorts = await chronic_shorts(db, customer_code, now, min_releases=_fewest_releases(settings))
     if not shorts.is_complete:
         incomplete.add("chronic_short")
     for s in shorts.rows:
-        level = levels.release_level(s["releases"])
-        if level is None:
+        rules = levels.rules_for(settings, s["warehouse"], str(s["item"]), None)
+        judged = levels.judge_release(s["releases"], rules)
+        if judged.severity is None:
+            if s["releases"] >= levels.NOT_RAISED_FROM_RELEASES:
+                hidden.append(not_raised.Hidden(
+                    kind="chronic_short", site_id=s["warehouse"], company=s["company"], item=str(s["item"]), location=None,
+                    reason=judged.reason, nearness=judged.nearness,
+                    figures={"name": s["description"] or None, "releases": s["releases"],
+                             "units_short": plain(s["units_short"])}))
             continue
+        level = judged.level
         label = f"{s['description']} ({s['item']})" if s["description"] else f"Item {s['item']}"
         findings.append(Finding(
             dedup_key=f"chronic:{s['item']}:{s['warehouse'] or 'all'}",
@@ -389,5 +415,26 @@ async def run(db: AsyncSession, customer_code: str, now: datetime, tz: ZoneInfo)
                     "units_short": plain(s["units_short"]), "level_reason": level.reason},
             kind="chronic_short", about=kinds.about_item(str(s["item"]), s["description"] or None),
         ))
-    return Findings(findings, incomplete=incomplete)
+    return Findings(findings, incomplete=incomplete, not_raised=hidden)
+
+
+def _fewest_releases(settings: level_settings.Settings) -> int:
+    """The fewest releases short the release read must keep: the Not raised list's floor, or a
+    lower medium limit a site or an item set.
+
+    >>> _fewest_releases({}), _fewest_releases({("BRI", "400200"): {"release.medium": Decimal("2")}})
+    (3, 2)
+    """
+    mediums = [int(v["release.medium"]) for v in settings.values() if "release.medium" in v]
+    return min([levels.NOT_RAISED_FROM_RELEASES, *mediums])
+
+
+def _hidden_count(c: dict, name: str | None, counted: Decimal, balance: Decimal, unit: str | None,
+                  share: Decimal | None, judged: levels.Judgement) -> not_raised.Hidden:
+    """A count gap the rules hid, with how near it was to the line of the rule that hid it."""
+    return not_raised.Hidden(
+        kind="count_gap", site_id=c["warehouse"], company=c["company"], item=str(c["item"]), location=c["location"],
+        reason=judged.reason, nearness=judged.nearness,
+        figures={"name": name, "counted": plain(counted), "balance": plain(balance), "gap": plain(counted - balance),
+                 "unit": unit, "share": None if share is None else plain(share)})
 
