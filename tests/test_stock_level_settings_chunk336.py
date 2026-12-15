@@ -648,3 +648,47 @@ async def test_a_save_published_late_never_puts_back_a_not_raised_list_a_stock_r
         "site_id": "LON", "group": "release", "values": {"high": "8", "medium": "3"}}), mirror=mirror, now=NOW)
     row = json.loads(mirror.items[(f"EYE#{CC}", f"CO#{COMPANY}#SITE#LON#LEVELS")].payload_json)
     assert [r["item"] for r in row["not_raised"]["rows"]] == ["777777"]
+
+
+async def test_a_stock_run_moves_the_versions_on_only_when_a_list_was_replaced(counted, monkeypatch):
+    from app.services.advisories import level_settings
+
+    async def versions():
+        # these runs read without a company reader, so the versions are kept under no company
+        async with async_session() as db:
+            return await level_settings.versions_of(db, CC, None)
+
+    async def broken_read(_db, _spec, _customer):
+        raise stock_agent.ReadProblem("settlement unavailable")
+
+    await _run(monkeypatch)
+    first = await versions()
+    assert first and all(v == 1 for v in first.values())
+    # both reads cut off: neither list is replaced, so no row needs rewriting and nothing moves on
+    monkeypatch.setattr(stock_agent, "MAX_COUNT_LINES", 0)
+    await _run(monkeypatch, broken_read)
+    assert await versions() == first
+    # a complete read that finds nothing hidden still replaces (clears) the lists: a change
+    monkeypatch.setattr(stock_agent, "MAX_COUNT_LINES", 50_000)
+    async with async_session() as db:
+        await db.execute(delete(AnalyticsFact).where(AnalyticsFact.customer_code == CC))
+        await db.commit()
+    await _run(monkeypatch, _releases())
+    assert await _hidden() == {} and all(v == 2 for v in (await versions()).values())
+
+
+async def test_moving_many_sites_on_is_one_statement(people):
+    from sqlalchemy import event
+    from app.services.advisories import level_settings
+    statements = []
+    async with async_session() as db:
+        sync_engine = db.get_bind()
+        listener = lambda *args: statements.append(args[2])  # noqa: E731
+        event.listen(sync_engine, "before_cursor_execute", listener)
+        try:
+            await level_settings.bump_versions(db, CC, COMPANY, ["BRI", "LON"], now=NOW)
+        finally:
+            event.remove(sync_engine, "before_cursor_execute", listener)
+        await db.commit()
+        assert len(statements) == 1
+        assert await level_settings.versions_of(db, CC, COMPANY) == {"BRI": 1, "LON": 1}

@@ -79,10 +79,19 @@ async def bump_version(db: AsyncSession, customer_code: str, company: str | None
 
 async def bump_versions(db: AsyncSession, customer_code: str, company: str | None, site_ids: list[str], *,
                         now: datetime) -> None:
-    """Move every listed site's version on (a stock run replaced the Not raised lists), so a LEVELS row
-    built before the run carries an older version and is refused (Codex review of chunk 336e)."""
-    for site_id in site_ids:
-        await bump_version(db, customer_code, company, site_id, now=now)
+    """Move every listed site's version on in one statement (a stock run replaced the Not raised lists),
+    so a LEVELS row built before the run carries an older version and is refused (chunk 336e).
+
+    (["BRI", "LON"], never changed) -> both at 1 ; ([]) -> nothing sent
+    """
+    if not site_ids:
+        return
+    stmt = insert(StockLevelVersion).values([
+        {"id": uuid.uuid4(), "customer_code": customer_code, "company": company, "site_id": site_id,
+         "version": 1, "updated_at": now} for site_id in dict.fromkeys(site_ids)])
+    await db.execute(stmt.on_conflict_do_update(
+        constraint="uq_stock_level_versions_site",
+        set_={"version": StockLevelVersion.version + 1, "updated_at": stmt.excluded.updated_at}))
 
 
 async def versions_of(db: AsyncSession, customer_code: str, company: str | None) -> dict[str, int]:
