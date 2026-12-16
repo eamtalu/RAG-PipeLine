@@ -86,14 +86,17 @@ KEYS = {
 # ============================================================== reads
 
 
-async def _read(db: AsyncSession, customer_code: str, method: str, since: datetime, site: Site | None) -> tuple[list[dict], bool]:
+async def _read(db: AsyncSession, customer_code: str, method: str, since: datetime, site: Site | None, *,
+                keys: tuple[str, ...] | None = None, is_accepted: bool = True) -> tuple[list[dict], bool]:
     """The accepted facts of one method since the moment, oldest first, and whether all were read.
+    `keys` names other attributes to read; `is_accepted=False` reads the refused calls instead.
 
     ("StockMove", 7 days, BRI) -> ([{"at": ..., "item": "100647", "to_location": "A01B", "Quantity": "36"}], True)
     """
     f = AnalyticsFact
-    keys = KEYS[method]
-    where = [f.customer_code == customer_code, f.method == method, f.event_time >= since, f.status == "success"]
+    keys = keys or KEYS[method]
+    where = [f.customer_code == customer_code, f.method == method, f.event_time >= since,
+             f.status == "success" if is_accepted else f.status != "success"]
     if site is not None:
         where.append(f.warehouse == site.site_id)
     if method == "ConfirmPickLine":
@@ -496,6 +499,7 @@ async def sweep_once(mirror: MirrorWriter, *, only: list[str] | None = None, tra
     """
     from app.config.database import async_session
     from app.persistence.repositories.teams_repository import TeamsBindingRepository
+    from app.services.teams import stock_extra  # it reads through this module, so it is imported late
 
     factory = session_factory or async_session
     written: list[str] = []
@@ -513,6 +517,11 @@ async def sweep_once(mirror: MirrorWriter, *, only: list[str] | None = None, tra
                         await write_company_row(mirror, tracker, ROW_TYPE, code, site_id=row["site_id"],
                                                 company=scoped_data.company_of(reader), payload=row,
                                                 as_of=row["as_of"], now=stamp)
+                        # chunk 349: the drill-downs beside it, in the same scope and at the same moment
+                        extra = await stock_extra.compute(reader, code, site)
+                        await write_company_row(mirror, tracker, stock_extra.ROW_TYPE, code, site_id=extra["site_id"],
+                                                company=scoped_data.company_of(reader), payload=extra,
+                                                as_of=extra["as_of"], now=stamp)
                 written.append(code)
             except Exception:
                 logger.exception("teams.stock_page_failed customer=%s", code)
