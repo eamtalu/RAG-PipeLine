@@ -109,7 +109,7 @@ async def compute(db: AsyncSession, customer_code: str, site: Site | None = None
     fill = None if expected <= 0 else max(Decimal(0), (expected - units_short) / expected)
 
     kpis = [
-        {"id": "releases", "label": "Releases today", "value": _int(releases),
+        {"id": "releases", "label": "Picklists today", "value": _int(releases),
          "caption": _delta_caption(releases, baseline), "delta_direction": _direction(releases, baseline),
          "spark": _spark(by_hour_today, local_now)},
         {"id": "deliveries", "label": "Deliveries today", "value": _int(deliveries),
