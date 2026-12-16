@@ -42,12 +42,11 @@ RECEIPT_KEYS = ("OrderNumber", "OrderLine", "SupplierNumber", "Quantity", "Purch
                 "Location", "EmployeeName")
 
 
-def repeat_shorts(counts: list[dict], is_short: Callable[..., bool]) -> list[dict]:
-    """The items counted short on REPEAT_COUNTS or more counts, per warehouse, most often first. A
-    count is one count number at one location; a recount inside it is the same count.
+def count_history(counts: list[dict], is_short: Callable[..., bool]) -> list[dict]:
+    """How often each item of a warehouse was counted and found short, whether or not that makes it
+    a repeat. A count is one count number at one location; a recount inside it is the same count.
 
-    (item 900 short on 3 of its 4 counts) -> one row, times_short 3, times_counted 4 ;
-    (short twice at BRI and twice at LON) -> nothing: a warehouse's counts are its own
+    (item 900 short on 1 of its 2 counts) -> one row, times_short 1, times_counted 2
     """
     # Step 1: The counts of each place, as the page builds them, so a recount is never a second count
     places: dict[tuple, list] = {}
@@ -70,18 +69,31 @@ def repeat_shorts(counts: list[dict], is_short: Callable[..., bool]) -> list[dic
                 entry["places"].add(location)
                 if entry["last_short_at"] is None or session["at"] > entry["last_short_at"]:
                     entry["last_short_at"], entry["latest_gap"] = session["at"], ss.plain(gap)
-    repeats = [{**entry, "places": sorted(entry["places"])} for entry in items.values() if entry["times_short"] >= REPEAT_COUNTS]
+    return [{**entry, "places": sorted(entry["places"])} for entry in items.values()]
+
+
+def repeat_shorts(counts: list[dict], is_short: Callable[..., bool]) -> list[dict]:
+    """The items counted short on REPEAT_COUNTS or more counts, per warehouse, most often first.
+
+    (item 900 short on 3 of its 4 counts) -> one row, times_short 3, times_counted 4 ;
+    (short twice at BRI and twice at LON) -> nothing: a warehouse's counts are its own
+    """
+    repeats = [entry for entry in count_history(counts, is_short) if entry["times_short"] >= REPEAT_COUNTS]
     return sorted(repeats, key=lambda r: (-r["times_short"], -r["last_short_at"].timestamp(), r["item"]))
 
 
-def receipts_by_order(receipts: list[dict], names: dict[str, str]) -> list[dict]:
-    """Accepted receipts grouped by purchase order of a warehouse, the newest order first; each with
-    its newest LINES_PER_ORDER receipts. Quantities are in the purchase unit and never added across units.
+def receipts_by_order(receipts: list[dict], names: dict[str, str], refused: list[dict] | None = None) -> list[dict]:
+    """Receipts grouped by purchase order of a warehouse, the newest activity first; each with its
+    newest LINES_PER_ORDER receipts. A receipt the WMS refused is listed too, marked with what the
+    WMS said, and an order whose receipts were all refused is still an order: otherwise a refusal
+    could be counted and never found. Quantities are in the purchase unit, the accepted ones only,
+    and never added across units.
 
-    (order 4500001: 5 CS, 2.5 KG, 1 CS) -> lines 2, receipts 3, units {"CS": "6", "KG": "2.5"}
+    (order 4500001: 5 CS, 2.5 KG, 1 CS) -> lines 2, receipts 3, units {"CS": "6", "KG": "2.5"} ;
+    (order 4500007: one receipt, refused) -> receipts 0, refused 1, its line marked is_refused
     """
     orders: dict[tuple, dict] = {}
-    for r in receipts:
+    for r in [*receipts, *({**x, "is_refused": True} for x in refused or [])]:
         if not r["OrderNumber"]:
             continue
         order = orders.setdefault((r["warehouse"], r["OrderNumber"]), {
@@ -93,34 +105,33 @@ def receipts_by_order(receipts: list[dict], names: dict[str, str]) -> list[dict]
     out = []
     for order in orders.values():
         every = sorted(order.pop("all"), key=lambda r: r["at"], reverse=True)
+        accepted = [r for r in every if not r.get("is_refused")]
         out.append({
-            **order, "lines": len({r["OrderLine"] for r in every}), "receipts": len(every),
-            "units": ss.unit_totals(((r["PurchaseOrderUoM"] or "").upper() or None, r["Quantity"]) for r in every),
+            **order, "lines": len({r["OrderLine"] for r in every}), "receipts": len(accepted),
+            "refused": len(every) - len(accepted),
+            "units": ss.unit_totals(((r["PurchaseOrderUoM"] or "").upper() or None, r["Quantity"]) for r in accepted),
             "rows": [{"line": r["OrderLine"], "item": r["item"], "name": names.get(str(r["item"])) if r["item"] else None,
                       "quantity": ss.plain(ss.dec(r["Quantity"]) or Decimal(0)), "uom": (r["PurchaseOrderUoM"] or "").upper() or None,
                       "lot": r["LotNumber"] or None, "expiry": r["ExpiryDate"] or None, "location": r["Location"] or None,
-                      "at": r["at"], "who": r["EmployeeName"] or r["user"]} for r in every[:LINES_PER_ORDER]]})
+                      "at": r["at"], "who": r["EmployeeName"] or r["user"], "is_refused": bool(r.get("is_refused")),
+                      "refusal": (r.get("resp.ErrorMessage") or None) if r.get("is_refused") else None}
+                     for r in every[:LINES_PER_ORDER]]})
     return sorted(out, key=lambda o: o["last_at"], reverse=True)
 
 
-def _refused(rows: list[dict]) -> dict[tuple, int]:
-    """How many receipts the WMS refused, per purchase order of a warehouse."""
-    counts: dict[tuple, int] = {}
-    for r in rows:
-        counts[(r["warehouse"], r["OrderNumber"])] = counts.get((r["warehouse"], r["OrderNumber"]), 0) + 1
-    return counts
+def merged(history: list[dict], picked: list[dict], names: dict, units: dict) -> list[dict]:
+    """One row per item of a warehouse that is a repeat by its counts or by its releases, the most
+    repeated first. An item listed for its releases keeps its own count history, so its row never
+    says it was counted 0 times when it was counted.
 
-
-def _merged(counted: list[dict], picked: list[dict], names: dict, units: dict) -> list[dict]:
-    """One row per item of a warehouse from the two kinds of repeat, the most repeated first.
-
-    (item 900 counted short 3 times, item 901 short on 4 releases) -> 901 then 900, each with what it has
+    (item 900 short on 3 counts, item 901 short on 4 releases and on 1 of its 2 counts) -> 901 with
+    times_short 1 of 2, then 900 ; (short on 1 count, never on a release) -> not listed
     """
-    rows: dict[tuple, dict] = {}
-    for c in counted:
-        rows[(c["site_id"], c["item"])] = {**c, "picked": None}
+    counted = {(c["site_id"], c["item"]): c for c in history}
+    rows: dict[tuple, dict] = {key: {**c, "picked": None} for key, c in counted.items() if c["times_short"] >= REPEAT_COUNTS}
     for p in picked:
-        row = rows.setdefault((p["warehouse"], p["item"]), {
+        key = (p["warehouse"], p["item"])
+        row = rows.setdefault(key, {**counted[key], "picked": None} if key in counted else {
             "company": p["company"], "site_id": p["warehouse"], "item": p["item"], "times_short": 0, "times_counted": 0,
             "places": [], "last_short_at": None, "latest_gap": None})
         row["picked"] = {"releases": p["releases"], "units_short": ss.plain(p["units_short"])}
@@ -129,6 +140,25 @@ def _merged(counted: list[dict], picked: list[dict], names: dict, units: dict) -
         out.append({**row, "key": f"repeat:{row['site_id']}:{row['item']}", "name": names.get(str(row["item"])),
                     "unit": units.get((row["company"], str(row["item"])))})
     return sorted(out, key=lambda r: (-(r["times_short"] + (r["picked"] or {}).get("releases", 0)), r["item"]))
+
+
+#: What a row over the store's limit is cut to, step by step, until it fits.
+_CUTS = ((30, 5, 25), (15, 3, 15), (5, 1, 5))
+
+
+def fit(row: dict, *, max_bytes: int = stock_page.MAX_ROW_BYTES) -> dict:
+    """The row as it is when it fits the store; else with fewer orders, fewer lines per order and
+    fewer repeat items, saying so. The totals stay whole, so the page still says how many there are.
+
+    (60 long orders over the limit) -> 30 orders of 5 lines, trimmed named ; (a small row) -> itself
+    """
+    for orders, lines, repeats in _CUTS:
+        if stock_page._size(row) <= max_bytes:
+            return row
+        row["receipts"]["rows"] = [{**order, "rows": order["rows"][:lines]} for order in row["receipts"]["rows"][:orders]]
+        row["repeat_short"]["rows"] = row["repeat_short"]["rows"][:repeats]
+        row["trimmed"] = [f"lists cut to {orders} orders of {lines} receipts and {repeats} items"]
+    return row
 
 
 async def compute(db: AsyncSession, customer_code: str, site: Site | None = None, *, now: datetime | None = None) -> dict:
@@ -146,7 +176,8 @@ async def compute(db: AsyncSession, customer_code: str, site: Site | None = None
         incomplete.append("ReportCount")
     since = now - timedelta(days=RECEIPT_DAYS)
     receipts, is_whole = await stock_page._read(db, customer_code, "ReceiptPO", since, site, keys=RECEIPT_KEYS)
-    refused, _ = await stock_page._read(db, customer_code, "ReceiptPO", since, site, keys=RECEIPT_KEYS, is_accepted=False)
+    refused, _ = await stock_page._read(db, customer_code, "ReceiptPO", since, site,
+                                        keys=(*RECEIPT_KEYS, "resp.ErrorMessage"), is_accepted=False)
     if not is_whole:
         incomplete.append("ReceiptPO")
     # Step 2: The names, units and level settings, so a count is judged short exactly as the page judges it
@@ -166,22 +197,20 @@ async def compute(db: AsyncSession, customer_code: str, site: Site | None = None
         incomplete.append("releases")
     picked_rows = [p for p in picked.rows if p["warehouse"] and (site is None or p["warehouse"] == site.site_id)]
     # Step 4: The arithmetic off the event loop, then the moments as text in the customer's own clock
-    counted = await asyncio.to_thread(repeat_shorts, counts, is_short)
-    orders = await asyncio.to_thread(receipts_by_order, receipts, names)
-    repeats = _merged(counted, picked_rows, names, units)
-    refusals = _refused(refused)
+    history = await asyncio.to_thread(count_history, counts, is_short)
+    orders = await asyncio.to_thread(receipts_by_order, receipts, names, refused)
+    repeats = merged(history, picked_rows, names, units)
     iso = stock_page._iso
     for repeat in repeats:
         repeat["last_short_at"] = iso(repeat["last_short_at"], tz)
     for order in orders:
-        order["refused"] = refusals.get((order["site_id"], order["order"]), 0)
         order["first_at"], order["last_at"] = iso(order["first_at"], tz), iso(order["last_at"], tz)
         for line in order["rows"]:
             line["at"] = iso(line["at"], tz)
-    return {
+    return fit({
         "available": True, "as_of": now.isoformat(), "site_id": site.site_id if site else ALL_SITES_ID,
         "repeat_days": REPEAT_DAYS, "repeat_counts": REPEAT_COUNTS, "receipt_days": RECEIPT_DAYS, "incomplete": incomplete,
         "repeat_short": {"total": len(repeats), "rows": repeats[:ITEM_ROWS]},
         "receipts": {"total": len(orders), "receipts_total": len(receipts), "refused_total": len(refused),
                      "no_order": sum(1 for r in receipts if not r["OrderNumber"]), "rows": orders[:ORDER_ROWS]},
-    }
+    })

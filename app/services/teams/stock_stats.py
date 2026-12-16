@@ -212,7 +212,9 @@ def load_gaps(picks: list[dict], loaded: set[tuple], now: datetime, *, late_hour
             "package": pick["package"], "site_id": pick.get("site_id"), "delivery": pick["delivery"],
             "staging": pick["staging"], "at": pick["at"], "lines": 0})
         entry["lines"] += 1
-        entry["at"] = max(entry["at"], pick["at"])
+        if pick["at"] >= entry["at"]:
+            # the package is where its last line was put, so the lane and delivery follow the last pick
+            entry.update(at=pick["at"], staging=pick["staging"], delivery=pick["delivery"])
     missing = [p for key, p in packages.items() if key not in loaded]
     # Step 2: Late only after the allowance, otherwise every package still on the dock at the
     # time of the sweep would be an exception

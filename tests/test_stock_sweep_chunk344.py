@@ -65,3 +65,19 @@ async def test_a_stock_row_holds_its_own_companys_and_its_own_sites_gaps_only():
     # no company enabled, or two: a closed scope, so nothing is read and nothing is added together
     assert await _short_items() == {"SITE#all#STOCK": [], "SITE#AAA#STOCK": []}
     assert await _short_items("701", "702") == {"SITE#all#STOCK": [], "SITE#AAA#STOCK": []}
+
+
+async def test_a_drill_down_that_fails_does_not_stop_the_stock_page_being_written(monkeypatch):
+    # third review, 16 Dec 2026: the optional row failing for "all" left the sites' own pages unwritten
+    from app.services.teams import stock_extra
+
+    async def broken(*_args, **_kwargs):
+        raise RuntimeError("the drill-down read failed")
+
+    monkeypatch.setattr(stock_extra, "compute", broken)
+    await _plant_today()
+    await _enable("701")
+    mirror = InMemoryMirrorWriter()
+    assert await stock_page.sweep_once(mirror, only=[CC]) == [CC]
+    assert sorted(sk for _pk, sk in mirror.items) == [
+        "CO#701#SITE#AAA#STOCK", "CO#701#SITE#all#STOCK", "SITE#AAA#STOCK", "SITE#all#STOCK"]

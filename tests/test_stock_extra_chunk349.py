@@ -97,3 +97,46 @@ async def test_another_site_sees_none_of_brightons_repeats_or_receipts(facts):  
     async with async_session() as db:
         row = await stock_extra.compute(db, CC, Site("LON", "London"), now=NOW)
     assert (row["repeat_short"]["rows"], row["receipts"]["rows"]) == ([], [])
+
+
+# ------------------------------------------------------------------ third review, chunk 350
+
+def test_an_item_listed_for_its_releases_keeps_its_count_history():
+    # it was counted twice and found short once: not a repeat by counts, but its row must not say 0 of 0
+    history = stock_extra.count_history([_line(2, "1", "8", "10"), _line(5, "2", "10", "10")], _short)
+    picked = [{"item": "900", "warehouse": "BRI", "company": "915", "releases": 4, "units_short": Decimal("9")}]
+    (row,) = stock_extra.merged(history, picked, {}, {})
+    assert (row["item"], row["times_short"], row["times_counted"], row["picked"]["releases"]) == ("900", 1, 2, 4)
+    assert (row["places"], row["latest_gap"]) == (["R01A"], "-2")
+
+
+def test_an_item_short_once_and_never_picked_short_is_still_not_a_repeat():
+    history = stock_extra.count_history([_line(2, "1", "8", "10"), _line(5, "2", "10", "10")], _short)
+    assert stock_extra.merged(history, [], {}, {}) == []
+
+
+def test_an_order_whose_receipts_were_all_refused_is_listed_so_it_can_be_opened():
+    refused = [{**_receipt("4500007", "10", "5"), "resp.ErrorMessage": "Status proposal 2 is invalid"}]
+    orders = stock_extra.receipts_by_order([_receipt("4500001", "10", "5", hour=6)], {}, refused)
+    by_order = {order["order"]: order for order in orders}
+    assert (by_order["4500007"]["receipts"], by_order["4500007"]["refused"], by_order["4500007"]["lines"]) == (0, 1, 1)
+    (line,) = by_order["4500007"]["rows"]
+    assert (line["is_refused"], line["refusal"], line["quantity"]) == (True, "Status proposal 2 is invalid", "5")
+    assert (by_order["4500001"]["refused"], by_order["4500001"]["rows"][0]["is_refused"]) == (0, False)
+    assert orders[0]["order"] == "4500007"  # the newest activity first, refused or not
+
+
+def test_a_drill_down_row_too_big_for_the_store_is_cut_and_says_so():
+    # found by reading for the faults the reviews found: nothing kept this row under the store's limit
+    order = {"key": "po", "rows": [{"text": "x" * 300}] * stock_extra.LINES_PER_ORDER}
+    row = {"repeat_short": {"total": 50, "rows": [{"text": "y" * 300}] * 50},
+           "receipts": {"total": 60, "rows": [dict(order) for _ in range(60)]}}
+    fitted = stock_extra.fit(row, max_bytes=60_000)
+    assert stock_extra.stock_page._size(fitted) <= 60_000
+    assert (fitted["receipts"]["total"], fitted["repeat_short"]["total"]) == (60, 50)  # the totals stay whole
+    assert fitted["trimmed"] and len(fitted["receipts"]["rows"]) < 60
+
+
+def test_a_drill_down_row_that_fits_is_left_alone():
+    row = {"repeat_short": {"total": 1, "rows": [{"a": 1}]}, "receipts": {"total": 0, "rows": []}}
+    assert stock_extra.fit(row) == row and "trimmed" not in row
