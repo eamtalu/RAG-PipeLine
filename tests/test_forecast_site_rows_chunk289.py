@@ -142,7 +142,7 @@ async def test_the_overview_card_of_a_site_reads_the_sites_own_model_and_accurac
     async with scoped_data.open_session(async_session, SITE) as db:
         card = await home_forecast.compute(db, CC, NOW, TZ, SMALL)
     assert card["available"] and card["model"] not in (None, "–")
-    assert "scored on 0 of" not in card["note"]
+    assert "checked against 0 real days" not in card["note"]
     # tomorrow's forecast on the card is BBB's twelve lines, not the company's seventy-two
     ahead = [d for d in card["days"] if d.get("p50") is not None and d.get("actual") is None]
     assert ahead and all(d["p50"] <= 25 for d in ahead)
