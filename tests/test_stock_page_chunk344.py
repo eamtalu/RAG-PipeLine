@@ -325,3 +325,11 @@ async def test_another_site_sees_none_of_brightons_stock(facts):
     assert row["queue_totals"] == {"shortages": 0, "overages": 0, "recording_errors": 0, "posted": 0,
                                    "waste": 0, "late": 0}
     assert row["locations"] == [] and row["cutoff"] is None
+
+
+def test_a_late_package_is_looked_for_where_its_last_pick_put_it():
+    # third review, 16 Dec 2026: the lane of the first pick was kept after a later pick used another
+    picks = [{"package": "P1", "delivery": "35001", "at": at(1, day=13), "staging": "LANE-OLD"},
+             {"package": "P1", "delivery": "35001", "at": at(4, day=13), "staging": "LANE-NEW"}]
+    (late,) = ss.load_gaps(picks, set(), NOW, late_hours=24)["late"]
+    assert (late["staging"], late["lines"], late["at"]) == ("LANE-NEW", 2, at(4, day=13))

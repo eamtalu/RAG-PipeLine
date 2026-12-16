@@ -517,11 +517,16 @@ async def sweep_once(mirror: MirrorWriter, *, only: list[str] | None = None, tra
                         await write_company_row(mirror, tracker, ROW_TYPE, code, site_id=row["site_id"],
                                                 company=scoped_data.company_of(reader), payload=row,
                                                 as_of=row["as_of"], now=stamp)
-                        # chunk 349: the drill-downs beside it, in the same scope and at the same moment
-                        extra = await stock_extra.compute(reader, code, site)
-                        await write_company_row(mirror, tracker, stock_extra.ROW_TYPE, code, site_id=extra["site_id"],
-                                                company=scoped_data.company_of(reader), payload=extra,
-                                                as_of=extra["as_of"], now=stamp)
+                        # chunk 349: the drill-downs beside it, in the same scope and at the same moment.
+                        # They are optional: their failure is logged and never costs a page its row
+                        try:
+                            extra = await stock_extra.compute(reader, code, site)
+                            await write_company_row(mirror, tracker, stock_extra.ROW_TYPE, code,
+                                                    site_id=extra["site_id"], company=scoped_data.company_of(reader),
+                                                    payload=extra, as_of=extra["as_of"], now=stamp)
+                        except Exception:
+                            logger.exception("teams.stock_extra_failed customer=%s site=%s", code, row["site_id"])
+                            await reader.rollback()
                 written.append(code)
             except Exception:
                 logger.exception("teams.stock_page_failed customer=%s", code)
