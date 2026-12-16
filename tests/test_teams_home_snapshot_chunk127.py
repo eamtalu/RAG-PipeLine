@@ -101,6 +101,8 @@ async def test_the_snapshot_counts_today_on_the_tenant_clock():
         snap = await home_snapshot.compute(db, CC)
     assert snap["customer_code"] == CC and snap["site"] == "Brighton"
     releases = _kpi(snap, "releases")
+    # chunk 360 (the owner's wording): the tile is named for what a supervisor calls it, a picklist
+    assert releases["label"] == "Picklists today"
     assert releases["value"] == "4" and releases["delta_direction"] == "up"
     assert len(releases["spark"]) == 9 and sum(releases["spark"]) == 4
     deliveries = _kpi(snap, "deliveries")
