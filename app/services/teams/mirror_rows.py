@@ -63,6 +63,10 @@ Row types so far:
   investigate: {tie_out: {pairs, ties, with_receipt, open, rows}, not_counted: {total,
   counted_locations, rows}}}. Quantities
   are strings in the item's own unit; the row never holds a money figure or a sample figure.
+  3.50 (step 160, backend chunk 346) adds: zone on every exception, pair and waste row (its location's
+  stock zone, or null), level_totals: {shortages, overages, posted: {high, medium, low}} counted before
+  any cut, every late package in queue.late (not the newest 100), and capabilities: {stock_cost,
+  wms_ledger}, both false until a feed is connected.
 - routine_templates (step 85, 3.43): one company's live templates, {company, as_of, templates:
   [{id, title, kind, query_text, note, show_as, when, when_text, company, site_ids (null = every
   site), scope_label, published_by_name, published_at}]}. Rewritten after every template command
