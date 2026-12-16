@@ -33,7 +33,7 @@ async def test_a_sweep_writes_the_stock_row_for_all_and_each_site_under_the_comp
     assert extra["site_id"] == "AAA" and set(extra) >= {"repeat_short", "receipts"}
     row = json.loads(mirror.items[(PK, "CO#701#SITE#AAA#STOCK")].payload_json)
     assert row["site_id"] == "AAA" and set(row["queue"]) == set(stock_page.GROUPS)
-    assert row["units_note"].endswith("No stock cost is connected.")
+    assert row["units_note"].endswith("No item prices are connected.")
 
 
 def _count(item: str, *, company: str | None, warehouse: str = "AAA") -> AnalyticsFact:

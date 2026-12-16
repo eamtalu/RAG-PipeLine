@@ -66,7 +66,7 @@ ITEMS_PER_LOCATION = 8
 #: Below DynamoDB's 400 KB item limit, with room for the key and the envelope.
 MAX_ROW_BYTES = 350_000
 GROUPS = ("shortages", "overages", "recording_errors", "posted", "waste", "late")
-UNITS_NOTE = "Figures are in each item's own unit (EA, KG, CS). No stock cost is connected."
+UNITS_NOTE = "Figures are in each item's own unit (EA, KG, CS). No item prices are connected."
 SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2, None: 3}
 #: The list each kind of count event goes in.
 GROUP_OF = {"shortage": "shortages", "overage": "overages", "recording_error": "recording_errors", "posted": "posted"}
