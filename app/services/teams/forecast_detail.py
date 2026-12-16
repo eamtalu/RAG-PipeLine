@@ -24,6 +24,7 @@ from app.api.v1 import analytics_forecast as web
 from app.services.analytics_forecast import run_store
 from app.services.teams.home_forecast import NO_RUN_NOTE
 from app.services import scoped_data
+from app.services.advisories.agents import stock as stock_agent
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, write_company_row
 from app.services.teams.sites import ALL_SITES_ID, Site, company_reader, list_sites
 from app.settings import settings
@@ -116,6 +117,38 @@ def _grains(series: dict) -> dict[str, list[dict]]:
     return {g: [slim(p) for p in series["grains"][g]["points"]] for g in GRAINS}
 
 
+def with_names(items: list[dict], names: dict[str, str], units: dict[tuple, str], company: str | None) -> list[dict]:
+    """The items with their description and unit (chunk 356): the company's own, because an item
+    number is a company's own; an item the lookups do not know gets None for each, never a guess.
+
+    >>> with_names([{"item_number": "1"}], {"1": "SAMPLE ITEM"}, {("701", "1"): "KG"}, "701")
+    [{'item_number': '1', 'name': 'SAMPLE ITEM', 'unit': 'KG'}]
+    >>> with_names([{"item_number": "1"}], {}, {("702", "1"): "EA"}, "701")
+    [{'item_number': '1', 'name': None, 'unit': None}]
+    """
+    return [{**it, "name": names.get(str(it["item_number"])), "unit": units.get((company, str(it["item_number"])))}
+            for it in items]
+
+
+async def _named(db: AsyncSession, customer_code: str, items: list[dict]) -> list[dict]:
+    """The items with names and units, or with None for both when the lookups cannot be read:
+    the names help a person, and the forecast must not be lost for them.
+
+    (items, lookups readable) -> named items ; (a lookup read fails) -> items with name and unit None
+    """
+    company = scoped_data.company_of(db)
+    numbers = {str(it["item_number"]) for it in items}
+    now = datetime.now(timezone.utc)
+    try:
+        names = await stock_agent.descriptions_of(db, customer_code, numbers, now)
+        units = await stock_agent.units_of(db, customer_code, [{"company": company, "item": n} for n in numbers], now)
+    except Exception:
+        logger.warning("forecast_detail.item_names_unreadable customer=%s", customer_code, exc_info=True)
+        await db.rollback()
+        names, units = {}, {}
+    return with_names(items, names, units, company)
+
+
 async def compute(db: AsyncSession, customer_code: str, site: Site | None = None, *,
                   now: datetime | None = None) -> dict:
     """The Forecast page's row for the whole customer or one site, or the "no run yet" row.
@@ -185,7 +218,8 @@ async def compute(db: AsyncSession, customer_code: str, site: Site | None = None
                    if latest else None},
         "series": {m: _grains(main[m]) for m in METRICS},
         "hourly_pickers": [slim(p) for p in hourly["grains"]["hour"]["points"]],
-        "accuracy": accuracy, "heatmap": heatmap, "items": items["items"], "by_transaction": by_transaction,
+        "accuracy": accuracy, "heatmap": heatmap, "items": await _named(db, customer_code, items["items"]),
+        "by_transaction": by_transaction,
     }
     return fit(row)
 
