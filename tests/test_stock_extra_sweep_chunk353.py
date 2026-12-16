@@ -14,7 +14,7 @@ from app.config.database import async_session
 from app.persistence.models.tenant_site import TenantSite
 from app.persistence.repositories.site_repository import SiteRepository
 from app.services.teams import stock_extra, stock_page
-from app.services.teams.mirror import ChangeTracker, InMemoryMirrorWriter
+from app.services.teams.mirror import InMemoryMirrorWriter
 from tests import forecast_fixtures as fx
 from tests.company_fixtures import enabled_company
 from tests.test_sweeps_company_chunk286 import CC, _enable, _plant_today, clean  # noqa: F401
@@ -97,11 +97,11 @@ async def test_a_drill_down_row_says_how_long_it_may_be_trusted_and_healthy_swee
     monkeypatch.setattr(stock_extra, "datetime", Clock)
     monkeypatch.setattr(stock_extra, "compute", extra)
     await _enable("701")
-    mirror, tracker = InMemoryMirrorWriter(), ChangeTracker(max_age_seconds=stock_extra.SKIP_SECONDS)
+    mirror = InMemoryMirrorWriter()
     ages, writes = [], set()
     for minute in range(0, 121, 5):
         clock["now"] = datetime(2026, 12, 16, 9, 0, tzinfo=timezone.utc) + timedelta(minutes=minute)
-        await stock_extra.sweep_once(mirror, only=[CC], tracker=tracker)
+        await stock_extra.sweep_once(mirror, only=[CC])
         written_at, fresh_for = _put_times(mirror, "CO#701#SITE#AAA#STOCKEXTRA")
         ages.append(clock["now"].timestamp() - written_at)
         writes.add(written_at)
@@ -130,37 +130,16 @@ async def test_when_neither_the_row_nor_the_marker_can_be_stored_the_old_row_run
     monkeypatch.setattr(stock_extra, "datetime", Clock)
     await _plant_today()
     await _enable("701")
-    mirror, tracker = RefusesLater(), ChangeTracker(max_age_seconds=stock_extra.SKIP_SECONDS)
-    await stock_extra.sweep_once(mirror, only=[CC], tracker=tracker)
+    mirror = RefusesLater()
+    await stock_extra.sweep_once(mirror, only=[CC])
     mirror.is_refusing = True
     for minute in range(5, 106, 5):
         clock["now"] = datetime(2026, 12, 16, 9, 0, tzinfo=timezone.utc) + timedelta(minutes=minute)
-        assert await stock_extra.sweep_once(mirror, only=[CC], tracker=tracker) == [CC]  # it never raises
+        assert await stock_extra.sweep_once(mirror, only=[CC]) == [CC]  # it never raises
     written_at, fresh_for = _put_times(mirror, "CO#701#SITE#AAA#STOCKEXTRA")
     # the old row is still there, saying available, but it is 105 minutes old and says itself
     # that it may be trusted for 45: the edge hides it (tests/test_tab_v2_stock.py in the edge repo)
     assert clock["now"].timestamp() - written_at == 105 * 60 > fresh_for
-
-
-async def test_a_tracker_that_would_skip_longer_than_the_rows_limit_allows_is_not_used(monkeypatch):
-    clock = {"now": datetime(2026, 12, 16, 9, 0, tzinfo=timezone.utc)}
-
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return clock["now"]
-
-    async def extra(_db, _code, site=None, **_kw):
-        return {"available": True, "as_of": "x", "site_id": site.site_id if site else "all"}
-
-    monkeypatch.setattr(stock_extra, "datetime", Clock)
-    monkeypatch.setattr(stock_extra, "compute", extra)
-    await _enable("701")
-    mirror, slow = InMemoryMirrorWriter(), ChangeTracker(max_age_seconds=6 * 3600)
-    await stock_extra.sweep_once(mirror, only=[CC], tracker=slow)
-    clock["now"] += timedelta(minutes=5)
-    await stock_extra.sweep_once(mirror, only=[CC], tracker=slow)
-    assert _put_times(mirror, "CO#701#SITE#AAA#STOCKEXTRA")[0] == clock["now"].timestamp()
 
 
 async def test_the_consumers_drill_down_loop_runs_both_sweeps_with_the_modules_own_pace(monkeypatch):
@@ -169,16 +148,16 @@ async def test_the_consumers_drill_down_loop_runs_both_sweeps_with_the_modules_o
     calls = []
     stop = asyncio.Event()
 
-    async def live(mirror, *, tracker, max_sites):
-        calls.append(("live", tracker.max_age_seconds))
+    async def live(mirror, *, max_sites):
+        calls.append("live")
         raise RuntimeError("one sweep failing must not stop the other")
 
-    async def test_companies(mirror, *, tracker, max_sites):
-        calls.append(("test", tracker.max_age_seconds))
+    async def test_companies(mirror, *, max_sites):
+        calls.append("test")
         stop.set()
 
     monkeypatch.setattr(teams_consumer.steps, "mirror_writer", lambda: InMemoryMirrorWriter())
     monkeypatch.setattr(stock_extra, "sweep_once", live)
     monkeypatch.setattr(teams_consumer.test_pages, "sweep_extras", test_companies)
     await asyncio.wait_for(teams_consumer._publish_stock_drill_downs_loop(stop), timeout=5)
-    assert calls == [("live", stock_extra.SKIP_SECONDS), ("test", stock_extra.SKIP_SECONDS)]
+    assert calls == ["live", "test"]

@@ -681,6 +681,7 @@ async def test_a_test_company_whose_drill_downs_fail_still_gets_every_stock_page
 
     await _switch("802")
     await test_pages.wait_for_builds()
+    stock_extra.forget_writes()  # this test's store starts empty, so the memory of writes does too
     mirror = InMemoryMirrorWriter()
     view = test_store.TestView(TEST, "802")
     await test_pages.build_view(view, mirror)
@@ -752,3 +753,35 @@ async def test_the_minute_sweep_builds_no_drill_down_so_one_test_company_cannot_
     rows = [json.loads(env.payload_json) for (_pk, sk), env in mirror.items.items() if sk.endswith("#STOCKEXTRA")]
     assert len(rows) >= 2 and all(r["available"] is False and r["fresh_for_seconds"] == stock_extra.FRESH_SECONDS
                                   for r in rows)
+
+
+async def test_drill_downs_a_switch_marked_unavailable_come_back_at_the_next_scheduled_pass(monkeypatch):
+    # seventh review, 16 Dec 2026: the switch's build and the scheduled pass write the same row,
+    # but only the scheduled pass remembered what it wrote. After a switch stored "not available",
+    # the pass saw the same figures as its own last write and skipped them for 30 minutes.
+    from app.services.teams import stock_extra
+
+    await _switch("802")
+    await test_pages.wait_for_builds()
+    stock_extra.forget_writes()  # this test's store starts empty, so the memory of writes does too
+    mirror = InMemoryMirrorWriter()
+    view = test_store.TestView(TEST, "802")
+    state = lambda: {json.loads(env.payload_json)["available"]  # noqa: E731
+                     for (_pk, sk), env in mirror.items.items() if sk.endswith("#STOCKEXTRA")}
+    # 1. the scheduled pass writes healthy drill-downs
+    assert await test_pages.sweep_extras(mirror) == [(TEST, "802")]
+    assert state() == {True}
+    # 2. a switch's build fails to read them and stores the row that says so
+    real = stock_extra.compute
+
+    async def broken(*_args, **_kwargs):
+        raise RuntimeError("the drill-down read failed")
+
+    monkeypatch.setattr(stock_extra, "compute", broken)
+    test_pages.forget_builds()
+    await test_pages.start_rest(view, mirror, landed_on="all")
+    assert state() == {False}
+    # 3. the read works again: the very next scheduled pass brings them back, same figures or not
+    monkeypatch.setattr(stock_extra, "compute", real)
+    assert await test_pages.sweep_extras(mirror) == [(TEST, "802")]
+    assert state() == {True}

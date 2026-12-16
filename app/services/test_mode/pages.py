@@ -135,7 +135,7 @@ async def build_view(view: TestView, mirror: MirrorWriter, *, tracker: ChangeTra
     async with factory() as db:
         await _build(db, view, mirror, tracker, factory, max_sites=max_sites, target=target,
                      share_limit=share_limit)
-        await _build_extras(db, view, mirror, tracker, factory, max_sites=max_sites)
+        await _build_extras(db, view, mirror, factory, max_sites=max_sites)
 
 
 async def build_landing(view: TestView, mirror: MirrorWriter, *, site_id: str | None,
@@ -265,7 +265,7 @@ async def _rest(view: TestView, mirror: MirrorWriter, *, landed_on: str, max_sit
         # are optional, so the person who switched sees them at once when they work, and nothing
         # waits for them when they do not
         async with factory() as db:
-            await _build_extras(db, view, mirror, None, factory, max_sites=max_sites)
+            await _build_extras(db, view, mirror, factory, max_sites=max_sites)
     except asyncio.CancelledError:
         # stopped during the drill-downs, the pages are all there: it stays "built"
         outcome = "stopped" if outcome == "failed" else outcome
@@ -334,8 +334,7 @@ async def _build(db, view: TestView, mirror: MirrorWriter, tracker: ChangeTracke
                            now=stamp)
 
 
-async def _build_extras(db, view: TestView, mirror: MirrorWriter, tracker: ChangeTracker | None, factory, *,
-                        max_sites: int) -> None:
+async def _build_extras(db, view: TestView, mirror: MirrorWriter, factory, *, max_sites: int) -> None:
     """One test company's Stock drill-downs, for the whole company and each site. Optional, so
     never part of `_build`: a drill-down that fails or stalls leaves the row that says so
     (stock_extra.write_row never raises) and holds back no page and not the site list.
@@ -345,12 +344,10 @@ async def _build_extras(db, view: TestView, mirror: MirrorWriter, tracker: Chang
     for site in [None, *(await list_sites(db, view.space))[:max_sites]]:
         await asyncio.sleep(0)
         async with company_reader(db, view.space, site=site, session_factory=factory, company=view.company) as reader:
-            await stock_extra.write_row(mirror, tracker, reader, view.space, site, company=view.company,
-                                        with_plain=False)
+            await stock_extra.write_row(mirror, reader, view.space, site, company=view.company, with_plain=False)
 
 
-async def sweep_extras(mirror: MirrorWriter, *, tracker: ChangeTracker | None = None, max_sites: int = 3,
-                       session_factory=None) -> list[tuple[str, str]]:
+async def sweep_extras(mirror: MirrorWriter, *, max_sites: int = 3, session_factory=None) -> list[tuple[str, str]]:
     """Build the Stock drill-downs of every test company someone is in Test on; the (space, company)
     done. Run by the drill-downs' own loop (chunk 353), never by the minute sweep, so a slow
     drill-down of one test company delays no page of another, nor Overview's minute.
@@ -364,7 +361,7 @@ async def sweep_extras(mirror: MirrorWriter, *, tracker: ChangeTracker | None = 
     async with factory() as db:
         for view in sorted({view for _live, view in await active_views(db)}, key=lambda v: (v.space, v.company)):
             try:
-                await _build_extras(db, view, mirror, tracker, factory, max_sites=max_sites)
+                await _build_extras(db, view, mirror, factory, max_sites=max_sites)
                 done.append((view.space, view.company))
             except Exception:
                 logger.exception("test_mode.extras_failed space=%s company=%s", view.space, view.company)

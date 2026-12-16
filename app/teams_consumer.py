@@ -226,18 +226,17 @@ async def _publish_stock_drill_downs_loop(stop: asyncio.Event) -> None:
     Example, customer "acme" with the site BRI: sk="SITE#BRI#STOCKEXTRA" under pk="EYE#acme".
     A loop of its own (chunk 353) because the drill-downs are optional and each may take up to 45
     seconds: here a slow one delays only other drill-downs, never a Stock page, another customer's
-    pages or Overview's minute. The pace and the tracker's age come from stock_extra, because the
-    time a stored row may be trusted is worked out from them.
+    pages or Overview's minute. The pace comes from stock_extra, which also remembers what every
+    writer of these rows last stored, because the time a row may be trusted is worked out from both.
     """
     mirror = steps.mirror_writer()
     if mirror is None:
         logger.info("stock drill-down loop off: TEAMS_EDGE_DYNAMODB_TABLE is not set")
         return
-    tracker = ChangeTracker(max_age_seconds=stock_extra.SKIP_SECONDS)
     while not stop.is_set():
         for sweep in (stock_extra.sweep_once, test_pages.sweep_extras):
             try:
-                done = await sweep(mirror, tracker=tracker, max_sites=settings.teams_max_sites_per_customer)
+                done = await sweep(mirror, max_sites=settings.teams_max_sites_per_customer)
                 logger.debug("teams.stock_extra_written by=%s for=%s", sweep.__module__, done)
             except Exception:
                 logger.exception("teams.stock_extra_loop_failed by=%s", sweep.__module__)

@@ -51,6 +51,17 @@ EXTRA_SECONDS = 45.0
 PASS_SECONDS = 300.0
 SKIP_SECONDS = 1800.0
 FRESH_SECONDS = int(SKIP_SECONDS + 3 * PASS_SECONDS)
+#: What every writer of a drill-down row last stored, so "unchanged" is judged against the store.
+#: One memory for all of them (the scheduled pass, a switch's build): with one each, a pass would
+#: skip figures equal to its own last write although another writer had since stored the row that
+#: says "not available". The consumer is one process, so memory is the right place.
+_writes = ChangeTracker(max_age_seconds=SKIP_SECONDS)
+
+
+def forget_writes() -> None:
+    """Forget what was stored, as after a restart (tests, which each start with an empty store)."""
+    global _writes
+    _writes = ChangeTracker(max_age_seconds=SKIP_SECONDS)
 RECEIPT_KEYS = ("OrderNumber", "OrderLine", "SupplierNumber", "Quantity", "PurchaseOrderUoM", "LotNumber", "ExpiryDate",
                 "Location", "EmployeeName")
 
@@ -275,22 +286,20 @@ async def compute_or_unavailable(db: AsyncSession, customer_code: str, site: Sit
         return unavailable(site, datetime.now(timezone.utc), note)
 
 
-async def write_row(mirror: MirrorWriter, tracker: ChangeTracker | None, reader, customer_code: str,
-                    site: Site | None, *, company: str | None, with_plain: bool = True) -> bool:
-    """Build and store one drill-down row; whether a row was stored. It never raises: a failed or
-    stalled read is stored as the row that says so, and when the store takes neither, the row of an
-    earlier pass is left to run out, because every row says how long it may be trusted.
+async def write_row(mirror: MirrorWriter, reader, customer_code: str, site: Site | None, *,
+                    company: str | None, with_plain: bool = True) -> bool:
+    """Build and store one drill-down row; whether the store now holds this pass's row. It never
+    raises: a failed or stalled read is stored as the row that says so, and when the store takes
+    neither, the row of an earlier pass is left to run out, because every row says how long it may
+    be trusted. An unchanged row is left alone for SKIP_SECONDS, judged by the one shared memory.
 
     (healthy) -> the row, True ; (the read fails) -> available: false, True ; (the store refuses both) -> False
     """
-    # Step 1: A tracker that skips for longer than a row may be trusted would let a healthy row run
-    # out, so such a tracker is not used and the row is written on every pass
-    skipping = tracker if tracker is not None and tracker.max_age_seconds <= SKIP_SECONDS else None
     extra = await compute_or_unavailable(reader, customer_code, site)
-    # Step 2: The row, or failing that the small row that says the drill-downs are not available
+    # Step 1: The row, or failing that the small row that says the drill-downs are not available
     for payload in (extra, unavailable(site, datetime.now(timezone.utc), "the drill-downs could not be stored")):
         try:
-            await write_company_row(mirror, skipping, ROW_TYPE, customer_code, site_id=payload["site_id"],
+            await write_company_row(mirror, _writes, ROW_TYPE, customer_code, site_id=payload["site_id"],
                                     company=company, payload={**payload, "fresh_for_seconds": FRESH_SECONDS},
                                     as_of=payload["as_of"], now=datetime.now(timezone.utc).timestamp(),
                                     with_plain=with_plain)
@@ -300,8 +309,8 @@ async def write_row(mirror: MirrorWriter, tracker: ChangeTracker | None, reader,
     return False
 
 
-async def sweep_once(mirror: MirrorWriter, *, only: list[str] | None = None, tracker: ChangeTracker | None = None,
-                     max_sites: int = 3, session_factory=None) -> list[str]:
+async def sweep_once(mirror: MirrorWriter, *, only: list[str] | None = None, max_sites: int = 3,
+                     session_factory=None) -> list[str]:
     """Mirror the Stock page's drill-down rows (the whole customer and each active site) for every
     bound, enabled customer, or `only`; the codes done. Apart from the Stock page's own sweep, so
     no drill-down, however slow, is ever ahead of a page.
@@ -321,7 +330,7 @@ async def sweep_once(mirror: MirrorWriter, *, only: list[str] | None = None, tra
                 for site in [None, *(await list_sites(db, code))[:max_sites]]:
                     # a site's row is read inside that site's own scope, never across companies
                     async with company_reader(db, code, site=site, session_factory=factory) as reader:
-                        await write_row(mirror, tracker, reader, code, site, company=scoped_data.company_of(reader))
+                        await write_row(mirror, reader, code, site, company=scoped_data.company_of(reader))
                 done.append(code)
             except Exception:
                 logger.exception("teams.stock_extra_sweep_failed customer=%s", code)
