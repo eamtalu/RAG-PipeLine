@@ -785,3 +785,52 @@ async def test_drill_downs_a_switch_marked_unavailable_come_back_at_the_next_sch
     monkeypatch.setattr(stock_extra, "compute", real)
     assert await test_pages.sweep_extras(mirror) == [(TEST, "802")]
     assert state() == {True}
+
+
+async def test_a_write_that_lands_after_its_build_was_stopped_is_still_replaced_by_the_next_pass(monkeypatch):
+    # eighth review, 16 Dec 2026: the store's write runs in a thread, so stopping a build in the
+    # middle of one does not stop the write. The row landed, the memory of writes never heard of
+    # it, and the next pass skipped recovered figures equal to what it remembered.
+    from app.services.teams import stock_extra
+
+    class LandsThenHangs(InMemoryMirrorWriter):
+        is_hanging = False
+
+        async def put(self, envelope):
+            stored = await super().put(envelope)
+            if self.is_hanging and envelope.sk.endswith("#STOCKEXTRA"):
+                await asyncio.sleep(3600)  # the row is in the store; the caller never hears back
+            return stored
+
+    await _switch("802")
+    await test_pages.wait_for_builds()
+    stock_extra.forget_writes()  # this test's store starts empty, so the memory of writes does too
+    mirror = LandsThenHangs()
+    view = test_store.TestView(TEST, "802")
+    state = lambda: {json.loads(env.payload_json)["available"]  # noqa: E731
+                     for (_pk, sk), env in mirror.items.items() if sk.endswith("#STOCKEXTRA")}
+    # 1. the scheduled pass writes healthy drill-downs
+    assert await test_pages.sweep_extras(mirror) == [(TEST, "802")]
+    assert state() == {True}
+    # 2. a switch's build cannot read them; its "not available" row lands, and the build is stopped
+    real = stock_extra.compute
+
+    async def broken(*_args, **_kwargs):
+        raise RuntimeError("the drill-down read failed")
+
+    monkeypatch.setattr(stock_extra, "compute", broken)
+    test_pages.forget_builds()
+    mirror.is_hanging = True
+    task = test_pages.start_rest(view, mirror, landed_on="all")
+    for _ in range(400):
+        if False in state():
+            break
+        await asyncio.sleep(0.01)
+    assert False in state()
+    assert test_pages.cancel_build(view) is True
+    await asyncio.gather(task, return_exceptions=True)
+    # 3. the read works again: the next scheduled pass replaces every row the stopped build left
+    mirror.is_hanging = False
+    monkeypatch.setattr(stock_extra, "compute", real)
+    assert await test_pages.sweep_extras(mirror) == [(TEST, "802")]
+    assert state() == {True}

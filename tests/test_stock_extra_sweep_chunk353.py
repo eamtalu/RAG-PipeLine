@@ -161,3 +161,35 @@ async def test_the_consumers_drill_down_loop_runs_both_sweeps_with_the_modules_o
     monkeypatch.setattr(teams_consumer.test_pages, "sweep_extras", test_companies)
     await asyncio.wait_for(teams_consumer._publish_stock_drill_downs_loop(stop), timeout=5)
     assert calls == ["live", "test"]
+
+
+async def test_a_write_whose_answer_never_arrives_is_not_remembered_as_what_the_store_holds():
+    # eighth review: the unit under the test-mode case, for every row that uses the tracker
+    from app.services.teams.mirror import ChangeTracker, envelope, write_if_changed
+
+    class LandsThenHangs(InMemoryMirrorWriter):
+        is_hanging = False
+
+        async def put(self, env):
+            stored = await super().put(env)
+            if self.is_hanging:
+                await asyncio.sleep(3600)
+            return stored
+
+    def row(payload):
+        return envelope("site_stock_extra", CC, site_id="AAA", payload=payload, as_of="x", now=1000)
+
+    mirror, tracker = LandsThenHangs(), ChangeTracker(max_age_seconds=1800)
+    good, marker = {"available": True, "n": 1}, {"available": False}
+    assert await write_if_changed(mirror, tracker, row(good), now=1000) is True
+    mirror.is_hanging = True
+    stopped = asyncio.create_task(write_if_changed(mirror, tracker, row(marker), now=1300))
+    await asyncio.sleep(0.05)
+    stopped.cancel()
+    await asyncio.gather(stopped, return_exceptions=True)
+    mirror.is_hanging = False
+    assert json.loads(mirror.items[(PK, "SITE#AAA#STOCKEXTRA")].payload_json) == marker  # it landed
+    # the same good figures as at 1000 must go out, although the tracker once wrote exactly these
+    assert await write_if_changed(mirror, tracker, row(good), now=1600) is True
+    assert json.loads(mirror.items[(PK, "SITE#AAA#STOCKEXTRA")].payload_json) == good
+    assert await write_if_changed(mirror, tracker, row(good), now=1900) is False  # and then it rests

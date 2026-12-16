@@ -86,6 +86,10 @@ class ChangeTracker:
     def wrote(self, key: tuple[str, str], digest: str, *, now: float) -> None:
         self._last[key] = (digest, now)
 
+    def forget(self, key: tuple[str, str]) -> None:
+        """Stop trusting what is remembered for a row, so its next payload is written whatever it is."""
+        self._last.pop(key, None)
+
 
 class DynamoMirrorWriter:
     """Same table and credentials as the binding mirror and the snapshot writer."""
@@ -145,7 +149,13 @@ async def write_if_changed(writer: MirrorWriter, tracker: ChangeTracker | None, 
     digest = payload_digest(json.loads(env.payload_json))
     if tracker is not None and not tracker.should_write(key, digest, now=now):
         return False
-    # a versioned row refused as older is not written, so the tracker must not remember it
+    # Step 1: From here the store may hold this payload whether or not we hear back: the write runs
+    # in a thread, so a caller that is stopped or times out does not stop it (chunk 353, eighth
+    # review). Forget the row first, otherwise the next pass would compare against a memory the
+    # store no longer matches and skip the figures that should replace it
+    if tracker is not None:
+        tracker.forget(key)
+    # Step 2: A versioned row refused as older is not written, so the tracker must not remember it
     if await writer.put(env) is False:
         return False
     if tracker is not None:
