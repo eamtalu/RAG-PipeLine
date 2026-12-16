@@ -193,3 +193,33 @@ async def test_a_write_whose_answer_never_arrives_is_not_remembered_as_what_the_
     assert await write_if_changed(mirror, tracker, row(good), now=1600) is True
     assert json.loads(mirror.items[(PK, "SITE#AAA#STOCKEXTRA")].payload_json) == good
     assert await write_if_changed(mirror, tracker, row(good), now=1900) is False  # and then it rests
+
+
+async def test_the_store_keeps_the_drill_downs_of_the_build_that_started_later(monkeypatch):
+    # ninth review: the live sweep's rows carry the same stamp as the test companies' do
+    clock = {"now": datetime(2026, 12, 16, 9, 5, tzinfo=timezone.utc)}
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock["now"]
+
+    async def extra(_db, _code, site=None, **_kw):
+        return {"available": True, "as_of": clock["now"].isoformat(), "site_id": site.site_id if site else "all",
+                "built_at": clock["now"].isoformat()}
+
+    monkeypatch.setattr(stock_extra, "datetime", Clock)
+    monkeypatch.setattr(stock_extra, "compute", extra)
+    await _enable("701")
+    mirror = InMemoryMirrorWriter()
+    await stock_extra.sweep_once(mirror, only=[CC])
+    row = mirror.items[(PK, "CO#701#SITE#AAA#STOCKEXTRA")]
+    assert row.source_version == int(clock["now"].timestamp() * 1000)
+    # a build that started five minutes earlier lands afterwards: the store refuses it, without an error
+    clock["now"] = datetime(2026, 12, 16, 9, 0, tzinfo=timezone.utc)
+    assert await stock_extra.sweep_once(mirror, only=[CC]) == [CC]
+    assert json.loads(mirror.items[(PK, "CO#701#SITE#AAA#STOCKEXTRA")].payload_json)["built_at"][11:16] == "09:05"
+    # and the next build after that is written as usual
+    clock["now"] = datetime(2026, 12, 16, 9, 10, tzinfo=timezone.utc)
+    await stock_extra.sweep_once(mirror, only=[CC])
+    assert json.loads(mirror.items[(PK, "CO#701#SITE#AAA#STOCKEXTRA")].payload_json)["built_at"][11:16] == "09:10"

@@ -291,18 +291,24 @@ async def write_row(mirror: MirrorWriter, reader, customer_code: str, site: Site
     """Build and store one drill-down row; whether the store now holds this pass's row. It never
     raises: a failed or stalled read is stored as the row that says so, and when the store takes
     neither, the row of an earlier pass is left to run out, because every row says how long it may
-    be trusted. An unchanged row is left alone for SKIP_SECONDS, judged by the one shared memory.
+    be trusted. An unchanged row is left alone for SKIP_SECONDS, judged by the one shared memory,
+    and a row is never written over one whose build started later.
 
     (healthy) -> the row, True ; (the read fails) -> available: false, True ; (the store refuses both) -> False
     """
+    # Step 1: Stamp the row with the moment this build starts, before anything is read. The store
+    # takes a row only over an older or equal stamp (DynamoDB checks it itself), so a write that
+    # lands late, from a build that was stopped while the write was on its way, cannot replace the
+    # row of a build that started after it
+    started_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     extra = await compute_or_unavailable(reader, customer_code, site)
-    # Step 1: The row, or failing that the small row that says the drill-downs are not available
+    # Step 2: The row, or failing that the small row that says the drill-downs are not available
     for payload in (extra, unavailable(site, datetime.now(timezone.utc), "the drill-downs could not be stored")):
         try:
             await write_company_row(mirror, _writes, ROW_TYPE, customer_code, site_id=payload["site_id"],
                                     company=company, payload={**payload, "fresh_for_seconds": FRESH_SECONDS},
                                     as_of=payload["as_of"], now=datetime.now(timezone.utc).timestamp(),
-                                    with_plain=with_plain)
+                                    with_plain=with_plain, source_version=started_ms)
             return True
         except Exception:
             logger.exception("teams.stock_extra_write_failed customer=%s site=%s", customer_code, payload["site_id"])

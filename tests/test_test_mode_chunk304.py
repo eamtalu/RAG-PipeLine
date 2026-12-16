@@ -834,3 +834,66 @@ async def test_a_write_that_lands_after_its_build_was_stopped_is_still_replaced_
     monkeypatch.setattr(stock_extra, "compute", real)
     assert await test_pages.sweep_extras(mirror) == [(TEST, "802")]
     assert state() == {True}
+
+
+async def test_a_stopped_builds_write_that_lands_late_cannot_replace_a_newer_healthy_refresh(monkeypatch):
+    # ninth review, 16 Dec 2026: the store's write runs in a thread, so the write of a stopped
+    # build can land after the next pass has stored good figures, and it replaced them.
+    # Each drill-down row now carries the time its build started, and the store keeps the newer.
+    from app.services.teams import stock_extra
+
+    class HoldsWrites(InMemoryMirrorWriter):
+        """A store whose drill-down writes, while held, land only when released: as a thread
+        would, they go on although the caller was stopped."""
+
+        def __init__(self):
+            super().__init__()
+            self.is_holding, self.release, self.landing, self.answers = False, asyncio.Event(), [], []
+
+        async def _land(self, envelope):
+            await self.release.wait()
+            self.answers.append(await InMemoryMirrorWriter.put(self, envelope))
+
+        async def put(self, envelope):
+            if self.is_holding and envelope.sk.endswith("#STOCKEXTRA"):
+                self.landing.append(asyncio.ensure_future(self._land(envelope)))
+                return await asyncio.shield(self.landing[-1])
+            return await super().put(envelope)
+
+    await _switch("802")
+    await test_pages.wait_for_builds()
+    stock_extra.forget_writes()  # this test's store starts empty, so the memory of writes does too
+    mirror = HoldsWrites()
+    view = test_store.TestView(TEST, "802")
+    state = lambda: {json.loads(env.payload_json)["available"]  # noqa: E731
+                     for (_pk, sk), env in mirror.items.items() if sk.endswith("#STOCKEXTRA")}
+    # 1. the scheduled pass writes healthy drill-downs
+    assert await test_pages.sweep_extras(mirror) == [(TEST, "802")]
+    assert state() == {True}
+    # 2. a switch's build cannot read them; its "not available" write is on its way when it is stopped
+    real = stock_extra.compute
+
+    async def broken(*_args, **_kwargs):
+        raise RuntimeError("the drill-down read failed")
+
+    monkeypatch.setattr(stock_extra, "compute", broken)
+    test_pages.forget_builds()
+    mirror.is_holding = True
+    task = test_pages.start_rest(view, mirror, landed_on="all")
+    for _ in range(400):
+        if mirror.landing:
+            break
+        await asyncio.sleep(0.01)
+    assert len(mirror.landing) == 1 and state() == {True}  # under way, not landed
+    assert test_pages.cancel_build(view) is True
+    await asyncio.gather(task, return_exceptions=True)
+    # 3. the read works again and the healthy pass saves first
+    mirror.is_holding = False
+    monkeypatch.setattr(stock_extra, "compute", real)
+    await asyncio.sleep(0.01)
+    assert await test_pages.sweep_extras(mirror) == [(TEST, "802")]
+    assert state() == {True}
+    # 4. only now does the stopped build's write land: the store refuses it, the tabs stay
+    mirror.release.set()
+    await asyncio.gather(*mirror.landing)
+    assert mirror.answers == [False] and state() == {True}
