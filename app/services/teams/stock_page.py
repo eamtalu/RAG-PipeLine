@@ -56,6 +56,8 @@ GROUP_ROWS = 100
 LATE_ROWS = 1_000
 #: The count groups whose rows carry a level, so the page can say "23 high" past the rows it lists.
 LEVELLED = ("shortages", "overages", "posted")
+#: Whether the pass that wrote a page row also produced its drill-down row (stock_extra.py).
+EXTRA_WRITTEN, EXTRA_FAILED = "written", "failed"
 #: What is connected beyond the handhelds. False here until a feed exists; the page shows its
 #: example cards while a flag is false and removes them when it turns true.
 CAPABILITIES = {"stock_cost": False, "wms_ledger": False}
@@ -514,19 +516,25 @@ async def sweep_once(mirror: MirrorWriter, *, only: list[str] | None = None, tra
                     async with company_reader(db, code, site=site, session_factory=factory) as reader:
                         row = await compute(reader, code, site)
                         stamp = datetime.now(timezone.utc).timestamp()
-                        await write_company_row(mirror, tracker, ROW_TYPE, code, site_id=row["site_id"],
-                                                company=scoped_data.company_of(reader), payload=row,
-                                                as_of=row["as_of"], now=stamp)
+                        company = scoped_data.company_of(reader)
                         # chunk 349: the drill-downs beside it, in the same scope and at the same moment.
-                        # They are optional: their failure is logged and never costs a page its row
+                        # They are optional: neither their read nor their write may cost a page its row
+                        state = EXTRA_FAILED
                         try:
                             extra = await stock_extra.compute(reader, code, site)
                             await write_company_row(mirror, tracker, stock_extra.ROW_TYPE, code,
-                                                    site_id=extra["site_id"], company=scoped_data.company_of(reader),
-                                                    payload=extra, as_of=extra["as_of"], now=stamp)
+                                                    site_id=extra["site_id"], company=company, payload=extra,
+                                                    as_of=extra["as_of"], now=stamp)
+                            state = EXTRA_WRITTEN
                         except Exception:
                             logger.exception("teams.stock_extra_failed customer=%s site=%s", code, row["site_id"])
                             await reader.rollback()
+                        # chunk 351: the page row says whether this pass produced its drill-downs. An
+                        # unchanged drill-down row is not rewritten for up to 30 minutes, so its own
+                        # time cannot tell a healthy one from one a failing pass left behind
+                        row["extra_state"] = state
+                        await write_company_row(mirror, tracker, ROW_TYPE, code, site_id=row["site_id"],
+                                                company=company, payload=row, as_of=row["as_of"], now=stamp)
                 written.append(code)
             except Exception:
                 logger.exception("teams.stock_page_failed customer=%s", code)

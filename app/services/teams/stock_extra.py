@@ -38,6 +38,8 @@ RECEIPT_DAYS = 7
 ITEM_ROWS = 50
 ORDER_ROWS = 60
 LINES_PER_ORDER = 10
+#: What the WMS said when it refused a receipt, kept this short so one message cannot fill the row.
+REFUSAL_CHARS = 200
 RECEIPT_KEYS = ("OrderNumber", "OrderLine", "SupplierNumber", "Quantity", "PurchaseOrderUoM", "LotNumber", "ExpiryDate",
                 "Location", "EmployeeName")
 
@@ -82,6 +84,17 @@ def repeat_shorts(counts: list[dict], is_short: Callable[..., bool]) -> list[dic
     return sorted(repeats, key=lambda r: (-r["times_short"], -r["last_short_at"].timestamp(), r["item"]))
 
 
+def _short_text(text: str | None) -> str | None:
+    """A message cut to REFUSAL_CHARS, with a mark when it was longer; None when there is none.
+
+    >>> _short_text("Status proposal 2 is invalid"), _short_text(None), len(_short_text("E" * 500))
+    ('Status proposal 2 is invalid', None, 201)
+    """
+    if not text:
+        return None
+    return text if len(text) <= REFUSAL_CHARS else text[:REFUSAL_CHARS] + "…"
+
+
 def receipts_by_order(receipts: list[dict], names: dict[str, str], refused: list[dict] | None = None) -> list[dict]:
     """Receipts grouped by purchase order of a warehouse, the newest activity first; each with its
     newest LINES_PER_ORDER receipts. A receipt the WMS refused is listed too, marked with what the
@@ -114,7 +127,7 @@ def receipts_by_order(receipts: list[dict], names: dict[str, str], refused: list
                       "quantity": ss.plain(ss.dec(r["Quantity"]) or Decimal(0)), "uom": (r["PurchaseOrderUoM"] or "").upper() or None,
                       "lot": r["LotNumber"] or None, "expiry": r["ExpiryDate"] or None, "location": r["Location"] or None,
                       "at": r["at"], "who": r["EmployeeName"] or r["user"], "is_refused": bool(r.get("is_refused")),
-                      "refusal": (r.get("resp.ErrorMessage") or None) if r.get("is_refused") else None}
+                      "refusal": _short_text(r.get("resp.ErrorMessage")) if r.get("is_refused") else None}
                      for r in every[:LINES_PER_ORDER]]})
     return sorted(out, key=lambda o: o["last_at"], reverse=True)
 
@@ -158,6 +171,11 @@ def fit(row: dict, *, max_bytes: int = stock_page.MAX_ROW_BYTES) -> dict:
         row["receipts"]["rows"] = [{**order, "rows": order["rows"][:lines]} for order in row["receipts"]["rows"][:orders]]
         row["repeat_short"]["rows"] = row["repeat_short"]["rows"][:repeats]
         row["trimmed"] = [f"lists cut to {orders} orders of {lines} receipts and {repeats} items"]
+    # the last resort: a row the store would refuse shows nothing at all, so the lists go and the
+    # totals stay, and the page says why
+    if stock_page._size(row) > max_bytes:
+        row["receipts"]["rows"], row["repeat_short"]["rows"] = [], []
+        row["trimmed"] = ["lists left out: too large for the page"]
     return row
 
 
@@ -176,10 +194,12 @@ async def compute(db: AsyncSession, customer_code: str, site: Site | None = None
         incomplete.append("ReportCount")
     since = now - timedelta(days=RECEIPT_DAYS)
     receipts, is_whole = await stock_page._read(db, customer_code, "ReceiptPO", since, site, keys=RECEIPT_KEYS)
-    refused, _ = await stock_page._read(db, customer_code, "ReceiptPO", since, site,
+    refused, is_refused_whole = await stock_page._read(db, customer_code, "ReceiptPO", since, site,
                                         keys=(*RECEIPT_KEYS, "resp.ErrorMessage"), is_accepted=False)
     if not is_whole:
         incomplete.append("ReceiptPO")
+    if not is_refused_whole:
+        incomplete.append("ReceiptPO (refused)")
     # Step 2: The names, units and level settings, so a count is judged short exactly as the page judges it
     items = {str(r["item"]) for r in counts + receipts if r["item"]}
     names = await stock_agent.descriptions_of(db, customer_code, items, now)

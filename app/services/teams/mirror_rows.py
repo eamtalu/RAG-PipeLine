@@ -79,6 +79,11 @@ Row types so far:
   lot, expiry, location, at, who}]}]}}. Units only; a receipt is in its purchase unit.
   3.53 (backend chunk 350): a receipt row carries is_refused and refusal (what the WMS said); an order
   whose receipts were all refused is listed with receipts 0, and a refused quantity is in no total.
+  3.54 (backend chunk 351): site_stock carries extra_state, "written" or "failed": whether the pass
+  that wrote the page row also produced this row. The edge shows this row unless the page says
+  "failed"; it never compares the two rows' times, because an unchanged row is not rewritten for up
+  to 30 minutes. This row carries trimmed when its lists were cut to fit, and "ReceiptPO (refused)"
+  in incomplete when the refused read was cut.
 - routine_templates (step 85, 3.43): one company's live templates, {company, as_of, templates:
   [{id, title, kind, query_text, note, show_as, when, when_text, company, site_ids (null = every
   site), scope_label, published_by_name, published_at}]}. Rewritten after every template command

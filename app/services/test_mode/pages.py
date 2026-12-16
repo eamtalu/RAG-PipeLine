@@ -313,7 +313,8 @@ async def _build(db, view: TestView, mirror: MirrorWriter, tracker: ChangeTracke
                 await write("site_checks", await site_checks.compute(reader, view.space, site, target=target,
                                                                      share_limit=share_limit), site_id)
             await write("site_releases", await releases_detail.compute(reader, view.space, site), site_id)
-            await write("site_stock", await stock_page.compute(reader, view.space, site), site_id)
+            stock_row = await stock_page.compute(reader, view.space, site)
+            await write("site_stock", {**stock_row, "extra_state": stock_page.EXTRA_WRITTEN}, site_id)
             await write("site_stock_extra", await stock_extra.compute(reader, view.space, site), site_id)
     if len(sites) >= 2:
         async with company_reader(db, view.space, session_factory=factory, company=view.company) as reader:

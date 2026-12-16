@@ -140,3 +140,32 @@ def test_a_drill_down_row_too_big_for_the_store_is_cut_and_says_so():
 def test_a_drill_down_row_that_fits_is_left_alone():
     row = {"repeat_short": {"total": 1, "rows": [{"a": 1}]}, "receipts": {"total": 0, "rows": []}}
     assert stock_extra.fit(row) == row and "trimmed" not in row
+
+
+# ------------------------------------------------------------------ fourth review, chunk 351
+
+async def test_a_refused_read_cut_at_its_limit_is_named_as_partial(facts, monkeypatch):  # noqa: F811
+    real = stock_extra.stock_page._read
+
+    async def capped(db, code, method, since, site, **kw):
+        rows, is_whole = await real(db, code, method, since, site, **kw)
+        return rows, is_whole and kw.get("is_accepted", True)  # the refused read hit its limit
+
+    monkeypatch.setattr(stock_extra.stock_page, "_read", capped)
+    async with async_session() as db:
+        row = await stock_extra.compute(db, CC, BRIGHTON, now=NOW)
+    assert "ReceiptPO (refused)" in row["incomplete"]
+
+
+def test_a_refusal_message_is_kept_short_so_one_receipt_cannot_fill_the_row():
+    refused = [{**_receipt("4500007", "10", "5"), "resp.ErrorMessage": "E" * 5000}]
+    (order,) = stock_extra.receipts_by_order([], {}, refused)
+    assert len(order["rows"][0]["refusal"]) <= stock_extra.REFUSAL_CHARS + 1
+
+
+def test_a_row_no_cut_can_fit_gives_up_its_lists_and_says_so():
+    row = {"repeat_short": {"total": 1, "rows": [{"text": "z" * 9000}]}, "receipts": {"total": 1, "rows": [{"rows": [{"text": "z" * 9000}]}]}}
+    fitted = stock_extra.fit(row, max_bytes=2_000)
+    assert stock_extra.stock_page._size(fitted) <= 2_000
+    assert (fitted["repeat_short"], fitted["receipts"]["rows"], fitted["receipts"]["total"]) == ({"total": 1, "rows": []}, [], 1)
+    assert fitted["trimmed"] == ["lists left out: too large for the page"]
