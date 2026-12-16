@@ -28,7 +28,7 @@ from app.services.notifications import dispatcher as notifications
 from app.services.tasks import mirror as tasks_mirror
 from app.services.tasks import runner as tasks_runner
 from app.services.teams import (all_sites, bell, exec_home, forecast_detail, history, releases_detail, routine_reports,
-                                stock_page)
+                                stock_extra, stock_page)
 from app import teams_question_steps as steps
 from app.teams_question_steps import TeamsQuestionHandler
 from app.services.teams.consumer import HttpAnswerPoster, TeamsQuestionConsumer
@@ -215,6 +215,34 @@ async def _publish_executive_home_loop(stop: asyncio.Event) -> None:
             logger.exception("executive home sweep failed")
         try:
             await asyncio.wait_for(stop.wait(), timeout=settings.teams_exec_home_seconds)
+        except asyncio.TimeoutError:
+            pass
+
+
+async def _publish_stock_drill_downs_loop(stop: asyncio.Event) -> None:
+    """Rewrite the Stock page's drill-downs (items short again and again, receipts by purchase
+    order), for the live customers and for the test companies someone is looking at.
+
+    Example, customer "acme" with the site BRI: sk="SITE#BRI#STOCKEXTRA" under pk="EYE#acme".
+    A loop of its own (chunk 353) because the drill-downs are optional and each may take up to 45
+    seconds: here a slow one delays only other drill-downs, never a Stock page, another customer's
+    pages or Overview's minute. The pace and the tracker's age come from stock_extra, because the
+    time a stored row may be trusted is worked out from them.
+    """
+    mirror = steps.mirror_writer()
+    if mirror is None:
+        logger.info("stock drill-down loop off: TEAMS_EDGE_DYNAMODB_TABLE is not set")
+        return
+    tracker = ChangeTracker(max_age_seconds=stock_extra.SKIP_SECONDS)
+    while not stop.is_set():
+        for sweep in (stock_extra.sweep_once, test_pages.sweep_extras):
+            try:
+                done = await sweep(mirror, tracker=tracker, max_sites=settings.teams_max_sites_per_customer)
+                logger.debug("teams.stock_extra_written by=%s for=%s", sweep.__module__, done)
+            except Exception:
+                logger.exception("teams.stock_extra_loop_failed by=%s", sweep.__module__)
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=stock_extra.PASS_SECONDS)
         except asyncio.TimeoutError:
             pass
 
@@ -425,7 +453,8 @@ async def _amain() -> None:
                              _publish_overview_loop(stop), _purge_old_history_loop(stop),
                              _sync_access_rows_loop(stop), _publish_executive_home_loop(stop),
                              _run_advisory_agents_loop(stop), _run_due_tasks_loop(stop),
-                             _check_due_watches_loop(stop), _publish_detail_pages_loop(stop))
+                             _check_due_watches_loop(stop), _publish_detail_pages_loop(stop),
+                             _publish_stock_drill_downs_loop(stop))
     finally:
         await engine.dispose()
 

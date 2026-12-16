@@ -68,6 +68,10 @@ class ChangeTracker:
         self._max_age = max_age_seconds
         self._last: dict[tuple[str, str], tuple[str, float]] = {}
 
+    @property
+    def max_age_seconds(self) -> float:
+        return self._max_age
+
     def should_write(self, key: tuple[str, str], digest: str, *, now: float) -> bool:
         """Whether this payload must go out: new, changed, or written too long ago.
 

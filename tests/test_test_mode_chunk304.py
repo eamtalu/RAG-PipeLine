@@ -725,3 +725,30 @@ async def test_a_test_companys_stalled_drill_down_holds_back_no_page_and_not_the
     pages = [at for at, event in enumerate(events) if event.endswith("#STOCK")]
     assert len(pages) >= 2 and max(pages) < first_drill_down
     assert events.index("SITES") < first_drill_down
+
+
+async def test_the_minute_sweep_builds_no_drill_down_so_one_test_company_cannot_delay_another(monkeypatch):
+    # sixth review, 16 Dec 2026: the minute sweep built each test company's drill-downs before the
+    # next company's pages, inside the loop that also writes Overview. They have a pass of their own.
+    from app.services.teams import stock_extra
+
+    started: list[str] = []
+
+    async def stalled(*_args, **_kwargs):
+        started.append("drill-down")
+        await asyncio.sleep(3600)
+
+    await _switch("802")
+    await test_pages.wait_for_builds()
+    test_pages.forget_builds()
+    monkeypatch.setattr(stock_extra, "compute", stalled)
+    monkeypatch.setattr(stock_extra, "EXTRA_SECONDS", 0.05)
+    mirror = InMemoryMirrorWriter()
+    assert await asyncio.wait_for(test_pages.sweep_once(mirror), timeout=20) == [(TEST, "802")]
+    assert started == [] and not any(sk.endswith("#STOCKEXTRA") for _pk, sk in mirror.items)
+    assert any(sk.endswith("#STOCK") for _pk, sk in mirror.items)
+    # their own pass writes them: here the row that says a stalled one is not available
+    assert await asyncio.wait_for(test_pages.sweep_extras(mirror), timeout=20) == [(TEST, "802")]
+    rows = [json.loads(env.payload_json) for (_pk, sk), env in mirror.items.items() if sk.endswith("#STOCKEXTRA")]
+    assert len(rows) >= 2 and all(r["available"] is False and r["fresh_for_seconds"] == stock_extra.FRESH_SECONDS
+                                  for r in rows)

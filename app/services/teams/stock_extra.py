@@ -23,10 +23,12 @@ from zoneinfo import ZoneInfo
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.persistence.repositories.customer_repository import get_customer_timezone
-from app.services.advisories import level_settings, levels
+from app.services.advisories import levels
 from app.services.advisories.agents import stock as stock_agent
+from app.services import scoped_data
 from app.services.teams import stock_page, stock_stats as ss
-from app.services.teams.sites import ALL_SITES_ID, Site
+from app.services.teams.mirror import ChangeTracker, MirrorWriter, write_company_row
+from app.services.teams.sites import ALL_SITES_ID, Site, company_reader, list_sites
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +44,13 @@ LINES_PER_ORDER = 10
 REFUSAL_CHARS = 200
 #: How long one drill-down row may take before it is given up for this pass (live Brighton: 4.5 s).
 EXTRA_SECONDS = 45.0
+#: How often the drill-downs are rebuilt, how long an unchanged row may be left unwritten, and how
+#: long a stored row may be trusted (chunk 353). The three belong together: a healthy row is written
+#: again within SKIP_SECONDS plus one pass, so a row older than FRESH_SECONDS was not replaced by
+#: three passes in a row, and the edge hides it. The row carries FRESH_SECONDS itself.
+PASS_SECONDS = 300.0
+SKIP_SECONDS = 1800.0
+FRESH_SECONDS = int(SKIP_SECONDS + 3 * PASS_SECONDS)
 RECEIPT_KEYS = ("OrderNumber", "OrderLine", "SupplierNumber", "Quantity", "PurchaseOrderUoM", "LotNumber", "ExpiryDate",
                 "Location", "EmployeeName")
 
@@ -264,3 +273,57 @@ async def compute_or_unavailable(db: AsyncSession, customer_code: str, site: Sit
             logger.warning("teams.stock_extra_rollback_failed customer=%s", customer_code, exc_info=True)
         note = "the drill-downs took too long" if isinstance(error, asyncio.TimeoutError) else "the drill-downs could not be read"
         return unavailable(site, datetime.now(timezone.utc), note)
+
+
+async def write_row(mirror: MirrorWriter, tracker: ChangeTracker | None, reader, customer_code: str,
+                    site: Site | None, *, company: str | None, with_plain: bool = True) -> bool:
+    """Build and store one drill-down row; whether a row was stored. It never raises: a failed or
+    stalled read is stored as the row that says so, and when the store takes neither, the row of an
+    earlier pass is left to run out, because every row says how long it may be trusted.
+
+    (healthy) -> the row, True ; (the read fails) -> available: false, True ; (the store refuses both) -> False
+    """
+    # Step 1: A tracker that skips for longer than a row may be trusted would let a healthy row run
+    # out, so such a tracker is not used and the row is written on every pass
+    skipping = tracker if tracker is not None and tracker.max_age_seconds <= SKIP_SECONDS else None
+    extra = await compute_or_unavailable(reader, customer_code, site)
+    # Step 2: The row, or failing that the small row that says the drill-downs are not available
+    for payload in (extra, unavailable(site, datetime.now(timezone.utc), "the drill-downs could not be stored")):
+        try:
+            await write_company_row(mirror, skipping, ROW_TYPE, customer_code, site_id=payload["site_id"],
+                                    company=company, payload={**payload, "fresh_for_seconds": FRESH_SECONDS},
+                                    as_of=payload["as_of"], now=datetime.now(timezone.utc).timestamp(),
+                                    with_plain=with_plain)
+            return True
+        except Exception:
+            logger.exception("teams.stock_extra_write_failed customer=%s site=%s", customer_code, payload["site_id"])
+    return False
+
+
+async def sweep_once(mirror: MirrorWriter, *, only: list[str] | None = None, tracker: ChangeTracker | None = None,
+                     max_sites: int = 3, session_factory=None) -> list[str]:
+    """Mirror the Stock page's drill-down rows (the whole customer and each active site) for every
+    bound, enabled customer, or `only`; the codes done. Apart from the Stock page's own sweep, so
+    no drill-down, however slow, is ever ahead of a page.
+
+    (acme with sites BRI, LON) -> SITE#all#STOCKEXTRA, SITE#BRI#STOCKEXTRA, SITE#LON#STOCKEXTRA
+    """
+    from app.config.database import async_session
+    from app.persistence.repositories.teams_repository import TeamsBindingRepository
+
+    factory = session_factory or async_session
+    done: list[str] = []
+    async with factory() as db:
+        codes = list(only) if only is not None else sorted(
+            {b.customer_code for b in await TeamsBindingRepository(db).list_all() if b.enabled})
+        for code in codes:
+            try:
+                for site in [None, *(await list_sites(db, code))[:max_sites]]:
+                    # a site's row is read inside that site's own scope, never across companies
+                    async with company_reader(db, code, site=site, session_factory=factory) as reader:
+                        await write_row(mirror, tracker, reader, code, site, company=scoped_data.company_of(reader))
+                done.append(code)
+            except Exception:
+                logger.exception("teams.stock_extra_sweep_failed customer=%s", code)
+                await db.rollback()
+    return done

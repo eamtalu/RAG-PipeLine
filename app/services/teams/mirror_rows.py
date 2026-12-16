@@ -87,6 +87,11 @@ Row types so far:
   3.55 (backend chunk 352): extra_state is no longer written. The page row goes out first, and a pass
   that cannot build this row (a failed or stalled read, a refused write) replaces it with
   {available: false, as_of, site_id, note}. The edge shows this row only when available is true.
+  3.56 (backend chunk 353): the row is written by a loop of its own, apart from the Stock page's, and
+  every row, the marker too, carries fresh_for_seconds (2700): for how long after written_at it may
+  be trusted. It is the 30 minutes an unchanged row is left alone plus three passes of 5 minutes, so
+  a healthy row is never past it; a row that could not be replaced, not even by the marker, runs
+  out. The edge shows the row only inside that time and hides a row that does not carry it.
 - routine_templates (step 85, 3.43): one company's live templates, {company, as_of, templates:
   [{id, title, kind, query_text, note, show_as, when, when_text, company, site_ids (null = every
   site), scope_label, published_by_name, published_at}]}. Rewritten after every template command
