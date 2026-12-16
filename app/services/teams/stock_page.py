@@ -112,9 +112,26 @@ async def _read(db: AsyncSession, customer_code: str, method: str, since: dateti
 
 
 async def _settings(db: AsyncSession, customer_code: str) -> dict:
-    """The site's own level settings, or the defaults when the data space has none to read."""
+    """The stock level settings of the company this session reads within, or the defaults when
+    they cannot be read. A session limited to a company refuses the settings table, which is
+    configuration and not on the data registry's list, so they are read through a short open
+    session, for exactly that company (chunk 354).
+
+    (a session of company 701) -> 701's settings by scope ; (a closed scope) -> {} ; (a plain session) -> its space's
+    """
+    from app.config.database import async_session
+
     try:
-        return await level_settings.settings_of(db, customer_code)
+        # Step 1: A plain session (a test, a system caller) reads them itself
+        if not scoped_data.is_limited(db):
+            return await level_settings.settings_of(db, customer_code)
+        # Step 2: A closed scope reads no company's rows, so it gets no company's settings either;
+        # a data space that has no company at all reads the settings stored without one
+        scope = db.info[scoped_data.session.SCOPE]
+        if scope.is_closed:
+            return {}
+        async with async_session() as open_db:
+            return await level_settings.settings_of(open_db, customer_code, scope.company)
     except Exception:
         logger.warning("stock_page.settings_unreadable customer=%s", customer_code, exc_info=True)
         return {}
