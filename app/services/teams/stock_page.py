@@ -35,7 +35,6 @@ from app.services.advisories.agents import stock as stock_agent
 from app.services.teams import stock_stats as ss
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, write_company_row
 from app.services.teams.sites import ALL_SITES_ID, Site, company_reader, list_sites
-from app.services.watchlist import readers as watch_readers
 
 logger = logging.getLogger(__name__)
 
@@ -176,7 +175,9 @@ def _next_check(event: dict, name: str | None, item: str, location: str, tz: Zon
         return f"No action: the recount at {event['at'].astimezone(tz):%H:%M} agreed with the system."
     if event["reason"] == "wrong_lot":
         return f"Check the lot labels at {location}: the total agrees but the lots do not."
-    return "The system balance now equals this count. Confirm the adjustment was intended."
+    # the handhelds never see an adjustment being made: the figures fit one, and that is all they say
+    return ("After the movements since, the system balance is what this count would give. That is consistent with "
+            "the count having been taken as the balance, not proof of it: confirm the adjustment in the WMS.")
 
 
 def _count_groups(counts: list[dict], week_start: datetime, names: dict, units: dict, settings: dict,
@@ -291,15 +292,21 @@ def _waste_rows(waste: list[dict], names: dict, units: dict, tz: ZoneInfo) -> li
 
 
 def _late_rows(late: list[dict], tz: ZoneInfo) -> list[dict]:
-    return [{"key": f"late:{p['package']}", "package": p["package"], "delivery": p["delivery"], "staging": p["staging"],
+    return [{"key": f"late:{p['site_id']}:{p['package']}", "package": p["package"], "site_id": p["site_id"],
+             "delivery": p["delivery"], "staging": p["staging"],
              "lines": p["lines"], "hours": p["hours"], "at": _iso(p["at"], tz),
              "next_check": f"Find package {p['package']} for delivery {p['delivery']} in staging {p['staging']}; "
                            "load-scan it or report it missing."} for p in reversed(late)]
 
 
 def _pick_dicts(picks: list[dict]) -> list[dict]:
-    return [{"package": p["PackageNumber"] or "", "delivery": p["delivery"], "at": p["at"], "staging": p["to_location"]}
-            for p in picks]
+    return [{"package": p["PackageNumber"] or "", "site_id": p["warehouse"], "delivery": p["delivery"], "at": p["at"],
+             "staging": p["to_location"]} for p in picks]
+
+
+def _loaded(scans: list[dict]) -> set[tuple]:
+    """The packages a handheld load-scanned, each as its site and its number."""
+    return {(r["warehouse"], r["PackageNumber"]) for r in scans if r["PackageNumber"]}
 
 
 def _tiles(reads: dict[str, list[dict]], sessions: list[dict], since: datetime, units: dict, now: datetime) -> dict:
@@ -312,7 +319,7 @@ def _tiles(reads: dict[str, list[dict]], sessions: list[dict], since: datetime, 
 
     picks, waste, received = inside(reads["ConfirmPickLine"]), inside(reads["StockMoveToWaste"]), inside(reads["ReceiptPO"])
     counted = [s for s in sessions if s["at"] >= since]
-    loaded = {r["PackageNumber"] for r in reads["LoadDeliveryPackage"] if r["PackageNumber"]}
+    loaded = _loaded(reads["LoadDeliveryPackage"])
     gaps = ss.load_gaps(_pick_dicts(picks), loaded, now, late_hours=LATE_LOAD_HOURS)
     short_lines = sum(1 for p in picks if (e := ss.dec(p["ExpectedQuantity"])) is not None
                       and p["quantity"] is not None and p["quantity"] < e)
@@ -372,8 +379,7 @@ def _level_totals(queue: dict[str, list[dict]]) -> dict[str, dict[str, int]]:
                     for level in ("high", "medium", "low")} for group in LEVELLED}
 
 
-def panels(reads: dict[str, list[dict]], names: dict, units: dict, settings: dict, now: datetime, tz: ZoneInfo,
-           zone_lookup: dict[str, str] | None = None) -> dict:
+def panels(reads: dict[str, list[dict]], names: dict, units: dict, settings: dict, now: datetime, tz: ZoneInfo) -> dict:
     """Every panel of the page from the rows read: the windows' tiles, the exception groups and the
     locations.
 
@@ -386,18 +392,19 @@ def panels(reads: dict[str, list[dict]], names: dict, units: dict, settings: dic
                             reads["ReceiptPO"])
     # Step 2: The groups, each from its own facts, so a gap is in one group and counted once
     queue, sessions, pairs = _count_groups(reads["ReportCount"], week_start, names, units, settings, moves, tz)
-    loaded = {r["PackageNumber"] for r in reads["LoadDeliveryPackage"] if r["PackageNumber"]}
+    loaded = _loaded(reads["LoadDeliveryPackage"])
     gaps = ss.load_gaps(_pick_dicts(reads["ConfirmPickLine"]), loaded, now, late_hours=LATE_LOAD_HOURS)
     queue["waste"] = _waste_rows(reads["StockMoveToWaste"], names, units, tz)
     queue["late"] = _late_rows(gaps["late"], tz)
     locations = _locations(reads["GetSummarisedBalanceDetails"], names, tz)
     # Step 3: Name each row's zone, so the page can filter a list to one zone; a package has no
     # location and gets none
-    # (the sighting at that warehouse first, then the harvested lookup, which has no warehouse)
-    zones, lookup = _zones(locations), zone_lookup or {}
+    # Only what a handheld saw at that warehouse names it: the harvested location lookup is keyed
+    # by the code alone, so it would lend one site's zone to another site's location
+    zones = _zones(locations)
     for row in [row for group in GROUPS for row in queue[group]] + pairs:
         if "location" in row:
-            row["zone"] = zones.get((row["site_id"], row["location"])) or lookup.get(row["location"])
+            row["zone"] = zones.get((row["site_id"], row["location"]))
     return {
         "windows": {"today": {"start": _iso(today_start, tz), "tiles": _tiles(reads, sessions, today_start, units, now)},
                     "week": {"start": _iso(week_start, tz), "tiles": _tiles(reads, sessions, week_start, units, now)}},
@@ -470,9 +477,7 @@ async def compute(db: AsyncSession, customer_code: str, site: Site | None = None
     units = await stock_agent.units_of(db, customer_code, [{"company": c, "item": i} for c, i in pairs], now)
     settings = await _settings(db, customer_code)
     # Step 4: The arithmetic off the event loop, which also answers Teams questions
-    zone_lookup = {location: zone for zone, locations in (await watch_readers.zone_locations(db, customer_code)).items()
-                   for location in locations}
-    built = await asyncio.to_thread(panels, reads, names, units, settings, now, tz, zone_lookup)
+    built = await asyncio.to_thread(panels, reads, names, units, settings, now, tz)
     moments = [rows[-1]["at"] for rows in reads.values() if rows]
     return fit({
         "available": True, "as_of": now.isoformat(), "cutoff": _iso(max(moments), tz) if moments else None,

@@ -158,7 +158,7 @@ def test_a_package_picked_a_day_ago_with_no_load_scan_is_late_and_a_fresh_one_is
              {"package": "P2", "delivery": "D1", "at": NOW - timedelta(hours=30), "staging": "BRI06-P"},
              {"package": "P3", "delivery": "D2", "at": NOW - timedelta(hours=1), "staging": "BRI08-P"},
              {"package": "", "delivery": "D2", "at": NOW - timedelta(hours=1), "staging": "BRI08-P"}]
-    gaps = ss.load_gaps(picks, {"P2"}, NOW, late_hours=24)
+    gaps = ss.load_gaps(picks, {(None, "P2")}, NOW, late_hours=24)
     assert (gaps["picked"], gaps["loaded"], gaps["not_loaded"], gaps["no_package_lines"]) == (3, 1, 2, 1)
     assert [(late["package"], late["lines"], late["hours"]) for late in gaps["late"]] == [("P1", 2, 29)]
 
