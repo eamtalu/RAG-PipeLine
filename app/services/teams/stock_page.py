@@ -129,38 +129,40 @@ def _name(names: dict[str, str], item: str | None) -> str | None:
     return names.get(str(item)) if item else None
 
 
-def _trail(moves: dict[tuple, list[dict]], item: str, location: str, until: datetime, tz: ZoneInfo) -> list[dict]:
+def _trail(moves: dict[tuple, list[dict]], place: tuple, until: datetime, tz: ZoneInfo) -> list[dict]:
     """The movements at one item's location in the days before a count, oldest first, the latest kept.
 
     (100647 at A01B counted 13:01) -> [picked 1 at 00:54, moved in 36 at 08:33]
     """
     since = until - timedelta(days=TRAIL_DAYS)
-    lines = [m for m in moves.get((item, location), []) if since <= m["at"] <= until]
+    lines = [m for m in moves.get(place, []) if since <= m["at"] <= until]
     return [{"at": _iso(m["at"], tz), "what": m["what"], "quantity": m["quantity"], "lot": m["lot"], "ref": m["ref"]}
             for m in lines[-TRAIL_SHOWN:]]
 
 
 def _movement_index(picks: list[dict], moves: list[dict], waste: list[dict],
                     receipts: list[dict]) -> dict[tuple, list[dict]]:
-    """Every movement by the (item, location) it touched, oldest first."""
+    """Every movement by the (warehouse, item, location) it touched, oldest first; the warehouse is
+    in the key because two sites use the same location codes."""
     index: dict[tuple, list[dict]] = {}
 
-    def add(item, location, at, what, quantity, lot, ref) -> None:
+    def add(row, location, what, quantity, lot, ref) -> None:
+        item, at = row["item"], row["at"]
         value = ss.dec(quantity)
         if item and location and value is not None:
-            index.setdefault((item, location), []).append(
+            index.setdefault((row["warehouse"], item, location), []).append(
                 {"at": at, "what": what, "quantity": ss.plain(value), "lot": lot, "ref": ref})
 
     for p in picks:
-        add(p["item"], p["from_location"], p["at"], "picked", p["quantity"], p["lot"], p["delivery"])
+        add(p, p["from_location"], "picked", p["quantity"], p["lot"], p["delivery"])
     for m in moves:
-        add(m["item"], m["Location"], m["at"], "moved out", m["Quantity"], m["lot"], m["to_location"])
-        add(m["item"], m["to_location"], m["at"], "moved in", m["Quantity"], m["lot"], m["Location"])
+        add(m, m["Location"], "moved out", m["Quantity"], m["lot"], m["to_location"])
+        add(m, m["to_location"], "moved in", m["Quantity"], m["lot"], m["Location"])
     for w in waste:
-        add(w["item"], w["Location"], w["at"], "wasted", w["Quantity"], w["lot"], w["to_location"])
+        add(w, w["Location"], "wasted", w["Quantity"], w["lot"], w["to_location"])
     for r in receipts:
         # in the purchase unit, named beside it, because it may not be the unit the balance is kept in
-        add(r["item"], r["Location"], r["at"], "received", r["Quantity"], None, r["PurchaseOrderUoM"])
+        add(r, r["Location"], "received", r["Quantity"], None, r["PurchaseOrderUoM"])
     for lines in index.values():
         lines.sort(key=lambda line: line["at"])
     return index
@@ -196,11 +198,12 @@ def _count_groups(counts: list[dict], week_start: datetime, names: dict, units: 
         # there to complete a session, not to bring older counts in
         if not sessions or sessions[-1]["at"] < week_start:
             continue
-        latest_sessions.append({**sessions[-1], "location": location})
+        latest_sessions.append({**sessions[-1], "location": location, "warehouse": warehouse})
         unit = units.get((company, str(item)))
+        place = (warehouse, item, location)
         # counts are read COUNT_MARGIN_DAYS further back than movements, so week_start is where
         # the movements begin
-        for pair in ss.tie_outs(sessions, moves.get((item, location), []), covered_from=week_start):
+        for pair in ss.tie_outs(sessions, moves.get(place, []), covered_from=week_start):
             pairs.append({
                 "key": f"tie:{item}:{location}:{warehouse}:{pair['to_at'].isoformat()}", "item": item,
                 "name": _name(names, item), "location": location, "site_id": warehouse, "unit": unit,
@@ -209,7 +212,7 @@ def _count_groups(counts: list[dict], week_start: datetime, names: dict, units: 
                 "expected": ss.plain(pair["expected"]), "system_now": ss.plain(pair["system_now"]),
                 "unexplained": ss.plain(pair["unexplained"]), "is_tie": pair["is_tie"],
                 "has_receipt": pair["has_receipt"],
-                "trail": _trail(moves, item, location, pair["to_at"], tz),
+                "trail": _trail(moves, place, pair["to_at"], tz),
                 "next_check": "Ask what changed this balance away from a handheld: a desk adjustment, a transfer "
                               "or a count approval.",
             })
@@ -220,7 +223,8 @@ def _count_groups(counts: list[dict], week_start: datetime, names: dict, units: 
         def judged(counted: Decimal, balance: Decimal, unit=unit, rules=rules):
             return levels.judge_count(counted, balance, unit, rules)
 
-        for event in ss.place_events(sessions, lambda c, b: judged(c, b).severity is not None):
+        for event in ss.place_events(sessions, lambda c, b: judged(c, b).severity is not None,
+                                     moves.get(place, []), week_start):
             verdict = judged(event["counted"], event["balance"])
             name = _name(names, item)
             row = {
@@ -231,7 +235,7 @@ def _count_groups(counts: list[dict], week_start: datetime, names: dict, units: 
                 "level": verdict.severity, "level_reason": verdict.reason if verdict.severity else None,
                 "at": _iso(event["at"], tz), "who": event["who"], "lots": event["lots"],
                 "is_recounted": event["is_recounted"],
-                "trail": _trail(moves, item, location, event["at"], tz),
+                "trail": _trail(moves, place, event["at"], tz),
                 "next_check": _next_check(event, name, str(item), location, tz),
             }
             if event["reason"] == "cleared_by_recount":
@@ -255,9 +259,10 @@ def _investigate(pairs: list[dict], locations: list[dict], sessions: list[dict])
     with_receipt = sum(1 for p in pairs if p["has_receipt"])
     open_pairs = sorted((p for p in pairs if not p["is_tie"] and not p["has_receipt"]),
                         key=lambda p: -abs(Decimal(p["unexplained"])))
-    counted = {s["location"] for s in sessions}
-    not_counted = [{"location": row["location"], "stock_zone": row["stock_zone"], "items_seen": row["items_seen"],
-                    "last_seen_at": row["last_seen_at"]} for row in locations if row["location"] not in counted]
+    counted = {(s["warehouse"], s["location"]) for s in sessions}
+    not_counted = [{"location": row["location"], "site_id": row["site_id"], "stock_zone": row["stock_zone"],
+                    "items_seen": row["items_seen"], "last_seen_at": row["last_seen_at"]}
+                   for row in locations if (row["site_id"], row["location"]) not in counted]
     return {
         "tie_out": {"pairs": len(pairs), "ties": len(pairs) - len(open_pairs) - with_receipt,
                     "with_receipt": with_receipt, "open": len(open_pairs), "rows": open_pairs[:INVESTIGATE_ROWS]},
@@ -326,19 +331,20 @@ def _tiles(reads: dict[str, list[dict]], sessions: list[dict], since: datetime, 
 
 
 def _locations(sightings: list[dict], names: dict, tz: ZoneInfo) -> list[dict]:
-    """Where the system last said stock is: per location, the items a handheld looked at and when."""
+    """Where the system last said stock is: per location of each warehouse, the items a handheld
+    looked at and when. Two sites use the same location codes, so a location is a warehouse's own."""
     latest: dict[tuple, dict] = {}
     for s in sightings:
         if s["item"] and s["Location"] and ss.dec(s["resp.QuantityOnHand"]) is not None:
-            latest[(s["Location"], s["item"])] = s
-    by_location: dict[str, list[dict]] = {}
-    for (location, _item), s in latest.items():
-        by_location.setdefault(location, []).append(s)
+            latest[(s["Location"], s["warehouse"], s["item"])] = s
+    by_location: dict[tuple, list[dict]] = {}
+    for (location, warehouse, _item), s in latest.items():
+        by_location.setdefault((location, warehouse or ""), []).append(s)
     out = []
-    for location, seen in sorted(by_location.items()):
+    for (location, warehouse), seen in sorted(by_location.items()):
         seen.sort(key=lambda s: s["at"], reverse=True)
         out.append({
-            "location": location, "stock_zone": next((s["resp.StockZone"] for s in seen if s["resp.StockZone"]), None),
+            "location": location, "site_id": warehouse or None, "stock_zone": next((s["resp.StockZone"] for s in seen if s["resp.StockZone"]), None),
             "items_seen": len(seen), "last_seen_at": _iso(seen[0]["at"], tz), "oldest_seen_at": _iso(seen[-1]["at"], tz),
             "items": [{"item": s["item"], "name": _name(names, s["item"]),
                        "on_hand": ss.plain(ss.dec(s["resp.QuantityOnHand"])), "seen_at": _iso(s["at"], tz)}
@@ -347,13 +353,13 @@ def _locations(sightings: list[dict], names: dict, tz: ZoneInfo) -> list[dict]:
     return out
 
 
-def _zones(lookup: dict[str, str], locations: list[dict]) -> dict[str, str]:
-    """The stock zone of each location: the harvested lookup, then what a handheld last saw there.
+def _zones(locations: list[dict]) -> dict[tuple, str]:
+    """The stock zone a handheld last saw at each warehouse's location.
 
-    >>> _zones({"K03C": "A1"}, [{"location": "A01B", "stock_zone": "CH"}, {"location": "K03C", "stock_zone": None}])
-    {'K03C': 'A1', 'A01B': 'CH'}
+    >>> _zones([{"site_id": "BRI", "location": "A01B", "stock_zone": "CH"}, {"site_id": "BRI", "location": "K03C", "stock_zone": None}])
+    {('BRI', 'A01B'): 'CH'}
     """
-    return lookup | {row["location"]: row["stock_zone"] for row in locations if row["stock_zone"]}
+    return {(row["site_id"], row["location"]): row["stock_zone"] for row in locations if row["stock_zone"]}
 
 
 def _level_totals(queue: dict[str, list[dict]]) -> dict[str, dict[str, int]]:
@@ -387,10 +393,11 @@ def panels(reads: dict[str, list[dict]], names: dict, units: dict, settings: dic
     locations = _locations(reads["GetSummarisedBalanceDetails"], names, tz)
     # Step 3: Name each row's zone, so the page can filter a list to one zone; a package has no
     # location and gets none
-    zones = _zones(zone_lookup or {}, locations)
+    # (the sighting at that warehouse first, then the harvested lookup, which has no warehouse)
+    zones, lookup = _zones(locations), zone_lookup or {}
     for row in [row for group in GROUPS for row in queue[group]] + pairs:
         if "location" in row:
-            row["zone"] = zones.get(row["location"])
+            row["zone"] = zones.get((row["site_id"], row["location"])) or lookup.get(row["location"])
     return {
         "windows": {"today": {"start": _iso(today_start, tz), "tiles": _tiles(reads, sessions, today_start, units, now)},
                     "week": {"start": _iso(week_start, tz), "tiles": _tiles(reads, sessions, week_start, units, now)}},
@@ -410,13 +417,24 @@ def _size(row: dict) -> int:
 
 
 def fit(row: dict, *, max_bytes: int = MAX_ROW_BYTES) -> dict:
-    """The row as it is when it fits, else with its long lists cut to 25 rows, saying so.
+    """The row as it is when it fits; else without the late packages past the first 100; else with
+    every long list cut to 25 rows. What was cut is named, and the totals stay whole.
 
     >>> fit({"queue": {}, "locations": []}, max_bytes=100)
     {'queue': {}, 'locations': []}
     """
     if _size(row) <= max_bytes:
         return row
+    # Step 1: The late list is the only one sent whole, so it gives way first, otherwise a busy
+    # dispatch day would cost the page its shortages
+    queue = row.get("queue", {})
+    if len(queue.get("late", [])) > GROUP_ROWS:
+        row["queue"] = {**queue, "late": queue["late"][:GROUP_ROWS]}
+        row["trimmed"] = [f"late packages cut to {GROUP_ROWS} rows"]
+        if _size(row) <= max_bytes:
+            return row
+    # Step 2: Still too big for the store: every long list is cut, because a row that cannot be
+    # written shows nothing at all
     row["queue"] = {group: rows[:25] for group, rows in row.get("queue", {}).items()}
     row["locations"] = row.get("locations", [])[:25]
     for part in row.get("investigate", {}).values():

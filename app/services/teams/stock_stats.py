@@ -87,14 +87,18 @@ def place_sessions(lines: list[Line]) -> list[dict]:
     return sorted(sessions, key=lambda s: s["at"])
 
 
-def place_events(sessions: list[dict], has_gap: Callable[[Decimal, Decimal], bool]) -> list[dict]:
+def place_events(sessions: list[dict], has_gap: Callable[[Decimal, Decimal], bool], moves: Iterable[dict] = (),
+                 covered_from: datetime | None = None) -> list[dict]:
     """What the counts of one place mean now: a shortage, an overage, a recording error or a posted
-    adjustment; nothing when the latest count simply agrees.
+    adjustment; nothing when the latest count simply agrees. `moves` are the handheld movements at
+    the place, which decide whether a balance changed because a count was posted or because stock
+    moved; a count older than `covered_from`, where the movements start, is never called posted.
 
     (first 15 of 70, recount 70 of 70) -> recording_error / cleared_by_recount ;
     (10 of 30, recount 10 of 30) -> shortage, is_recounted ;
     (lots 0 of 7 and 47 of 40) -> recording_error / wrong_lot ;
-    (yesterday 10 of 30, today 10 of 10) -> posted
+    (yesterday 10 of 30, today 10 of 10) -> posted ;
+    (yesterday 10 of 30, 20 picked, today 10 of 10) -> nothing: the pick explains the balance
     """
     if not sessions:
         return []
@@ -116,11 +120,15 @@ def place_events(sessions: list[dict], has_gap: Callable[[Decimal, Decimal], boo
     # what one lot lacks another holds
     if is_wrong_lot(latest["lot_lines"], has_gap):
         return [{**base, "group": "recording_error", "reason": "wrong_lot"}]
-    # Step 4: The count before had a gap and the system now holds what was counted then: the count
-    # was posted, which is the nearest thing this data has to a confirmed write-off or write-on
+    # Step 4: The count before had a gap and the system now holds what was counted then, after the
+    # movements since: the count was posted, which is the nearest thing this data has to a
+    # confirmed write-off or write-on. The movements matter, otherwise 20 picked from a balance of
+    # 30 would read as the count of 10 being posted
     if len(sessions) > 1:
         before = sessions[-2]
-        if has_gap(before["counted"], before["balance"]) and latest["balance"] == before["counted"]:
+        pairs = tie_outs([before, latest], list(moves), covered_from)
+        is_posted = bool(pairs) and pairs[0]["is_tie"] and pairs[0]["basis"] == "count"
+        if has_gap(before["counted"], before["balance"]) and is_posted:
             return [{**base, "group": "posted", "reason": None, "at": before["at"], "who": before["who"],
                      "counted": before["counted"], "balance": before["balance"],
                      "gap": before["counted"] - before["balance"], "posted_by": latest["at"]}]
