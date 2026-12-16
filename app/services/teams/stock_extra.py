@@ -40,6 +40,8 @@ ORDER_ROWS = 60
 LINES_PER_ORDER = 10
 #: What the WMS said when it refused a receipt, kept this short so one message cannot fill the row.
 REFUSAL_CHARS = 200
+#: How long one drill-down row may take before it is given up for this pass (live Brighton: 4.5 s).
+EXTRA_SECONDS = 45.0
 RECEIPT_KEYS = ("OrderNumber", "OrderLine", "SupplierNumber", "Quantity", "PurchaseOrderUoM", "LotNumber", "ExpiryDate",
                 "Location", "EmployeeName")
 
@@ -234,3 +236,31 @@ async def compute(db: AsyncSession, customer_code: str, site: Site | None = None
         "receipts": {"total": len(orders), "receipts_total": len(receipts), "refused_total": len(refused),
                      "no_order": sum(1 for r in receipts if not r["OrderNumber"]), "rows": orders[:ORDER_ROWS]},
     })
+
+
+def unavailable(site: Site | None, now: datetime, note: str) -> dict:
+    """The row that says the drill-downs could not be built this pass. It replaces the row of an
+    earlier pass, so old drill-downs are never left in the store looking current.
+
+    (Site BRI, "timed out") -> {"available": False, "site_id": "BRI", "note": "timed out", ...}
+    """
+    return {"available": False, "as_of": now.isoformat(), "site_id": site.site_id if site else ALL_SITES_ID, "note": note}
+
+
+async def compute_or_unavailable(db: AsyncSession, customer_code: str, site: Site | None = None) -> dict:
+    """The drill-down row, or the row that says it could not be built: it never raises and never
+    takes longer than EXTRA_SECONDS, because the drill-downs are optional and the Stock page is not.
+
+    (a healthy read) -> the row ; (a failed or stalled read) -> unavailable(...), the failure logged
+    """
+    try:
+        return await asyncio.wait_for(compute(db, customer_code, site), EXTRA_SECONDS)
+    except Exception as error:
+        logger.exception("teams.stock_extra_failed customer=%s site=%s", customer_code, site.site_id if site else ALL_SITES_ID)
+        # Step 1: Leave the session usable for whatever the caller reads next
+        try:
+            await db.rollback()
+        except Exception:
+            logger.warning("teams.stock_extra_rollback_failed customer=%s", customer_code, exc_info=True)
+        note = "the drill-downs took too long" if isinstance(error, asyncio.TimeoutError) else "the drill-downs could not be read"
+        return unavailable(site, datetime.now(timezone.utc), note)

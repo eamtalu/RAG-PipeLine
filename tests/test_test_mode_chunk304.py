@@ -672,3 +672,56 @@ async def test_each_switch_logs_how_long_each_step_took(tab, caplog):
     assert "company=802" in lines[0] and "landing_ms=" in lines[0] and "mirror_ms=" in lines[0]
     assert "stopped=802" in lines[1]
     await test_pages.wait_for_builds()
+
+
+async def test_a_test_company_whose_drill_downs_fail_still_gets_every_stock_page_and_no_stale_drill_downs(monkeypatch):
+    # fifth review, 16 Dec 2026: the stock page was marked as having drill-downs before they were
+    # built, and a failure there skipped the sites after it and the site list
+    from app.services.teams import stock_extra
+
+    await _switch("802")
+    await test_pages.wait_for_builds()
+    mirror = InMemoryMirrorWriter()
+    view = test_store.TestView(TEST, "802")
+    await test_pages.build_view(view, mirror)
+    stock_keys = sorted(sk for _pk, sk in mirror.items if sk.endswith("#STOCK"))
+    drill = lambda store, sk: json.loads(store.items[(f"EYE#{TEST}", sk + "EXTRA")].payload_json)  # noqa: E731
+    assert len(stock_keys) >= 2 and all(drill(mirror, sk)["available"] is True for sk in stock_keys)
+
+    async def broken(*_args, **_kwargs):
+        raise RuntimeError("the drill-down read failed")
+
+    monkeypatch.setattr(stock_extra, "compute", broken)
+    again = InMemoryMirrorWriter()
+    again.items.update(mirror.items)  # the rows of the build before are still in the store
+    await test_pages.build_view(view, again)
+    assert sorted(sk for _pk, sk in again.items if sk.endswith("#STOCK")) == stock_keys  # no site was skipped
+    assert all(drill(again, sk)["available"] is False for sk in stock_keys)  # the old ones are not left as current
+    assert any(sk == "SITES" for _pk, sk in again.items)  # and the build went on to its end
+
+
+async def test_a_test_companys_stalled_drill_down_holds_back_no_page_and_not_the_site_list(monkeypatch):
+    import asyncio
+
+    from app.services.teams import stock_extra
+
+    events: list[str] = []
+
+    class Recording(InMemoryMirrorWriter):
+        async def put(self, envelope):
+            events.append(envelope.sk)
+            return await super().put(envelope)
+
+    async def stalled(*_args, **_kwargs):
+        events.append("drill-down starts")
+        await asyncio.sleep(3600)
+
+    await _switch("802")
+    await test_pages.wait_for_builds()
+    monkeypatch.setattr(stock_extra, "compute", stalled)
+    monkeypatch.setattr(stock_extra, "EXTRA_SECONDS", 0.05)
+    await asyncio.wait_for(test_pages.build_view(test_store.TestView(TEST, "802"), Recording()), timeout=20)
+    first_drill_down = events.index("drill-down starts")
+    pages = [at for at, event in enumerate(events) if event.endswith("#STOCK")]
+    assert len(pages) >= 2 and max(pages) < first_drill_down
+    assert events.index("SITES") < first_drill_down
