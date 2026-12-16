@@ -490,32 +490,12 @@ async def compute(db: AsyncSession, customer_code: str, site: Site | None = None
     })
 
 
-async def _write_extra(mirror: MirrorWriter, tracker: ChangeTracker | None, reader, code: str, site: Site | None, *,
-                       company: str | None, now: float, with_plain: bool = True) -> None:
-    """Write the drill-down row beside a page row that is already written (chunk 349). It is
-    optional: a failed or stalled read, or a row the store refuses, ends as the small row that says
-    the drill-downs are not available, so an earlier pass's are never left looking current, and
-    nothing here raises.
-
-    (healthy) -> the row ; (the read fails, stalls, or the row is refused) -> available: false
-    """
-    from app.services.teams import stock_extra  # it reads through this module, so it is imported late
-
-    extra = await stock_extra.compute_or_unavailable(reader, code, site)
-    for payload in (extra, stock_extra.unavailable(site, datetime.now(timezone.utc), "the drill-downs could not be stored")):
-        try:
-            await write_company_row(mirror, tracker, stock_extra.ROW_TYPE, code, site_id=payload["site_id"],
-                                    company=company, payload=payload, as_of=payload["as_of"], now=now,
-                                    with_plain=with_plain)
-            return
-        except Exception:
-            logger.exception("teams.stock_extra_write_failed customer=%s site=%s", code, payload["site_id"])
-
-
 async def sweep_once(mirror: MirrorWriter, *, only: list[str] | None = None, tracker: ChangeTracker | None = None,
                      max_sites: int = 3, session_factory=None) -> list[str]:
     """Mirror the Stock page's rows (the whole customer and each active site) for every bound,
-    enabled customer, or `only`; the codes written. One failure skips that customer.
+    enabled customer, or `only`; the codes written. One failure skips that customer. The page's
+    drill-downs are not built here: they are optional, so they have a sweep and a loop of their own
+    (stock_extra.sweep_once, chunk 353) and can hold back no page of any customer.
 
     (acme with sites BRI, LON) -> SITE#all#STOCK, SITE#BRI#STOCK, SITE#LON#STOCK ; (mirror down) -> []
     """
@@ -538,12 +518,6 @@ async def sweep_once(mirror: MirrorWriter, *, only: list[str] | None = None, tra
                         await write_company_row(mirror, tracker, ROW_TYPE, code, site_id=row["site_id"],
                                                 company=scoped_data.company_of(reader), payload=row,
                                                 as_of=row["as_of"], now=stamp)
-                # chunk 352: the drill-downs only after every page row is out, so one that stalls
-                # holds back no page, of this site or the next
-                for site in targets:
-                    async with company_reader(db, code, site=site, session_factory=factory) as reader:
-                        await _write_extra(mirror, tracker, reader, code, site, company=scoped_data.company_of(reader),
-                                           now=datetime.now(timezone.utc).timestamp())
                 written.append(code)
             except Exception:
                 logger.exception("teams.stock_page_failed customer=%s", code)

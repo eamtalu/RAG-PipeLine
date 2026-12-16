@@ -62,11 +62,20 @@ def payload_digest(payload: dict) -> str:
 
 
 class ChangeTracker:
-    """Remembers what was last written per key, so an unchanged row is skipped until it is old."""
+    """Remembers what was last written per key, so an unchanged row is skipped until it is old,
+    and for a versioned row which version has had its say, so an older one cannot follow it."""
 
     def __init__(self, *, max_age_seconds: float):
         self._max_age = max_age_seconds
         self._last: dict[tuple[str, str], tuple[str, float]] = {}
+        self._settled: dict[tuple[str, str], int] = {}
+        #: The writes of a row that are under way, and the rows where two of them met
+        self._under_way: dict[tuple[str, str], int] = {}
+        self._met: set[tuple[str, str]] = set()
+
+    @property
+    def max_age_seconds(self) -> float:
+        return self._max_age
 
     def should_write(self, key: tuple[str, str], digest: str, *, now: float) -> bool:
         """Whether this payload must go out: new, changed, or written too long ago.
@@ -81,6 +90,53 @@ class ChangeTracker:
 
     def wrote(self, key: tuple[str, str], digest: str, *, now: float) -> None:
         self._last[key] = (digest, now)
+
+    def forget(self, key: tuple[str, str]) -> None:
+        """Stop trusting what is remembered for a row, so its next payload is written whatever it is."""
+        self._last.pop(key, None)
+
+    def begin(self, key: tuple[str, str]) -> None:
+        """Note that a write of this row starts, and stop trusting what is remembered for it: from
+        here the store may hold the new payload whether or not an answer ever comes back."""
+        if self._under_way.get(key, 0) > 0:
+            self._met.add(key)
+        self._under_way[key] = self._under_way.get(key, 0) + 1
+        self.forget(key)
+
+    def end(self, key: tuple[str, str], digest: str | None, *, now: float) -> None:
+        """Note that a write of this row is over; `digest` is what the store confirmed, None when
+        it confirmed nothing. The digest is remembered only when no other write of the row was
+        under way at any time in between: two writes can be answered in the other order than the
+        store saved them, so after they met, nothing is known and the next payload is written.
+
+        >>> t = ChangeTracker(max_age_seconds=60); k = ("p", "s")
+        >>> t.begin(k); t.end(k, "a", now=0); t.should_write(k, "a", now=1)
+        False
+        >>> t.begin(k); t.begin(k); t.end(k, "b", now=2); t.end(k, "a", now=3); t.should_write(k, "a", now=4)
+        True
+        """
+        self._under_way[key] = max(self._under_way.get(key, 0) - 1, 0)
+        if self._under_way[key] > 0:
+            return
+        del self._under_way[key]
+        was_alone = key not in self._met
+        self._met.discard(key)
+        if was_alone and digest is not None:
+            self._last[key] = (digest, now)
+
+    def is_overtaken(self, key: tuple[str, str], version: int) -> bool:
+        """Whether a newer version of this row has already had its say, written or left as it was.
+
+        >>> t = ChangeTracker(max_age_seconds=60); t.settle(("p", "s"), 7)
+        >>> t.is_overtaken(("p", "s"), 6), t.is_overtaken(("p", "s"), 7), t.is_overtaken(("p", "s"), 0)
+        (True, False, False)
+        """
+        return 0 < version < self._settled.get(key, 0)
+
+    def settle(self, key: tuple[str, str], version: int) -> None:
+        """Note that this version of the row is what the store should hold, written or unchanged."""
+        if version > self._settled.get(key, 0):
+            self._settled[key] = version
 
 
 class DynamoMirrorWriter:
@@ -139,14 +195,49 @@ async def write_if_changed(writer: MirrorWriter, tracker: ChangeTracker | None, 
     """
     key = (env.pk, env.sk)
     digest = payload_digest(json.loads(env.payload_json))
+    # Step 1: A versioned row that a newer version has already settled is dropped. The store's own
+    # check cannot do this alone: the newer version may have found the row unchanged and written
+    # nothing, so the store still holds an older stamp and would take this one (chunk 353, tenth review)
+    if tracker is not None and tracker.is_overtaken(key, env.source_version):
+        return False
     if tracker is not None and not tracker.should_write(key, digest, now=now):
+        tracker.settle(key, env.source_version)
         return False
-    # a versioned row refused as older is not written, so the tracker must not remember it
-    if await writer.put(env) is False:
-        return False
-    if tracker is not None:
-        tracker.wrote(key, digest, now=now)
-    return True
+    if tracker is None:
+        return await writer.put(env) is not False
+    # Step 2: The request gets a life of its own. The store's write runs in a thread, so a caller
+    # that is stopped or times out does not stop it (eighth review): the request is counted as under
+    # way until the store itself has finished with it, not until its caller has (twelfth review),
+    # because only then is it known that it can no longer change what the store holds
+    tracker.begin(key)
+    request = asyncio.ensure_future(_put_and_note(writer, tracker, env, key, digest, now))
+    try:
+        return await asyncio.shield(request)
+    except asyncio.CancelledError:
+        # nobody waits for the answer any more: take its error, if it has one, so it is not lost loudly
+        request.add_done_callback(lambda done: done.cancelled() or done.exception())
+        raise
+
+
+async def _put_and_note(writer: MirrorWriter, tracker: ChangeTracker, env: MirrorEnvelope, key: tuple[str, str],
+                        digest: str, now: float) -> bool:
+    """Send one row to the store and tell the tracker how it ended; whether it was written. The
+    row was forgotten as the write began (`begin`), and is remembered again only when the store
+    has answered and no other write of the row was under way meanwhile, because two writes can be
+    answered in the other order than they were saved (eleventh review).
+
+    (the store takes it) -> True, remembered ; (refused as older, or the store fails) -> not remembered
+    """
+    confirmed = None
+    try:
+        # a versioned row refused as older is not written, so it must not be remembered
+        if await writer.put(env) is False:
+            return False
+        confirmed = digest
+        tracker.settle(key, env.source_version)
+        return True
+    finally:
+        tracker.end(key, confirmed, now=now)
 
 
 def build_mirror_writer_from_settings() -> MirrorWriter | None:

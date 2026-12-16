@@ -26,7 +26,7 @@ import time
 from datetime import datetime, timezone
 
 from app.services.checks import site_checks
-from app.services.teams import all_sites, home_snapshot, releases_detail, stock_page
+from app.services.teams import all_sites, home_snapshot, releases_detail, stock_extra, stock_page
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, envelope, write_company_row, write_if_changed
 from app.services.teams.sites import ALL_SITES_ID, company_reader, list_sites
 from app.services.test_mode.store import TestView, active_views, is_watched
@@ -135,6 +135,7 @@ async def build_view(view: TestView, mirror: MirrorWriter, *, tracker: ChangeTra
     async with factory() as db:
         await _build(db, view, mirror, tracker, factory, max_sites=max_sites, target=target,
                      share_limit=share_limit)
+        await _build_extras(db, view, mirror, factory, max_sites=max_sites)
 
 
 async def build_landing(view: TestView, mirror: MirrorWriter, *, site_id: str | None,
@@ -260,13 +261,19 @@ async def _rest(view: TestView, mirror: MirrorWriter, *, landed_on: str, max_sit
         # Step 1: Fresh only when every page was written, so a stopped or failed build is built again
         _built_at[key] = _clock()
         outcome = "built"
+        # Step 2: The Stock drill-downs last and after the company is marked built (chunk 353): they
+        # are optional, so the person who switched sees them at once when they work, and nothing
+        # waits for them when they do not
+        async with factory() as db:
+            await _build_extras(db, view, mirror, factory, max_sites=max_sites)
     except asyncio.CancelledError:
-        outcome = "stopped"
+        # stopped during the drill-downs, the pages are all there: it stays "built"
+        outcome = "stopped" if outcome == "failed" else outcome
         raise
     except Exception:
         logger.exception("test_mode.rest_failed space=%s company=%s", view.space, view.company)
     finally:
-        # Step 2: Let go of the company, unless a newer build of it has already taken the slot
+        # Step 3: Let go of the company, unless a newer build of it has already taken the slot
         if _rest_tasks.get(key) is asyncio.current_task():
             del _rest_tasks[key]
         logger.info("test_mode.rest_done space=%s company=%s outcome=%s ms=%d", view.space, view.company,
@@ -325,11 +332,38 @@ async def _build(db, view: TestView, mirror: MirrorWriter, tracker: ChangeTracke
     await write_if_changed(mirror, tracker, envelope("sites", view.space, payload=listing,
                                                      as_of=datetime.now(timezone.utc).isoformat(), now=stamp),
                            now=stamp)
-    # Step 3: The Stock page's drill-downs after everything a page needs (chunk 352). They are
-    # optional: one that fails or stalls leaves the row that says so, never an earlier build's
-    # looking current, and holds back no page and not the site list
-    for site in [None, *sites]:
+
+
+async def _build_extras(db, view: TestView, mirror: MirrorWriter, factory, *, max_sites: int) -> None:
+    """One test company's Stock drill-downs, for the whole company and each site. Optional, so
+    never part of `_build`: a drill-down that fails or stalls leaves the row that says so
+    (stock_extra.write_row never raises) and holds back no page and not the site list.
+
+    (acme-test 940, sites BIC and LON) -> CO#940#SITE#all|BIC|LON#STOCKEXTRA
+    """
+    for site in [None, *(await list_sites(db, view.space))[:max_sites]]:
         await asyncio.sleep(0)
         async with company_reader(db, view.space, site=site, session_factory=factory, company=view.company) as reader:
-            await stock_page._write_extra(mirror, tracker, reader, view.space, site, company=view.company, now=stamp,
-                                          with_plain=False)
+            await stock_extra.write_row(mirror, reader, view.space, site, company=view.company, with_plain=False)
+
+
+async def sweep_extras(mirror: MirrorWriter, *, max_sites: int = 3, session_factory=None) -> list[tuple[str, str]]:
+    """Build the Stock drill-downs of every test company someone is in Test on; the (space, company)
+    done. Run by the drill-downs' own loop (chunk 353), never by the minute sweep, so a slow
+    drill-down of one test company delays no page of another, nor Overview's minute.
+
+    (nobody in Test) -> [] ; (one Admin on acme-test 940) -> [("acme-test", "940")]
+    """
+    from app.config.database import async_session
+
+    factory = session_factory or async_session
+    done: list[tuple[str, str]] = []
+    async with factory() as db:
+        for view in sorted({view for _live, view in await active_views(db)}, key=lambda v: (v.space, v.company)):
+            try:
+                await _build_extras(db, view, mirror, factory, max_sites=max_sites)
+                done.append((view.space, view.company))
+            except Exception:
+                logger.exception("test_mode.extras_failed space=%s company=%s", view.space, view.company)
+                await db.rollback()
+    return done

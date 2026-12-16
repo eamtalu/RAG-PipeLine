@@ -23,10 +23,12 @@ from zoneinfo import ZoneInfo
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.persistence.repositories.customer_repository import get_customer_timezone
-from app.services.advisories import level_settings, levels
+from app.services.advisories import levels
 from app.services.advisories.agents import stock as stock_agent
+from app.services import scoped_data
 from app.services.teams import stock_page, stock_stats as ss
-from app.services.teams.sites import ALL_SITES_ID, Site
+from app.services.teams.mirror import ChangeTracker, MirrorWriter, write_company_row
+from app.services.teams.sites import ALL_SITES_ID, Site, company_reader, list_sites
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +44,40 @@ LINES_PER_ORDER = 10
 REFUSAL_CHARS = 200
 #: How long one drill-down row may take before it is given up for this pass (live Brighton: 4.5 s).
 EXTRA_SECONDS = 45.0
+#: How often the drill-downs are rebuilt, how long an unchanged row may be left unwritten, and how
+#: long a stored row may be trusted (chunk 353). The three belong together: a healthy row is written
+#: again within SKIP_SECONDS plus one pass, so a row older than FRESH_SECONDS was not replaced by
+#: three passes in a row, and the edge hides it. The row carries FRESH_SECONDS itself.
+PASS_SECONDS = 300.0
+SKIP_SECONDS = 1800.0
+FRESH_SECONDS = int(SKIP_SECONDS + 3 * PASS_SECONDS)
+#: What every writer of a drill-down row last stored, so "unchanged" is judged against the store.
+#: One memory for all of them (the scheduled pass, a switch's build): with one each, a pass would
+#: skip figures equal to its own last write although another writer had since stored the row that
+#: says "not available". The consumer is one process, so memory is the right place.
+_writes = ChangeTracker(max_age_seconds=SKIP_SECONDS)
+
+
+_last_stamp = 0
+
+
+def _next_stamp() -> int:
+    """A number for one build of one row, larger than every one given before: the clock in
+    microseconds, or one more than the last when the clock has not moved (or went back). Two
+    builds started in the same instant are still told apart, and the later one wins in the store.
+
+    >>> first = _next_stamp(); _next_stamp() > first
+    True
+    """
+    global _last_stamp
+    _last_stamp = max(int(datetime.now(timezone.utc).timestamp() * 1_000_000), _last_stamp + 1)
+    return _last_stamp
+
+
+def forget_writes() -> None:
+    """Forget what was stored, as after a restart (tests, which each start with an empty store)."""
+    global _writes
+    _writes = ChangeTracker(max_age_seconds=SKIP_SECONDS)
 RECEIPT_KEYS = ("OrderNumber", "OrderLine", "SupplierNumber", "Quantity", "PurchaseOrderUoM", "LotNumber", "ExpiryDate",
                 "Location", "EmployeeName")
 
@@ -264,3 +300,61 @@ async def compute_or_unavailable(db: AsyncSession, customer_code: str, site: Sit
             logger.warning("teams.stock_extra_rollback_failed customer=%s", customer_code, exc_info=True)
         note = "the drill-downs took too long" if isinstance(error, asyncio.TimeoutError) else "the drill-downs could not be read"
         return unavailable(site, datetime.now(timezone.utc), note)
+
+
+async def write_row(mirror: MirrorWriter, reader, customer_code: str, site: Site | None, *,
+                    company: str | None, with_plain: bool = True) -> bool:
+    """Build and store one drill-down row; whether the store now holds this pass's row. It never
+    raises: a failed or stalled read is stored as the row that says so, and when the store takes
+    neither, the row of an earlier pass is left to run out, because every row says how long it may
+    be trusted. An unchanged row is left alone for SKIP_SECONDS, judged by the one shared memory,
+    and a row is never written over one whose build started later.
+
+    (healthy) -> the row, True ; (the read fails) -> available: false, True ; (the store refuses both) -> False
+    """
+    # Step 1: Stamp the row as this build starts, before anything is read. The store takes a row
+    # only over an older stamp of another build (DynamoDB checks it itself), and the shared memory
+    # drops a row once a later build has settled, so a build that started earlier, however late its
+    # write lands or its read fails, cannot replace what a later build stored or left unchanged
+    stamp = _next_stamp()
+    extra = await compute_or_unavailable(reader, customer_code, site)
+    # Step 2: The row, or failing that the small row that says the drill-downs are not available
+    for payload in (extra, unavailable(site, datetime.now(timezone.utc), "the drill-downs could not be stored")):
+        try:
+            await write_company_row(mirror, _writes, ROW_TYPE, customer_code, site_id=payload["site_id"],
+                                    company=company, payload={**payload, "fresh_for_seconds": FRESH_SECONDS},
+                                    as_of=payload["as_of"], now=datetime.now(timezone.utc).timestamp(),
+                                    with_plain=with_plain, source_version=stamp)
+            return True
+        except Exception:
+            logger.exception("teams.stock_extra_write_failed customer=%s site=%s", customer_code, payload["site_id"])
+    return False
+
+
+async def sweep_once(mirror: MirrorWriter, *, only: list[str] | None = None, max_sites: int = 3,
+                     session_factory=None) -> list[str]:
+    """Mirror the Stock page's drill-down rows (the whole customer and each active site) for every
+    bound, enabled customer, or `only`; the codes done. Apart from the Stock page's own sweep, so
+    no drill-down, however slow, is ever ahead of a page.
+
+    (acme with sites BRI, LON) -> SITE#all#STOCKEXTRA, SITE#BRI#STOCKEXTRA, SITE#LON#STOCKEXTRA
+    """
+    from app.config.database import async_session
+    from app.persistence.repositories.teams_repository import TeamsBindingRepository
+
+    factory = session_factory or async_session
+    done: list[str] = []
+    async with factory() as db:
+        codes = list(only) if only is not None else sorted(
+            {b.customer_code for b in await TeamsBindingRepository(db).list_all() if b.enabled})
+        for code in codes:
+            try:
+                for site in [None, *(await list_sites(db, code))[:max_sites]]:
+                    # a site's row is read inside that site's own scope, never across companies
+                    async with company_reader(db, code, site=site, session_factory=factory) as reader:
+                        await write_row(mirror, reader, code, site, company=scoped_data.company_of(reader))
+                done.append(code)
+            except Exception:
+                logger.exception("teams.stock_extra_sweep_failed customer=%s", code)
+                await db.rollback()
+    return done

@@ -147,3 +147,12 @@ def source_still_kept(monkeypatch):
     """
     monkeypatch.setattr(settings, "log_partition_retention_days", 100_000)
 
+
+@pytest.fixture(autouse=True)
+def _empty_stock_drill_down_memory():
+    """The Stock drill-downs remember what every writer last stored (chunk 353), in the process.
+    A test starts with an empty store, so it must start with an empty memory too, or its first
+    write would be skipped as unchanged."""
+    from app.services.teams import stock_extra
+
+    stock_extra.forget_writes()
