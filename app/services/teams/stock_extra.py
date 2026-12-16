@@ -58,6 +58,22 @@ FRESH_SECONDS = int(SKIP_SECONDS + 3 * PASS_SECONDS)
 _writes = ChangeTracker(max_age_seconds=SKIP_SECONDS)
 
 
+_last_stamp = 0
+
+
+def _next_stamp() -> int:
+    """A number for one build of one row, larger than every one given before: the clock in
+    microseconds, or one more than the last when the clock has not moved (or went back). Two
+    builds started in the same instant are still told apart, and the later one wins in the store.
+
+    >>> first = _next_stamp(); _next_stamp() > first
+    True
+    """
+    global _last_stamp
+    _last_stamp = max(int(datetime.now(timezone.utc).timestamp() * 1_000_000), _last_stamp + 1)
+    return _last_stamp
+
+
 def forget_writes() -> None:
     """Forget what was stored, as after a restart (tests, which each start with an empty store)."""
     global _writes
@@ -296,11 +312,11 @@ async def write_row(mirror: MirrorWriter, reader, customer_code: str, site: Site
 
     (healthy) -> the row, True ; (the read fails) -> available: false, True ; (the store refuses both) -> False
     """
-    # Step 1: Stamp the row with the moment this build starts, before anything is read. The store
-    # takes a row only over an older or equal stamp (DynamoDB checks it itself), so a write that
-    # lands late, from a build that was stopped while the write was on its way, cannot replace the
-    # row of a build that started after it
-    started_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    # Step 1: Stamp the row as this build starts, before anything is read. The store takes a row
+    # only over an older stamp of another build (DynamoDB checks it itself), and the shared memory
+    # drops a row once a later build has settled, so a build that started earlier, however late its
+    # write lands or its read fails, cannot replace what a later build stored or left unchanged
+    stamp = _next_stamp()
     extra = await compute_or_unavailable(reader, customer_code, site)
     # Step 2: The row, or failing that the small row that says the drill-downs are not available
     for payload in (extra, unavailable(site, datetime.now(timezone.utc), "the drill-downs could not be stored")):
@@ -308,7 +324,7 @@ async def write_row(mirror: MirrorWriter, reader, customer_code: str, site: Site
             await write_company_row(mirror, _writes, ROW_TYPE, customer_code, site_id=payload["site_id"],
                                     company=company, payload={**payload, "fresh_for_seconds": FRESH_SECONDS},
                                     as_of=payload["as_of"], now=datetime.now(timezone.utc).timestamp(),
-                                    with_plain=with_plain, source_version=started_ms)
+                                    with_plain=with_plain, source_version=stamp)
             return True
         except Exception:
             logger.exception("teams.stock_extra_write_failed customer=%s site=%s", customer_code, payload["site_id"])

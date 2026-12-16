@@ -195,31 +195,50 @@ async def test_a_write_whose_answer_never_arrives_is_not_remembered_as_what_the_
     assert await write_if_changed(mirror, tracker, row(good), now=1900) is False  # and then it rests
 
 
-async def test_the_store_keeps_the_drill_downs_of_the_build_that_started_later(monkeypatch):
-    # ninth review: the live sweep's rows carry the same stamp as the test companies' do
-    clock = {"now": datetime(2026, 12, 16, 9, 5, tzinfo=timezone.utc)}
+async def test_every_build_of_the_live_sweep_carries_a_larger_stamp_even_when_the_clock_stands_still(monkeypatch):
+    # ninth and tenth reviews: the live sweep's rows carry the same stamp as the test companies' do
+    from app.services.teams.mirror import ChangeTracker, envelope, write_if_changed
 
-    class Clock(datetime):
+    instant = datetime(2026, 12, 16, 9, 5, tzinfo=timezone.utc)
+
+    class Frozen(datetime):
         @classmethod
         def now(cls, tz=None):
-            return clock["now"]
+            return instant
+
+    seen = []
 
     async def extra(_db, _code, site=None, **_kw):
-        return {"available": True, "as_of": clock["now"].isoformat(), "site_id": site.site_id if site else "all",
-                "built_at": clock["now"].isoformat()}
+        return {"available": True, "as_of": "x", "site_id": site.site_id if site else "all", "build": len(seen)}
 
-    monkeypatch.setattr(stock_extra, "datetime", Clock)
+    monkeypatch.setattr(stock_extra, "datetime", Frozen)
     monkeypatch.setattr(stock_extra, "compute", extra)
     await _enable("701")
     mirror = InMemoryMirrorWriter()
-    await stock_extra.sweep_once(mirror, only=[CC])
-    row = mirror.items[(PK, "CO#701#SITE#AAA#STOCKEXTRA")]
-    assert row.source_version == int(clock["now"].timestamp() * 1000)
-    # a build that started five minutes earlier lands afterwards: the store refuses it, without an error
-    clock["now"] = datetime(2026, 12, 16, 9, 0, tzinfo=timezone.utc)
-    assert await stock_extra.sweep_once(mirror, only=[CC]) == [CC]
-    assert json.loads(mirror.items[(PK, "CO#701#SITE#AAA#STOCKEXTRA")].payload_json)["built_at"][11:16] == "09:05"
-    # and the next build after that is written as usual
-    clock["now"] = datetime(2026, 12, 16, 9, 10, tzinfo=timezone.utc)
-    await stock_extra.sweep_once(mirror, only=[CC])
-    assert json.loads(mirror.items[(PK, "CO#701#SITE#AAA#STOCKEXTRA")].payload_json)["built_at"][11:16] == "09:10"
+    for _ in range(3):
+        await stock_extra.sweep_once(mirror, only=[CC])
+        seen.append(mirror.items[(PK, "CO#701#SITE#AAA#STOCKEXTRA")].source_version)
+    assert seen[0] >= int(instant.timestamp() * 1_000_000) and seen[0] < seen[1] < seen[2]
+    # a row with the first build's stamp, landing now, is refused by the store without an error
+    old = envelope("site_stock_extra", CC, site_id="AAA", company_id="701", payload={"available": False},
+                   as_of="x", now=1, source_version=seen[0])
+    assert await write_if_changed(mirror, ChangeTracker(max_age_seconds=1800), old, now=1) is False
+    assert json.loads(mirror.items[(PK, "CO#701#SITE#AAA#STOCKEXTRA")].payload_json)["available"] is True
+
+
+async def test_a_version_that_a_newer_one_has_settled_is_dropped_even_if_the_newer_wrote_nothing():
+    # tenth review, the unit under the test-mode case
+    from app.services.teams.mirror import ChangeTracker, envelope, write_if_changed
+
+    def row(payload, version):
+        return envelope("site_stock_extra", CC, site_id="AAA", payload=payload, as_of="x", now=1000,
+                        source_version=version)
+
+    mirror, tracker = InMemoryMirrorWriter(), ChangeTracker(max_age_seconds=1800)
+    good, marker = {"available": True, "n": 1}, {"available": False}
+    assert await write_if_changed(mirror, tracker, row(good, 10), now=1000) is True
+    assert await write_if_changed(mirror, tracker, row(good, 30), now=1300) is False  # unchanged: nothing written
+    assert mirror.items[(PK, "SITE#AAA#STOCKEXTRA")].source_version == 10  # the store never saw 30
+    assert await write_if_changed(mirror, tracker, row(marker, 20), now=1310) is False  # older than 30: dropped
+    assert json.loads(mirror.items[(PK, "SITE#AAA#STOCKEXTRA")].payload_json) == good
+    assert await write_if_changed(mirror, tracker, row(marker, 40), now=1320) is True  # a newer failure is stored

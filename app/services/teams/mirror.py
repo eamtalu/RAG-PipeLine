@@ -62,11 +62,13 @@ def payload_digest(payload: dict) -> str:
 
 
 class ChangeTracker:
-    """Remembers what was last written per key, so an unchanged row is skipped until it is old."""
+    """Remembers what was last written per key, so an unchanged row is skipped until it is old,
+    and for a versioned row which version has had its say, so an older one cannot follow it."""
 
     def __init__(self, *, max_age_seconds: float):
         self._max_age = max_age_seconds
         self._last: dict[tuple[str, str], tuple[str, float]] = {}
+        self._settled: dict[tuple[str, str], int] = {}
 
     @property
     def max_age_seconds(self) -> float:
@@ -89,6 +91,20 @@ class ChangeTracker:
     def forget(self, key: tuple[str, str]) -> None:
         """Stop trusting what is remembered for a row, so its next payload is written whatever it is."""
         self._last.pop(key, None)
+
+    def is_overtaken(self, key: tuple[str, str], version: int) -> bool:
+        """Whether a newer version of this row has already had its say, written or left as it was.
+
+        >>> t = ChangeTracker(max_age_seconds=60); t.settle(("p", "s"), 7)
+        >>> t.is_overtaken(("p", "s"), 6), t.is_overtaken(("p", "s"), 7), t.is_overtaken(("p", "s"), 0)
+        (True, False, False)
+        """
+        return 0 < version < self._settled.get(key, 0)
+
+    def settle(self, key: tuple[str, str], version: int) -> None:
+        """Note that this version of the row is what the store should hold, written or unchanged."""
+        if version > self._settled.get(key, 0):
+            self._settled[key] = version
 
 
 class DynamoMirrorWriter:
@@ -147,19 +163,26 @@ async def write_if_changed(writer: MirrorWriter, tracker: ChangeTracker | None, 
     """
     key = (env.pk, env.sk)
     digest = payload_digest(json.loads(env.payload_json))
-    if tracker is not None and not tracker.should_write(key, digest, now=now):
+    # Step 1: A versioned row that a newer version has already settled is dropped. The store's own
+    # check cannot do this alone: the newer version may have found the row unchanged and written
+    # nothing, so the store still holds an older stamp and would take this one (chunk 353, tenth review)
+    if tracker is not None and tracker.is_overtaken(key, env.source_version):
         return False
-    # Step 1: From here the store may hold this payload whether or not we hear back: the write runs
-    # in a thread, so a caller that is stopped or times out does not stop it (chunk 353, eighth
-    # review). Forget the row first, otherwise the next pass would compare against a memory the
-    # store no longer matches and skip the figures that should replace it
+    if tracker is not None and not tracker.should_write(key, digest, now=now):
+        tracker.settle(key, env.source_version)
+        return False
+    # Step 2: From here the store may hold this payload whether or not we hear back: the write runs
+    # in a thread, so a caller that is stopped or times out does not stop it (eighth review).
+    # Forget the row first, otherwise the next pass would compare against a memory the store no
+    # longer matches and skip the figures that should replace it
     if tracker is not None:
         tracker.forget(key)
-    # Step 2: A versioned row refused as older is not written, so the tracker must not remember it
+    # Step 3: A versioned row refused as older is not written, so the tracker must not remember it
     if await writer.put(env) is False:
         return False
     if tracker is not None:
         tracker.wrote(key, digest, now=now)
+        tracker.settle(key, env.source_version)
     return True
 
 
