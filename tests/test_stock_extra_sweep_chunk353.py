@@ -242,3 +242,76 @@ async def test_a_version_that_a_newer_one_has_settled_is_dropped_even_if_the_new
     assert await write_if_changed(mirror, tracker, row(marker, 20), now=1310) is False  # older than 30: dropped
     assert json.loads(mirror.items[(PK, "SITE#AAA#STOCKEXTRA")].payload_json) == good
     assert await write_if_changed(mirror, tracker, row(marker, 40), now=1320) is True  # a newer failure is stored
+
+
+class AnswersLate(InMemoryMirrorWriter):
+    """A store that saves every row at once but, while told to, keeps its answer back: the row
+    is in the store, and the writer hears of it only when the test lets the answer go."""
+
+    def __init__(self):
+        super().__init__()
+        self.is_keeping_answers, self.let_go, self.saved = False, asyncio.Event(), asyncio.Event()
+
+    async def put(self, envelope):
+        stored = await super().put(envelope)
+        if self.is_keeping_answers:
+            self.saved.set()
+            await self.let_go.wait()
+        return stored
+
+
+async def test_answers_that_arrive_out_of_order_do_not_leave_the_memory_believing_the_older_row():
+    # eleventh review, 16 Dec 2026: the store saved a healthy row, then a newer "not available"
+    # row, but answered for the healthy one last. The memory of writes then held the healthy
+    # figures while the store held the marker, and the next healthy pass skipped as unchanged.
+    from app.services.teams.mirror import ChangeTracker, envelope, write_if_changed
+
+    def row(payload, version):
+        return envelope("site_stock_extra", CC, site_id="AAA", payload=payload, as_of="x", now=1000,
+                        source_version=version)
+
+    mirror, tracker = AnswersLate(), ChangeTracker(max_age_seconds=1800)
+    good, marker = {"available": True, "n": 1}, {"available": False}
+    held = lambda: json.loads(mirror.items[(PK, "SITE#AAA#STOCKEXTRA")].payload_json)  # noqa: E731
+    # 1. the older healthy row is saved; its answer is kept back
+    mirror.is_keeping_answers = True
+    older = asyncio.create_task(write_if_changed(mirror, tracker, row(good, 10), now=1000))
+    await asyncio.wait_for(mirror.saved.wait(), timeout=5)
+    # 2. the newer marker is saved and answered
+    mirror.is_keeping_answers = False
+    assert await write_if_changed(mirror, tracker, row(marker, 20), now=1001) is True
+    assert held() == marker
+    # 3. only now does the older answer arrive
+    mirror.let_go.set()
+    assert await older is True
+    # 4. the next healthy pass has the very figures of step 1: it must still replace the marker
+    assert await write_if_changed(mirror, tracker, row(good, 30), now=1300) is True
+    assert held() == good
+    assert await write_if_changed(mirror, tracker, row(good, 40), now=1600) is False  # and then it rests
+
+
+async def test_a_healthy_pass_replaces_a_marker_whose_answer_overtook_an_older_healthy_write(monkeypatch):
+    # the same, through the sweep that writes the live rows
+    async def healthy(_db, _code, site=None, **_kw):
+        return {"available": True, "as_of": "x", "site_id": site.site_id if site else "all", "n": 1}
+
+    async def broken(*_args, **_kwargs):
+        raise RuntimeError("the drill-down read failed")
+
+    state = lambda: {json.loads(env.payload_json)["available"]  # noqa: E731
+                     for (_pk, sk), env in mirror.items.items() if sk.endswith("#STOCKEXTRA")}
+    await _enable("701")
+    mirror = AnswersLate()
+    monkeypatch.setattr(stock_extra, "compute", healthy)
+    mirror.is_keeping_answers = True
+    older = asyncio.create_task(stock_extra.sweep_once(mirror, only=[CC]))  # stops at its first row's answer
+    await asyncio.wait_for(mirror.saved.wait(), timeout=10)
+    mirror.is_keeping_answers = False
+    monkeypatch.setattr(stock_extra, "compute", broken)
+    await stock_extra.sweep_once(mirror, only=[CC])  # the newer pass: "not available", saved and answered
+    assert state() == {False}
+    mirror.let_go.set()  # the older answer arrives; the older pass then goes on with broken reads
+    await older
+    monkeypatch.setattr(stock_extra, "compute", healthy)
+    await stock_extra.sweep_once(mirror, only=[CC])
+    assert state() == {True}

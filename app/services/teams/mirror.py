@@ -69,6 +69,9 @@ class ChangeTracker:
         self._max_age = max_age_seconds
         self._last: dict[tuple[str, str], tuple[str, float]] = {}
         self._settled: dict[tuple[str, str], int] = {}
+        #: The writes of a row that are under way, and the rows where two of them met
+        self._under_way: dict[tuple[str, str], int] = {}
+        self._met: set[tuple[str, str]] = set()
 
     @property
     def max_age_seconds(self) -> float:
@@ -91,6 +94,35 @@ class ChangeTracker:
     def forget(self, key: tuple[str, str]) -> None:
         """Stop trusting what is remembered for a row, so its next payload is written whatever it is."""
         self._last.pop(key, None)
+
+    def begin(self, key: tuple[str, str]) -> None:
+        """Note that a write of this row starts, and stop trusting what is remembered for it: from
+        here the store may hold the new payload whether or not an answer ever comes back."""
+        if self._under_way.get(key, 0) > 0:
+            self._met.add(key)
+        self._under_way[key] = self._under_way.get(key, 0) + 1
+        self.forget(key)
+
+    def end(self, key: tuple[str, str], digest: str | None, *, now: float) -> None:
+        """Note that a write of this row is over; `digest` is what the store confirmed, None when
+        it confirmed nothing. The digest is remembered only when no other write of the row was
+        under way at any time in between: two writes can be answered in the other order than the
+        store saved them, so after they met, nothing is known and the next payload is written.
+
+        >>> t = ChangeTracker(max_age_seconds=60); k = ("p", "s")
+        >>> t.begin(k); t.end(k, "a", now=0); t.should_write(k, "a", now=1)
+        False
+        >>> t.begin(k); t.begin(k); t.end(k, "b", now=2); t.end(k, "a", now=3); t.should_write(k, "a", now=4)
+        True
+        """
+        self._under_way[key] = max(self._under_way.get(key, 0) - 1, 0)
+        if self._under_way[key] > 0:
+            return
+        del self._under_way[key]
+        was_alone = key not in self._met
+        self._met.discard(key)
+        if was_alone and digest is not None:
+            self._last[key] = (digest, now)
 
     def is_overtaken(self, key: tuple[str, str], version: int) -> bool:
         """Whether a newer version of this row has already had its say, written or left as it was.
@@ -172,18 +204,23 @@ async def write_if_changed(writer: MirrorWriter, tracker: ChangeTracker | None, 
         tracker.settle(key, env.source_version)
         return False
     # Step 2: From here the store may hold this payload whether or not we hear back: the write runs
-    # in a thread, so a caller that is stopped or times out does not stop it (eighth review).
-    # Forget the row first, otherwise the next pass would compare against a memory the store no
-    # longer matches and skip the figures that should replace it
-    if tracker is not None:
-        tracker.forget(key)
-    # Step 3: A versioned row refused as older is not written, so the tracker must not remember it
-    if await writer.put(env) is False:
-        return False
-    if tracker is not None:
-        tracker.wrote(key, digest, now=now)
+    # in a thread, so a caller that is stopped or times out does not stop it (eighth review), and
+    # two writes of one row can be answered in the other order than they were saved (eleventh
+    # review). So the row is forgotten as the write begins, and remembered again only when the store
+    # has answered and no other write of the row was under way meanwhile
+    if tracker is None:
+        return await writer.put(env) is not False
+    confirmed = None
+    tracker.begin(key)
+    try:
+        # Step 3: A versioned row refused as older is not written, so it must not be remembered
+        if await writer.put(env) is False:
+            return False
+        confirmed = digest
         tracker.settle(key, env.source_version)
-    return True
+        return True
+    finally:
+        tracker.end(key, confirmed, now=now)
 
 
 def build_mirror_writer_from_settings() -> MirrorWriter | None:
