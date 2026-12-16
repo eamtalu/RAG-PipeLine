@@ -29,7 +29,7 @@ from app.persistence.repositories.customer_repository import get_customer_timezo
 from app.services import scoped_data
 from app.services.advisories.agents import stock as stock_agent
 from app.services.teams import delivery_stats as ds
-from app.services.teams import stock_page
+from app.services.teams import delivery_explanations, stock_page
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, write_company_row
 from app.services.teams.sites import ALL_SITES_ID, Site, company_reader, list_sites
 
@@ -144,7 +144,13 @@ async def _facts(db: AsyncSession, customer_code: str, site: Site | None, since:
             labels[(r["warehouse"], r["delivery"])] = {
                 "customer": r["CustomerName"].strip(), "route": (r["Route"] or "").strip() or None,
                 "postcode": (r["CustomerPostCode"] or "").strip() or None, "day": _day(r["DepartureDate"])}
-    return {"picks": picks, "loaded": loaded, "labels": labels}, incomplete
+    # Step 3: How many packing photos the warehouse took of each delivery; the pictures themselves
+    # stay on the WMS server, so only their number is known
+    photos: dict[tuple, int] = {}
+    for r in await read("RecordPackingPhoto", ("Filename",)):
+        if r["delivery"]:
+            photos[(r["warehouse"], r["delivery"])] = photos.get((r["warehouse"], r["delivery"]), 0) + 1
+    return {"picks": picks, "loaded": loaded, "labels": labels, "photos": photos}, incomplete
 
 
 async def _deliveries(db: AsyncSession, customer_code: str, site: Site | None, now: datetime, tz: ZoneInfo,
@@ -168,6 +174,18 @@ async def _deliveries(db: AsyncSession, customer_code: str, site: Site | None, n
     today = now.date()
     first = (today - timedelta(days=days - 1)).isoformat()
     rows = [d for d in rows if first <= d["day"] <= today.isoformat()]
+    # Step 3: A delivery a person marked as explained leaves the mismatches and carries its reason
+    # (chunk 358); the reasons are the company's own, as the deliveries are. And every delivery
+    # that is not a short row says how many packing photos the warehouse took of it
+    reasons = await delivery_explanations.explanations_of(customer_code, scoped_data.company_of(db),
+                                                          site.site_id if site else None)
+    for d in rows:
+        if d["state"] == "matched":
+            continue
+        d["packing_photos"] = facts["photos"].get((d["site_id"], d["delivery"]), 0)
+        reason = reasons.get((d["site_id"], d["delivery"]))
+        if reason and d["state"] == "mismatch":
+            d.update(state="explained", explained=reason)
     newest = max((p["at"] for p in facts["picks"]), default=None)
     return rows, incomplete, newest
 
@@ -286,3 +304,24 @@ async def sweep_once(mirror: MirrorWriter, *, only: list[str] | None = None, tra
                                      site.site_id if site else ALL_SITES_ID)
                     await db.rollback()
     return written
+
+
+async def mirror_site(mirror: MirrorWriter, customer_code: str, site_id: str, *, session_factory=None) -> None:
+    """Rewrite the page's row of one site and of the whole customer now, for a change a person
+    just made (a delivery marked as explained), so the page shows it before the next sweep.
+
+    ("acme", "BRI") -> SITE#BRI#DELIVERIES and SITE#all#DELIVERIES written with no tracker
+    """
+    from app.config.database import async_session
+
+    factory = session_factory or async_session
+    async with factory() as db:
+        sites = {s.site_id: s for s in await list_sites(db, customer_code)}
+        for site in (sites.get(site_id), None):
+            if site is None and site_id not in sites and site_id:
+                continue
+            async with company_reader(db, customer_code, site=site, session_factory=factory) as reader:
+                row = await compute(reader, customer_code, site)
+                await write_company_row(mirror, None, ROW_TYPE, customer_code, site_id=row["site_id"],
+                                        company=scoped_data.company_of(reader), payload=row,
+                                        as_of=row["as_of"], now=datetime.now(timezone.utc).timestamp())

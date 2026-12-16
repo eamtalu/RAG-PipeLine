@@ -110,6 +110,10 @@ Row types so far:
   Only Picked and Loaded have a source: every capability is false and the row holds no door figure
   and no money figure; the page draws its own marked examples for those. Counts are order lines;
   quantities are strings in the item's own unit.
+  3.58 (backend chunk 358): a delivery a person marked as explained has state "explained" and
+  explained: {reason, reason_text, note, by, at}; it is not in mismatched, and each window's totals
+  carry explained. Every delivery that is not a short row carries packing_photos, the number of
+  packing photos the warehouse took (the pictures are not kept).
 - site_delivery_customers (step 168, 3.57): 30 days per customer for the one-customer page.
   {as_of, site_id, scope, days, capabilities, incomplete, fresh_for_seconds, customers_total,
   customers: [{customer, routes, postcode, deliveries, mismatched, lines_picked, lines_missing,

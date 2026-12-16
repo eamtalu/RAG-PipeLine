@@ -189,6 +189,7 @@ def totals(deliveries: list[dict]) -> dict:
     return {
         "deliveries": len(deliveries), "mismatched": len(mismatched),
         "waiting": sum(1 for d in deliveries if d["state"] == "waiting"),
+        "explained": sum(1 for d in deliveries if d["state"] == "explained"),
         "lines_picked": sum(d["lines"] for d in deliveries),
         "lines_loaded": sum(d["lines_loaded"] for d in deliveries),
         "lines_missing": sum(d["lines_missing"] for d in deliveries),

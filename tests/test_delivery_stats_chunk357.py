@@ -114,7 +114,7 @@ def test_totals_count_deliveries_lines_and_customers_and_name_the_customer_hit_m
     t = ds.totals(rows)
     assert (t["deliveries"], t["mismatched"], t["lines_picked"], t["lines_loaded"], t["lines_missing"]) == (2, 2, 4, 1, 3)
     assert t["customers_affected"] == 2 and t["top_customer"] == {"name": "Customer B", "times": 1}
-    assert ds.totals([]) == {"deliveries": 0, "mismatched": 0, "waiting": 0, "lines_picked": 0, "lines_loaded": 0,
+    assert ds.totals([]) == {"deliveries": 0, "mismatched": 0, "waiting": 0, "explained": 0, "lines_picked": 0, "lines_loaded": 0,
                              "lines_missing": 0, "customers_affected": 0, "top_customer": None}
 
 

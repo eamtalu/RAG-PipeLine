@@ -1796,7 +1796,9 @@
                 "trigger_switch",
                 "trigger_delete",
                 "stock_levels_set",
-                "stock_levels_reset"
+                "stock_levels_reset",
+                "delivery_explain",
+                "delivery_explain_clear"
               ],
               "title": "Kind",
               "type": "string"
@@ -1957,5 +1959,5 @@
       "type": "object"
     }
   },
-  "revision": "3.57"
+  "revision": "3.58"
 }
