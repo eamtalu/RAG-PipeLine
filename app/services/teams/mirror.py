@@ -203,17 +203,34 @@ async def write_if_changed(writer: MirrorWriter, tracker: ChangeTracker | None, 
     if tracker is not None and not tracker.should_write(key, digest, now=now):
         tracker.settle(key, env.source_version)
         return False
-    # Step 2: From here the store may hold this payload whether or not we hear back: the write runs
-    # in a thread, so a caller that is stopped or times out does not stop it (eighth review), and
-    # two writes of one row can be answered in the other order than they were saved (eleventh
-    # review). So the row is forgotten as the write begins, and remembered again only when the store
-    # has answered and no other write of the row was under way meanwhile
     if tracker is None:
         return await writer.put(env) is not False
-    confirmed = None
+    # Step 2: The request gets a life of its own. The store's write runs in a thread, so a caller
+    # that is stopped or times out does not stop it (eighth review): the request is counted as under
+    # way until the store itself has finished with it, not until its caller has (twelfth review),
+    # because only then is it known that it can no longer change what the store holds
     tracker.begin(key)
+    request = asyncio.ensure_future(_put_and_note(writer, tracker, env, key, digest, now))
     try:
-        # Step 3: A versioned row refused as older is not written, so it must not be remembered
+        return await asyncio.shield(request)
+    except asyncio.CancelledError:
+        # nobody waits for the answer any more: take its error, if it has one, so it is not lost loudly
+        request.add_done_callback(lambda done: done.cancelled() or done.exception())
+        raise
+
+
+async def _put_and_note(writer: MirrorWriter, tracker: ChangeTracker, env: MirrorEnvelope, key: tuple[str, str],
+                        digest: str, now: float) -> bool:
+    """Send one row to the store and tell the tracker how it ended; whether it was written. The
+    row was forgotten as the write began (`begin`), and is remembered again only when the store
+    has answered and no other write of the row was under way meanwhile, because two writes can be
+    answered in the other order than they were saved (eleventh review).
+
+    (the store takes it) -> True, remembered ; (refused as older, or the store fails) -> not remembered
+    """
+    confirmed = None
+    try:
+        # a versioned row refused as older is not written, so it must not be remembered
         if await writer.put(env) is False:
             return False
         confirmed = digest

@@ -168,12 +168,14 @@ async def test_a_write_whose_answer_never_arrives_is_not_remembered_as_what_the_
     from app.services.teams.mirror import ChangeTracker, envelope, write_if_changed
 
     class LandsThenHangs(InMemoryMirrorWriter):
-        is_hanging = False
+        def __init__(self):
+            super().__init__()
+            self.is_hanging, self.answer = False, asyncio.Event()
 
         async def put(self, env):
             stored = await super().put(env)
             if self.is_hanging:
-                await asyncio.sleep(3600)
+                await self.answer.wait()
             return stored
 
     def row(payload):
@@ -192,7 +194,13 @@ async def test_a_write_whose_answer_never_arrives_is_not_remembered_as_what_the_
     # the same good figures as at 1000 must go out, although the tracker once wrote exactly these
     assert await write_if_changed(mirror, tracker, row(good), now=1600) is True
     assert json.loads(mirror.items[(PK, "SITE#AAA#STOCKEXTRA")].payload_json) == good
-    assert await write_if_changed(mirror, tracker, row(good), now=1900) is False  # and then it rests
+    # the stopped request is still under way, so nothing is taken for known yet: written again
+    assert await write_if_changed(mirror, tracker, row(good), now=1900) is True
+    # once the store has finished with it and a write has run alone, the row rests
+    mirror.answer.set()
+    await asyncio.sleep(0.05)
+    assert await write_if_changed(mirror, tracker, row(good), now=2200) is True
+    assert await write_if_changed(mirror, tracker, row(good), now=2500) is False
 
 
 async def test_every_build_of_the_live_sweep_carries_a_larger_stamp_even_when_the_clock_stands_still(monkeypatch):
@@ -315,3 +323,60 @@ async def test_a_healthy_pass_replaces_a_marker_whose_answer_overtook_an_older_h
     monkeypatch.setattr(stock_extra, "compute", healthy)
     await stock_extra.sweep_once(mirror, only=[CC])
     assert state() == {True}
+
+
+class LandsOnRelease(InMemoryMirrorWriter):
+    """A store whose held writes are saved only when released, whatever became of the caller:
+    the request goes on in its thread although the task that sent it was stopped."""
+
+    def __init__(self):
+        super().__init__()
+        self.is_holding, self.release, self.sent = False, asyncio.Event(), asyncio.Event()
+
+    async def _request(self, envelope):
+        self.sent.set()
+        await self.release.wait()
+        return await InMemoryMirrorWriter.put(self, envelope)
+
+    async def put(self, envelope):
+        if self.is_holding:
+            return await asyncio.shield(asyncio.ensure_future(self._request(envelope)))
+        return await super().put(envelope)
+
+
+async def test_a_stopped_write_is_still_counted_until_the_store_has_finished_with_it():
+    # twelfth review, 16 Dec 2026: a write whose caller was stopped was no longer counted as under
+    # way, although its request went on. A newer "not available" write, stopped while on its way,
+    # landed after an older healthy write had been saved and answered: the memory then held the
+    # healthy figures, the store the marker, and every later healthy pass skipped as unchanged.
+    from app.services.teams.mirror import ChangeTracker, envelope, write_if_changed
+
+    def row(payload, version):
+        return envelope("site_stock_extra", CC, site_id="AAA", payload=payload, as_of="x", now=1000,
+                        source_version=version)
+
+    mirror, tracker = LandsOnRelease(), ChangeTracker(max_age_seconds=1800)
+    good, marker = {"available": True, "n": 1}, {"available": False}
+    held = lambda: json.loads(mirror.items[(PK, "SITE#AAA#STOCKEXTRA")].payload_json)  # noqa: E731
+    # 1. the newer build's marker is sent, and its caller is stopped before the store has saved it
+    mirror.is_holding = True
+    stopped = asyncio.create_task(write_if_changed(mirror, tracker, row(marker, 20), now=1000))
+    await asyncio.wait_for(mirror.sent.wait(), timeout=5)
+    stopped.cancel()
+    await asyncio.gather(stopped, return_exceptions=True)
+    # 2. an older build's healthy row is saved and answered
+    mirror.is_holding = False
+    assert await write_if_changed(mirror, tracker, row(good, 10), now=1001) is True
+    assert held() == good
+    # 3. the stopped request finishes only now: its stamp is the newer, so the store takes it
+    mirror.release.set()
+    for _ in range(100):
+        if held() == marker:
+            break
+        await asyncio.sleep(0.01)
+    assert held() == marker
+    await asyncio.sleep(0.05)  # let the writer hear that the request is over
+    # 4. the next healthy pass has the very figures of step 2: it must still replace the marker
+    assert await write_if_changed(mirror, tracker, row(good, 30), now=1300) is True
+    assert held() == good
+    assert await write_if_changed(mirror, tracker, row(good, 40), now=1600) is False  # and then it rests
