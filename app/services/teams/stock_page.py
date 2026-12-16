@@ -56,8 +56,6 @@ GROUP_ROWS = 100
 LATE_ROWS = 1_000
 #: The count groups whose rows carry a level, so the page can say "23 high" past the rows it lists.
 LEVELLED = ("shortages", "overages", "posted")
-#: Whether the pass that wrote a page row also produced its drill-down row (stock_extra.py).
-EXTRA_WRITTEN, EXTRA_FAILED = "written", "failed"
 #: What is connected beyond the handhelds. False here until a feed exists; the page shows its
 #: example cards while a flag is false and removes them when it turns true.
 CAPABILITIES = {"stock_cost": False, "wms_ledger": False}
@@ -492,6 +490,28 @@ async def compute(db: AsyncSession, customer_code: str, site: Site | None = None
     })
 
 
+async def _write_extra(mirror: MirrorWriter, tracker: ChangeTracker | None, reader, code: str, site: Site | None, *,
+                       company: str | None, now: float, with_plain: bool = True) -> None:
+    """Write the drill-down row beside a page row that is already written (chunk 349). It is
+    optional: a failed or stalled read, or a row the store refuses, ends as the small row that says
+    the drill-downs are not available, so an earlier pass's are never left looking current, and
+    nothing here raises.
+
+    (healthy) -> the row ; (the read fails, stalls, or the row is refused) -> available: false
+    """
+    from app.services.teams import stock_extra  # it reads through this module, so it is imported late
+
+    extra = await stock_extra.compute_or_unavailable(reader, code, site)
+    for payload in (extra, stock_extra.unavailable(site, datetime.now(timezone.utc), "the drill-downs could not be stored")):
+        try:
+            await write_company_row(mirror, tracker, stock_extra.ROW_TYPE, code, site_id=payload["site_id"],
+                                    company=company, payload=payload, as_of=payload["as_of"], now=now,
+                                    with_plain=with_plain)
+            return
+        except Exception:
+            logger.exception("teams.stock_extra_write_failed customer=%s site=%s", code, payload["site_id"])
+
+
 async def sweep_once(mirror: MirrorWriter, *, only: list[str] | None = None, tracker: ChangeTracker | None = None,
                      max_sites: int = 3, session_factory=None) -> list[str]:
     """Mirror the Stock page's rows (the whole customer and each active site) for every bound,
@@ -501,7 +521,6 @@ async def sweep_once(mirror: MirrorWriter, *, only: list[str] | None = None, tra
     """
     from app.config.database import async_session
     from app.persistence.repositories.teams_repository import TeamsBindingRepository
-    from app.services.teams import stock_extra  # it reads through this module, so it is imported late
 
     factory = session_factory or async_session
     written: list[str] = []
@@ -516,25 +535,15 @@ async def sweep_once(mirror: MirrorWriter, *, only: list[str] | None = None, tra
                     async with company_reader(db, code, site=site, session_factory=factory) as reader:
                         row = await compute(reader, code, site)
                         stamp = datetime.now(timezone.utc).timestamp()
-                        company = scoped_data.company_of(reader)
-                        # chunk 349: the drill-downs beside it, in the same scope and at the same moment.
-                        # They are optional: neither their read nor their write may cost a page its row
-                        state = EXTRA_FAILED
-                        try:
-                            extra = await stock_extra.compute(reader, code, site)
-                            await write_company_row(mirror, tracker, stock_extra.ROW_TYPE, code,
-                                                    site_id=extra["site_id"], company=company, payload=extra,
-                                                    as_of=extra["as_of"], now=stamp)
-                            state = EXTRA_WRITTEN
-                        except Exception:
-                            logger.exception("teams.stock_extra_failed customer=%s site=%s", code, row["site_id"])
-                            await reader.rollback()
-                        # chunk 351: the page row says whether this pass produced its drill-downs. An
-                        # unchanged drill-down row is not rewritten for up to 30 minutes, so its own
-                        # time cannot tell a healthy one from one a failing pass left behind
-                        row["extra_state"] = state
                         await write_company_row(mirror, tracker, ROW_TYPE, code, site_id=row["site_id"],
-                                                company=company, payload=row, as_of=row["as_of"], now=stamp)
+                                                company=scoped_data.company_of(reader), payload=row,
+                                                as_of=row["as_of"], now=stamp)
+                # chunk 352: the drill-downs only after every page row is out, so one that stalls
+                # holds back no page, of this site or the next
+                for site in targets:
+                    async with company_reader(db, code, site=site, session_factory=factory) as reader:
+                        await _write_extra(mirror, tracker, reader, code, site, company=scoped_data.company_of(reader),
+                                           now=datetime.now(timezone.utc).timestamp())
                 written.append(code)
             except Exception:
                 logger.exception("teams.stock_page_failed customer=%s", code)

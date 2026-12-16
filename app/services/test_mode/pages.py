@@ -26,7 +26,7 @@ import time
 from datetime import datetime, timezone
 
 from app.services.checks import site_checks
-from app.services.teams import all_sites, home_snapshot, releases_detail, stock_extra, stock_page
+from app.services.teams import all_sites, home_snapshot, releases_detail, stock_page
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, envelope, write_company_row, write_if_changed
 from app.services.teams.sites import ALL_SITES_ID, company_reader, list_sites
 from app.services.test_mode.store import TestView, active_views, is_watched
@@ -313,9 +313,7 @@ async def _build(db, view: TestView, mirror: MirrorWriter, tracker: ChangeTracke
                 await write("site_checks", await site_checks.compute(reader, view.space, site, target=target,
                                                                      share_limit=share_limit), site_id)
             await write("site_releases", await releases_detail.compute(reader, view.space, site), site_id)
-            stock_row = await stock_page.compute(reader, view.space, site)
-            await write("site_stock", {**stock_row, "extra_state": stock_page.EXTRA_WRITTEN}, site_id)
-            await write("site_stock_extra", await stock_extra.compute(reader, view.space, site), site_id)
+            await write("site_stock", await stock_page.compute(reader, view.space, site), site_id)
     if len(sites) >= 2:
         async with company_reader(db, view.space, session_factory=factory, company=view.company) as reader:
             await write("all_sites", await all_sites.compute(reader, view.space, target=target, max_sites=max_sites),
@@ -327,3 +325,11 @@ async def _build(db, view: TestView, mirror: MirrorWriter, tracker: ChangeTracke
     await write_if_changed(mirror, tracker, envelope("sites", view.space, payload=listing,
                                                      as_of=datetime.now(timezone.utc).isoformat(), now=stamp),
                            now=stamp)
+    # Step 3: The Stock page's drill-downs after everything a page needs (chunk 352). They are
+    # optional: one that fails or stalls leaves the row that says so, never an earlier build's
+    # looking current, and holds back no page and not the site list
+    for site in [None, *sites]:
+        await asyncio.sleep(0)
+        async with company_reader(db, view.space, site=site, session_factory=factory, company=view.company) as reader:
+            await stock_page._write_extra(mirror, tracker, reader, view.space, site, company=view.company, now=stamp,
+                                          with_plain=False)

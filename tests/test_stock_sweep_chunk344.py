@@ -79,8 +79,10 @@ async def test_a_drill_down_that_fails_does_not_stop_the_stock_page_being_writte
     await _enable("701")
     mirror = InMemoryMirrorWriter()
     assert await stock_page.sweep_once(mirror, only=[CC]) == [CC]
-    assert sorted(sk for _pk, sk in mirror.items) == [
-        "CO#701#SITE#AAA#STOCK", "CO#701#SITE#all#STOCK", "SITE#AAA#STOCK", "SITE#all#STOCK"]
+    # every page row is written; beside each sits the row that says its drill-downs are not available
+    pages = sorted(sk for _pk, sk in mirror.items if sk.endswith("#STOCK"))
+    assert pages == ["CO#701#SITE#AAA#STOCK", "CO#701#SITE#all#STOCK", "SITE#AAA#STOCK", "SITE#all#STOCK"]
+    assert all(json.loads(mirror.items[(PK, sk + "EXTRA")].payload_json)["available"] is False for sk in pages)
 
 
 async def test_unchanged_drill_downs_stay_marked_written_through_thirty_minutes_of_healthy_sweeps(monkeypatch):
@@ -116,29 +118,64 @@ async def test_unchanged_drill_downs_stay_marked_written_through_thirty_minutes_
         assert await stock_page.sweep_once(mirror, only=[CC], tracker=tracker) == [CC]
         main = mirror.items[(PK, "CO#701#SITE#AAA#STOCK")]
         drill = mirror.items[(PK, "CO#701#SITE#AAA#STOCKEXTRA")]
-        seen.append((minute, json.loads(main.payload_json)["extra_state"], main.as_of[14:16], drill.as_of[14:16]))
-    # the page row is fresh at every sweep and always says the drill-downs were written; the
-    # drill-down row itself is only rewritten at minute 30, and that is healthy
-    assert [state for _m, state, _p, _d in seen] == ["written"] * 7
+        seen.append((minute, json.loads(drill.payload_json)["available"], main.as_of[14:16], drill.as_of[14:16]))
+    # the page row is fresh at every sweep and the drill-down row stays available throughout; it
+    # is only rewritten at minute 30, and that is healthy
+    assert [state for _m, state, _p, _d in seen] == [True] * 7
     assert [page_minute for _m, _s, page_minute, _d in seen] == ["00", "05", "10", "15", "20", "25", "30"]
     assert [drill_minute for _m, _s, _p, drill_minute in seen] == ["00", "00", "00", "00", "00", "00", "30"]
 
 
-async def test_a_page_row_says_when_its_drill_downs_failed(monkeypatch):
+async def test_drill_downs_that_fail_are_replaced_by_a_marker_so_old_ones_are_never_shown_as_current(monkeypatch):
     from app.services.teams import stock_extra
+
+    await _plant_today()
+    await _enable("701")
+    mirror = InMemoryMirrorWriter()
+    await stock_page.sweep_once(mirror, only=[CC])
+    assert json.loads(mirror.items[(PK, "CO#701#SITE#AAA#STOCKEXTRA")].payload_json)["available"] is True
 
     async def broken(*_args, **_kwargs):
         raise RuntimeError("the drill-down read failed")
 
     monkeypatch.setattr(stock_extra, "compute", broken)
+    await stock_page.sweep_once(mirror, only=[CC])
+    marker = json.loads(mirror.items[(PK, "CO#701#SITE#AAA#STOCKEXTRA")].payload_json)
+    assert (marker["available"], marker["site_id"]) == (False, "AAA") and "repeat_short" not in marker
+
+
+async def test_a_stalled_drill_down_cannot_hold_back_the_stock_page(monkeypatch):
+    # fifth review, 16 Dec 2026: the page row was written after its drill-downs, so a drill-down
+    # that hung delayed every page. The page row is written first, and the drill-down has a time limit.
+    import asyncio
+
+    from app.services.teams import stock_extra
+
+    events: list[str] = []
+
+    class Recording(InMemoryMirrorWriter):
+        async def put(self, envelope):
+            events.append(envelope.sk)
+            return await super().put(envelope)
+
+    async def stalled(_db, _code, site=None, **_kw):
+        events.append(f"drill-down starts for {site.site_id if site else 'all'}")
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(stock_extra, "compute", stalled)
+    monkeypatch.setattr(stock_extra, "EXTRA_SECONDS", 0.05)
     await _plant_today()
     await _enable("701")
-    mirror = InMemoryMirrorWriter()
-    await stock_page.sweep_once(mirror, only=[CC])
-    assert json.loads(mirror.items[(PK, "CO#701#SITE#AAA#STOCK")].payload_json)["extra_state"] == "failed"
+    mirror = Recording()
+    assert await asyncio.wait_for(stock_page.sweep_once(mirror, only=[CC]), timeout=10) == [CC]
+    # every page row, of every site, is in the store before any drill-down is even started
+    first_drill_down = min(at for at, event in enumerate(events) if event.startswith("drill-down starts"))
+    pages = [at for at, event in enumerate(events) if event.endswith("#STOCK")]
+    assert len(pages) == 4 and max(pages) < first_drill_down
+    assert json.loads(mirror.items[(PK, "CO#701#SITE#AAA#STOCKEXTRA")].payload_json)["available"] is False
 
 
-async def test_a_drill_down_row_the_store_refuses_still_leaves_every_page_written_and_says_failed():
+async def test_a_drill_down_row_the_store_refuses_still_leaves_every_page_written():
     # found by reading for the fault the third review found: the write, not only the read, is optional
     class RefusesDrillDowns(InMemoryMirrorWriter):
         async def put(self, envelope):
@@ -152,4 +189,3 @@ async def test_a_drill_down_row_the_store_refuses_still_leaves_every_page_writte
     assert await stock_page.sweep_once(mirror, only=[CC]) == [CC]
     assert sorted(sk for _pk, sk in mirror.items) == [
         "CO#701#SITE#AAA#STOCK", "CO#701#SITE#all#STOCK", "SITE#AAA#STOCK", "SITE#all#STOCK"]
-    assert {json.loads(env.payload_json)["extra_state"] for env in mirror.items.values()} == {"failed"}

@@ -84,6 +84,9 @@ Row types so far:
   "failed"; it never compares the two rows' times, because an unchanged row is not rewritten for up
   to 30 minutes. This row carries trimmed when its lists were cut to fit, and "ReceiptPO (refused)"
   in incomplete when the refused read was cut.
+  3.55 (backend chunk 352): extra_state is no longer written. The page row goes out first, and a pass
+  that cannot build this row (a failed or stalled read, a refused write) replaces it with
+  {available: false, as_of, site_id, note}. The edge shows this row only when available is true.
 - routine_templates (step 85, 3.43): one company's live templates, {company, as_of, templates:
   [{id, title, kind, query_text, note, show_as, when, when_text, company, site_ids (null = every
   site), scope_label, published_by_name, published_at}]}. Rewritten after every template command
