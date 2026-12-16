@@ -156,3 +156,14 @@ async def test_a_likely_adjustment_says_what_the_figures_show_and_not_that_the_l
     assert (posted["item"], posted["counted"], posted["expected"]) == ("800", "10", "30")
     assert "now equals this count" not in posted["next_check"]
     assert "consistent with" in posted["next_check"] and "confirm" in posted["next_check"].lower()
+
+
+async def test_one_sites_load_scan_does_not_clear_another_sites_package_of_the_same_number(facts):  # noqa: F811
+    # found by reading for the same fault the reviews found: a key that leaves the warehouse out
+    async with async_session() as db:
+        db.add_all([_london(_pick(at(2, day=13), "PK9", delivery="77001", item="200")),
+                    _london(_fact("LoadDeliveryPackage", at(6, day=13), None, delivery="77001", PackageNumber="PK9"))])
+        await db.commit()
+    late = (await _row())["queue"]["late"]
+    assert [(p["site_id"], p["package"], p["delivery"]) for p in late] == [("BRI", "PK9", "35001")]
+    assert late[0]["key"] == "late:BRI:PK9"

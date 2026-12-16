@@ -193,13 +193,14 @@ def is_wrong_lot(lot_lines: list[dict], has_gap: Callable[[Decimal, Decimal], bo
     return has_short and has_over and any(has_gap(lot["counted"], lot["balance"]) for lot in known)
 
 
-def load_gaps(picks: list[dict], loaded: set[str], now: datetime, *, late_hours: int) -> dict:
-    """Packages picked against packages load-scanned, and the ones late for their scan.
+def load_gaps(picks: list[dict], loaded: set[tuple], now: datetime, *, late_hours: int) -> dict:
+    """Packages picked against packages load-scanned, and the ones late for their scan. A package is
+    its site and its number together, in `loaded` too, because two sites can use the same number.
 
     (P1 picked 30 h ago and never scanned, P2 scanned, P3 picked 1 h ago) -> picked 3, loaded 1,
     not_loaded 2, late [P1] ; a pick line with no package number is counted on its own
     """
-    packages: dict[str, dict] = {}
+    packages: dict[tuple, dict] = {}
     no_package = 0
     # Step 1: One entry per package with its latest pick, because a package is late from the
     # moment its last line went in, not its first
@@ -207,11 +208,12 @@ def load_gaps(picks: list[dict], loaded: set[str], now: datetime, *, late_hours:
         if not pick["package"]:
             no_package += 1
             continue
-        entry = packages.setdefault(pick["package"], {"package": pick["package"], "delivery": pick["delivery"],
-                                                      "staging": pick["staging"], "at": pick["at"], "lines": 0})
+        entry = packages.setdefault((pick.get("site_id"), pick["package"]), {
+            "package": pick["package"], "site_id": pick.get("site_id"), "delivery": pick["delivery"],
+            "staging": pick["staging"], "at": pick["at"], "lines": 0})
         entry["lines"] += 1
         entry["at"] = max(entry["at"], pick["at"])
-    missing = [p for p in packages.values() if p["package"] not in loaded]
+    missing = [p for key, p in packages.items() if key not in loaded]
     # Step 2: Late only after the allowance, otherwise every package still on the dock at the
     # time of the sweep would be an exception
     late = [{**p, "hours": int((now - p["at"]).total_seconds() // 3600)}

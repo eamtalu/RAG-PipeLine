@@ -292,15 +292,21 @@ def _waste_rows(waste: list[dict], names: dict, units: dict, tz: ZoneInfo) -> li
 
 
 def _late_rows(late: list[dict], tz: ZoneInfo) -> list[dict]:
-    return [{"key": f"late:{p['package']}", "package": p["package"], "delivery": p["delivery"], "staging": p["staging"],
+    return [{"key": f"late:{p['site_id']}:{p['package']}", "package": p["package"], "site_id": p["site_id"],
+             "delivery": p["delivery"], "staging": p["staging"],
              "lines": p["lines"], "hours": p["hours"], "at": _iso(p["at"], tz),
              "next_check": f"Find package {p['package']} for delivery {p['delivery']} in staging {p['staging']}; "
                            "load-scan it or report it missing."} for p in reversed(late)]
 
 
 def _pick_dicts(picks: list[dict]) -> list[dict]:
-    return [{"package": p["PackageNumber"] or "", "delivery": p["delivery"], "at": p["at"], "staging": p["to_location"]}
-            for p in picks]
+    return [{"package": p["PackageNumber"] or "", "site_id": p["warehouse"], "delivery": p["delivery"], "at": p["at"],
+             "staging": p["to_location"]} for p in picks]
+
+
+def _loaded(scans: list[dict]) -> set[tuple]:
+    """The packages a handheld load-scanned, each as its site and its number."""
+    return {(r["warehouse"], r["PackageNumber"]) for r in scans if r["PackageNumber"]}
 
 
 def _tiles(reads: dict[str, list[dict]], sessions: list[dict], since: datetime, units: dict, now: datetime) -> dict:
@@ -313,7 +319,7 @@ def _tiles(reads: dict[str, list[dict]], sessions: list[dict], since: datetime, 
 
     picks, waste, received = inside(reads["ConfirmPickLine"]), inside(reads["StockMoveToWaste"]), inside(reads["ReceiptPO"])
     counted = [s for s in sessions if s["at"] >= since]
-    loaded = {r["PackageNumber"] for r in reads["LoadDeliveryPackage"] if r["PackageNumber"]}
+    loaded = _loaded(reads["LoadDeliveryPackage"])
     gaps = ss.load_gaps(_pick_dicts(picks), loaded, now, late_hours=LATE_LOAD_HOURS)
     short_lines = sum(1 for p in picks if (e := ss.dec(p["ExpectedQuantity"])) is not None
                       and p["quantity"] is not None and p["quantity"] < e)
@@ -386,7 +392,7 @@ def panels(reads: dict[str, list[dict]], names: dict, units: dict, settings: dic
                             reads["ReceiptPO"])
     # Step 2: The groups, each from its own facts, so a gap is in one group and counted once
     queue, sessions, pairs = _count_groups(reads["ReportCount"], week_start, names, units, settings, moves, tz)
-    loaded = {r["PackageNumber"] for r in reads["LoadDeliveryPackage"] if r["PackageNumber"]}
+    loaded = _loaded(reads["LoadDeliveryPackage"])
     gaps = ss.load_gaps(_pick_dicts(reads["ConfirmPickLine"]), loaded, now, late_hours=LATE_LOAD_HOURS)
     queue["waste"] = _waste_rows(reads["StockMoveToWaste"], names, units, tz)
     queue["late"] = _late_rows(gaps["late"], tz)
