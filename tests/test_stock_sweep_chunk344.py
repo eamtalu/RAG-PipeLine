@@ -81,3 +81,75 @@ async def test_a_drill_down_that_fails_does_not_stop_the_stock_page_being_writte
     assert await stock_page.sweep_once(mirror, only=[CC]) == [CC]
     assert sorted(sk for _pk, sk in mirror.items) == [
         "CO#701#SITE#AAA#STOCK", "CO#701#SITE#all#STOCK", "SITE#AAA#STOCK", "SITE#all#STOCK"]
+
+
+async def test_unchanged_drill_downs_stay_marked_written_through_thirty_minutes_of_healthy_sweeps(monkeypatch):
+    # fourth review, 16 Dec 2026: the writer skips an unchanged row for up to 30 minutes, so the
+    # drill-down row's own time says nothing about its health. The page row says it instead.
+    from app.services.teams import stock_extra
+    from app.services.teams.mirror import ChangeTracker
+
+    clock = {"now": datetime(2026, 12, 16, 9, 0, tzinfo=timezone.utc)}
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock["now"]
+
+    async def page(_db, _code, site=None, **_kw):
+        return {"available": True, "as_of": clock["now"].isoformat(), "site_id": site.site_id if site else "all",
+                "picked_so_far": clock["now"].minute}  # the page changes on every sweep
+
+    async def extra(_db, _code, site=None, **_kw):
+        return {"available": True, "as_of": clock["now"].isoformat(), "site_id": site.site_id if site else "all",
+                "repeat_short": {"total": 1, "rows": []}, "receipts": {"total": 0, "rows": []}}  # nothing changes
+
+    monkeypatch.setattr(stock_page, "datetime", Clock)
+    monkeypatch.setattr(stock_page, "compute", page)
+    monkeypatch.setattr(stock_extra, "compute", extra)
+    await _plant_today()
+    await _enable("701")
+    mirror, tracker = InMemoryMirrorWriter(), ChangeTracker(max_age_seconds=1800)
+    seen = []
+    for minute in range(0, 31, 5):
+        clock["now"] = datetime(2026, 12, 16, 9, minute, tzinfo=timezone.utc)
+        assert await stock_page.sweep_once(mirror, only=[CC], tracker=tracker) == [CC]
+        main = mirror.items[(PK, "CO#701#SITE#AAA#STOCK")]
+        drill = mirror.items[(PK, "CO#701#SITE#AAA#STOCKEXTRA")]
+        seen.append((minute, json.loads(main.payload_json)["extra_state"], main.as_of[14:16], drill.as_of[14:16]))
+    # the page row is fresh at every sweep and always says the drill-downs were written; the
+    # drill-down row itself is only rewritten at minute 30, and that is healthy
+    assert [state for _m, state, _p, _d in seen] == ["written"] * 7
+    assert [page_minute for _m, _s, page_minute, _d in seen] == ["00", "05", "10", "15", "20", "25", "30"]
+    assert [drill_minute for _m, _s, _p, drill_minute in seen] == ["00", "00", "00", "00", "00", "00", "30"]
+
+
+async def test_a_page_row_says_when_its_drill_downs_failed(monkeypatch):
+    from app.services.teams import stock_extra
+
+    async def broken(*_args, **_kwargs):
+        raise RuntimeError("the drill-down read failed")
+
+    monkeypatch.setattr(stock_extra, "compute", broken)
+    await _plant_today()
+    await _enable("701")
+    mirror = InMemoryMirrorWriter()
+    await stock_page.sweep_once(mirror, only=[CC])
+    assert json.loads(mirror.items[(PK, "CO#701#SITE#AAA#STOCK")].payload_json)["extra_state"] == "failed"
+
+
+async def test_a_drill_down_row_the_store_refuses_still_leaves_every_page_written_and_says_failed():
+    # found by reading for the fault the third review found: the write, not only the read, is optional
+    class RefusesDrillDowns(InMemoryMirrorWriter):
+        async def put(self, envelope):
+            if envelope.sk.endswith("#STOCKEXTRA"):
+                raise RuntimeError("the store refused this row")
+            return await super().put(envelope)
+
+    await _plant_today()
+    await _enable("701")
+    mirror = RefusesDrillDowns()
+    assert await stock_page.sweep_once(mirror, only=[CC]) == [CC]
+    assert sorted(sk for _pk, sk in mirror.items) == [
+        "CO#701#SITE#AAA#STOCK", "CO#701#SITE#all#STOCK", "SITE#AAA#STOCK", "SITE#all#STOCK"]
+    assert {json.loads(env.payload_json)["extra_state"] for env in mirror.items.values()} == {"failed"}
