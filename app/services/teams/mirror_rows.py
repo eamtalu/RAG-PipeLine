@@ -67,6 +67,9 @@ Row types so far:
   stock zone, or null), level_totals: {shortages, overages, posted: {high, medium, low}} counted before
   any cut, every late package in queue.late (not the newest 100), and capabilities: {stock_cost,
   wms_ledger}, both false until a feed is connected.
+  3.51 (step 161, backend chunk 347) adds site_id to every row of locations and of
+  investigate.not_counted, because two warehouses use the same location codes and the "all" row
+  holds both; a location is identified by site_id and location together.
 - routine_templates (step 85, 3.43): one company's live templates, {company, as_of, templates:
   [{id, title, kind, query_text, note, show_as, when, when_text, company, site_ids (null = every
   site), scope_label, published_by_name, published_at}]}. Rewritten after every template command
