@@ -1,0 +1,187 @@
+"""Two drill-downs for the Stock page (chunk 349), mirrored in a row of their own.
+
+The Stock page's own row (stock_page.py) is close to the store's size limit, so what a supervisor
+opens less often lives beside it as `site_stock_extra`, for the whole customer and for each site:
+
+- repeat_short: items that keep coming up short. Counted short on REPEAT_COUNTS or more counts in
+  REPEAT_DAYS days, judged with the same level rules as the page, and the items the stock agent
+  already calls short on several releases (its `chronic_shorts`), so Issues and Stock agree.
+- receipts: what came in during the last 7 days, by purchase order: the supplier's number, the lines,
+  the quantities per purchase unit, and each receipt's lot, expiry and place.
+
+Units only, as on the page. Ordered against received is not here: the handheld reads the ordered
+quantity but the pipeline does not keep it (docs/stock/MAPPING-drilldowns.md in the edge repo).
+"""
+
+import asyncio
+import logging
+from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from zoneinfo import ZoneInfo
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.persistence.repositories.customer_repository import get_customer_timezone
+from app.services.advisories import level_settings, levels
+from app.services.advisories.agents import stock as stock_agent
+from app.services.teams import stock_page, stock_stats as ss
+from app.services.teams.sites import ALL_SITES_ID, Site
+
+logger = logging.getLogger(__name__)
+
+ROW_TYPE = "site_stock_extra"
+#: How far back counts are read for a repeat, and how many short counts make one (to confirm with the site).
+REPEAT_DAYS = 30
+REPEAT_COUNTS = 3
+RECEIPT_DAYS = 7
+ITEM_ROWS = 50
+ORDER_ROWS = 60
+LINES_PER_ORDER = 10
+RECEIPT_KEYS = ("OrderNumber", "OrderLine", "SupplierNumber", "Quantity", "PurchaseOrderUoM", "LotNumber", "ExpiryDate",
+                "Location", "EmployeeName")
+
+
+def repeat_shorts(counts: list[dict], is_short: Callable[..., bool]) -> list[dict]:
+    """The items counted short on REPEAT_COUNTS or more counts, per warehouse, most often first. A
+    count is one count number at one location; a recount inside it is the same count.
+
+    (item 900 short on 3 of its 4 counts) -> one row, times_short 3, times_counted 4 ;
+    (short twice at BRI and twice at LON) -> nothing: a warehouse's counts are its own
+    """
+    # Step 1: The counts of each place, as the page builds them, so a recount is never a second count
+    places: dict[tuple, list] = {}
+    for c in counts:
+        if c["item"] and c["Location"] and c["warehouse"]:
+            places.setdefault((c["company"], c["warehouse"], c["item"], c["Location"]), []).append(
+                (c["at"], c["InventoryNumber"] or "", c["LotNumber"] or c["lot"] or "", c["CountedQuantity"],
+                 c["BalanceQuantity"], c["EmployeeName"] or c["user"]))
+    # Step 2: Add up per item of a warehouse, because the same item is short at one site and fine at another
+    items: dict[tuple, dict] = {}
+    for (company, warehouse, item, location), lines in places.items():
+        entry = items.setdefault((company, warehouse, item), {
+            "company": company, "site_id": warehouse, "item": item, "times_short": 0, "times_counted": 0,
+            "places": set(), "last_short_at": None, "latest_gap": None})
+        for session in ss.place_sessions(lines):
+            entry["times_counted"] += 1
+            gap = session["counted"] - session["balance"]
+            if gap < 0 and is_short(session["counted"], session["balance"], company=company, warehouse=warehouse, item=item):
+                entry["times_short"] += 1
+                entry["places"].add(location)
+                if entry["last_short_at"] is None or session["at"] > entry["last_short_at"]:
+                    entry["last_short_at"], entry["latest_gap"] = session["at"], ss.plain(gap)
+    repeats = [{**entry, "places": sorted(entry["places"])} for entry in items.values() if entry["times_short"] >= REPEAT_COUNTS]
+    return sorted(repeats, key=lambda r: (-r["times_short"], -r["last_short_at"].timestamp(), r["item"]))
+
+
+def receipts_by_order(receipts: list[dict], names: dict[str, str]) -> list[dict]:
+    """Accepted receipts grouped by purchase order of a warehouse, the newest order first; each with
+    its newest LINES_PER_ORDER receipts. Quantities are in the purchase unit and never added across units.
+
+    (order 4500001: 5 CS, 2.5 KG, 1 CS) -> lines 2, receipts 3, units {"CS": "6", "KG": "2.5"}
+    """
+    orders: dict[tuple, dict] = {}
+    for r in receipts:
+        if not r["OrderNumber"]:
+            continue
+        order = orders.setdefault((r["warehouse"], r["OrderNumber"]), {
+            "key": f"po:{r['warehouse']}:{r['OrderNumber']}", "order": r["OrderNumber"], "site_id": r["warehouse"],
+            "supplier": None, "first_at": r["at"], "last_at": r["at"], "all": []})
+        order["supplier"] = order["supplier"] or r["SupplierNumber"] or None
+        order["first_at"], order["last_at"] = min(order["first_at"], r["at"]), max(order["last_at"], r["at"])
+        order["all"].append(r)
+    out = []
+    for order in orders.values():
+        every = sorted(order.pop("all"), key=lambda r: r["at"], reverse=True)
+        out.append({
+            **order, "lines": len({r["OrderLine"] for r in every}), "receipts": len(every),
+            "units": ss.unit_totals(((r["PurchaseOrderUoM"] or "").upper() or None, r["Quantity"]) for r in every),
+            "rows": [{"line": r["OrderLine"], "item": r["item"], "name": names.get(str(r["item"])) if r["item"] else None,
+                      "quantity": ss.plain(ss.dec(r["Quantity"]) or Decimal(0)), "uom": (r["PurchaseOrderUoM"] or "").upper() or None,
+                      "lot": r["LotNumber"] or None, "expiry": r["ExpiryDate"] or None, "location": r["Location"] or None,
+                      "at": r["at"], "who": r["EmployeeName"] or r["user"]} for r in every[:LINES_PER_ORDER]]})
+    return sorted(out, key=lambda o: o["last_at"], reverse=True)
+
+
+def _refused(rows: list[dict]) -> dict[tuple, int]:
+    """How many receipts the WMS refused, per purchase order of a warehouse."""
+    counts: dict[tuple, int] = {}
+    for r in rows:
+        counts[(r["warehouse"], r["OrderNumber"])] = counts.get((r["warehouse"], r["OrderNumber"]), 0) + 1
+    return counts
+
+
+def _merged(counted: list[dict], picked: list[dict], names: dict, units: dict) -> list[dict]:
+    """One row per item of a warehouse from the two kinds of repeat, the most repeated first.
+
+    (item 900 counted short 3 times, item 901 short on 4 releases) -> 901 then 900, each with what it has
+    """
+    rows: dict[tuple, dict] = {}
+    for c in counted:
+        rows[(c["site_id"], c["item"])] = {**c, "picked": None}
+    for p in picked:
+        row = rows.setdefault((p["warehouse"], p["item"]), {
+            "company": p["company"], "site_id": p["warehouse"], "item": p["item"], "times_short": 0, "times_counted": 0,
+            "places": [], "last_short_at": None, "latest_gap": None})
+        row["picked"] = {"releases": p["releases"], "units_short": ss.plain(p["units_short"])}
+    out = []
+    for row in rows.values():
+        out.append({**row, "key": f"repeat:{row['site_id']}:{row['item']}", "name": names.get(str(row["item"])),
+                    "unit": units.get((row["company"], str(row["item"])))})
+    return sorted(out, key=lambda r: (-(r["times_short"] + (r["picked"] or {}).get("releases", 0)), r["item"]))
+
+
+async def compute(db: AsyncSession, customer_code: str, site: Site | None = None, *, now: datetime | None = None) -> dict:
+    """The drill-down row for the whole customer or one site.
+
+    (Site BRI) -> {"repeat_short": {...}, "receipts": {...}}, its warehouse only ; (no facts) -> both empty
+    """
+    # Step 1: The clock and the reads, each bounded; a cut read is named so a short list is not
+    # taken for a quiet site
+    tz = ZoneInfo(await get_customer_timezone(db, customer_code))
+    now = (now or datetime.now(timezone.utc)).astimezone(tz)
+    incomplete: list[str] = []
+    counts, is_whole = await stock_page._read(db, customer_code, "ReportCount", now - timedelta(days=REPEAT_DAYS), site)
+    if not is_whole:
+        incomplete.append("ReportCount")
+    since = now - timedelta(days=RECEIPT_DAYS)
+    receipts, is_whole = await stock_page._read(db, customer_code, "ReceiptPO", since, site, keys=RECEIPT_KEYS)
+    refused, _ = await stock_page._read(db, customer_code, "ReceiptPO", since, site, keys=RECEIPT_KEYS, is_accepted=False)
+    if not is_whole:
+        incomplete.append("ReceiptPO")
+    # Step 2: The names, units and level settings, so a count is judged short exactly as the page judges it
+    items = {str(r["item"]) for r in counts + receipts if r["item"]}
+    names = await stock_agent.descriptions_of(db, customer_code, items, now)
+    pairs = {(r["company"], str(r["item"])) for r in counts if r["item"]}
+    units = await stock_agent.units_of(db, customer_code, [{"company": c, "item": i} for c, i in pairs], now)
+    settings = await stock_page._settings(db, customer_code)
+
+    def is_short(counted: Decimal, balance: Decimal, *, company: str, warehouse: str, item: str) -> bool:
+        unit = units.get((company, str(item)))
+        return levels.judge_count(counted, balance, unit, levels.rules_for(settings, warehouse, str(item), unit)).severity is not None
+
+    # Step 3: The items the stock agent already calls short on several releases, so the two pages agree
+    picked = await stock_agent.chronic_shorts(db, customer_code, now, min_releases=stock_agent._fewest_releases(settings))
+    if not picked.is_complete:
+        incomplete.append("releases")
+    picked_rows = [p for p in picked.rows if p["warehouse"] and (site is None or p["warehouse"] == site.site_id)]
+    # Step 4: The arithmetic off the event loop, then the moments as text in the customer's own clock
+    counted = await asyncio.to_thread(repeat_shorts, counts, is_short)
+    orders = await asyncio.to_thread(receipts_by_order, receipts, names)
+    repeats = _merged(counted, picked_rows, names, units)
+    refusals = _refused(refused)
+    iso = stock_page._iso
+    for repeat in repeats:
+        repeat["last_short_at"] = iso(repeat["last_short_at"], tz)
+    for order in orders:
+        order["refused"] = refusals.get((order["site_id"], order["order"]), 0)
+        order["first_at"], order["last_at"] = iso(order["first_at"], tz), iso(order["last_at"], tz)
+        for line in order["rows"]:
+            line["at"] = iso(line["at"], tz)
+    return {
+        "available": True, "as_of": now.isoformat(), "site_id": site.site_id if site else ALL_SITES_ID,
+        "repeat_days": REPEAT_DAYS, "repeat_counts": REPEAT_COUNTS, "receipt_days": RECEIPT_DAYS, "incomplete": incomplete,
+        "repeat_short": {"total": len(repeats), "rows": repeats[:ITEM_ROWS]},
+        "receipts": {"total": len(orders), "receipts_total": len(receipts), "refused_total": len(refused),
+                     "no_order": sum(1 for r in receipts if not r["OrderNumber"]), "rows": orders[:ORDER_ROWS]},
+    }

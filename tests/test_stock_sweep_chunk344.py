@@ -23,8 +23,12 @@ async def test_a_sweep_writes_the_stock_row_for_all_and_each_site_under_the_comp
     await _enable("701")
     mirror = InMemoryMirrorWriter()
     assert await stock_page.sweep_once(mirror, only=[CC]) == [CC]
+    # chunk 349: each page row has its drill-down row beside it, under the same keys
     assert sorted(sk for _pk, sk in mirror.items) == [
-        "CO#701#SITE#AAA#STOCK", "CO#701#SITE#all#STOCK", "SITE#AAA#STOCK", "SITE#all#STOCK"]
+        "CO#701#SITE#AAA#STOCK", "CO#701#SITE#AAA#STOCKEXTRA", "CO#701#SITE#all#STOCK", "CO#701#SITE#all#STOCKEXTRA",
+        "SITE#AAA#STOCK", "SITE#AAA#STOCKEXTRA", "SITE#all#STOCK", "SITE#all#STOCKEXTRA"]
+    extra = json.loads(mirror.items[(PK, "CO#701#SITE#AAA#STOCKEXTRA")].payload_json)
+    assert extra["site_id"] == "AAA" and set(extra) >= {"repeat_short", "receipts"}
     row = json.loads(mirror.items[(PK, "CO#701#SITE#AAA#STOCK")].payload_json)
     assert row["site_id"] == "AAA" and set(row["queue"]) == set(stock_page.GROUPS)
     assert row["units_note"].endswith("No stock cost is connected.")
@@ -46,7 +50,7 @@ async def _short_items(*enabled: str) -> dict[str, list[str]]:
     mirror = InMemoryMirrorWriter()
     await stock_page.sweep_once(mirror, only=[CC])
     return {sk: sorted(e["item"] for e in json.loads(env.payload_json)["queue"]["shortages"])
-            for (_pk, sk), env in mirror.items.items() if not sk.startswith("CO#")}
+            for (_pk, sk), env in mirror.items.items() if not sk.startswith("CO#") and sk.endswith("#STOCK")}
 
 
 async def test_a_stock_row_holds_its_own_companys_and_its_own_sites_gaps_only():

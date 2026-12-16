@@ -70,6 +70,13 @@ Row types so far:
   3.51 (step 161, backend chunk 347) adds site_id to every row of locations and of
   investigate.not_counted, because two warehouses use the same location codes and the "all" row
   holds both; a location is identified by site_id and location together.
+- site_stock_extra (step 162, 3.52, backend chunk 349): the Stock page's two drill-downs for one site or
+  "all", beside site_stock because that row is near the store's size limit. {as_of, site_id, repeat_days,
+  repeat_counts, receipt_days, incomplete, repeat_short: {total, rows: [{key, item, name, unit, site_id,
+  times_short, times_counted, places, last_short_at, latest_gap, picked: {releases, units_short} or
+  null}]}, receipts: {total, receipts_total, refused_total, no_order, rows: [{key, order, site_id,
+  supplier, lines, receipts, refused, units, first_at, last_at, rows: [{line, item, name, quantity, uom,
+  lot, expiry, location, at, who}]}]}}. Units only; a receipt is in its purchase unit.
 - routine_templates (step 85, 3.43): one company's live templates, {company, as_of, templates:
   [{id, title, kind, query_text, note, show_as, when, when_text, company, site_ids (null = every
   site), scope_label, published_by_name, published_at}]}. Rewritten after every template command
@@ -286,6 +293,14 @@ KEY_LAYOUT: dict[str, KeySpec] = {
     "site_stock": KeySpec(
         pk=f"{KEY_PREFIX}#{{customer_code}}",
         sk="SITE#{site_id}#STOCK",
+        ttl_seconds=3600,
+        is_company_keyed=True,
+    ),
+    #: step 162: the Stock page's drill-downs (items short again and again, receipts by purchase
+    #: order), per site and for "all", written with site_stock every five minutes
+    "site_stock_extra": KeySpec(
+        pk=f"{KEY_PREFIX}#{{customer_code}}",
+        sk="SITE#{site_id}#STOCKEXTRA",
         ttl_seconds=3600,
         is_company_keyed=True,
     ),
