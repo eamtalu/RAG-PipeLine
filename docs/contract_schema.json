@@ -96,6 +96,18 @@
       "sk": "SITE#{site_id}#CHECKS",
       "ttl_seconds": 3600
     },
+    "site_deliveries": {
+      "is_company_keyed": true,
+      "pk": "EYE#{customer_code}",
+      "sk": "SITE#{site_id}#DELIVERIES",
+      "ttl_seconds": 3600
+    },
+    "site_delivery_customers": {
+      "is_company_keyed": true,
+      "pk": "EYE#{customer_code}",
+      "sk": "SITE#{site_id}#DELIVERYCUSTOMERS",
+      "ttl_seconds": 3600
+    },
     "site_forecast": {
       "is_company_keyed": true,
       "pk": "EYE#{customer_code}",
@@ -1784,7 +1796,9 @@
                 "trigger_switch",
                 "trigger_delete",
                 "stock_levels_set",
-                "stock_levels_reset"
+                "stock_levels_reset",
+                "delivery_explain",
+                "delivery_explain_clear"
               ],
               "title": "Kind",
               "type": "string"
@@ -1945,5 +1959,5 @@
       "type": "object"
     }
   },
-  "revision": "3.56"
+  "revision": "3.58"
 }

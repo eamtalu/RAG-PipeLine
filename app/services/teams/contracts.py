@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, model_validator
 #: Logged by both sides at start-up, so an operator can see which revision each runs. The
 #: schema_version fields below stay: every addition since v2 is optional, so an older side
 #: ignores what it does not know and a newer side fills in defaults.
-CONTRACT_REVISION = "3.56"
+CONTRACT_REVISION = "3.58"
 
 
 def _now() -> datetime:
@@ -142,6 +142,10 @@ def _now() -> datetime:
 #:   the numbers that decide a stock level for a site or one item at a site; values are high and
 #:   medium, or high_share and gap_share in percent and gap_units; needs set_stock_levels and the
 #:   site; refused in Test; the backend rewrites stock_level_settings and the site's LEVELS row).
+#: delivery_explain {site_id, delivery, reason (damaged_in_transit | picked_short | customer_refused |
+#:   driver_error | other), note?} and delivery_explain_clear {site_id, delivery} (3.58, chunk 358:
+#:   a delivery that did not match is marked as explained, or that is taken back; needs run_actions
+#:   and the site; refused in Test; the backend rewrites the site's DELIVERIES rows).
 ACCESS_COMMAND_KINDS = (
     "access_set_user",
     "access_deactivate_user",
@@ -191,6 +195,8 @@ ACCESS_COMMAND_KINDS = (
     "trigger_delete",
     "stock_levels_set",
     "stock_levels_reset",
+    "delivery_explain",
+    "delivery_explain_clear",
 )
 
 
@@ -254,6 +260,8 @@ class Command(BaseModel):
         "trigger_delete",
         "stock_levels_set",
         "stock_levels_reset",
+        "delivery_explain",
+        "delivery_explain_clear",
     ]
     #: The at-risk fields; required for the two at-risk kinds, checked by the backend's runner.
     delivery_number: str | None = Field(default=None, max_length=64)

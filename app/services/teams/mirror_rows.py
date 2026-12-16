@@ -98,6 +98,28 @@ Row types so far:
   lands late, from a build stopped while it was on its way, is refused; and the backend drops a row
   once a later build has settled, even one that found the row unchanged and wrote nothing. The edge
   does not read it.
+- site_deliveries (step 168, 3.57, backend chunk 357): the Deliveries page (picked versus delivered)
+  for one site or "all", the last 7 days by departure day. {as_of, cutoff, site_id, scope, timezone,
+  today, yesterday, window_days, late_load_hours, capabilities: {epod, epod_notes, epod_photos,
+  credit_notes}, incomplete, windows: {today, yesterday, week: {deliveries, mismatched, waiting,
+  lines_picked, lines_loaded, lines_missing, customers_affected, top_customer: {name, times} or
+  null}}, deliveries_total, deliveries: [{key, site_id, delivery, customer, route, postcode, day,
+  last_pick_at, state (mismatch, waiting, matched), first_drop ("load" or null), is_never_loaded,
+  lines, lines_loaded, lines_missing, lines_waiting, lines_delivered (null), lines_accepted (null),
+  missing_words, lost: [{line, order, item, name, unit, picked, loaded}], matched_lines}], trimmed}.
+  Only Picked and Loaded have a source: every capability is false and the row holds no door figure
+  and no money figure; the page draws its own marked examples for those. Counts are order lines;
+  quantities are strings in the item's own unit.
+  3.58 (backend chunk 358): a delivery a person marked as explained has state "explained" and
+  explained: {reason, reason_text, note, by, at}; it is not in mismatched, and each window's totals
+  carry explained. Every delivery that is not a short row carries packing_photos, the number of
+  packing photos the warehouse took (the pictures are not kept).
+- site_delivery_customers (step 168, 3.57): 30 days per customer for the one-customer page.
+  {as_of, site_id, scope, days, capabilities, incomplete, fresh_for_seconds, customers_total,
+  customers: [{customer, routes, postcode, deliveries, mismatched, lines_picked, lines_missing,
+  days: [{day, deliveries, lines_missing}], repeats: [{item, name, times, how}], mismatches: [a
+  delivery as in site_deliveries]}], trimmed}. Written after every page row; the edge shows it only
+  within fresh_for_seconds of written_at, as it does site_stock_extra.
 - routine_templates (step 85, 3.43): one company's live templates, {company, as_of, templates:
   [{id, title, kind, query_text, note, show_as, when, when_text, company, site_ids (null = every
   site), scope_label, published_by_name, published_at}]}. Rewritten after every template command
@@ -322,6 +344,21 @@ KEY_LAYOUT: dict[str, KeySpec] = {
     "site_stock_extra": KeySpec(
         pk=f"{KEY_PREFIX}#{{customer_code}}",
         sk="SITE#{site_id}#STOCKEXTRA",
+        ttl_seconds=3600,
+        is_company_keyed=True,
+    ),
+    #: step 168: the Deliveries page (picked versus delivered), per site and for "all", the last 7
+    #: days by departure day, rewritten every five minutes
+    "site_deliveries": KeySpec(
+        pk=f"{KEY_PREFIX}#{{customer_code}}",
+        sk="SITE#{site_id}#DELIVERIES",
+        ttl_seconds=3600,
+        is_company_keyed=True,
+    ),
+    #: step 168: the one-customer page's 30 days per customer, written after the page rows
+    "site_delivery_customers": KeySpec(
+        pk=f"{KEY_PREFIX}#{{customer_code}}",
+        sk="SITE#{site_id}#DELIVERYCUSTOMERS",
         ttl_seconds=3600,
         is_company_keyed=True,
     ),
