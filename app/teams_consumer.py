@@ -27,8 +27,8 @@ from app.services.groups import mirror as groups_mirror
 from app.services.notifications import dispatcher as notifications
 from app.services.tasks import mirror as tasks_mirror
 from app.services.tasks import runner as tasks_runner
-from app.services.teams import (all_sites, bell, exec_home, forecast_detail, history, releases_detail, routine_reports,
-                                stock_extra, stock_page)
+from app.services.teams import (all_sites, bell, deliveries_page, exec_home, forecast_detail, history,
+                                releases_detail, routine_reports, stock_extra, stock_page)
 from app import teams_question_steps as steps
 from app.teams_question_steps import TeamsQuestionHandler
 from app.services.teams.consumer import HttpAnswerPoster, TeamsQuestionConsumer
@@ -253,6 +253,7 @@ async def _publish_detail_pages_loop(stop: asyncio.Event) -> None:
         Forecast (step 30)        sk="SITE#BRI#FORECAST"
         Pick releases (step 31)   sk="SITE#BRI#RELEASES"
         Stock (chunk 344)         sk="SITE#BRI#STOCK"
+        Deliveries (chunk 357)    sk="SITE#BRI#DELIVERIES" and "SITE#BRI#DELIVERYCUSTOMERS"
         All sites (step 34)       sk="SITE#all#SITES"
         Routine reports (step 38) sk="SITE#BRI#REPORTS"
         Health check (chunk 302)  sk="SITE#BRI#CHECKS"
@@ -265,7 +266,7 @@ async def _publish_detail_pages_loop(stop: asyncio.Event) -> None:
         return
     tracker = ChangeTracker(max_age_seconds=settings.teams_detail_seconds * 6)
     while not stop.is_set():
-        for page in (forecast_detail, releases_detail, stock_page):
+        for page in (forecast_detail, releases_detail, stock_page, deliveries_page):
             try:
                 written = await page.sweep_once(mirror, tracker=tracker, max_sites=settings.teams_max_sites_per_customer)
                 logger.debug("teams.detail_written page=%s customers=%s", page.ROW_TYPE, written)

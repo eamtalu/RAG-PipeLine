@@ -96,6 +96,18 @@
       "sk": "SITE#{site_id}#CHECKS",
       "ttl_seconds": 3600
     },
+    "site_deliveries": {
+      "is_company_keyed": true,
+      "pk": "EYE#{customer_code}",
+      "sk": "SITE#{site_id}#DELIVERIES",
+      "ttl_seconds": 3600
+    },
+    "site_delivery_customers": {
+      "is_company_keyed": true,
+      "pk": "EYE#{customer_code}",
+      "sk": "SITE#{site_id}#DELIVERYCUSTOMERS",
+      "ttl_seconds": 3600
+    },
     "site_forecast": {
       "is_company_keyed": true,
       "pk": "EYE#{customer_code}",
@@ -1945,5 +1957,5 @@
       "type": "object"
     }
   },
-  "revision": "3.56"
+  "revision": "3.57"
 }
