@@ -38,9 +38,6 @@ def _int(n) -> str:
     return f"{int(round(float(n))):,}"
 
 
-def _pct(x) -> str:
-    return "–" if x is None else f"{float(x) * 100:.1f}%"
-
 
 def _day(d: date) -> str:
     return d.strftime("%a %-d")
@@ -70,9 +67,32 @@ def confidence(history_days: int | None, scored: int) -> str:
 
 
 def note(history_days: int | None, scored: int) -> str:
-    tone = confidence(history_days, scored)
-    head = "indicative only" if tone == "low" else "settling in" if tone == "medium" else "forecast"
-    return f"{head} · {history_days or 0} days of steady history · scored on {scored} of the {MIN_SCORED_DAYS} days it needs"
+    """What the forecast rests on, in a supervisor's words (chunk 355); how sure it is shows in
+    the card's chip, worked out by `confidence`.
+
+    >>> note(94, 29)
+    'Based on 94 days of history · checked against 29 real days'
+    >>> note(20, 3)
+    'Based on 20 days of history · checked against 3 real days so far, 7 are needed to judge it'
+    """
+    base = f"Based on {history_days or 0} days of history · checked against {scored} real days"
+    return base if scored >= MIN_SCORED_DAYS else f"{base} so far, {MIN_SCORED_DAYS} are needed to judge it"
+
+
+def closeness(wape) -> tuple[str, str]:
+    """How close the forecast has been, and its average error, both as whole percents: the tile
+    shows the first, the caption the second, so a forecast off by 17.7% reads 82% close, never
+    "17.7% accurate". An error of 100% or more is 0% close, never negative.
+
+    >>> closeness(0.177)
+    ('82%', '18%')
+    >>> closeness(1.4), closeness(None)
+    (('0%', '140%'), ('–', '–'))
+    """
+    if wape is None:
+        return "–", "–"
+    error = float(wape)
+    return f"{max(0.0, 1 - error) * 100:.0f}%", f"{error * 100:.0f}%"
 
 
 def axis(peak: float) -> dict:
@@ -128,7 +148,7 @@ def build_shifts(today: date, hours: dict[datetime, tuple[int, float]]) -> list[
             "label": _day(d), "quiet": quiet,
             "peak_pickers": 0 if quiet else peak[1], "peak_text": "quiet" if quiet else f"{peak[1]:,} pickers",
             "peak_hour": "" if quiet else _hh(peak[0]), "peak_lines_text": "" if quiet else f"{_int(peak[2])} lines",
-            "picker_hours": picker_hours, "picker_hours_text": f"{picker_hours:,} picker-hours",
+            "picker_hours": picker_hours, "picker_hours_text": f"{picker_hours:,} hours of picking",
         })
     return out
 
@@ -139,24 +159,26 @@ def tiles(days: list[dict], live, backtest, shifts: list[dict], scored: int) -> 
     week = sum(d["p50"] for d in ahead) if ahead else None
     week_lo = sum(d["p10"] or 0 for d in ahead) if ahead else None
     week_hi = sum(d["p90"] or 0 for d in ahead) if ahead else None
+    # chunk 355: how close it has been (1 - WAPE), with the error in words, never "WAPE" or "backtest"
     if live is not None and scored >= MIN_SCORED_DAYS:
-        acc_value, acc_caption = _pct(live.wape), f"live WAPE · {scored} scored days · 1 day ahead"
+        acc_value, error = closeness(live.wape)
+        acc_caption = f"usually within {error} of the real lines · checked on {scored} days"
     elif backtest is not None and backtest.backtest_wape is not None:
-        acc_value = _pct(backtest.backtest_wape)
-        acc_caption = f"backtest · not enough data yet · {scored} of {MIN_SCORED_DAYS} scored days"
+        acc_value, error = closeness(backtest.backtest_wape)
+        acc_caption = f"tested on past days: within {error} · not enough real days yet ({scored} of {MIN_SCORED_DAYS})"
     else:
-        acc_value, acc_caption = "–", "no scored days yet"
+        acc_value, acc_caption = "–", "not checked against real days yet"
     tonight = shifts[0] if shifts else None
     return [
         {"id": "tomorrow", "label": "Lines tomorrow", "value": tomorrow["p50_text"] if tomorrow else "–",
-         "caption": f"p10 – p90 {tomorrow['range_text']}" if tomorrow and tomorrow["p50"] is not None else "no forecast yet"},
+         "caption": f"likely between {tomorrow['range_text'].replace(' – ', ' and ')}" if tomorrow and tomorrow["p50"] is not None else "no forecast yet"},
         {"id": "week", "label": "Lines next 7 days", "value": _int(week) if week is not None else "–",
-         "caption": f"p10 – p90 {_int(week_lo)} – {_int(week_hi)} · {len(ahead)} days" if week is not None else "no forecast yet"},
-        {"id": "accuracy", "label": "Accuracy · 1 day ahead", "value": acc_value, "caption": acc_caption},
+         "caption": f"likely between {_int(week_lo)} and {_int(week_hi)}" if week is not None else "no forecast yet"},
+        {"id": "accuracy", "label": "How close it has been", "value": acc_value, "caption": acc_caption},
         {"id": "tonight", "label": "Pickers · tonight's peak",
          "value": str(tonight["peak_pickers"]) if tonight and not tonight["quiet"] else "–",
          "caption": (f"{tonight['peak_hour']} – {_hh((int(tonight['peak_hour'][:2]) + 1) % 24)} · {tonight['peak_lines_text']}"
-                     if tonight and not tonight["quiet"] else "no picking forecast tonight")},
+                     if tonight and not tonight["quiet"] else "no picking expected tonight")},
     ]
 
 
@@ -207,7 +229,7 @@ async def compute(db: AsyncSession, customer_code: str, now: datetime, tz: ZoneI
     peak = max([d["p90"] or 0 for d in days] + [d["actual"] or 0 for d in days] + [d["actual_to_date"] or 0 for d in days], default=0)
     return {
         "available": True,
-        "as_of_text": f"as of {_day_month(as_of)}",
+        "as_of_text": f"made {_day_month(as_of)}",
         "model": (summary.model if summary else None) or ((run.detail or {}).get("history") or {}).get("model") or "–",
         "confidence": confidence(history_days, scored),
         "note": note(history_days, scored),
