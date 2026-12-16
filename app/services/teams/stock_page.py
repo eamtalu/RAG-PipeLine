@@ -35,6 +35,7 @@ from app.services.advisories.agents import stock as stock_agent
 from app.services.teams import stock_stats as ss
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, write_company_row
 from app.services.teams.sites import ALL_SITES_ID, Site, company_reader, list_sites
+from app.services.watchlist import readers as watch_readers
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +52,14 @@ LATE_LOAD_HOURS = 24
 TRAIL_DAYS = 2
 TRAIL_SHOWN = 12
 GROUP_ROWS = 100
+#: A late package is a short row (about 250 bytes) and the page promises "Show all", so every one
+#: is sent; a runaway list is still cut by fit().
+LATE_ROWS = 1_000
+#: The count groups whose rows carry a level, so the page can say "23 high" past the rows it lists.
+LEVELLED = ("shortages", "overages", "posted")
+#: What is connected beyond the handhelds. False here until a feed exists; the page shows its
+#: example cards while a flag is false and removes them when it turns true.
+CAPABILITIES = {"stock_cost": False, "wms_ledger": False}
 #: The count pairs and the uncounted locations listed to investigate, largest first.
 INVESTIGATE_ROWS = 50
 LOCATION_ROWS = 200
@@ -338,7 +347,27 @@ def _locations(sightings: list[dict], names: dict, tz: ZoneInfo) -> list[dict]:
     return out
 
 
-def panels(reads: dict[str, list[dict]], names: dict, units: dict, settings: dict, now: datetime, tz: ZoneInfo) -> dict:
+def _zones(lookup: dict[str, str], locations: list[dict]) -> dict[str, str]:
+    """The stock zone of each location: the harvested lookup, then what a handheld last saw there.
+
+    >>> _zones({"K03C": "A1"}, [{"location": "A01B", "stock_zone": "CH"}, {"location": "K03C", "stock_zone": None}])
+    {'K03C': 'A1', 'A01B': 'CH'}
+    """
+    return lookup | {row["location"]: row["stock_zone"] for row in locations if row["stock_zone"]}
+
+
+def _level_totals(queue: dict[str, list[dict]]) -> dict[str, dict[str, int]]:
+    """How many rows of each count group are high, medium and low, counted before any cut.
+
+    >>> _level_totals({"shortages": [{"level": "high"}, {"level": "low"}], "overages": [], "posted": []})["shortages"]
+    {'high': 1, 'medium': 0, 'low': 1}
+    """
+    return {group: {level: sum(1 for row in queue[group] if row["level"] == level)
+                    for level in ("high", "medium", "low")} for group in LEVELLED}
+
+
+def panels(reads: dict[str, list[dict]], names: dict, units: dict, settings: dict, now: datetime, tz: ZoneInfo,
+           zone_lookup: dict[str, str] | None = None) -> dict:
     """Every panel of the page from the rows read: the windows' tiles, the exception groups and the
     locations.
 
@@ -356,11 +385,18 @@ def panels(reads: dict[str, list[dict]], names: dict, units: dict, settings: dic
     queue["waste"] = _waste_rows(reads["StockMoveToWaste"], names, units, tz)
     queue["late"] = _late_rows(gaps["late"], tz)
     locations = _locations(reads["GetSummarisedBalanceDetails"], names, tz)
+    # Step 3: Name each row's zone, so the page can filter a list to one zone; a package has no
+    # location and gets none
+    zones = _zones(zone_lookup or {}, locations)
+    for row in [row for group in GROUPS for row in queue[group]] + pairs:
+        if "location" in row:
+            row["zone"] = zones.get(row["location"])
     return {
         "windows": {"today": {"start": _iso(today_start, tz), "tiles": _tiles(reads, sessions, today_start, units, now)},
                     "week": {"start": _iso(week_start, tz), "tiles": _tiles(reads, sessions, week_start, units, now)}},
         "queue_totals": {group: len(queue[group]) for group in GROUPS},
-        "queue": {group: queue[group][:GROUP_ROWS] for group in GROUPS},
+        "level_totals": _level_totals(queue),
+        "queue": {group: queue[group][:LATE_ROWS if group == "late" else GROUP_ROWS] for group in GROUPS},
         "locations": locations[:LOCATION_ROWS], "locations_total": len(locations),
         "investigate": _investigate(pairs, locations, sessions),
     }
@@ -416,13 +452,15 @@ async def compute(db: AsyncSession, customer_code: str, site: Site | None = None
     units = await stock_agent.units_of(db, customer_code, [{"company": c, "item": i} for c, i in pairs], now)
     settings = await _settings(db, customer_code)
     # Step 4: The arithmetic off the event loop, which also answers Teams questions
-    built = await asyncio.to_thread(panels, reads, names, units, settings, now, tz)
+    zone_lookup = {location: zone for zone, locations in (await watch_readers.zone_locations(db, customer_code)).items()
+                   for location in locations}
+    built = await asyncio.to_thread(panels, reads, names, units, settings, now, tz, zone_lookup)
     moments = [rows[-1]["at"] for rows in reads.values() if rows]
     return fit({
         "available": True, "as_of": now.isoformat(), "cutoff": _iso(max(moments), tz) if moments else None,
         "site_id": site.site_id if site else ALL_SITES_ID, "scope": site.name if site else "all sites",
         "timezone": tz.key, "units_note": UNITS_NOTE, "late_load_hours": LATE_LOAD_HOURS,
-        "incomplete": incomplete, **built,
+        "capabilities": dict(CAPABILITIES), "incomplete": incomplete, **built,
     })
 
 
