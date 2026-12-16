@@ -157,7 +157,7 @@ async def test_the_real_handler_refuses_before_the_agent_and_returns_a_sentence(
 
 
 async def test_the_real_startup_wires_the_real_ledger_and_handler_into_the_worker(monkeypatch):
-    # `_amain` itself runs, with AWS, the edge, the nine loops and the worker's polling replaced:
+    # `_amain` itself runs, with AWS, the edge, the ten loops and the worker's polling replaced:
     # nothing is received from a queue and nothing is posted
     started: list = []
     loops_started: list[str] = []
@@ -178,7 +178,7 @@ async def test_the_real_startup_wires_the_real_ledger_and_handler_into_the_worke
             Engine.disposed = True
 
     loop_names = [name for name in vars(entrypoint) if name.startswith("_") and name.endswith("_loop")]
-    assert len(loop_names) == 9
+    assert len(loop_names) == 10  # the tenth: the Stock drill-downs, chunk 353
     for name in loop_names:
         monkeypatch.setattr(entrypoint, name, loop_named(name))
     monkeypatch.setattr(c.TeamsQuestionConsumer, "run_forever", run_forever)
