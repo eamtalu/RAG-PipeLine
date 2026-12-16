@@ -1,44 +1,26 @@
 """Chunk 346: what the redesigned Stock page needs on its row, with no definition changed.
 
-    zone          every exception, pair and waste row names its location's stock zone, from the
-                  location lookup and from what a handheld last saw there
+    zone          every exception, pair and waste row names its location's stock zone, from what
+                  a handheld last saw at that warehouse (chunk 348: never from the location lookup,
+                  which does not know the warehouse)
     level_totals  how many rows of a count group are high, medium and low, counted before the cut
     late          every late package is listed, not the newest 100
     capabilities  stock cost and the WMS ledger are named as not connected
 """
 
-from sqlalchemy import delete
-
 from app.config.database import async_session
-from app.persistence.models.analytics_lookup import AnalyticsLookupValue
 from app.services.teams import stock_page
 from app.services.teams.sites import Site
-from tests.test_stock_page_chunk344 import CC, _count, _fact, _pick, _row, at, facts  # noqa: F401
+from tests.test_stock_page_chunk344 import _count, _pick, _row, at, facts  # noqa: F401
 
 BRIGHTON = Site("BRI", "Brighton")
 
 
-async def _zone_lookup(location: str, zone: str) -> None:
-    async with async_session() as db:
-        await db.execute(delete(AnalyticsLookupValue).where(AnalyticsLookupValue.customer_code == CC))
-        db.add(AnalyticsLookupValue(customer_code=CC, company="915", lookup="location", key=location,
-                                    attribute="StockZone", value=zone, valid_from=at(0, day=1),
-                                    first_seen_at=at(0, day=1), last_seen_at=at(0, day=1)))
-        await db.commit()
-
-
-async def test_a_row_names_its_zone_from_the_lookup_or_from_the_last_sighting(facts):  # noqa: F811
-    await _zone_lookup("K03C", "A1")
-    try:
-        queue = (await _row(BRIGHTON))["queue"]
-    finally:
-        async with async_session() as db:
-            await db.execute(delete(AnalyticsLookupValue).where(AnalyticsLookupValue.customer_code == CC))
-            await db.commit()
-    assert [e["zone"] for e in queue["shortages"]] == ["A1"]  # K03C, from the lookup
+async def test_a_row_names_the_zone_a_handheld_saw_at_its_own_location(facts):  # noqa: F811
+    queue = (await _row(BRIGHTON))["queue"]
     assert [e["zone"] for e in queue["recording_errors"]] == ["CH"]  # A01B, a handheld saw it there
-    assert [e["zone"] for e in queue["overages"]] == [None]  # H01B, nobody knows
-    assert {w["location"]: w["zone"] for w in queue["waste"]} == {"K03C": "A1", "H01B": None}
+    assert [e["zone"] for e in queue["shortages"]] == [None]  # K03C, nobody looked
+    assert {w["location"]: w["zone"] for w in queue["waste"]} == {"K03C": None, "H01B": None}
 
 
 async def test_a_count_pair_names_its_zone(facts):  # noqa: F811

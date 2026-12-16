@@ -116,3 +116,43 @@ def test_a_row_still_too_big_cuts_every_long_list_and_says_so():
     fitted = stock_page.fit(row, max_bytes=30_000)
     assert [len(fitted["queue"]["shortages"]), len(fitted["queue"]["late"]), len(fitted["locations"])] == [25, 25, 25]
     assert fitted["trimmed"] == ["long lists cut to 25 rows"]
+
+
+# ------------------------------------------------------------------ second review, chunk 348
+
+async def test_a_zone_is_never_taken_from_a_lookup_that_does_not_know_the_warehouse(facts):  # noqa: F811
+    # the location lookup is keyed by the code alone, so London's K03C would lend its zone to Brighton's
+    from sqlalchemy import delete
+
+    from app.persistence.models.analytics_lookup import AnalyticsLookupValue
+    async with async_session() as db:
+        await db.execute(delete(AnalyticsLookupValue).where(AnalyticsLookupValue.customer_code == "test_c344"))
+        db.add(AnalyticsLookupValue(customer_code="test_c344", company="915", lookup="location", key="K03C",
+                                    attribute="StockZone", value="LZ", valid_from=at(0, day=1),
+                                    first_seen_at=at(0, day=1), last_seen_at=at(0, day=1)))
+        await db.commit()
+    try:
+        (shortage,) = (await _row())["queue"]["shortages"]
+    finally:
+        async with async_session() as db:
+            await db.execute(delete(AnalyticsLookupValue).where(AnalyticsLookupValue.customer_code == "test_c344"))
+            await db.commit()
+    assert (shortage["site_id"], shortage["location"], shortage["zone"]) == ("BRI", "K03C", None)
+
+
+async def test_a_likely_adjustment_says_what_the_figures_show_and_not_that_the_ledger_confirmed_it(facts):  # noqa: F811
+    async with async_session() as db:
+        db.add_all([_count(at(9, day=13), "L1", "10", "30", item="800", location="E01E", number="570"),
+                    _count(at(9), "L1", "6", "6", item="800", location="E01E", number="571")])
+        db.add(_pick(at(12, day=13), "PK80", item="800", quantity="4", expected="4"))
+        await db.commit()
+    async with async_session() as db:
+        pick = (await db.execute(stock_page.select(stock_page.AnalyticsFact).where(
+            stock_page.AnalyticsFact.customer_code == "test_c344", stock_page.AnalyticsFact.item_number == "800",
+            stock_page.AnalyticsFact.method == "ConfirmPickLine"))).scalar_one()
+        pick.from_location = "E01E"
+        await db.commit()
+    (posted,) = (await _row())["queue"]["posted"]
+    assert (posted["item"], posted["counted"], posted["expected"]) == ("800", "10", "30")
+    assert "now equals this count" not in posted["next_check"]
+    assert "consistent with" in posted["next_check"] and "confirm" in posted["next_check"].lower()
