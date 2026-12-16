@@ -106,7 +106,8 @@ async def test_the_whole_customer_row_carries_the_web_pages_figures():
     assert row["status"]["latest_run"]["history_days"] == run["detail"]["history"]["days"]
     assert row["status"]["latest_run"]["warnings"] == run["detail"].get("warnings", [])[:3]
     assert row["heatmap"] == heat
-    assert row["items"] == items["items"]
+    # chunk 356: each item also carries its name and unit; everything else is the web page's
+    assert [{k: v for k, v in it.items() if k not in ("name", "unit")} for it in row["items"]] == items["items"]
     assert [g["key"] for g in row["by_transaction"]["lines"]] == [s["subject"] for s in subjects["subjects"]]
     assert row["hourly_pickers"] == [forecast_detail.slim(p) for p in hourly["grains"]["hour"]["points"]]
     assert len(row["hourly_pickers"]) > 72 and set(row["hourly_pickers"][0]) == set(forecast_detail.POINT_FIELDS)
