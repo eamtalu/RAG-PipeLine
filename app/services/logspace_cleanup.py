@@ -40,6 +40,10 @@ from app.persistence.models.log_ssh_file_checkpoint import LogSshFileCheckpoint
 from app.persistence.models.log_ssh_fetch_run import LogSshFetchRun
 from app.persistence.models.log_entry_assignment import LogEntryAssignment
 from app.persistence.models.log_source_object import LogSourceObject
+from app.persistence.models.handheld_telemetry import (
+    HandheldDevice, HandheldEvent, HandheldSession,
+)
+from app.persistence.models.source_rejected_line import SourceRejectedLine
 from app.persistence.models.analytics_pending_window import AnalyticsPendingWindow
 from app.persistence.models.analytics_fact import AnalyticsFact, AnalyticsFactLedger
 from app.persistence.models.analytics_record_fact import AnalyticsRecordFact
@@ -97,6 +101,16 @@ async def purge_source_objects_files(db: AsyncSession, customer_code: str) -> in
             logger.warning("could not delete stored log bytes %r during purge of %r",
                            key, customer_code, exc_info=True)
     return removed
+
+
+async def _purge_handheld_telemetry(db: AsyncSession, customer_code: str) -> None:
+    """Remove a data space's handheld telemetry and its refused lines.
+
+    None of these tables has a job or tenant foreign key (chunk 364), so nothing cascades to
+    them and a purge that forgot them would leave a deleted space's rows behind.
+    """
+    for model in (HandheldEvent, HandheldSession, HandheldDevice, SourceRejectedLine):
+        await db.execute(delete(model).where(model.customer_code == customer_code))
 
 
 async def _purge_source_objects(db: AsyncSession, customer_code: str) -> None:
@@ -172,6 +186,7 @@ async def purge_logspace(db: AsyncSession, customer_code: str) -> bool:
     #     left referencing them. Best-effort per file: a missing/unreadable file must not abort a
     #     purge that the operator explicitly asked for.
     await _purge_source_objects(db, customer_code)
+    await _purge_handheld_telemetry(db, customer_code)
 
     # 3) Remaining customer_code-keyed tables that have no job/tenant FK cascade.
     await db.execute(delete(LogRegroupRun).where(LogRegroupRun.customer_code == customer_code))

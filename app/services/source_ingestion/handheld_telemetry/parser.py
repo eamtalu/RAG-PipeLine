@@ -9,6 +9,7 @@ Used by the handheld telemetry ingestor.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -82,6 +83,9 @@ class HandheldEvent:
     exception: str | None
     api_error_code: str | None
     attrs: dict[str, Any]
+    #: sha256 of the line as read: tells a second arrival of the same event from another line
+    #: that claims its identity.
+    line_hash: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,6 +95,8 @@ class RejectedLine:
     line_number: int
     reason: str
     raw_text: str
+    #: sha256 of the line as read, so the same refused line is kept once however often it is read.
+    line_hash: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -313,8 +319,22 @@ def _load_object(line: str) -> dict:
     return record
 
 
-def _build_event(sent: dict, line_number: int, *,
-                 may_hold_unstorable_text: bool = False) -> HandheldEvent:
+def hash_of_line(line: str) -> str:
+    """The sha256 of a line as it was read, as 64 hex digits.
+
+    >>> hash_of_line("abc")[:16]
+    'ba7816bf8f01cfea'
+    """
+    return hashlib.sha256(line.encode("utf-8", errors="replace")).hexdigest()
+
+
+def capped_text(text: str) -> str:
+    """A line's text as it is kept for inspection: storable, and at most 8 KiB."""
+    return _capped(text)
+
+
+def _build_event(sent: dict, line_number: int, *, may_hold_unstorable_text: bool = False,
+                 line_hash: str = "") -> HandheldEvent:
     """A typed event from a decoded line; raises `_Unreadable` when its identity is unusable."""
     # Step 1: Read the identity from the object exactly as sent, before anything is cleaned,
     # because a session or handheld that had to be rewritten could collide with a real one.
@@ -367,6 +387,7 @@ def _build_event(sent: dict, line_number: int, *,
         exception=_text(attrs.get("exception"), 256),
         api_error_code=_text(attrs.get("api_error_code"), 32),
         attrs=attrs,
+        line_hash=line_hash,
     )
 
 
@@ -382,24 +403,27 @@ def parse_line(line: str, line_number: int) -> HandheldEvent | RejectedLine:
     Never, including for a fault nobody foresaw: a line that breaks this code is rejected under
     the name of what it raised, because the lines after it in the range are not at fault.
 
-    >>> parse_line('{"ts":"2026-12-18T10:20:34', 5)
-    RejectedLine(line_number=5, reason='not valid JSON', raw_text='{"ts":"2026-12-18T10:20:34')
+    >>> refused = parse_line('{"ts":"2026-12-18T10:20:34', 5)
+    >>> refused.line_number, refused.reason, refused.raw_text
+    (5, 'not valid JSON', '{"ts":"2026-12-18T10:20:34')
     """
+    line_hash = hash_of_line(line)
     try:
-        return _build_event(_load_object(line), line_number,
+        return _build_event(_load_object(line), line_number, line_hash=line_hash,
                             may_hold_unstorable_text="\\u" in line)
     except _Unreadable as refused:
-        return RejectedLine(line_number=line_number, reason=str(refused), raw_text=_capped(line))
+        return RejectedLine(line_number=line_number, reason=str(refused),
+                            raw_text=_capped(line), line_hash=line_hash)
     except Exception as fault:  # noqa: BLE001 - one line must never cost the range around it
-        return RejectedLine(line_number=line_number, raw_text=_capped(line),
+        return RejectedLine(line_number=line_number, raw_text=_capped(line), line_hash=line_hash,
                             reason=f"unreadable line ({type(fault).__name__})")
 
 
 def parse_range(text: str) -> ParsedRange:
     """Every line of a range, in file order; blank lines are skipped but still counted.
 
-    >>> parse_range("\\n[1]\\n").rejected
-    [RejectedLine(line_number=2, reason='not a JSON object', raw_text='[1]')]
+    >>> [(line.line_number, line.reason) for line in parse_range("\\n[1]\\n").rejected]
+    [(2, 'not a JSON object')]
     """
     events: list[HandheldEvent] = []
     rejected: list[RejectedLine] = []

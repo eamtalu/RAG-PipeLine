@@ -26,7 +26,7 @@ from app.persistence.repositories.log_ssh_source_repository import (
 )
 from app.services.mnp_log_ingestion.remote import ssh_client, secrets
 from app.services.mnp_log_ingestion.remote.remote_fetcher import run_ssh_fetch_tracked
-from app.services.source_ingestion.ingestors import known_log_formats
+from app.services.source_ingestion.ingestors import creatable_log_formats
 
 router = APIRouter(prefix="/logs", tags=["log-sources"])
 
@@ -163,9 +163,10 @@ async def create_ssh_source(body: SshSourceCreate,
         raise HTTPException(409, detail=f"A source named {body.name!r} already exists for this customer.")
     if not body.private_key_path and not body.private_key:
         raise HTTPException(400, detail="Provide private_key_path or private_key for SSH key auth.")
-    if body.log_format not in known_log_formats():
-        raise HTTPException(422, detail=f"Unknown log_format {body.log_format!r}. "
-                                        f"Known: {', '.join(known_log_formats())}.")
+    if body.log_format not in creatable_log_formats():
+        raise HTTPException(422, detail=f"A source cannot be created with log_format "
+                                        f"{body.log_format!r}. Allowed: "
+                                        f"{', '.join(creatable_log_formats())}.")
     values = dict(customer_code=customer, name=body.name, host=body.host, port=body.port,
                   username=body.username, remote_log_dir=body.remote_log_dir, file_glob=body.file_glob,
                   log_format=body.log_format,

@@ -13,6 +13,34 @@ from app.persistence.storage.base import ObjectStorage
 from app.services.mnp_log_ingestion.LogIngestion import DOCUMENT_TYPE
 from app.services.mnp_log_ingestion.pipeline.parse_insert import run_log_parse_insert
 from app.services.source_ingestion.contract import IngestOutcome
+from app.services.source_ingestion.handheld_telemetry import parser as telemetry_parser
+
+
+class WrongLogFormat(ValueError):
+    """A range queued as the WMS server log holds another kind of log.
+
+    A ValueError on purpose: the shared retry policy treats it as permanent, so the range is
+    abandoned at the first attempt with its bytes kept, and nothing reaches `log_entries`.
+    """
+
+
+def _refuse_handheld_telemetry(data: bytes) -> None:
+    """Refuse a range whose first line is a handheld telemetry event.
+
+    (range starting with a telemetry event) -> raises ; (range starting with a WMS line) -> None
+    The WMS parser folds every line that does not start with a timestamp into the entry above
+    it, so telemetry lines would be glued onto a real WMS entry for good. A `{` alone proves
+    nothing: a range may begin inside a multi-line WMS entry whose body is JSON. Only a line the
+    telemetry parser accepts as an event, with its session, sequence, handheld and time, does.
+    """
+    first_line = data.lstrip(b"\xef\xbb\xbf \r\n\t").split(b"\n", 1)[0]
+    if not first_line.startswith(b"{") or len(first_line) > 65536:
+        return
+    parsed = telemetry_parser.parse_line(first_line.decode("utf-8", errors="replace").strip(), 1)
+    if isinstance(parsed, telemetry_parser.HandheldEvent):
+        raise WrongLogFormat(
+            "this range starts with a handheld telemetry event, but its source is a WMS server "
+            "log source; the telemetry file is in a folder a WMS source reads. Nothing was stored.")
 
 
 class WmsServerLogIngestor:
@@ -23,6 +51,10 @@ class WmsServerLogIngestor:
 
         (range of 3 new lines) -> IngestOutcome(3, job) ; (same range) -> IngestOutcome(0, job)
         """
+        # Step 0: Look at the first line before anything is written, because once the WMS parser
+        # has glued telemetry lines onto an entry there is no way to take them off again.
+        _refuse_handheld_telemetry(await storage.load(obj.storage_key))
+
         # Step 1: Create the Job for the key that is already on disk, because Stage 1 and every
         # table downstream of it are keyed by a job; going through LogIngestion.ingest instead
         # would save a second copy of the bytes.

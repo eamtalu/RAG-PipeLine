@@ -1,0 +1,312 @@
+"""Writes parsed handheld telemetry: events, refused lines, and the two summaries.
+
+Everything here is written so that the same lines arriving again, or in another order, end in
+the same rows:
+- an event is inserted once per `(customer_code, session_id, seq)`;
+- a second line that claims a stored identity with other content is not stored and not counted;
+  it is handed back so it can be kept as a refused line;
+- sessions are recomputed from the stored events and devices from the stored sessions, never
+  added to.
+
+Only a fault of ONE record (a value the database refuses) turns a line into a refused line.
+Anything else, an outage, a timeout, a lost connection, is raised: the caller's transaction
+rolls back and the queue retries the whole range. Used by `ingestor.py`.
+"""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+from asyncpg import exceptions as pg_errors
+from sqlalchemy import select, text, tuple_, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.persistence.models.handheld_telemetry import HandheldEvent as EventRow
+from app.persistence.models.handheld_telemetry import HandheldSession
+from app.persistence.models.log_source_object import LogSourceObject
+from app.persistence.models.source_rejected_line import SourceRejectedLine
+from app.services.source_ingestion.handheld_telemetry.parser import HandheldEvent
+
+#: Rows per INSERT: 36 columns each, far below the driver's limit of 32767 parameters.
+INSERT_BATCH = 500
+
+#: Why a second line with a stored identity is refused.
+CONFLICT_REASON = "same session and sequence, different content"
+#: How a line the database refused is labelled, followed by the database's own reason.
+DATABASE_REFUSED = "database refused the record"
+
+_IDENTITY = ("customer_code", "session_id", "seq")
+
+
+@dataclass(slots=True)
+class StoredEvents:
+    """What became of the events of one range."""
+
+    inserted: list[HandheldEvent] = field(default_factory=list)
+    #: Lines that claimed a known identity with other content.
+    conflicting: list[HandheldEvent] = field(default_factory=list)
+    #: Lines the database refused, each with the reason it gave.
+    refused: list[tuple[HandheldEvent, str]] = field(default_factory=list)
+
+
+def is_record_error(error: BaseException) -> bool:
+    """Whether a database error is about the VALUES of a record, not about the database.
+
+    (NUL in a text, number out of range) -> True ; (timeout, lost connection, deadlock) -> False
+    SQLSTATE class 22 is "data exception"; the driver raises the same family before sending when
+    it cannot encode a value. Everything else must fail the range so the queue retries it:
+    turning an outage into refused lines would throw away good events.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, (pg_errors.DataError, UnicodeEncodeError)):
+            return True
+        if str(getattr(current, "sqlstate", "") or "").startswith("22"):
+            return True
+        current = getattr(current, "orig", None) or current.__cause__
+    return False
+
+
+def _row(event: HandheldEvent, obj: LogSourceObject, server_zone: ZoneInfo, now: datetime) -> dict:
+    """One event as the column values of its `handheld_events` row."""
+    server_at = event.server_time.replace(tzinfo=server_zone) if event.server_time else None
+    return {
+        "id": uuid.uuid4(), "customer_code": obj.customer_code, "session_id": event.session_id,
+        "seq": event.seq, "line_hash": event.line_hash, "device_at": event.device_at,
+        "server_at": server_at, "level": event.level, "event": event.event,
+        "event_raw": event.event_raw, "device_name": event.device_name,
+        "device_number": event.device_number, "user_name": event.user_name,
+        "warehouse": event.warehouse, "company": None,
+        "transaction_name": event.transaction_name, "app_version": event.app_version,
+        "req_id": event.req_id, "http_method": event.http_method, "path": event.path,
+        "api_method": event.api_method, "status": event.status, "total_ms": event.total_ms,
+        "ttfb_ms": event.ttfb_ms, "dns_ms": event.dns_ms, "connect_ms": event.connect_ms,
+        "req_bytes": event.req_bytes, "resp_bytes": event.resp_bytes,
+        "is_conn_reused": event.is_conn_reused, "failure": event.failure,
+        "exception": event.exception, "api_error_code": event.api_error_code,
+        "attrs": event.attrs, "source_object_id": obj.id, "source_name": obj.source_name,
+        "line_number": event.line_number, "ingested_at": now,
+    }
+
+
+async def _insert(db: AsyncSession, rows: list[dict]) -> set[tuple[str, int]]:
+    """Insert rows inside a savepoint; returns the (session, seq) of those really inserted."""
+    statement = (pg_insert(EventRow).values(rows)
+                 .on_conflict_do_nothing(index_elements=list(_IDENTITY))
+                 .returning(EventRow.session_id, EventRow.seq))
+    async with db.begin_nested():
+        return {(session_id, seq) for session_id, seq in (await db.execute(statement)).all()}
+
+
+def _database_reason(error: BaseException) -> str:
+    """The database's own words for a refused record, short enough for the reason column."""
+    cause = getattr(error, "orig", None) or error
+    words = " ".join(str(cause).split())
+    return f"{DATABASE_REFUSED}: {words}"[:160]
+
+
+async def _insert_batch(db: AsyncSession, batch: list[HandheldEvent], rows: list[dict],
+                        stored: StoredEvents) -> set[tuple[str, int]]:
+    """Insert one batch; when a record in it is refused, insert its rows one by one instead.
+
+    (500 good rows) -> 500 keys ; (499 good + 1 with a NUL) -> 499 keys, 1 in stored.refused
+    """
+    # Step 1: Try the whole batch, because one statement per 500 rows is what keeps a 5 MB
+    # range fast; the savepoint means a refusal undoes this batch only.
+    try:
+        return await _insert(db, rows)
+    except DBAPIError as error:
+        if not is_record_error(error):
+            raise
+
+    # Step 2: One record is refused, so find it by inserting each row in its own savepoint;
+    # the good rows around it are still stored, and only the refused one becomes a refused line.
+    inserted: set[tuple[str, int]] = set()
+    for event, row in zip(batch, rows):
+        try:
+            inserted |= await _insert(db, [row])
+        except DBAPIError as error:
+            if not is_record_error(error):
+                raise
+            stored.refused.append((event, _database_reason(error)))
+    return inserted
+
+
+async def _differing_from_stored(db: AsyncSession, customer_code: str,
+                                 events: list[HandheldEvent]) -> list[HandheldEvent]:
+    """Of events whose identity is already stored, those whose line is not the stored line."""
+    if not events:
+        return []
+    keys = [(event.session_id, event.seq) for event in events]
+    stored_hash = {(session_id, seq): line_hash for session_id, seq, line_hash in (await db.execute(
+        select(EventRow.session_id, EventRow.seq, EventRow.line_hash).where(
+            EventRow.customer_code == customer_code,
+            tuple_(EventRow.session_id, EventRow.seq).in_(keys)))).all()}
+    return [event for event in events
+            if stored_hash.get((event.session_id, event.seq)) not in (None, event.line_hash)]
+
+
+async def store_events(db: AsyncSession, obj: LogSourceObject, server_zone: ZoneInfo,
+                       events: list[HandheldEvent]) -> StoredEvents:
+    """Store the events of one range once each; returns what was inserted, and what was not.
+
+    (3 new lines) -> 3 inserted ; (the same 3 again) -> 0 inserted, nothing conflicting
+    (a line with a stored identity and other content) -> 0 inserted, 1 conflicting
+    """
+    stored = StoredEvents()
+    now = datetime.now(timezone.utc)
+
+    # Step 1: Settle identities that occur twice inside this range first, because one INSERT
+    # cannot carry the same key twice and the first line read is the one that counts.
+    first_of: dict[tuple[str, int], HandheldEvent] = {}
+    for event in events:
+        kept = first_of.setdefault((event.session_id, event.seq), event)
+        if kept is not event and kept.line_hash != event.line_hash:
+            stored.conflicting.append(event)
+    unique = list(first_of.values())
+
+    # Step 2: Insert in batches and, for every identity the table already held, compare the
+    # line with the stored one, so a look-alike is reported instead of silently ignored.
+    for start in range(0, len(unique), INSERT_BATCH):
+        batch = unique[start:start + INSERT_BATCH]
+        inserted_keys = await _insert_batch(
+            db, batch, [_row(event, obj, server_zone, now) for event in batch], stored)
+        refused = {id(event) for event, _reason in stored.refused}
+        already_there = []
+        for event in batch:
+            if (event.session_id, event.seq) in inserted_keys:
+                stored.inserted.append(event)
+            elif id(event) not in refused:
+                already_there.append(event)
+        stored.conflicting += await _differing_from_stored(db, obj.customer_code, already_there)
+    return stored
+
+
+async def store_rejected_lines(db: AsyncSession, obj: LogSourceObject,
+                               lines: list[tuple[int, str, str, str]]) -> int:
+    """Keep refused lines, each distinct line and reason once; returns how many were new.
+
+    Each line is (line number, reason, text, hash of the line).
+    """
+    if not lines:
+        return 0
+    now = datetime.now(timezone.utc)
+    rows = [{"id": uuid.uuid4(), "customer_code": obj.customer_code,
+             "log_format": obj.log_format, "line_hash": line_hash, "reason": reason[:160],
+             "raw_text": raw_text, "source_object_id": obj.id, "source_name": obj.source_name,
+             "remote_path": obj.remote_path, "line_number": line_number, "created_at": now}
+            for line_number, reason, raw_text, line_hash in lines]
+    new = 0
+    for start in range(0, len(rows), INSERT_BATCH):
+        statement = (pg_insert(SourceRejectedLine).values(rows[start:start + INSERT_BATCH])
+                     .on_conflict_do_nothing(constraint="uq_source_rejected_lines_line")
+                     .returning(SourceRejectedLine.id))
+        new += len((await db.execute(statement)).all())
+    return new
+
+
+_REFRESH_SESSIONS = text("""
+    INSERT INTO handheld_sessions (
+        customer_code, session_id, device_name, device_number, user_name, warehouse, app_version,
+        server_url, manufacturer, model, os_sdk, build,
+        first_event_at, last_event_at, event_count, updated_at)
+    SELECT e.customer_code, e.session_id,
+        (array_agg(e.device_name ORDER BY e.seq DESC))[1],
+        (array_agg(e.device_number ORDER BY e.seq DESC)
+            FILTER (WHERE e.device_number IS NOT NULL AND e.device_number <> 0))[1],
+        (array_agg(e.user_name ORDER BY e.seq DESC) FILTER (WHERE e.user_name IS NOT NULL))[1],
+        (array_agg(e.warehouse ORDER BY e.seq DESC) FILTER (WHERE e.warehouse IS NOT NULL))[1],
+        (array_agg(e.app_version ORDER BY e.seq DESC) FILTER (WHERE e.app_version IS NOT NULL))[1],
+        (array_agg(left(e.attrs->>'server', 512) ORDER BY e.seq)
+            FILTER (WHERE e.event = 'session.app_start'))[1],
+        (array_agg(left(e.attrs->>'manufacturer', 64) ORDER BY e.seq)
+            FILTER (WHERE e.event = 'session.app_start'))[1],
+        (array_agg(left(e.attrs->>'model', 64) ORDER BY e.seq)
+            FILTER (WHERE e.event = 'session.app_start'))[1],
+        (array_agg(left(e.attrs->>'sdk', 16) ORDER BY e.seq)
+            FILTER (WHERE e.event = 'session.app_start'))[1],
+        (array_agg(left(e.attrs->>'build', 32) ORDER BY e.seq)
+            FILTER (WHERE e.event = 'session.app_start'))[1],
+        min(e.device_at), max(e.device_at), count(*), now()
+    FROM handheld_events e
+    WHERE e.customer_code = :customer_code AND e.session_id = ANY(:session_ids)
+    GROUP BY e.customer_code, e.session_id
+    ON CONFLICT (customer_code, session_id) DO UPDATE SET
+        device_name = EXCLUDED.device_name, device_number = EXCLUDED.device_number,
+        user_name = EXCLUDED.user_name, warehouse = EXCLUDED.warehouse,
+        app_version = EXCLUDED.app_version, server_url = EXCLUDED.server_url,
+        manufacturer = EXCLUDED.manufacturer, model = EXCLUDED.model,
+        os_sdk = EXCLUDED.os_sdk, build = EXCLUDED.build,
+        first_event_at = EXCLUDED.first_event_at, last_event_at = EXCLUDED.last_event_at,
+        event_count = EXCLUDED.event_count, updated_at = EXCLUDED.updated_at
+""")
+
+_REFRESH_DEVICES = text("""
+    INSERT INTO handheld_devices (
+        customer_code, device_name, device_number, manufacturer, model, app_version,
+        last_user_name, last_warehouse, session_count, first_seen_at, last_seen_at, updated_at)
+    SELECT s.customer_code, s.device_name,
+        (array_agg(s.device_number ORDER BY s.last_event_at DESC, s.session_id DESC)
+            FILTER (WHERE s.device_number IS NOT NULL))[1],
+        (array_agg(s.manufacturer ORDER BY s.last_event_at DESC, s.session_id DESC)
+            FILTER (WHERE s.manufacturer IS NOT NULL))[1],
+        (array_agg(s.model ORDER BY s.last_event_at DESC, s.session_id DESC)
+            FILTER (WHERE s.model IS NOT NULL))[1],
+        (array_agg(s.app_version ORDER BY s.last_event_at DESC, s.session_id DESC)
+            FILTER (WHERE s.app_version IS NOT NULL))[1],
+        (array_agg(s.user_name ORDER BY s.last_event_at DESC, s.session_id DESC)
+            FILTER (WHERE s.user_name IS NOT NULL))[1],
+        (array_agg(s.warehouse ORDER BY s.last_event_at DESC, s.session_id DESC)
+            FILTER (WHERE s.warehouse IS NOT NULL))[1],
+        count(*), min(s.first_event_at), max(s.last_event_at), now()
+    FROM handheld_sessions s
+    WHERE s.customer_code = :customer_code AND s.device_name = ANY(:device_names)
+    GROUP BY s.customer_code, s.device_name
+    ON CONFLICT (customer_code, device_name) DO UPDATE SET
+        device_number = EXCLUDED.device_number, manufacturer = EXCLUDED.manufacturer,
+        model = EXCLUDED.model, app_version = EXCLUDED.app_version,
+        last_user_name = EXCLUDED.last_user_name, last_warehouse = EXCLUDED.last_warehouse,
+        session_count = EXCLUDED.session_count, first_seen_at = EXCLUDED.first_seen_at,
+        last_seen_at = EXCLUDED.last_seen_at, updated_at = EXCLUDED.updated_at
+""")
+
+
+async def refresh_summaries(db: AsyncSession, customer_code: str,
+                            touched: list[HandheldEvent]) -> None:
+    """Recompute the sessions the given events belong to, then the handhelds of those sessions.
+
+    Recomputed from what is stored, not added to, so a range read twice or two ranges read in
+    the other order leave the same rows.
+    """
+    if not touched:
+        return
+    session_ids = sorted({event.session_id for event in touched})
+    await db.execute(_REFRESH_SESSIONS,
+                     {"customer_code": customer_code, "session_ids": session_ids})
+    # Every handheld a touched session names now, read back after the refresh, because the
+    # session's handheld is decided by its latest line and that may not be in this range.
+    device_names = sorted(set((await db.execute(
+        select(HandheldSession.device_name).where(
+            HandheldSession.customer_code == customer_code,
+            HandheldSession.session_id.in_(session_ids)))).scalars().all()))
+    await db.execute(_REFRESH_DEVICES,
+                     {"customer_code": customer_code, "device_names": device_names})
+
+
+async def flag_conflicting_sessions(db: AsyncSession, customer_code: str,
+                                    conflicting: list[HandheldEvent]) -> None:
+    """Mark the sessions a look-alike line claimed to belong to."""
+    if not conflicting:
+        return
+    await db.execute(
+        update(HandheldSession)
+        .where(HandheldSession.customer_code == customer_code,
+               HandheldSession.session_id.in_(sorted({e.session_id for e in conflicting})))
+        .values(has_conflicting_duplicates=True))

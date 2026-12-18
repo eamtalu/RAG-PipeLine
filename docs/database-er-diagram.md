@@ -112,6 +112,10 @@ erDiagram
     customers ||..o{ log_ssh_file_checkpoints : "tenant key (soft)"
     customers ||..o{ log_ssh_fetch_runs : "tenant key (soft)"
     customers ||..o{ log_source_objects : "tenant key (soft)"
+    customers ||..o{ handheld_events : "tenant key (soft)"
+    customers ||..o{ handheld_sessions : "tenant key (soft)"
+    customers ||..o{ handheld_devices : "tenant key (soft)"
+    customers ||..o{ source_rejected_lines : "tenant key (soft)"
     customers ||..o{ saved_views : "tenant key (soft)"
     customers ||..o{ customer_notification_channels : "tenant key (soft)"
     customers ||..o{ notification_rules : "tenant key (soft)"
@@ -567,6 +571,115 @@ erDiagram
 
 Deletion: `log_source_objects` has no job or tenant foreign key, so a tenant purge deletes it explicitly and unlinks the referenced files first (`app/services/logspace_cleanup.py`).
 A **date-range** log delete deliberately leaves it alone - these rows describe byte ranges, not log dates.
+
+### Handheld telemetry - a second kind of log
+
+The handheld app writes its own log, one JSON object per line: a network call, a crash, a sign-in.
+It is fetched like the WMS server log, through an SSH source and the `log_source_objects` queue, and the queue row's `log_format` sends it to its own ingestor (`app/services/source_ingestion/handheld_telemetry/`).
+Nothing of it reaches `log_entries`, the stitch worker or the analytics tables.
+No source can be created with this kind yet (chunk 364), so on a server these tables are empty.
+
+- `handheld_events` holds one row per line, and a line IS `(customer_code, session_id, seq)`: reading a file again, or its parts in another order, stores nothing twice.
+- `handheld_sessions` is recomputed from the events of a session, and `handheld_devices` from the sessions of a handheld, so neither holds a value that a replay could change.
+- `source_rejected_lines` keeps every line that could not be stored as a record, for any kind of log, because the downloaded bytes are deleted once a range is ingested.
+- A handheld is not tied to a company or a site: `warehouse` is a value of each event, and `company` stays empty until it is filled from the WMS's own record of the same call (`req_id`).
+- `handheld_events` is not partitioned: the only time a line carries is the handheld's own clock, which cannot be trusted to say which day a row belongs to.
+
+```mermaid
+erDiagram
+    handheld_events {
+        uuid id PK
+        string customer_code "soft tenant key"
+        string session_id "unique w/ customer_code, seq"
+        bigint seq "unique w/ customer_code, session_id"
+        string line_hash "sha256 of the line"
+        datetime device_at "the handheld's own clock"
+        datetime server_at "the WMS server's clock, when there was a reply"
+        string level
+        string event "area.action"
+        string event_raw "the name as sent"
+        string device_name "the serial"
+        int device_number
+        string user_name
+        string warehouse
+        string company "empty until filled from the WMS call"
+        string transaction_name
+        string app_version
+        string req_id "soft -> log_transactions.reqid (no FK)"
+        string http_method
+        string path
+        string api_method
+        int status
+        int total_ms
+        int ttfb_ms
+        int dns_ms
+        int connect_ms
+        int req_bytes
+        int resp_bytes
+        bool is_conn_reused
+        string failure
+        string exception
+        string api_error_code
+        jsonb attrs
+        uuid source_object_id "soft -> log_source_objects.id (no FK)"
+        string source_name
+        int line_number "inside its byte range"
+        datetime ingested_at
+    }
+    handheld_sessions {
+        string customer_code PK "soft tenant key"
+        string session_id PK
+        string device_name
+        int device_number
+        string user_name "latest named"
+        string warehouse "latest named"
+        string app_version
+        string server_url "the WMS server the handheld pointed at"
+        string manufacturer
+        string model
+        string os_sdk
+        string build
+        datetime first_event_at
+        datetime last_event_at
+        int event_count
+        bool has_conflicting_duplicates
+        datetime updated_at
+    }
+    handheld_devices {
+        string customer_code PK "soft tenant key"
+        string device_name PK
+        int device_number
+        string manufacturer
+        string model
+        string app_version
+        string last_user_name
+        string last_warehouse
+        int session_count
+        datetime first_seen_at
+        datetime last_seen_at
+        datetime updated_at
+    }
+    source_rejected_lines {
+        uuid id PK
+        string customer_code "soft tenant key"
+        string log_format "unique w/ customer_code, line_hash, reason"
+        string line_hash "sha256 of the line"
+        string reason
+        text raw_text "capped at 8 KiB"
+        uuid source_object_id "soft -> log_source_objects.id (no FK)"
+        string source_name
+        string remote_path
+        int line_number
+        datetime created_at
+    }
+
+    log_source_objects ||..o{ handheld_events : "stored from (soft)"
+    log_source_objects ||..o{ source_rejected_lines : "refused in (soft)"
+    handheld_sessions ||..o{ handheld_events : "summed up from (soft)"
+    handheld_devices ||..o{ handheld_sessions : "summed up from (soft)"
+```
+
+Deletion: none of these four tables has a foreign key, so a tenant purge deletes them explicitly (`app/services/logspace_cleanup.py`).
 
 ## Subsystem 4: Customer registry
 
@@ -2302,7 +2415,11 @@ The nine `analytics_*` tables add **no rows to this table**. They have no enforc
 
 | Logical parent | Referencing column | Meaning |
 | --- | --- | --- |
-| `customers.customer_code` | `customer_code` on jobs, log_entries, log_transactions, log_regroup_pending, log_regroup_runs, log_ssh_sources, log_ssh_file_checkpoints, log_ssh_fetch_runs, log_source_objects, saved_views, idempotency_keys, teams_conversation_turns, agent_runs, agent_traces, quota_windows, agent_in_flight, usage_daily, tenant_secrets, the notification tables, and every `analytics_*` table including the ML and forecast ones | tenant partition key |
+| `customers.customer_code` | `customer_code` on jobs, log_entries, log_transactions, log_regroup_pending, log_regroup_runs, log_ssh_sources, log_ssh_file_checkpoints, log_ssh_fetch_runs, log_source_objects, handheld_events, handheld_sessions, handheld_devices, source_rejected_lines, saved_views, idempotency_keys, teams_conversation_turns, agent_runs, agent_traces, quota_windows, agent_in_flight, usage_daily, tenant_secrets, the notification tables, and every `analytics_*` table including the ML and forecast ones | tenant partition key |
+| `log_source_objects.id` | `source_object_id` on handheld_events, source_rejected_lines | the queued byte range a row came from; no FK, the row must outlive the queue row |
+| `handheld_sessions (customer_code, session_id)` | `handheld_events (customer_code, session_id)` | the session an event belongs to; no FK, the session row is recomputed from the events |
+| `handheld_devices (customer_code, device_name)` | `handheld_sessions (customer_code, device_name)` | the handheld a session ran on; no FK, the device row is recomputed from the sessions |
+| `log_transactions.reqid` | `handheld_events.req_id` | the WMS's record of the same call; not unique on the WMS side, no FK |
 | `tenant_sites.site_id` | `notification_group_sites.site_id` | a site a notification group is about; no FK, as on the access tables' site lists |
 | `teams_task_runs.id` | `teams_notifications.subject_id` | the run a bell notification is about; a string, no FK, so other kinds can point elsewhere later |
 | `teams_task_templates.id` | `teams_tasks.source` (`template_id`) | the template a routine was adopted from; inside a JSON field, no FK, so retiring or removing a template never touches the routine |

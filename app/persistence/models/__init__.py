@@ -32,6 +32,10 @@ from app.persistence.models.log_ssh_source import LogSshSource
 from app.persistence.models.log_ssh_file_checkpoint import LogSshFileCheckpoint
 from app.persistence.models.log_ssh_fetch_run import LogSshFetchRun
 from app.persistence.models.log_source_object import LogSourceObject, SourceObjectStatus
+from app.persistence.models.handheld_telemetry import (
+    HandheldDevice, HandheldEvent, HandheldSession,
+)
+from app.persistence.models.source_rejected_line import SourceRejectedLine
 from app.persistence.models.customer import Customer
 from app.persistence.models.customer_display_name import CustomerDisplayName
 from app.persistence.models.logspace_presence import LogspacePresence
@@ -114,6 +118,10 @@ __all__ = [
     "LogSshFileCheckpoint",
     "LogSshFetchRun",
     "LogSourceObject",
+    "HandheldEvent",
+    "HandheldSession",
+    "HandheldDevice",
+    "SourceRejectedLine",
     "SourceObjectStatus",
     "Customer",
     "CustomerDisplayName",
