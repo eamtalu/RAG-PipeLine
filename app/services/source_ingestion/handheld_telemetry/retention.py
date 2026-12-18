@@ -18,10 +18,13 @@ are pruned by their own `created_at`.
 A pass has a fixed number of batches and the data spaces share them in turns, one batch each,
 and the next pass starts after the data space that was served last. Otherwise the first name
 in the list would spend every pass while it has a backlog and the others would never be pruned.
+A data space whose batch fails is logged and left for the next pass; it has had its turn, so a
+data space that fails every time cannot hold up the others or the refused lines either.
 """
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import text
@@ -29,6 +32,8 @@ from sqlalchemy import text
 from app.config.database import async_session
 from app.services.source_ingestion.handheld_telemetry import storage
 from app.settings import settings
+
+logger = logging.getLogger(__name__)
 
 _DATA_SPACES_WITH_EXPIRED_EVENTS = text("""
     SELECT DISTINCT customer_code FROM handheld_events WHERE ingested_at < :cutoff
@@ -145,14 +150,34 @@ async def _prune_events_in_turns(cutoff: datetime, pruned: dict[str, int]) -> No
     while waiting and batches_left > 0:
         customer_code = waiting.pop(0)
         batches_left -= 1
-        events, sessions, devices = await _prune_events_batch(customer_code, cutoff)
+        # Step 3: The turn is spent before the batch runs, otherwise a data space whose batch
+        # fails every time would be first again on every pass and the others never reached.
         _served_last = customer_code
+        removed = await _try_prune_events_batch(customer_code, cutoff)
+        if removed is None:
+            continue
+        events, sessions, devices = removed
         pruned["events"] += events
         pruned["sessions"] += sessions
         pruned["devices"] += devices
-        # Step 3: A full batch means there may be more, so it joins the end of the line.
+        # Step 4: A full batch means there may be more, so it joins the end of the line.
         if events >= settings.handheld_retention_batch_rows:
             waiting.append(customer_code)
+
+
+async def _try_prune_events_batch(
+        customer_code: str, cutoff: datetime) -> tuple[int, int, int] | None:
+    """One batch of a data space, or None when it failed; the failure is logged, not raised.
+
+    (batch ran) -> (2, 0, 0) ; (statement timeout, lock wait, lost connection) -> None.
+    """
+    try:
+        return await _prune_events_batch(customer_code, cutoff)
+    except Exception:
+        # The batch's transaction is rolled back as a whole, so nothing is half pruned; the
+        # next pass tries this data space again when its turn comes.
+        logger.exception("handheld.retention_batch_failed customer_code=%s", customer_code)
+        return None
 
 
 async def prune_once(now: datetime | None = None) -> dict[str, int]:

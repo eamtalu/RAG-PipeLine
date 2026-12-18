@@ -203,10 +203,12 @@ async def expired_backlogs(clean, monkeypatch):
             await s.commit()
 
     _left.fill = _fill
+    _left.clean = clean
     yield _left
     async with async_session() as s:
-        await s.execute(delete(HandheldEvent).where(
-            HandheldEvent.customer_code.in_(FAIR_SPACES)))
+        # the summaries too: a pass that prunes a data space writes its sessions and handhelds
+        for model in (HandheldEvent, HandheldSession, HandheldDevice):
+            await s.execute(delete(model).where(model.customer_code.in_(FAIR_SPACES)))
         await s.commit()
 
 
@@ -228,6 +230,66 @@ async def test_a_data_space_a_pass_did_not_reach_goes_first_in_the_next_pass(exp
     await retention.prune_once()
     assert await expired_backlogs() == [2, 4, 4], \
         "the pass starts after the data space served last, so none waits for ever"
+
+
+async def _summary_rows_of(spaces) -> int:
+    async with async_session() as s:
+        return sum([await s.scalar(select(func.count()).select_from(model).where(
+            model.customer_code.in_(spaces)))
+            for model in (HandheldSession, HandheldDevice)])
+
+
+@pytest.fixture
+def first_space_fails(monkeypatch):
+    """Every batch of the first data space times out; the others run as they are."""
+    real_batch = retention._prune_events_batch
+
+    async def _batch(customer_code, cutoff):
+        if customer_code == FAIR_SPACES[0]:
+            raise TimeoutError("canceling statement due to statement timeout")
+        return await real_batch(customer_code, cutoff)
+
+    monkeypatch.setattr(retention, "_prune_events_batch", _batch)
+
+
+async def test_a_data_space_whose_batch_fails_does_not_stop_the_others(
+        expired_backlogs, first_space_fails, monkeypatch, caplog):
+    monkeypatch.setattr(settings, "handheld_retention_max_batches", 3)
+    await expired_backlogs.fill(FAIR_SPACES)
+    await _queue(expired_backlogs.clean, ['{"old half'])
+    await _drain()
+    async with async_session() as s:
+        await s.execute(text("UPDATE source_rejected_lines SET created_at = :at "
+                             "WHERE customer_code = :cc"),
+                        {"at": datetime.now(timezone.utc) - timedelta(days=61), "cc": CC})
+        await s.commit()
+
+    with caplog.at_level("ERROR"):
+        pruned = await retention.prune_once()
+
+    assert await expired_backlogs() == [6, 4, 4], "the failed one is left, the others go on"
+    assert pruned["rejected_lines"] == 1, "and the refused lines are still pruned"
+    assert any("handheld.retention_batch_failed" in r.getMessage()
+               and FAIR_SPACES[0] in r.getMessage() for r in caplog.records)
+
+
+async def test_a_failing_data_space_is_tried_once_a_pass_and_loses_its_turn(
+        expired_backlogs, first_space_fails):
+    await expired_backlogs.fill(FAIR_SPACES)                # three data spaces, two batches
+
+    await retention.prune_once()                            # A fails, B is served
+    assert await expired_backlogs() == [6, 4, 6]
+
+    await retention.prune_once()                            # starts after B: C, then A fails
+    assert await expired_backlogs() == [6, 4, 4], \
+        "the pass after a failure starts with the next data space, not with the failed one"
+
+
+async def test_the_fairness_tests_leave_no_summaries_behind(expired_backlogs):
+    assert await _summary_rows_of(FAIR_SPACES) == 0, "an earlier test left its summaries"
+    await expired_backlogs.fill(FAIR_SPACES)
+    await retention.prune_once()
+    assert await _summary_rows_of(FAIR_SPACES) > 0, "a pass does write them, so cleanup matters"
 
 
 async def test_old_refused_lines_go_and_fresh_ones_stay(clean, monkeypatch):

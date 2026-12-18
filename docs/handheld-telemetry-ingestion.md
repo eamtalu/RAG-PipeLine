@@ -85,6 +85,8 @@ A WMS source whose folder also holds the telemetry file is protected: a WMS rang
 - Events are kept `handheld_events_retention_days` (60), counted from when the row was stored, and deleted in small batches on the hourly partition worker tick.
 - The batches of one pass are shared between the data spaces in turns, one batch each, and the next pass starts after the data space served last.
   A data space with a large backlog therefore cannot keep the others from being pruned.
+- A batch that fails is logged as `handheld.retention_batch_failed` with its data space and tried again on a later pass.
+  The other data spaces and the refused lines are still pruned in that pass.
 - The four tables are in the scoped data registry as "read only by a person who may see every site".
   A site rule comes with the first screen that reads them.
 
