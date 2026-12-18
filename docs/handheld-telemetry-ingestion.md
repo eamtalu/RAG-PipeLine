@@ -159,6 +159,11 @@ A fifth difference is about a folder with nothing in it.
   So a range read twice, or the parts of a file in another order, end in identical rows.
 - A line the parser cannot read, or a record the database refuses, is kept in `source_rejected_lines` with its reason and its text (at most 8 KiB).
   An outage or a timeout is not a refusal: the range fails and the queue retries it.
+- A session is marked `is_on_other_server` when it points at another WMS server than most sessions of its source.
+  A line does not say "live" or "test": the data space is the folder's, and a folder can hold a few sessions of another environment (on the dev trial, 5 of 595, whose request ids were found in the other data space).
+  The session is kept where it is; the mark lets a count leave it out.
+  It is recomputed for the whole source whenever a session of it starts and after retention, so it does not depend on the order of arrival.
+  A session that names no server is not marked.
 - `device_at` is the handheld's own clock, which runs ahead by minutes on real devices; `server_at` is the WMS server's clock from the reply.
 
 The layers that keep a file from being counted twice, or skipped, in the order they apply:

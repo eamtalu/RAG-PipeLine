@@ -119,6 +119,13 @@ async def _prune_events_batch(customer_code: str, cutoff: datetime) -> tuple[int
         # Step 4: The same for the handhelds, including the one a session named before it was
         # recomputed, otherwise that handheld would go on counting a session it lost.
         devices_removed = await storage.refresh_devices(db, customer_code, sorted(device_names))
+
+        # Step 5: Sessions left or lost their app start, so the server a source usually shows
+        # may be another one now; the marks follow, otherwise a session would stay marked
+        # against a majority that is gone.
+        if session_ids:
+            await storage.flag_sessions_on_other_servers(
+                db, customer_code, await storage.sources_with_sessions(db, customer_code))
         await db.commit()
     return len(lost_an_event), len(emptied), devices_removed
 

@@ -99,6 +99,11 @@ class HandheldTelemetryIngestor:
             await storage.refresh_summaries(db, obj.customer_code, stored.inserted)
             await storage.flag_conflicting_sessions(db, obj.customer_code, stored.conflicting)
             servers = await _servers_if_a_session_started(db, obj, stored.inserted)
+            # A session says its server once, when it starts, so only such a range can change
+            # which server is usual for the source, or add a session that differs from it.
+            if servers and obj.source_name:
+                await storage.flag_sessions_on_other_servers(
+                    db, obj.customer_code, [obj.source_name])
             await db.commit()
 
         if len(servers) > 1:
