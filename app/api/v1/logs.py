@@ -32,7 +32,7 @@ from app.persistence import partitioning as pt
 from app.services.workers.log_partition_worker import db_today, days_of_runway
 from app.services.mnp_log_ingestion.pipeline import assignments, time_bounds
 from app.services.analytics import pending_windows as analytics_tickets
-from app.services.logspace_cleanup import purge_source_objects_files
+from app.services.logspace_cleanup import purge_handheld_telemetry, purge_source_objects_files
 from app.services.workers.log_parse_worker import reset_abandoned_objects
 from app.services.mnp_log_ingestion.LogIngestion import LogIngestion, get_log_ingestion, DOCUMENT_TYPE
 from app.services.mnp_log_ingestion.pipeline.derive_transactions import (
@@ -765,7 +765,7 @@ async def delete_log_data(
       transaction that straddled the boundary is reconciled. The file-level Job rows are kept (a file
       can span dates), so re-scanning the same source would only re-add genuinely-new lines.
     - **Full wipe** (no date range): deletes every log Job for the customer, which cascades to all of
-      its entries and transactions. Requires `confirm=true`.
+      its entries and transactions, and its handheld telemetry. Requires `confirm=true`.
     """
     # ---- full wipe (no date filter) ----
     if date_from is None and date_to is None:
@@ -806,10 +806,15 @@ async def delete_log_data(
         await purge_source_objects_files(db, customer)
         q_res = await db.execute(delete(LogSourceObject).where(
             LogSourceObject.customer_code == customer))
+        # A full wipe is of ALL the data space's logs, whatever their kind. The queue above
+        # holds telemetry ranges too, so leaving the stored telemetry would make this neither
+        # a WMS-only wipe nor a whole one. Like the queue it has no job FK to cascade from.
+        handheld_events = await purge_handheld_telemetry(db, customer)
         await db.commit()
         return {"customer_code": customer, "scope": "all",
                 "jobs_deleted": res.rowcount or 0,
                 "queued_objects_deleted": q_res.rowcount or 0,
+                "handheld_events_deleted": handheld_events,
                 "entries_deleted": n_ent or 0, "transactions_deleted": n_txn or 0}
 
     # ---- date-range delete ----

@@ -103,14 +103,18 @@ async def purge_source_objects_files(db: AsyncSession, customer_code: str) -> in
     return removed
 
 
-async def _purge_handheld_telemetry(db: AsyncSession, customer_code: str) -> None:
-    """Remove a data space's handheld telemetry and its refused lines.
+async def purge_handheld_telemetry(db: AsyncSession, customer_code: str) -> int:
+    """Remove a data space's handheld telemetry and its refused lines; returns events removed.
 
     None of these tables has a job or tenant foreign key (chunk 364), so nothing cascades to
-    them and a purge that forgot them would leave a deleted space's rows behind.
+    them and a purge or a wipe that forgot them would leave the rows behind. Used by the tenant
+    purge below and by the full wipe of a data space's logs (`DELETE /logs/data`).
     """
-    for model in (HandheldEvent, HandheldSession, HandheldDevice, SourceRejectedLine):
+    events = await db.execute(
+        delete(HandheldEvent).where(HandheldEvent.customer_code == customer_code))
+    for model in (HandheldSession, HandheldDevice, SourceRejectedLine):
         await db.execute(delete(model).where(model.customer_code == customer_code))
+    return events.rowcount or 0
 
 
 async def _purge_source_objects(db: AsyncSession, customer_code: str) -> None:
@@ -186,7 +190,7 @@ async def purge_logspace(db: AsyncSession, customer_code: str) -> bool:
     #     left referencing them. Best-effort per file: a missing/unreadable file must not abort a
     #     purge that the operator explicitly asked for.
     await _purge_source_objects(db, customer_code)
-    await _purge_handheld_telemetry(db, customer_code)
+    await purge_handheld_telemetry(db, customer_code)
 
     # 3) Remaining customer_code-keyed tables that have no job/tenant FK cascade.
     await db.execute(delete(LogRegroupRun).where(LogRegroupRun.customer_code == customer_code))

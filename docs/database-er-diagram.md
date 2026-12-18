@@ -679,7 +679,7 @@ erDiagram
     handheld_devices ||..o{ handheld_sessions : "summed up from (soft)"
 ```
 
-Deletion: none of these four tables has a foreign key, so a tenant purge deletes them explicitly (`app/services/logspace_cleanup.py`).
+Deletion: none of these four tables has a foreign key, so a tenant purge and the full wipe of a data space's logs (`DELETE /logs/data?confirm=true`) both delete them explicitly (`app/services/logspace_cleanup.py`).
 
 ## Subsystem 4: Customer registry
 

@@ -516,3 +516,103 @@ async def test_purging_a_data_space_removes_its_telemetry_and_its_refused_lines(
             await s.execute(delete(HandheldDevice).where(HandheldDevice.customer_code == other))
             await s.execute(delete(Customer).where(Customer.customer_code == CC))
             await s.commit()
+
+
+# =============================================================== review fixes (Codex, 18 Dec)
+def _refuse_events(monkeypatch, *positions: int) -> None:
+    """Push a NUL past the parser into the events at these positions, so PostgreSQL refuses
+    exactly those records."""
+    real = parser.parse_range
+
+    def _with_nul(range_text):
+        parsed = real(range_text)
+        for position in positions:
+            bad = parsed.events[position]
+            fields = {name: getattr(bad, name) for name in bad.__dataclass_fields__}
+            fields["exception"] = "bad\x00value"
+            parsed.events[position] = type(bad)(**fields)
+        return parsed
+    monkeypatch.setattr(parser, "parse_range", _with_nul)
+
+
+async def test_when_the_first_line_of_an_identity_is_refused_the_next_valid_one_is_stored(
+        clean, monkeypatch):
+    """The first line STORED wins, not the first line read: a line the database refuses has not
+    taken the identity, so the valid line after it must not be called a conflict and dropped."""
+    _refuse_events(monkeypatch, 0)
+    row_id = await _queue(clean, [_event(1, user="REFUSED"), _event(1, user="VALID"), _event(2)])
+
+    await _drain()
+
+    assert (await _range(row_id)).entries_inserted == 2
+    events = await _events()
+    assert [(e.seq, e.user_name) for e in events] == [(1, "VALID"), (2, "JSMITH")]
+    (kept,) = await _rejected()
+    assert kept.reason.startswith(storage.DATABASE_REFUSED) and kept.line_number == 1
+    (session,), _devices = await _summaries()
+    assert session["event_count"] == 2 and session["has_conflicting_duplicates"] is False
+
+
+async def test_after_a_refused_first_line_the_stored_one_wins_over_a_later_different_one(
+        clean, monkeypatch):
+    _refuse_events(monkeypatch, 0)
+    await _queue(clean, [_event(1, user="REFUSED"), _event(1, user="STORED"),
+                         _event(1, user="LATER"), _event(1, user="STORED")])
+
+    await _drain()
+
+    (event,) = await _events()
+    assert event.user_name == "STORED"
+    reasons = sorted((line.line_number, line.reason.split(":")[0]) for line in await _rejected())
+    assert reasons == [(1, storage.DATABASE_REFUSED), (3, storage.CONFLICT_REASON)], \
+        "line 4 repeats the stored line exactly and is neither stored nor refused"
+
+
+async def test_when_every_line_of_an_identity_is_refused_nothing_is_stored_for_it(
+        clean, monkeypatch):
+    _refuse_events(monkeypatch, 0, 1)
+    await _queue(clean, [_event(1, user="A"), _event(1, user="B"), _event(2)])
+
+    await _drain()
+
+    assert [e.seq for e in await _events()] == [2]
+    assert [line.reason.split(":")[0] for line in await _rejected()] == [
+        storage.DATABASE_REFUSED, storage.DATABASE_REFUSED]
+
+
+async def test_a_wms_range_is_read_from_disk_once(clean, monkeypatch):
+    """The telemetry guard looks at the first line; it must not cost a second read of a range
+    that can be megabytes, on a disk that is the slow part of this server."""
+    from app.persistence.storage.local import LocalStorage
+
+    loads = []
+    real_load = LocalStorage.load
+
+    async def _counting_load(self, key):
+        loads.append(key)
+        return await real_load(self, key)
+    monkeypatch.setattr(LocalStorage, "load", _counting_load)
+    row_id = await _queue(clean, [], log_format="m3_dotnet", text=_WMS_LINE)
+
+    await _drain()
+
+    assert (await _range(row_id)).status == SourceObjectStatus.ingested
+    assert len(loads) == 1
+
+
+async def test_a_full_wipe_of_a_data_space_removes_its_telemetry_too(clean):
+    """DELETE /logs/data?confirm=true already removed queued telemetry ranges and their files;
+    leaving the stored telemetry behind made the wipe neither WMS-only nor all logs."""
+    from app.api.v1.logs import delete_log_data
+
+    await _queue(clean, [_event(1), '{"half', _event(2)])
+    await _drain()
+    await _queue(clean, [_event(3)])                     # still waiting in the queue
+
+    async with async_session() as s:
+        out = await delete_log_data(customer=CC, date_from=None, date_to=None, confirm=True, db=s)
+
+    assert out["handheld_events_deleted"] == 2 and out["queued_objects_deleted"] == 2
+    assert await _events() == [] and await _rejected() == []
+    assert await _summaries() == ([], [])
+    assert not any(clean.rglob("TelemetryLog.txt"))

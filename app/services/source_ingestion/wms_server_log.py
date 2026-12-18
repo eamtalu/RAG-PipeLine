@@ -43,6 +43,26 @@ def _refuse_handheld_telemetry(data: bytes) -> None:
             "log source; the telemetry file is in a folder a WMS source reads. Nothing was stored.")
 
 
+class _RangeAlreadyRead:
+    """The storage, answering for one key with bytes that were read a moment ago.
+
+    Stage 1 loads the range itself. The telemetry guard has to see the first line before
+    Stage 1 runs, and reading a multi-megabyte range from disk twice for that is a cost every
+    WMS range would pay. Everything but that one load goes to the real storage.
+    """
+
+    def __init__(self, storage: ObjectStorage, key: str, data: bytes) -> None:
+        self._storage, self._key, self._data = storage, key, data
+
+    async def load(self, key: str) -> bytes:
+        if key == self._key:
+            return self._data
+        return await self._storage.load(key)
+
+    def __getattr__(self, name: str):
+        return getattr(self._storage, name)
+
+
 class WmsServerLogIngestor:
     """Parses a range of the WMS server log and inserts its entries, content-deduplicated."""
 
@@ -53,7 +73,8 @@ class WmsServerLogIngestor:
         """
         # Step 0: Look at the first line before anything is written, because once the WMS parser
         # has glued telemetry lines onto an entry there is no way to take them off again.
-        _refuse_handheld_telemetry(await storage.load(obj.storage_key))
+        data = await storage.load(obj.storage_key)
+        _refuse_handheld_telemetry(data)
 
         # Step 1: Create the Job for the key that is already on disk, because Stage 1 and every
         # table downstream of it are keyed by a job; going through LogIngestion.ingest instead
@@ -69,5 +90,6 @@ class WmsServerLogIngestor:
         # Step 2: Run the unchanged Stage 1 in its own session, so the queue path stores exactly
         # what the inline path and the upload endpoint store for the same bytes.
         async with async_session() as s:
-            inserted = await run_log_parse_insert(job_id, s, storage)
+            inserted = await run_log_parse_insert(
+                job_id, s, _RangeAlreadyRead(storage, obj.storage_key, data))
         return IngestOutcome(rows_inserted=inserted, job_id=job_id)

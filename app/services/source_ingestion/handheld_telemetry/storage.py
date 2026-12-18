@@ -16,6 +16,7 @@ rolls back and the queue retries the whole range. Used by `ingestor.py`.
 from __future__ import annotations
 
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
@@ -141,16 +142,24 @@ async def _insert_batch(db: AsyncSession, batch: list[HandheldEvent], rows: list
 
 async def _differing_from_stored(db: AsyncSession, customer_code: str,
                                  events: list[HandheldEvent]) -> list[HandheldEvent]:
-    """Of events whose identity is already stored, those whose line is not the stored line."""
-    if not events:
-        return []
-    keys = [(event.session_id, event.seq) for event in events]
-    stored_hash = {(session_id, seq): line_hash for session_id, seq, line_hash in (await db.execute(
-        select(EventRow.session_id, EventRow.seq, EventRow.line_hash).where(
-            EventRow.customer_code == customer_code,
-            tuple_(EventRow.session_id, EventRow.seq).in_(keys)))).all()}
-    return [event for event in events
-            if stored_hash.get((event.session_id, event.seq)) not in (None, event.line_hash)]
+    """Of lines whose identity is stored, those that are not the stored line.
+
+    A line whose identity is not stored at all is not among them: nothing holds that identity,
+    so there is nothing for it to conflict with.
+    """
+    differing: list[HandheldEvent] = []
+    for start in range(0, len(events), INSERT_BATCH):
+        part = events[start:start + INSERT_BATCH]
+        keys = sorted({(event.session_id, event.seq) for event in part})
+        stored_hash = {(session_id, seq): line_hash
+                       for session_id, seq, line_hash in (await db.execute(
+                           select(EventRow.session_id, EventRow.seq, EventRow.line_hash).where(
+                               EventRow.customer_code == customer_code,
+                               tuple_(EventRow.session_id, EventRow.seq).in_(keys)))).all()}
+        differing += [event for event in part
+                      if stored_hash.get((event.session_id, event.seq))
+                      not in (None, event.line_hash)]
+    return differing
 
 
 async def store_events(db: AsyncSession, obj: LogSourceObject, server_zone: ZoneInfo,
@@ -159,33 +168,49 @@ async def store_events(db: AsyncSession, obj: LogSourceObject, server_zone: Zone
 
     (3 new lines) -> 3 inserted ; (the same 3 again) -> 0 inserted, nothing conflicting
     (a line with a stored identity and other content) -> 0 inserted, 1 conflicting
+    (two lines with one identity, the first refused by the database) -> the second inserted
     """
     stored = StoredEvents()
     now = datetime.now(timezone.utc)
 
-    # Step 1: Settle identities that occur twice inside this range first, because one INSERT
-    # cannot carry the same key twice and the first line read is the one that counts.
-    first_of: dict[tuple[str, int], HandheldEvent] = {}
+    # Step 1: Line up the lines of each identity in the order they were read, because one
+    # INSERT cannot carry the same key twice and only one line per identity can be stored.
+    waiting: dict[tuple[str, int], deque[HandheldEvent]] = {}
     for event in events:
-        kept = first_of.setdefault((event.session_id, event.seq), event)
-        if kept is not event and kept.line_hash != event.line_hash:
-            stored.conflicting.append(event)
-    unique = list(first_of.values())
+        waiting.setdefault((event.session_id, event.seq), deque()).append(event)
 
-    # Step 2: Insert in batches and, for every identity the table already held, compare the
-    # line with the stored one, so a look-alike is reported instead of silently ignored.
-    for start in range(0, len(unique), INSERT_BATCH):
-        batch = unique[start:start + INSERT_BATCH]
-        inserted_keys = await _insert_batch(
-            db, batch, [_row(event, obj, server_zone, now) for event in batch], stored)
-        refused = {id(event) for event, _reason in stored.refused}
-        already_there = []
-        for event in batch:
-            if (event.session_id, event.seq) in inserted_keys:
-                stored.inserted.append(event)
-            elif id(event) not in refused:
-                already_there.append(event)
-        stored.conflicting += await _differing_from_stored(db, obj.customer_code, already_there)
+    # Step 2: Offer the first line of every identity; where the database refuses it, offer the
+    # next line of that identity in the next round. The first line STORED wins, not the first
+    # line read: a refused line has not taken the identity, so the valid line behind it must
+    # be tried, not written off as a look-alike.
+    candidates = [lines[0] for lines in waiting.values()]
+    settled: list[HandheldEvent] = []  # lines whose identity some other line holds
+    while candidates:
+        next_round: list[HandheldEvent] = []
+        for start in range(0, len(candidates), INSERT_BATCH):
+            batch = candidates[start:start + INSERT_BATCH]
+            refused_before = len(stored.refused)
+            inserted_keys = await _insert_batch(
+                db, batch, [_row(event, obj, server_zone, now) for event in batch], stored)
+            refused = {id(event) for event, _reason in stored.refused[refused_before:]}
+            for event in batch:
+                lines = waiting[(event.session_id, event.seq)]
+                lines.popleft()
+                if id(event) in refused:
+                    if lines:
+                        next_round.append(lines[0])
+                    continue
+                if (event.session_id, event.seq) in inserted_keys:
+                    stored.inserted.append(event)
+                else:
+                    settled.append(event)  # stored before this range was read
+                settled.extend(lines)
+                lines.clear()
+        candidates = next_round
+
+    # Step 3: Compare every line that was not stored with the line that holds its identity, so
+    # a look-alike is reported instead of silently ignored, and an exact repeat is ignored.
+    stored.conflicting = await _differing_from_stored(db, obj.customer_code, settled)
     return stored
 
 
