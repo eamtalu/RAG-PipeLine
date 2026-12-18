@@ -78,7 +78,8 @@ class HandheldEvent(Base):
     event_raw: Mapped[str] = mapped_column(String(256), nullable=False)  # the name as sent
 
     # --- who and where ---
-    device_name: Mapped[str] = mapped_column(String(64), nullable=False)  # the serial
+    #: The serial. Null on a line written before the app knew its own name.
+    device_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
     device_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
     user_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
     warehouse: Mapped[str | None] = mapped_column(String(16), nullable=True)
@@ -126,7 +127,8 @@ class HandheldSession(Base):
 
     customer_code: Mapped[str] = mapped_column(String(64), primary_key=True)
     session_id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    device_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    #: From the session's latest line that names a handheld; null while none does.
+    device_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
     device_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
     #: The latest person and warehouse the session named, by line order.
     user_name: Mapped[str | None] = mapped_column(String(64), nullable=True)

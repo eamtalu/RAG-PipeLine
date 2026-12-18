@@ -243,7 +243,7 @@ _REFRESH_SESSIONS = text("""
         server_url, manufacturer, model, os_sdk, build,
         first_event_at, last_event_at, event_count, updated_at)
     SELECT e.customer_code, e.session_id,
-        (array_agg(e.device_name ORDER BY e.seq DESC))[1],
+        (array_agg(e.device_name ORDER BY e.seq DESC) FILTER (WHERE e.device_name IS NOT NULL))[1],
         (array_agg(e.device_number ORDER BY e.seq DESC)
             FILTER (WHERE e.device_number IS NOT NULL AND e.device_number <> 0))[1],
         (array_agg(e.user_name ORDER BY e.seq DESC) FILTER (WHERE e.user_name IS NOT NULL))[1],
@@ -304,11 +304,12 @@ _REFRESH_DEVICES = text("""
 
 
 async def _handhelds_of(db: AsyncSession, customer_code: str, session_ids: list[str]) -> set[str]:
-    """The handhelds these sessions name right now."""
+    """The handhelds these sessions name right now; a session that names none adds nothing."""
     return set((await db.execute(
         select(HandheldSession.device_name).where(
             HandheldSession.customer_code == customer_code,
-            HandheldSession.session_id.in_(session_ids)))).scalars().all())
+            HandheldSession.session_id.in_(session_ids),
+            HandheldSession.device_name.is_not(None)))).scalars().all())
 
 
 async def refresh_sessions(db: AsyncSession, customer_code: str,
@@ -316,8 +317,8 @@ async def refresh_sessions(db: AsyncSession, customer_code: str,
     """Recompute these sessions from their stored events; returns every handheld to recompute.
 
     That is the handhelds the sessions named BEFORE and the ones they name AFTER: a session
-    takes its handheld from its latest line, so new or expired lines can move it, and the
-    handheld it left must be recomputed too or it would go on counting a session it lost.
+    takes its handheld from its latest line that names one, so new or expired lines can move
+    it, and the handheld it left must be recomputed too or it would go on counting a session it lost.
     A session with no event left is not recreated; removing its row is retention's job.
     """
     if not session_ids:
