@@ -229,8 +229,126 @@ async def _queue_backlog_exceeded(customer_code: str) -> bool:
     return False
 
 
+def _cut_whole_records(data: bytes, *, at_eof: bool, is_inside_oversized_record: bool,
+                       holds_unterminated_tail: bool) -> tuple[int, int, bool]:
+    r"""Where one read window is cut for a kind whose records must stay whole (pure, no I/O).
+
+    Returns (bytes to drop from the front, bytes to keep after that, still inside an oversized
+    record). A record longer than a whole window cannot be staged without cutting it, so it is
+    dropped up to and including its newline; everything else is kept up to the last newline, or
+    to the end of a file that will not grow again.
+
+    >>> _cut_whole_records(b"a\nb\nhal", at_eof=False, is_inside_oversized_record=False,
+    ...                    holds_unterminated_tail=True)
+    (0, 4, False)
+    >>> _cut_whole_records(b"no newline here", at_eof=False, is_inside_oversized_record=False,
+    ...                    holds_unterminated_tail=True)
+    (15, 0, True)
+    >>> _cut_whole_records(b"its end\nnext\n", at_eof=False, is_inside_oversized_record=True,
+    ...                    holds_unterminated_tail=True)
+    (8, 0, False)
+    >>> _cut_whole_records(b"a\nhalf", at_eof=True, is_inside_oversized_record=False,
+    ...                    holds_unterminated_tail=True)
+    (0, 2, False)
+    >>> _cut_whole_records(b"a\nlast", at_eof=True, is_inside_oversized_record=False,
+    ...                    holds_unterminated_tail=False)
+    (0, 6, False)
+    """
+    if is_inside_oversized_record:
+        first_newline = data.find(b"\n")
+        if first_newline == -1:
+            return len(data), 0, True
+        return first_newline + 1, 0, False
+    if at_eof and not holds_unterminated_tail:
+        return 0, len(data), False
+    last_newline = data.rfind(b"\n")
+    if last_newline == -1 and not at_eof:
+        return len(data), 0, True
+    return 0, last_newline + 1, False
+
+
+#: How far back one read goes when looking for the last line end of a file being seeded.
+_SEED_SCAN_BLOCK_BYTES = 64 * 1024
+
+
+async def _last_line_end(client, remote_path: str, size: int, head_fp: str | None) -> int:
+    r"""The offset just after the file's last newline, reading backwards from its end.
+
+    (file "a\nb\nhal") -> 4 ; (file "half") -> 0 ; (file "a\nb\n") -> 4
+    """
+    f = await _open_verified(client, remote_path, size, head_fp)
+    try:
+        end = size
+        while end > 0:
+            begin = max(0, end - _SEED_SCAN_BLOCK_BYTES)
+            block = await ssh_client.op(f.read(size=end - begin, offset=begin), "read-seed-tail")
+            last_newline = block.rfind(b"\n")
+            if last_newline != -1:
+                return begin + last_newline + 1
+            end = begin
+        return 0
+    finally:
+        await f.close()
+
+
+async def _seed_offset(client, remote_path: str, size: int, head_fp: str | None, *,
+                       holds_unterminated_tail: bool) -> int | None:
+    r"""Where "start from now" puts the checkpoint of a file, or None when the file just changed.
+
+    (WMS file of 16 bytes) -> 16 ; (active telemetry file "a\nb\nhal") -> 4
+    The end of the file for every kind that takes a file to its end. For the active file of a
+    kind whose records must stay whole it is the last line end, otherwise the line being written
+    at this moment would be marked as read and its second half would arrive alone.
+    """
+    if not holds_unterminated_tail:
+        return size
+    try:
+        return await _last_line_end(client, remote_path, size, head_fp)
+    except _FileChanged:
+        logger.warning("%s changed while being seeded (rotation in progress); the next poll "
+                       "seeds it", _basename(remote_path))
+        return None
+
+
+async def _prefix_hash(client, remote_path: str, length: int) -> str | None:
+    """The head hash of a file's first `length` bytes, or None when the path is gone."""
+    try:
+        f = await ssh_client.op(client.open(remote_path, "rb"), f"open-prefix {remote_path}")
+    except asyncssh.SFTPNoSuchFile:
+        return None
+    try:
+        return _head_hash(await ssh_client.op(f.read(size=length, offset=0), "read-prefix"))
+    finally:
+        await f.close()
+
+
+async def _is_replaced_small_file(client, remote_path: str, ck: tuple | None, size: int,
+                                  head_fp: str | None) -> bool:
+    """Whether a file too small for a reliable fingerprint is another file than the one read.
+
+    (read 20 bytes "ab..", now 20 other bytes) -> True ; (read 20, now the same 20 + 10) -> False
+    `_plan_incremental` trusts the head fingerprint only when both the checkpointed and the
+    current size reach ssh_fingerprint_bytes. Below that it falls back to size and time, which
+    skips a replacement of equal size and reads a larger one from the old offset. The stored
+    fingerprint of a small file is the hash of ALL the bytes it had, so hashing the same number
+    of bytes of the current file answers the question exactly. Unknown identity counts as
+    replaced: reading a small file again is cheap, skipping its bytes is not recoverable.
+    """
+    if ck is None:
+        return False
+    last_size, _last_mtime, _last_offset, stored_fp = ck
+    if last_size >= settings.ssh_fingerprint_bytes or size < last_size:
+        return False  # the fingerprint is reliable, or the shrink rule already re-reads it
+    if stored_fp is None:
+        return True
+    if size == last_size:
+        return head_fp != stored_fp
+    return await _prefix_hash(client, remote_path, last_size) != stored_fp
+
+
 async def _stage_range(client, remote_path: str, start: int, size: int, *,
                        source: LogSshSource, mtime: float, head_fp: str | None,
+                       keeps_records_whole: bool = False,
                        holds_unterminated_tail: bool = False) -> tuple[int, int, int]:
     """Queue-mode counterpart of _pull_range: download the newline-aligned windows and SAVE them,
     but do NOT parse. Returns (new_offset, bytes_read, objects_queued).
@@ -244,13 +362,16 @@ async def _stage_range(client, remote_path: str, start: int, size: int, *,
 
     The handle comes from `_open_verified`, so the bytes saved here are the bytes `head_fp` names.
 
-    `holds_unterminated_tail` (chunk 363) is set for the ACTIVE file of a kind whose records must
-    not be cut: the last window then also stops at its last newline, and the checkpoint with it,
-    so a line the server is still writing is read whole by a later poll. With it off, which is
-    every WMS file, the last window is taken to the end of the file exactly as before.
+    `keeps_records_whole` (chunk 363) is set for a kind whose records must not be cut, and
+    `holds_unterminated_tail` for the ACTIVE file of such a kind. The window is then cut by
+    `_cut_whole_records`: the last window also stops at its last newline, and the checkpoint with
+    it, so a line the server is still writing is read whole by a later poll; and a record longer
+    than a whole window is dropped and reported instead of being staged as fragments. With both
+    off, which is every WMS file, each window is cut exactly as before.
     """
     storage = LocalStorage(settings.upload_dir)
     offset, bytes_read, queued = start, 0, 0
+    checkpointed_offset, is_inside_oversized_record = start, False
     f = await _open_verified(client, remote_path, size, head_fp)
     try:
         while offset < size:
@@ -259,13 +380,26 @@ async def _stage_range(client, remote_path: str, start: int, size: int, *,
             if not data:
                 break
             at_eof = offset + len(data) >= size
-            if not at_eof:
+            if keeps_records_whole:
+                was_inside = is_inside_oversized_record
+                dropped, kept, is_inside_oversized_record = _cut_whole_records(
+                    data, at_eof=at_eof, is_inside_oversized_record=was_inside,
+                    holds_unterminated_tail=holds_unterminated_tail)
+                if is_inside_oversized_record and not was_inside:
+                    logger.critical(
+                        "fetch.record_oversized source=%s file=%s offset=%d window_bytes=%d - a "
+                        "record is longer than the read window; it is dropped whole, because "
+                        "staging it would cut it into fragments", source.name,
+                        _basename(remote_path), offset, window)
+                if dropped:
+                    offset += dropped
+                    continue
+                if not kept:
+                    break  # only an unfinished line is new: queue nothing, move no checkpoint
+                data = data[:kept]
+            elif not at_eof:
                 nl = data.rfind(b"\n")
                 data = data[: nl + 1] if nl != -1 else data
-            elif holds_unterminated_tail:
-                data = data[: data.rfind(b"\n") + 1]
-                if not data:
-                    break  # only an unfinished line is new: queue nothing, move no checkpoint
             chunk_start, chunk_end = offset, offset + len(data)
             key = f"{source.customer_code}/{uuid4().hex}/{source.name}-{_basename(remote_path)}"
             await storage.save(key, data)
@@ -274,9 +408,14 @@ async def _stage_range(client, remote_path: str, start: int, size: int, *,
                 storage_key=key, start_offset=chunk_start, end_offset=chunk_end)
             queued += 1
             offset = chunk_end
+            checkpointed_offset = chunk_end
             bytes_read += len(data)
     finally:
         await f.close()
+    if offset != checkpointed_offset:
+        # Bytes of an oversized record were dropped after the last queued range. Record that
+        # they are handled, otherwise every poll would download and drop them again.
+        await _save_ckpt(source, remote_path, size, mtime, offset, head_fp)
     return offset, bytes_read, queued
 
 
@@ -557,17 +696,24 @@ async def _fetch_source(source: LogSshSource, mode: LogSshFetchMode,
                     await on_file(idx + 1, considered, path, total_bytes, entries)
                 continue
             size, mtime, head_fp = probe.size, probe.mtime, probe.head_fp
+            holds_unterminated_tail = checkpoints_complete_lines and not _is_rotated_copy(path)
             if mode == LogSshFetchMode.seed:
                 # "start from now": mark this file as fully consumed up to its current end WITHOUT
                 # ingesting anything, so a later poll only picks up new appends (zero backfill).
                 do_pull = False
-                await _save_ckpt(source, path, size, mtime, size, head_fp)
+                seed_at = await _seed_offset(client, path, size, head_fp,
+                                             holds_unterminated_tail=holds_unterminated_tail)
+                if seed_at is not None:
+                    await _save_ckpt(source, path, size, mtime, seed_at, head_fp)
             elif selected is not None and path not in selected:
                 # timestamp resume: seed this pre-window file's checkpoint to its current end WITHOUT
                 # ingesting, so once auto-polling resumes the incremental poller only appends new
                 # bytes and never backfills the pre-window history (forward-only resume, §4.4).
                 do_pull = False
-                await _save_ckpt(source, path, size, mtime, size, head_fp)
+                seed_at = await _seed_offset(client, path, size, head_fp,
+                                             holds_unterminated_tail=holds_unterminated_tail)
+                if seed_at is not None:
+                    await _save_ckpt(source, path, size, mtime, seed_at, head_fp)
             elif mode == LogSshFetchMode.incremental:
                 # The head hash (first N bytes) identifies content: it detects a reused path
                 # (rotation) even when size + mtime coincidentally match, AND — via sig_consumed —
@@ -577,6 +723,9 @@ async def _fetch_source(source: LogSshSource, mode: LogSshFetchMode,
                 # size/mtime and never mistake a small-file append for a rotation.
                 plan = _plan_incremental(ckpts.get(path), sig_consumed, size, mtime, head_fp,
                                          settings.ssh_fingerprint_bytes)
+                if checkpoints_complete_lines and await _is_replaced_small_file(
+                        client, path, ckpts.get(path), size, head_fp):
+                    plan = _FetchPlan(True, start=0, reason="replaced-small-file")
                 do_pull, start = plan.do_pull, plan.start
                 if not do_pull and plan.save_offset is not None:
                     await _save_ckpt(source, path, size, mtime, plan.save_offset, head_fp)
@@ -591,8 +740,8 @@ async def _fetch_source(source: LogSshSource, mode: LogSshFetchMode,
                         # the same transaction as each queue row, so no _save_ckpt call follows.
                         new_off, read, ins = await _stage_range(
                             client, path, start, size, source=source, mtime=mtime, head_fp=head_fp,
-                            holds_unterminated_tail=(checkpoints_complete_lines
-                                                     and not _is_rotated_copy(path)))
+                            keeps_records_whole=checkpoints_complete_lines,
+                            holds_unterminated_tail=holds_unterminated_tail)
                     else:
                         new_off, read, ins = await _pull_range(
                             client, path, start, size, source=source, head_fp=head_fp)

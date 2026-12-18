@@ -300,3 +300,187 @@ async def test_with_the_queue_off_a_wms_source_still_ingests_inline(wms_source, 
     stats = await _poll(src)
 
     assert stats["entries_ingested"] == 2 and seen == [b"line1\nline2\n"]
+
+
+# =============================================================== review fixes (Codex, 18 Dec)
+# --- 1. "start from now" (seed) must also stop at a record boundary
+async def test_seeding_inside_a_line_starts_at_the_last_complete_line(
+        telemetry_source, monkeypatch, tmp_path):
+    """Seed ingests nothing and marks the file as read. Marked at raw end of file, the event
+    being written at that moment is lost: its second half arrives alone and is not JSON."""
+    src = telemetry_source
+    files = {ACTIVE: (A + B + D_HALF, 1000.0)}
+    _patch_sftp(monkeypatch, files)
+
+    await _poll(src, LogSshFetchMode.seed)
+
+    assert await _ranges(tmp_path) == [], "seed must not ingest anything"
+    assert await _offset(src, ACTIVE) == len(A + B)
+
+    files[ACTIVE] = (A + B + D + C, 1001.0)
+    await _poll(src)
+
+    assert [data for _, _, data in await _ranges(tmp_path)] == [D + C], "the first new event, whole"
+
+
+async def test_seeding_a_file_that_ends_with_a_complete_line_starts_at_its_end(
+        telemetry_source, monkeypatch, tmp_path):
+    src = telemetry_source
+    _patch_sftp(monkeypatch, {ACTIVE: (A + B, 1000.0)})
+
+    await _poll(src, LogSshFetchMode.seed)
+
+    assert await _offset(src, ACTIVE) == len(A + B)
+
+
+async def test_seeding_a_file_that_is_one_unfinished_line_starts_at_zero(
+        telemetry_source, monkeypatch, tmp_path):
+    src = telemetry_source
+    _patch_sftp(monkeypatch, {ACTIVE: (D_HALF, 1000.0)})
+
+    await _poll(src, LogSshFetchMode.seed)
+
+    assert await _offset(src, ACTIVE) == 0
+
+
+async def test_seeding_finds_a_line_end_that_lies_several_read_blocks_back(
+        telemetry_source, monkeypatch, tmp_path):
+    src = telemetry_source
+    monkeypatch.setattr(remote_fetcher, "_SEED_SCAN_BLOCK_BYTES", 8)
+    long_unfinished_line = b'{"seq":4,"text":"' + b"x" * 100
+    _patch_sftp(monkeypatch, {ACTIVE: (A + B + long_unfinished_line, 1000.0)})
+
+    await _poll(src, LogSshFetchMode.seed)
+
+    assert await _offset(src, ACTIVE) == len(A + B)
+
+
+async def test_seeding_a_rotated_copy_marks_all_of_it_as_read(
+        telemetry_source, monkeypatch, tmp_path):
+    src = telemetry_source
+    final_line_without_newline = b'{"seq":9}'
+    _patch_sftp(monkeypatch, {ROTATED: (A + final_line_without_newline, 900.0)})
+
+    await _poll(src, LogSshFetchMode.seed)
+
+    assert await _offset(src, ROTATED) == len(A + final_line_without_newline)
+
+
+async def test_a_wms_source_is_still_seeded_at_the_raw_end_of_the_file(
+        wms_source, monkeypatch, tmp_path):
+    src = wms_source
+    _patch_sftp(monkeypatch, {ACTIVE: (b"line1\nline2\nhalf", 1000.0)})
+
+    await _poll(src, LogSshFetchMode.seed)
+
+    assert await _offset(src, ACTIVE) == len(b"line1\nline2\nhalf")
+
+
+# --- 2. a small file replaced by another: the head fingerprint is not trusted below 4 KiB
+X, Y, Z = b'{"seq":7}\n', b'{"seq":8}\n', b'{"seq":9}\n'   # same lengths as A, B, C
+
+
+async def test_a_small_file_replaced_by_one_of_the_same_size_is_read_again(
+        telemetry_source, monkeypatch, tmp_path):
+    src = telemetry_source
+    files = {ACTIVE: (A + B, 1000.0)}
+    _patch_sftp(monkeypatch, files)
+    await _poll(src)
+
+    files[ACTIVE] = (X + Y, 1001.0)                       # other content, same size
+    await _poll(src)
+
+    assert [data for _, _, data in await _ranges(tmp_path)] == [A + B, X + Y]
+
+
+async def test_a_small_file_replaced_with_the_same_size_and_the_same_time_is_read_again(
+        telemetry_source, monkeypatch, tmp_path):
+    src = telemetry_source
+    files = {ACTIVE: (A + B, 1000.0)}
+    _patch_sftp(monkeypatch, files)
+    await _poll(src)
+
+    files[ACTIVE] = (X + Y, 1000.0)                       # even the modified time is the same
+    await _poll(src)
+
+    assert [data for _, _, data in await _ranges(tmp_path)] == [A + B, X + Y]
+
+
+async def test_a_small_file_replaced_by_a_larger_one_is_read_from_its_start(
+        telemetry_source, monkeypatch, tmp_path):
+    """Read from the old offset, the new file would lose X and Y and start wherever 20 falls."""
+    src = telemetry_source
+    files = {ACTIVE: (A + B, 1000.0)}
+    _patch_sftp(monkeypatch, files)
+    await _poll(src)
+
+    files[ACTIVE] = (X + Y + Z, 1001.0)
+    await _poll(src)
+
+    assert [data for _, _, data in await _ranges(tmp_path)] == [A + B, X + Y + Z]
+
+
+async def test_a_small_file_that_only_grew_is_not_read_again(
+        telemetry_source, monkeypatch, tmp_path):
+    """The safe replay must not turn every poll of a young file into a full re-read."""
+    src = telemetry_source
+    files = {ACTIVE: (A + B, 1000.0)}
+    _patch_sftp(monkeypatch, files)
+    await _poll(src)
+
+    files[ACTIVE] = (A + B + C, 1001.0)
+    await _poll(src)
+    unchanged = await _poll(src)
+
+    assert [data for _, _, data in await _ranges(tmp_path)] == [A + B, C]
+    assert unchanged["files_fetched"] == 0
+
+
+async def test_a_small_file_that_grew_past_the_fingerprint_size_is_still_known(
+        telemetry_source, monkeypatch, tmp_path):
+    src = telemetry_source
+    monkeypatch.setattr(settings, "ssh_fingerprint_bytes", 25)
+    files = {ACTIVE: (A + B, 1000.0)}                     # 20 bytes: below the fingerprint size
+    _patch_sftp(monkeypatch, files)
+    await _poll(src)
+
+    files[ACTIVE] = (A + B + C + D, 1001.0)               # now above it, same beginning
+    await _poll(src)
+    assert [data for _, _, data in await _ranges(tmp_path)] == [A + B, C + D]
+
+    files[ACTIVE] = (X + Y + C + D + Z, 1002.0)           # replaced, larger, other beginning
+    await _poll(src)
+    assert [data for _, _, data in await _ranges(tmp_path)][-1] == X + Y + C + D + Z
+
+
+# --- 4. a record longer than one read window
+async def test_a_record_longer_than_the_read_window_is_dropped_whole_and_reported(
+        telemetry_source, monkeypatch, tmp_path, caplog):
+    """Cut at the window, one record would be staged as fragments and parsed as three bad lines."""
+    src = telemetry_source
+    monkeypatch.setattr(settings, "ssh_max_file_size", 16)
+    oversized = b'{"seq":2,"text":"' + b"x" * 40 + b'"}\n'      # 60 bytes: over three windows
+    _patch_sftp(monkeypatch, {ACTIVE: (A + oversized + C, 1000.0)})
+
+    with caplog.at_level("CRITICAL"):
+        await _poll(src)
+
+    assert [data for _, _, data in await _ranges(tmp_path)] == [A, C]
+    assert await _offset(src, ACTIVE) == len(A + oversized + C)
+    assert any("longer than the read window" in r.getMessage() for r in caplog.records)
+
+
+async def test_dropping_an_oversized_record_moves_the_checkpoint_even_when_nothing_follows(
+        telemetry_source, monkeypatch, tmp_path):
+    src = telemetry_source
+    monkeypatch.setattr(settings, "ssh_max_file_size", 16)
+    oversized = b'{"seq":2,"text":"' + b"x" * 40 + b'"}\n'
+    files = {ACTIVE: (A + oversized, 1000.0)}
+    _patch_sftp(monkeypatch, files)
+
+    await _poll(src)
+    assert await _offset(src, ACTIVE) == len(A + oversized)
+
+    files[ACTIVE] = (A + oversized + C, 1001.0)
+    await _poll(src)
+    assert [data for _, _, data in await _ranges(tmp_path)] == [A, C]
