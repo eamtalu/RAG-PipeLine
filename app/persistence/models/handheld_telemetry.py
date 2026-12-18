@@ -45,6 +45,11 @@ class HandheldEvent(Base):
         Index("ix_handheld_events_customer_device", "customer_code", "device_name", "device_at"),
         # retention deletes by when WE stored the row, never by the handheld's clock
         Index("ix_handheld_events_ingested_at", "ingested_at"),
+        # one entry per app start, with the WMS server the session pointed at: answers "which
+        # servers has this source shown" without reading the event history
+        Index("ix_handheld_events_app_start_server", "customer_code", "source_name",
+              text("left(attrs->>'server', 512)"),
+              postgresql_where=text("event = 'session.app_start'")),
         # the join to the WMS's record of the same call
         Index("ix_handheld_events_customer_req_id", "customer_code", "req_id",
               postgresql_where=text("req_id IS NOT NULL")),

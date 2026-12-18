@@ -25,10 +25,19 @@ depends_on = None
 
 _TABLES = ("handheld_events", "handheld_sessions", "handheld_devices", "source_rejected_lines")
 
+_APP_START_SERVER_INDEX = """
+    CREATE INDEX ix_handheld_events_app_start_server
+    ON handheld_events (customer_code, source_name, (left(attrs->>'server', 512)))
+    WHERE event = 'session.app_start'
+"""
+
 
 def upgrade() -> None:
     op.create_index("ix_handheld_events_ingested_at", "handheld_events", ["ingested_at"])
     op.create_index("ix_source_rejected_lines_created_at", "source_rejected_lines", ["created_at"])
+    # One entry per app start, holding the WMS server the session pointed at: what the check
+    # "which servers has this source shown" reads, so it never touches the event history.
+    op.execute(_APP_START_SERVER_INDEX)
     for statement in database_lock.policy_statements(_TABLES):
         op.execute(statement)
     has_role = op.get_bind().scalar(text("SELECT 1 FROM pg_roles WHERE rolname = :role"),
@@ -54,5 +63,6 @@ def downgrade() -> None:
                                          {"role": database_lock.ROLE}))
     for statement in access_removal_statements(has_reader_role=has_role):
         op.execute(statement)
+    op.drop_index("ix_handheld_events_app_start_server", table_name="handheld_events")
     op.drop_index("ix_source_rejected_lines_created_at", table_name="source_rejected_lines")
     op.drop_index("ix_handheld_events_ingested_at", table_name="handheld_events")

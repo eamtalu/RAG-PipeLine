@@ -400,7 +400,8 @@ async def test_the_servers_each_source_has_shown_can_be_listed(clean):
     async with async_session() as db:
         seen = await storage.servers_by_source(db, CC)
 
-    assert seen == {"src-handhelds": {"http://wms-live:80": 1, "http://wms-test:80": 1, None: 1}}
+    assert seen == {"src-handhelds": {"http://wms-live:80": 1, "http://wms-test:80": 1}}, \
+        "the session with no stored app start says no server and is not counted"
 
 
 # --- the switch stops existing telemetry sources too, not only new ones
@@ -444,3 +445,116 @@ async def test_with_the_switch_off_telemetry_already_queued_is_still_stored(clea
 
     assert (await _drain())["ingested"] == 1
     assert len(await _events()) == 2
+
+
+# =============================================================== review round 2 (Codex, 18 Dec)
+# --- ingestion and retention at the same moment must not leave a wrong count
+async def _count_and_events() -> tuple[int, list[int]]:
+    (session,), _devices = await _summaries()
+    return session["event_count"], [e.seq for e in await _events()]
+
+
+async def test_retention_waits_for_an_ingestion_of_the_same_data_space_to_finish(
+        clean, monkeypatch):
+    """Two transactions. Without the lock each recomputes the count from what IT sees: ingestion
+    counts the old event that retention is deleting, retention misses the event ingestion is
+    adding, and whichever writes last leaves a count that matches no moment."""
+    import asyncio
+
+    from app.services.source_ingestion.handheld_telemetry import storage
+
+    monkeypatch.setattr(settings, "handheld_events_retention_days", 60)
+    await _queue(clean, [_event(1), _event(2)])
+    await _drain()
+    await _age(61, seqs=(1,))
+
+    inside_ingestion, let_ingestion_finish = asyncio.Event(), asyncio.Event()
+    real_refresh = storage.refresh_summaries
+
+    async def _pause_before_the_summaries(db, customer_code, touched):
+        inside_ingestion.set()
+        await let_ingestion_finish.wait()
+        return await real_refresh(db, customer_code, touched)
+    monkeypatch.setattr(storage, "refresh_summaries", _pause_before_the_summaries)
+
+    await _queue(clean, [_event(3)])
+    ingestion = asyncio.create_task(_drain())
+    await asyncio.wait_for(inside_ingestion.wait(), timeout=10)    # event 3 in, not committed
+
+    pruning = asyncio.create_task(retention.prune_once())
+    await asyncio.sleep(0.5)
+    did_retention_wait = not pruning.done()
+
+    let_ingestion_finish.set()                # always, or a failure here would hang the run
+    await asyncio.wait_for(ingestion, timeout=10)
+    await asyncio.wait_for(pruning, timeout=10)
+
+    assert did_retention_wait, "retention must wait while ingestion holds the data space"
+
+    assert await _count_and_events() == (2, [2, 3])
+
+
+async def test_ingestion_waits_for_a_retention_pass_of_the_same_data_space_to_finish(
+        clean, monkeypatch):
+    import asyncio
+
+    from app.services.source_ingestion.handheld_telemetry import storage
+
+    monkeypatch.setattr(settings, "handheld_events_retention_days", 60)
+    await _queue(clean, [_event(1), _event(2)])
+    await _drain()
+    await _age(61, seqs=(1,))
+
+    inside_retention, let_retention_finish = asyncio.Event(), asyncio.Event()
+    real_refresh = storage.refresh_sessions
+
+    async def _pause_before_the_sessions(db, customer_code, session_ids):
+        if not inside_retention.is_set():
+            inside_retention.set()
+            await let_retention_finish.wait()
+        return await real_refresh(db, customer_code, session_ids)
+    monkeypatch.setattr(storage, "refresh_sessions", _pause_before_the_sessions)
+
+    pruning = asyncio.create_task(retention.prune_once())
+    await asyncio.wait_for(inside_retention.wait(), timeout=10)    # event 1 out, not committed
+
+    await _queue(clean, [_event(3)])
+    ingestion = asyncio.create_task(_drain())
+    await asyncio.sleep(0.5)
+    did_ingestion_wait = not ingestion.done()
+
+    let_retention_finish.set()                # always, or a failure here would hang the run
+    await asyncio.wait_for(pruning, timeout=10)
+    await asyncio.wait_for(ingestion, timeout=10)
+
+    assert did_ingestion_wait, "ingestion must wait while retention holds the data space"
+
+    assert await _count_and_events() == (2, [2, 3])
+
+
+async def test_two_data_spaces_do_not_wait_for_each_other(clean):
+    from app.services.source_ingestion.handheld_telemetry import storage
+
+    async with async_session() as one, async_session() as other:
+        await storage.lock_data_space(one, CC)
+        await storage.lock_data_space(other, CC + "_OTHER")        # returns at once
+        await other.rollback()
+        await one.rollback()
+
+
+# --- the source check must not read the event history
+async def test_the_source_check_reads_the_app_start_index_not_the_event_history(clean):
+    from app.services.source_ingestion.handheld_telemetry import storage
+
+    await _queue(clean, [_start(SESSION_1, "http://wms-test:80"), _event(2), _event(3)])
+    await _drain()
+
+    async with async_session() as db:
+        await db.execute(text("SET LOCAL enable_seqscan = off"))
+        plan = "\n".join((await db.execute(
+            text("EXPLAIN " + storage.SERVERS_OF_SOURCE_SQL),
+            {"customer_code": CC, "source_name": "src-handhelds"})).scalars().all())
+        seen = await storage.servers_of_source(db, CC, "src-handhelds")
+
+    assert "ix_handheld_events_app_start_server" in plan, plan
+    assert seen == ["http://wms-test:80"]

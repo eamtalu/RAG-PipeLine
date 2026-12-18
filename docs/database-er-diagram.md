@@ -683,6 +683,8 @@ Deletion: none of these four tables has a foreign key, so a tenant purge and the
 Access (migration `c1e3a5b7d9f0`, chunk 365): all four are in the scoped data registry as "read only by a person who may see every site", so they carry the `agent_reader` row policy like every other registry table.
 Retention: `handheld_events` rows are deleted in small batches by `ingested_at` (when the row was stored, never the handheld's clock) on the hourly partition worker tick, and the sessions and handhelds that lost events are recomputed or removed in the same transaction (`app/services/source_ingestion/handheld_telemetry/retention.py`).
 Indexes `ix_handheld_events_ingested_at` and `ix_source_rejected_lines_created_at` serve those deletes.
+Ingestion and retention of one data space take turns under a transaction-scoped advisory lock, so a session's count is never recomputed from events that lack the other's change.
+The partial index `ix_handheld_events_app_start_server` holds one entry per app start with the WMS server the session pointed at, for the check that a source shows one server only.
 
 ## Subsystem 4: Customer registry
 

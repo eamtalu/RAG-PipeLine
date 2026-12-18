@@ -95,14 +95,14 @@ A WMS source whose folder also holds the telemetry file is protected: a WMS rang
   This is checked per source, against the server that source is meant to read, with `storage.servers_by_source` or:
 
 ```sql
-SELECT e.source_name, s.server_url, count(DISTINCT s.session_id) AS sessions
-FROM handheld_sessions s
-JOIN handheld_events e ON e.customer_code = s.customer_code AND e.session_id = s.session_id
-WHERE s.customer_code = :data_space
-GROUP BY e.source_name, s.server_url;
+SELECT source_name, left(attrs->>'server', 512) AS server_url, count(DISTINCT session_id) AS sessions
+FROM handheld_events
+WHERE customer_code = :data_space AND event = 'session.app_start'
+GROUP BY 1, 2;
 ```
 
-  A row with no `server_url` counts sessions whose app start line is not stored, so their server is not known.
+  It reads the app start events only, through the index `ix_handheld_events_app_start_server`.
+  A session whose app start line is not stored says no server and is not counted.
   The log line `handheld.server_mixed` is raised when a source shows a second server, looking at all its earlier ranges.
   Its absence proves nothing by itself: a file that holds only the wrong server's sessions raises no warning, which is why the query above is compared with the expected server.
 

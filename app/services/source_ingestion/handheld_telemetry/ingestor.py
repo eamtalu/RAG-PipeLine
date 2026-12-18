@@ -57,11 +57,11 @@ async def _servers_if_a_session_started(db, obj: LogSourceObject,
     A session says its server once, in its app start line, so only a range that holds one can
     add a server; every other range skips the lookup. All earlier ranges of the source are
     included, because one range alone usually holds one server even when the file is mixed.
+    The lookup reads the app start index only, not the event history.
     """
     if not any(event.event == "session.app_start" for event in inserted):
         return []
-    seen = await storage.servers_by_source(db, obj.customer_code, obj.source_name)
-    return sorted(server for server in seen.get(obj.source_name, {}) if server is not None)
+    return await storage.servers_of_source(db, obj.customer_code, obj.source_name)
 
 
 class HandheldTelemetryIngestor:
@@ -86,7 +86,12 @@ class HandheldTelemetryIngestor:
             raw_zone = await get_customer_timezone_raw(db, obj.customer_code)
             server_zone = ZoneInfo(raw_zone or settings.display_timezone)
 
-            # Step 3: Store events and refused lines, then the summaries, in ONE transaction,
+            # Step 3: Take this data space's telemetry for the rest of the transaction, before
+            # any event changes, otherwise a retention pass running now and this range would
+            # each recompute a session from events that lack the other's change.
+            await storage.lock_data_space(db, obj.customer_code)
+
+            # Step 4: Store events and refused lines, then the summaries, in ONE transaction,
             # so a failure leaves nothing behind and the retried range starts clean.
             stored = await storage.store_events(db, obj, server_zone, parsed.events)
             refused = _refused_lines(range_text, parsed, stored)

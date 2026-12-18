@@ -361,32 +361,70 @@ async def refresh_summaries(db: AsyncSession, customer_code: str,
     await refresh_devices(db, customer_code, device_names)
 
 
+#: The WMS servers one source has shown, read from its `session.app_start` events alone. A
+#: session says its server once, in that event, so the partial index
+#: `ix_handheld_events_app_start_server` (one entry per app start, holding the server) answers
+#: this without touching the rest of the event history, however much of it is kept.
+SERVERS_OF_SOURCE_SQL = """
+    SELECT DISTINCT left(attrs->>'server', 512) AS server_url
+    FROM handheld_events
+    WHERE customer_code = :customer_code AND source_name = :source_name
+      AND event = 'session.app_start' AND left(attrs->>'server', 512) IS NOT NULL
+"""
+
 _SERVERS_BY_SOURCE = text("""
-    SELECT e.source_name, s.server_url, count(DISTINCT s.session_id)
-    FROM handheld_sessions s
-    JOIN handheld_events e
-      ON e.customer_code = s.customer_code AND e.session_id = s.session_id
-    WHERE s.customer_code = :customer_code
-      AND (CAST(:source_name AS text) IS NULL OR e.source_name = :source_name)
-    GROUP BY e.source_name, s.server_url
+    SELECT source_name, left(attrs->>'server', 512) AS server_url, count(DISTINCT session_id)
+    FROM handheld_events
+    WHERE customer_code = :customer_code AND event = 'session.app_start'
+      AND left(attrs->>'server', 512) IS NOT NULL
+    GROUP BY source_name, left(attrs->>'server', 512)
 """)
 
 
-async def servers_by_source(db: AsyncSession, customer_code: str,
-                            source_name: str | None = None) -> dict[str, dict[str | None, int]]:
+async def servers_of_source(db: AsyncSession, customer_code: str, source_name: str) -> list[str]:
+    """The distinct WMS servers the sessions of one source pointed at.
+
+    ("tmp-test", "wms-1-handhelds") -> ["http://wms-test:80"]
+    """
+    rows = await db.execute(text(SERVERS_OF_SOURCE_SQL),
+                            {"customer_code": customer_code, "source_name": source_name})
+    return sorted(rows.scalars().all())
+
+
+async def servers_by_source(db: AsyncSession, customer_code: str) -> dict[str, dict[str, int]]:
     """Per source, the WMS servers its sessions pointed at and how many sessions each.
 
-    -> {"wms-1-handhelds": {"http://wms-live:80": 41, None: 3}}
-    None counts the sessions whose app start line is not stored, so their server is not known.
+    -> {"wms-1-handhelds": {"http://wms-live:80": 41}}
     This is the check that live and test handhelds do not share a file: a source that reads the
-    live machine's folder must show the live server only. `source_name` keeps it to one source.
+    live machine's folder must show the live server only. A session whose app start line is not
+    stored says no server and is not counted here.
     """
-    seen: dict[str, dict[str | None, int]] = {}
-    rows = await db.execute(_SERVERS_BY_SOURCE,
-                            {"customer_code": customer_code, "source_name": source_name})
+    seen: dict[str, dict[str, int]] = {}
+    rows = await db.execute(_SERVERS_BY_SOURCE, {"customer_code": customer_code})
     for source, server_url, sessions in rows.all():
         seen.setdefault(source, {})[server_url] = sessions
     return seen
+
+
+#: Advisory-lock class of "one writer of a data space's handheld telemetry at a time". The
+#: two-integer keyspace is shared with the worker singleton (0x7A9B) and the SSH fetch lock
+#: (0x55AA); this class is neither, so it can collide with no other lock in the application.
+_DATA_SPACE_LOCK_CLASSID = 0x48A1
+
+
+async def lock_data_space(db: AsyncSession, customer_code: str) -> None:
+    """Hold this data space's telemetry until the transaction ends; wait if another holds it.
+
+    Ingestion and retention both change events and then recompute summaries from what they
+    see. Run at the same moment, each sees the events without the other's change: ingestion
+    still counts the event retention is deleting, retention misses the one ingestion is adding,
+    and whichever writes last stores a count that matches no moment. Taking this lock BEFORE
+    either changes an event makes them take turns, so each recomputes from the other's
+    committed result. Released by commit or rollback; other data spaces are not held up.
+    """
+    await db.execute(
+        text("SELECT pg_advisory_xact_lock(:classid, hashtext(:customer_code))"),
+        {"classid": _DATA_SPACE_LOCK_CLASSID, "customer_code": customer_code})
 
 
 async def flag_conflicting_sessions(db: AsyncSession, customer_code: str,
