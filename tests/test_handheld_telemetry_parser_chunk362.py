@@ -154,8 +154,8 @@ def test_a_line_without_its_identity_is_rejected_by_name():
     assert _reason(_line(session=_ABSENT)) == "missing session"
     assert _reason(_line(session="")) == "missing session"
     assert _reason(_line(seq=_ABSENT)) == "missing seq"
-    assert _reason(_line(seq="twelve")) == "missing seq"
-    assert _reason(_line(seq=True)) == "missing seq"
+    assert _reason(_line(seq="twelve")) == "malformed seq"
+    assert _reason(_line(seq=True)) == "malformed seq"
     assert _reason(_line(device_name="")) == "missing device_name"
     assert _reason(_line(event=_ABSENT)) == "missing event"
     assert _reason(_line(ts=_ABSENT)) == "missing ts"
@@ -168,8 +168,10 @@ def test_a_very_long_broken_line_is_kept_only_up_to_the_cap():
     assert len(rejected.raw_text.encode()) <= parser.MAX_REJECTED_TEXT_BYTES
 
 
-def test_a_seq_written_as_digits_in_text_is_read():
-    assert parser.parse_line(_line(seq="127"), 1).seq == 127
+def test_a_seq_that_is_not_a_json_integer_is_malformed_not_guessed():
+    """`"127"` and `127.0` could be read as 127, but then two spellings would be one event."""
+    for odd in ("127", 127.0, 12.5, [127], {"n": 127}):
+        assert _reason(_line(seq=odd)) == "malformed seq", odd
 
 
 # =============================================================== tolerant fields
@@ -265,7 +267,7 @@ def test_a_number_too_big_for_its_column_is_left_empty_not_stored_wrong():
 
 
 def test_a_seq_that_is_not_a_usable_number_rejects_only_its_own_line():
-    for odd, reason in (("²", "missing seq"), (10 ** 30, "seq out of range"),
+    for odd, reason in (("²", "malformed seq"), (10 ** 30, "seq out of range"),
                         (-1, "seq out of range")):
         parsed = _good_after(_line(seq=odd))
         assert [(r.line_number, r.reason) for r in parsed.rejected] == [(1, reason)], odd
@@ -397,3 +399,50 @@ def test_whatever_a_line_holds_what_comes_out_is_storable():
         _storable_in_postgres(event)
     for rejected in parsed.rejected:
         rejected.raw_text.encode("utf-8")
+
+
+# =============================================================== identity is never rewritten
+# session, device_name and seq ARE the event: two lines with the same three are one event. So
+# these are taken exactly as sent or the line is rejected. Trimming, cutting or cleaning one of
+# them would let two different events become the same row.
+def test_a_session_with_a_nul_and_one_with_the_replacement_character_stay_apart():
+    """Cleaned, both would read "s\ufffd1" and the second would be dropped as a duplicate."""
+    with_nul = parser.parse_line(_raw('{}').replace('"s-1"', '"s\\u00001"'), 1)
+    with_mark = parser.parse_line(_raw('{}').replace('"s-1"', '"s\ufffd1"'), 1)
+
+    assert isinstance(with_nul, RejectedLine) and with_nul.reason == "malformed session"
+    assert isinstance(with_mark, HandheldEvent) and with_mark.session_id == "s\ufffd1"
+
+
+def test_an_identity_text_the_database_would_refuse_rejects_the_line():
+    for field in ("session", "device_name"):
+        for odd in (r"a\u0000b", r"a\ud800b", r"a\u0007b", r"line\nbreak"):
+            line = _line().replace('"%s": "' % field, '"%s": "%s' % (field, odd), 1)
+            assert _reason(line) == "malformed %s" % field, (field, odd)
+
+
+def test_an_identity_text_with_space_around_it_is_malformed_not_trimmed():
+    assert _reason(_line(session=" abc ")) == "malformed session"
+    assert _reason(_line(device_name="DEV0001 ")) == "malformed device_name"
+    assert _reason(_line(session="   ")) == "malformed session"
+
+
+def test_an_identity_text_too_long_for_its_column_is_rejected_not_cut():
+    """Cut to 64, two sessions that differ only after character 64 would be one session."""
+    assert _reason(_line(session="s" * 65)) == "session too long"
+    assert _reason(_line(device_name="d" * 65)) == "device_name too long"
+    assert parser.parse_line(_line(session="s" * 64), 1).session_id == "s" * 64
+
+
+def test_an_identity_that_is_not_text_is_malformed_not_converted():
+    """A number 12 and the text "12" must not become the same session."""
+    for odd in (12, 12.5, True, ["s"], {"id": "s"}):
+        assert _reason(_line(session=odd)) == "malformed session", odd
+        assert _reason(_line(device_name=odd)) == "malformed device_name", odd
+
+
+def test_text_that_only_describes_is_still_cleaned_and_cut():
+    event = parser.parse_line(_raw('{"message":"a\\u0000b"}', user_json='"U\\u0000"'), 1)
+
+    assert event.user_name == "U\ufffd" and event.attrs["message"] == "a\ufffdb"
+    assert len(parser.parse_line(_line(user="U" * 500), 1).user_name) == 64

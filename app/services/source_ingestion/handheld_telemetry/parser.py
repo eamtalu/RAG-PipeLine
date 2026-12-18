@@ -35,6 +35,13 @@ _UNSTORABLE_CHARACTERS = re.compile("[\x00\ud800-\udfff]")
 #: What each of them is replaced by, so the rest of the text is kept.
 _REPLACEMENT_CHARACTER = "\ufffd"
 
+#: Characters an identity text may not hold: control characters, and the ones above. An
+#: identity is never cleaned, so a line that has one of these in its session or handheld is
+#: rejected; cleaning would make "s<NUL>1" and a real "s\ufffd1" the same session.
+_NOT_IN_AN_IDENTITY = re.compile("[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
+#: The longest session id and handheld serial their columns hold.
+MAX_IDENTITY_LENGTH = 64
+
 #: The envelope keys this parser understands. Any other top-level key is kept in `attrs`.
 _ENVELOPE_KEYS = frozenset({
     "ts", "level", "event", "seq", "session", "device_number", "device_name", "user",
@@ -182,8 +189,26 @@ def _server_wall_clock(value: Any) -> datetime | None:
         return None
 
 
+def _identity_text(record: dict, key: str) -> str:
+    """A text that is part of the event's identity, exactly as sent, or a refusal by its key.
+
+    ({"session": "abc"}, "session") -> "abc" ; ({"session": " abc"}, ...) -> malformed session
+    ({}, ...) -> missing session ; ({"session": 12}, ...) -> malformed session
+    Never trimmed, cut or cleaned: each of those would let two different sessions or handhelds
+    become the same one, and then two different events the same row.
+    """
+    value = record.get(key)
+    if value is None or value == "":
+        raise _Unreadable(f"missing {key}")
+    if not isinstance(value, str) or value != value.strip() or _NOT_IN_AN_IDENTITY.search(value):
+        raise _Unreadable(f"malformed {key}")
+    if len(value) > MAX_IDENTITY_LENGTH:
+        raise _Unreadable(f"{key} too long")
+    return value
+
+
 def _required_text(record: dict, key: str, max_length: int) -> str:
-    """A text the line cannot be stored without; refuses a missing or empty one by its key."""
+    """A describing text the line cannot be stored without; refuses a missing or empty one."""
     value = _text(record.get(key), max_length)
     if value is None:
         raise _Unreadable(f"missing {key}")
@@ -191,10 +216,16 @@ def _required_text(record: dict, key: str, max_length: int) -> str:
 
 
 def _required_seq(record: dict) -> int:
-    """The line's place in its session; without it the line has no identity."""
-    seq = _any_whole_number(record.get("seq"))
+    """The line's place in its session: a JSON integer, or a refusal.
+
+    ({"seq": 127}) -> 127 ; ({"seq": "127"}) -> malformed seq ; ({}) -> missing seq
+    Digits in text and 127.0 are refused, not read: one event must have one spelling.
+    """
+    seq = record.get("seq")
     if seq is None:
         raise _Unreadable("missing seq")
+    if isinstance(seq, bool) or not isinstance(seq, int):
+        raise _Unreadable("malformed seq")
     if not 0 <= seq <= _INT64_MAX:
         raise _Unreadable("seq out of range")
     return seq
@@ -266,11 +297,10 @@ def _storable(value: Any) -> Any:
     return value
 
 
-def _load_object(line: str) -> tuple[dict, bool]:
-    """The JSON object a line holds, storable, and whether any character had to be replaced.
+def _load_object(line: str) -> dict:
+    """The JSON object a line holds, exactly as sent; refuses anything else with the reason.
 
-    (line with plain text) -> (record, False) ; (line with an escaped NUL) -> (cleaned, True)
-    Refuses anything that is not one JSON object of finite numbers, with the reason.
+    Nothing is cleaned here: the identity fields are read from this object as they were sent.
     """
     try:
         record = json.loads(line, parse_constant=_refuse_constant, parse_float=_finite_number)
@@ -280,26 +310,27 @@ def _load_object(line: str) -> tuple[dict, bool]:
         raise _Unreadable("not valid JSON") from None
     if not isinstance(record, dict):
         raise _Unreadable("not a JSON object")
-    # A NUL or a lone surrogate can only come from a \u escape, so a line without one is clean
-    # and the walk over every value is skipped for it.
-    if "\\u" not in line:
-        return record, False
-    cleaned = _storable(record)
-    return cleaned, cleaned != record
+    return record
 
 
-def _build_event(record: dict, line_number: int, *,
-                 has_replaced_characters: bool = False) -> HandheldEvent:
-    """A typed event from a decoded line; raises `_Unreadable` when its identity is missing."""
-    # Step 1: Read the fields a row cannot exist without first, so that a line with no session,
-    # sequence, handheld, event or time is rejected by name before anything else is looked at.
-    session_id = _required_text(record, "session", 64)
-    seq = _required_seq(record)
-    device_name = _required_text(record, "device_name", 64)
+def _build_event(sent: dict, line_number: int, *,
+                 may_hold_unstorable_text: bool = False) -> HandheldEvent:
+    """A typed event from a decoded line; raises `_Unreadable` when its identity is unusable."""
+    # Step 1: Read the identity from the object exactly as sent, before anything is cleaned,
+    # because a session or handheld that had to be rewritten could collide with a real one.
+    session_id = _identity_text(sent, "session")
+    seq = _required_seq(sent)
+    device_name = _identity_text(sent, "device_name")
+    device_at = _device_instant(sent.get("ts"))
+
+    # Step 2: Make every describing text storable, otherwise one NUL in a crash message would
+    # make the database refuse the event. A NUL or a lone surrogate can only come from a \u
+    # escape, so a line without one skips the walk over every value.
+    record = _storable(sent) if may_hold_unstorable_text else sent
+    has_replaced_characters = record != sent
     event_raw = _required_text(record, "event", 256)
-    device_at = _device_instant(record.get("ts"))
 
-    # Step 2: Lift the countable fields out of attrs leniently, because a wrong type in one of
+    # Step 3: Lift the countable fields out of attrs leniently, because a wrong type in one of
     # them must leave that one field empty, not cost the whole line; attrs keeps the original.
     attrs = _attrs_of(record)
     if has_replaced_characters:
@@ -355,8 +386,8 @@ def parse_line(line: str, line_number: int) -> HandheldEvent | RejectedLine:
     RejectedLine(line_number=5, reason='not valid JSON', raw_text='{"ts":"2026-12-18T10:20:34')
     """
     try:
-        record, has_replaced_characters = _load_object(line)
-        return _build_event(record, line_number, has_replaced_characters=has_replaced_characters)
+        return _build_event(_load_object(line), line_number,
+                            may_hold_unstorable_text="\\u" in line)
     except _Unreadable as refused:
         return RejectedLine(line_number=line_number, reason=str(refused), raw_text=_capped(line))
     except Exception as fault:  # noqa: BLE001 - one line must never cost the range around it
