@@ -42,6 +42,10 @@ from app.persistence.models.analytics_tenant_state import AnalyticsTenantState
 from app.persistence.models.analytics_transaction_registry import AnalyticsTransactionRegistry
 from app.persistence.models.customer import Customer
 from app.persistence.models.customer_display_name import CustomerDisplayName
+from app.persistence.models.handheld_telemetry import (
+    HandheldDevice, HandheldEvent, HandheldSession,
+)
+from app.persistence.models.source_rejected_line import SourceRejectedLine
 from app.persistence.models.log_entry import LogEntry
 from app.persistence.models.log_entry_assignment import LogEntryAssignment
 from app.persistence.models.log_transaction import LogTransaction
@@ -378,6 +382,13 @@ RULES: tuple[Rule, ...] = (
     CustomerWide(Preference),
     CustomerWide(AdvisoryAgent),
     CustomerWide(AdvisoryAgentRun),
+    # handheld telemetry (chunk 365): an event names a warehouse but its company is not filled
+    # yet, and a session or a handheld belongs to no site at all, so until a site rule can be
+    # written these are read only by a person who may see every site
+    AllSitesOnly(HandheldEvent),
+    AllSitesOnly(HandheldSession),
+    AllSitesOnly(HandheldDevice),
+    AllSitesOnly(SourceRejectedLine),
 )
 
 

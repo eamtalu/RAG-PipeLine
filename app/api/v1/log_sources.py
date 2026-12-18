@@ -26,7 +26,7 @@ from app.persistence.repositories.log_ssh_source_repository import (
 )
 from app.services.mnp_log_ingestion.remote import ssh_client, secrets
 from app.services.mnp_log_ingestion.remote.remote_fetcher import run_ssh_fetch_tracked
-from app.services.source_ingestion.ingestors import creatable_log_formats
+from app.services.source_ingestion.ingestors import creatable_log_formats, label_of
 
 router = APIRouter(prefix="/logs", tags=["log-sources"])
 
@@ -59,6 +59,10 @@ class SshSourceUpdate(BaseModel):
     username: str | None = Field(default=None, min_length=1)
     remote_log_dir: str | None = Field(default=None, min_length=1)
     file_glob: str | None = None
+    #: Sent as null to drop a start point the source still owes ("from now" chosen while there
+    #: was nothing to apply it to). "All existing history" sends it; a plain enable does not,
+    #: because that is a resume. Only null is accepted: a start is set by a fetch, never here.
+    pending_start_mode: None = None
     # accepted only so that an attempt to change it is refused by name instead of ignored
     log_format: str | None = Field(default=None, max_length=32)
     enabled: bool | None = None
@@ -89,18 +93,30 @@ def _effective_poll_seconds(src: LogSshSource) -> float:
 
 def _status(src: LogSshSource) -> str:
     """Server-computed connection status the frontend renders (single source of truth):
-    live | stale | degraded | pending | auto_disabled | disabled. See the design doc §9.6."""
+    live | stale | degraded | waiting | pending | auto_disabled | disabled. See the design doc §9.6."""
     if not src.enabled:
         return "auto_disabled" if src.auto_disabled_at else "disabled"
     if src.last_attempt_at is None:
         return "pending"                 # enabled but never polled yet
     if src.last_error:
         return "degraded"                # enabled and currently failing (last_error clears on success)
+    if src.waiting_reason and _was_attempted_lately(src):
+        return "waiting"                 # the server answers; the folder or file is not there yet
     if src.last_ok_at is not None:
         age = (datetime.now(timezone.utc) - src.last_ok_at).total_seconds()
         if age <= 3 * _effective_poll_seconds(src):
             return "live"
     return "stale"                       # enabled, no recent successful poll
+
+
+def _was_attempted_lately(src: LogSshSource) -> bool:
+    """Whether the last poll is recent enough for what it found to still be said as a fact.
+
+    (polled 30 s ago, every 60 s) -> True ; (polled an hour ago, every 60 s) -> False: the
+    poller has stopped looking, so "waiting" would be a guess and the row reads "stale".
+    """
+    age = (datetime.now(timezone.utc) - src.last_attempt_at).total_seconds()
+    return age <= 3 * _effective_poll_seconds(src)
 
 
 def _to_out(src: LogSshSource) -> dict:
@@ -115,12 +131,18 @@ def _to_out(src: LogSshSource) -> dict:
         "remote_log_dir": src.remote_log_dir,
         "file_glob": src.file_glob,
         "log_format": src.log_format,
+        "log_format_label": label_of(src.log_format),
         "enabled": src.enabled,
         "poll_interval_seconds": src.poll_interval_seconds,
         "effective_poll_seconds": _effective_poll_seconds(src),
         "auth_method": _auth_method(src),
         "host_key_fingerprint": src.host_key_fingerprint,
         "status": _status(src),
+        "waiting_reason": src.waiting_reason,
+        # a start point kept for the first file: "seed" (from now), "timestamp", or null
+        "pending_start_mode": src.pending_start_mode,
+        "pending_start_from": (src.pending_start_from.isoformat()
+                               if src.pending_start_from else None),
         "last_ok_at": src.last_ok_at.isoformat() if src.last_ok_at else None,
         "last_attempt_at": src.last_attempt_at.isoformat() if src.last_attempt_at else None,
         "last_error": src.last_error,
@@ -153,6 +175,16 @@ def _encrypt_auth(values: dict, *, key_path: str | None, key_pem: str | None, pa
 async def list_ssh_sources(customer: str = Depends(get_current_customer),
                            repo: LogSshSourceRepository = Depends(get_log_ssh_source_repository)):
     return {"sources": [_to_out(s) for s in await repo.list_for_customer(customer)]}
+
+
+@router.get("/ssh-sources/log-formats")
+async def list_log_formats(customer: str = Depends(get_current_customer)):
+    """The kinds of log a new source may be created with on this server, for the form's choice.
+
+    Declared before `/ssh-sources/{source_id}`, or that route would take "log-formats" for an id.
+    """
+    return {"log_formats": [{"key": key, "label": label_of(key)}
+                            for key in creatable_log_formats()]}
 
 
 @router.post("/ssh-sources", status_code=201)
@@ -208,8 +240,13 @@ async def update_ssh_source(source_id: uuid.UUID, body: SshSourceUpdate,
     if key_path is not None or key_pem is not None or passphrase is not None:
         # if the connection details change, an old pinned fingerprint may no longer apply
         _encrypt_auth(values, key_path=key_path, key_pem=key_pem, passphrase=passphrase)
+    if "pending_start_mode" in fields:
+        values["pending_start_from"] = None  # the pair goes together
     if any(k in fields for k in ("host", "port", "username")):
         values["host_key_fingerprint"] = None  # re-pin on next connect
+    # A hint about what was not there describes the old place; the next test or poll says anew.
+    if any(k in fields for k in ("host", "port", "remote_log_dir", "file_glob")):
+        values["waiting_reason"] = None
     # Re-enabling arms the circuit breaker afresh: clear the failure counter and the auto-disable
     # marker so a source resumed after an outage starts clean (see design doc §4.5).
     if fields.get("enabled") is True:
@@ -235,13 +272,25 @@ async def test_ssh_source(source_id: uuid.UUID, customer: str = Depends(get_acti
     if not src:
         raise HTTPException(404, detail="SSH source not found")
     try:
-        result = await ssh_client.test_connection(src)
+        # One bound for the whole test. Each step has its own timeout, but they add up to
+        # minutes, and the dialog runs this test after every save.
+        result = await asyncio.wait_for(ssh_client.test_connection(src),
+                                        timeout=settings.ssh_test_timeout_seconds)
+    except asyncio.TimeoutError:
+        raise HTTPException(502, detail=(
+            f"The connection test timed out after {settings.ssh_test_timeout_seconds:.0f}s: "
+            f"{src.host} did not answer in time."))
     except ssh_client.SshHostKeyMismatch as exc:
         raise HTTPException(409, detail=str(exc))
     except (ssh_client.SshConnectionError, ssh_client.SshConfigError, secrets.SecretsError) as exc:
         raise HTTPException(502, detail=str(exc))
+    # The test's finding stays on the row, so it can be read later without testing again: the
+    # hint of a kind that waits, or nothing once a file was found. A row with auto-poll off
+    # is never polled, so this is the only way it gets one.
+    found = {"waiting_reason": result.get("waiting")}
     if not src.host_key_fingerprint and result.get("fingerprint"):
-        await repo.update(src, host_key_fingerprint=result["fingerprint"])
+        found["host_key_fingerprint"] = result["fingerprint"]
+    await repo.update(src, **found)
     return {"ok": True, **result}
 
 

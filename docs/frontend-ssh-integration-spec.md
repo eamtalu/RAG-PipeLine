@@ -72,6 +72,7 @@ Auto-poll is controlled **entirely from the frontend** by each source's `enabled
 | `username` | string | yes | — | non-empty |
 | `remote_log_dir` | string | yes | — | POSIX path, e.g. `C:/logs/m3` |
 | `file_glob` | string | no | `"*.log"` | |
+| `log_format` | string | no | `"m3_dotnet"` | the kind of log in the folder; one of the keys from §6a; cannot be changed later |
 | `enabled` | bool | no | `false` | include in the poller |
 | `poll_interval_seconds` | float\|null | no | `null` | `>= 5` if set |
 | `private_key_path` | string\|null | no | `null` | key file **on the backend host** |
@@ -79,7 +80,7 @@ Auto-poll is controlled **entirely from the frontend** by each source's `enabled
 | `key_passphrase` | string\|null | no | `null` | for the inline PEM |
 
 - **Auth rule:** provide **exactly one** of `private_key_path` OR `private_key` (with optional `key_passphrase`). Providing neither → **400** `"Provide private_key_path or private_key for SSH key auth."`
-- **Errors:** `409` if `name` already exists for the tenant; `400` on missing key or (if inline) when the server's encryption key is unconfigured.
+- **Errors:** `422` if `log_format` is not one of the kinds this server offers (unknown, or switched off); `409` if `name` already exists for the tenant; `400` on missing key or (if inline) when the server's encryption key is unconfigured.
 - **Note:** key material is **never** returned in any response.
 
 ---
@@ -98,6 +99,8 @@ Auto-poll is controlled **entirely from the frontend** by each source's `enabled
 - **Behavior to know:**
   - Setting `private_key_path` and `private_key` are mutually exclusive (setting one clears the other).
   - Changing `host`/`port`/`username` clears the pinned `host_key_fingerprint` (it re-pins on next connect/test).
+  - `log_format` is fixed: sending a value other than the source's own returns **409**. Sending the same value, or leaving it out, changes nothing. To change the kind, delete the source and create it again.
+  - `pending_start_mode: null` drops a start point the source still owes (see §7). Send it together with `enabled: true` for the choice "all existing history"; a plain `enabled: true` is a resume and keeps it. Any value other than null is refused with `422`: a start is set by a fetch, never by an update.
   - **Setting `enabled: true` re-arms the circuit breaker** (resets `consecutive_failures` to 0 and clears `auto_disabled_at`). This is the "resume after an outage" action.
 
 ---
@@ -112,7 +115,22 @@ Auto-poll is controlled **entirely from the frontend** by each source's `enabled
 
 - **Auth:** active-customer. Use as the **"is it reachable right now?"** button.
 - **200** → `{ "ok": true, "fingerprint": "SHA256:…", "matched_files": <int>, "sample": ["C:/logs/m3/app.log", …] }` (sample capped at 25). Pins the host fingerprint on first success.
+- **A kind that waits for its files** (`handheld_telemetry`): when the folder is missing or holds no matching file yet, the test still returns **200** with `"matched_files": 0, "sample": []` and an extra `"waiting": "<reason>"`. Show it as "connected, nothing there yet", not as an error. A folder the account may not read is still `502`.
+- **Any other kind** (the WMS server log) still answers `502` when nothing matches; the detail now says which it is: `Connected, but the folder '<dir>' does not exist` or `Connected, but no file in '<dir>' matches '<glob>'`.
+- **The test's finding is stored on the source** as `waiting_reason` (set when the test returns `waiting`, cleared when it finds a file), so a later `GET /ssh-sources` still carries it.
+- **Bounded:** the whole test ends within `ssh_test_timeout_seconds` (30 s); past that it answers `502` with `The connection test timed out after 30s: ...`.
+- **UI rule:** show only the latest outcome of a test: a new test clears the previous result before it runs.
+- **UI rule:** run this test right after a successful create and show its result on the new row; do not block or undo the create when it fails.
 - **Errors:** `409` on host-key mismatch (server key changed vs pinned); `502` on connection/config/secret failure (detail is a human-readable reason). `404` if the source isn't the tenant's.
+
+---
+
+## 6a. `GET /logs/ssh-sources/log-formats` - the kinds a new source may have
+
+- **Auth:** current-customer. **Returns 200.**
+- **Response:** `{ "log_formats": [ { "key": "m3_dotnet", "label": "WMS server log" }, … ] }`.
+- The list holds only the kinds that can be created on this server right now. `handheld_telemetry` ("Handheld telemetry") is in it only while the server has telemetry switched on.
+- **UI rule:** show a "log kind" choice in the add form only when the list has more than one entry; send `log_format` on create only for a kind other than `m3_dotnet`. A backend too old to have this route returns 404: treat that as "WMS server log only".
 
 ---
 
@@ -128,6 +146,8 @@ Auto-poll is controlled **entirely from the frontend** by each source's `enabled
   "username": "svc-logs",
   "remote_log_dir": "C:/logs/m3",
   "file_glob": "*.log",
+  "log_format": "m3_dotnet",              // the kind of log; fixed at creation
+  "log_format_label": "WMS server log",   // the kind in words, for a badge or the edit view
   "enabled": false,
   "poll_interval_seconds": null,          // null = use the global cadence
   "effective_poll_seconds": 60.0,         // NEW: resolved cadence (source interval or global)
@@ -137,6 +157,9 @@ Auto-poll is controlled **entirely from the frontend** by each source's `enabled
   "last_ok_at": "2026-07-08T09:15:00+00:00",   // last SUCCESSFUL fetch, or null
   "last_attempt_at": "2026-07-08T09:16:00+00:00", // NEW: last ATTEMPT (success or fail), or null
   "last_error": null,                     // text; cleared on success
+  "waiting_reason": null,                 // text; set while status is "waiting", else null
+  "pending_start_mode": null,             // "seed" | "timestamp" | null: a start kept for the first file
+  "pending_start_from": null,             // ISO time of a kept "timestamp" start
   "consecutive_failures": 0,              // NEW: breaker counter
   "auto_disabled_at": null,               // NEW: set when the breaker auto-disabled (else null)
   "created_at": "…",
@@ -150,10 +173,16 @@ Auto-poll is controlled **entirely from the frontend** by each source's `enabled
 |---|---|---|
 | `live` | enabled, healthy, recent successful poll | green |
 | `stale` | enabled, no recent successful poll (poller lagging / just resumed) | amber; offer **Test** |
+| `waiting` | enabled, the server answers, but the folder or file of this source is not there yet (`waiting_reason` set). Only a kind that waits for its files, i.e. handheld telemetry. Not a failure: it is never auto-disabled for this and starts by itself when a file appears | neutral/blue; show `waiting_reason` |
 | `degraded` | enabled but currently failing (`last_error` set, below the auto-disable threshold) | amber/red; show `consecutive_failures` |
 | `pending` | enabled, never polled yet | grey; offer **Test** |
 | `auto_disabled` | **broken** — breaker disabled it after a sustained outage (`enabled=false`, `auto_disabled_at` set) | red; show `last_error`; offer **Resume** then **Enable** |
 | `disabled` | operator-disabled (manual-only), intentional (`enabled=false`, `auto_disabled_at=null`) | grey; offer **Fetch now** / **Enable** |
+
+`waiting` is reported only while the last attempt is recent (within three polling intervals); after that the status is `stale`, although `waiting_reason` is still set.
+A `mode: "seed"` or `mode: "timestamp"` fetch that could not apply its start to every listed file (it waited, it failed, or a file vanished mid-fetch) is kept as `pending_start_mode`, and the next fetch that can apply it does. Enabling the source after such a run is therefore safe even when the run reported errors: it will not backfill. Tell the operator that "from now" skips everything the files hold at the first successful poll.
+
+`waiting_reason` can also be set on a source that is not `waiting`, namely a `disabled` one whose last test found nothing yet. Show it there too. It is cleared when `host`, `port`, `remote_log_dir` or `file_glob` change.
 
 - **Live vs broken:** live ⇔ `status==="live"` (or run a `test`); broken ⇔ `status ∈ {degraded, auto_disabled}`.
 - **When to offer manual Fetch:** only when `enabled===false` (i.e. `status ∈ {disabled, auto_disabled}`). If `enabled===true`, hide/disable Fetch (the API 409s it).

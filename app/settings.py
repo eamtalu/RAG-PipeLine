@@ -206,6 +206,20 @@ class Settings(BaseSettings):
     # Runway below which the worker alarms CRITICAL. Ingestion does not fail until it hits zero, so
     # this is the margin in which someone can still notice and fix creation before Stage 1 stops.
     log_partition_min_runway_days: int = 3
+    # Handheld telemetry (chunks 361-365): a second kind of log, with its own tables.
+    # The ONE switch for the handheld telemetry kind. Off by default. With it off no SSH source
+    # can be created with the kind, and a source that already has it is not fetched (skipped,
+    # not failed). Ranges already queued are still parsed, because their checkpoints have moved
+    # past those bytes, and what is stored stays. Turning it off is how telemetry is paused.
+    handheld_telemetry_sources_enabled: bool = False
+    # How long a handheld event is kept, counted from when WE stored it. Not from the time in
+    # the line: that is the handheld's own clock, which is known to be wrong by minutes and can
+    # be wrong by years. Kept equal to the log tables' retention unless decided otherwise.
+    handheld_events_retention_days: int = 60
+    # Rows per DELETE and DELETEs per hourly pass, so retention never holds a long lock or
+    # writes one huge transaction: 20 x 5000 rows an hour is far above what handhelds produce.
+    handheld_retention_batch_rows: int = 5000
+    handheld_retention_max_batches: int = 20
     # Stage 2 grouping staleness guard: an open transaction idle longer than this is ABANDONED
     # (flushed as incomplete) so a far-later RESPONSE — especially a user-less one matched by FIFO —
     # can't bind across a huge time gap and create a bloated multi-day transaction. This is a
@@ -441,6 +455,9 @@ class Settings(BaseSettings):
 
     # --- SSH hardening (see docs/ssh-log-fetch-hardening-and-per-customer-poller.md) ---
     ssh_operation_timeout_seconds: float = 60.0   # per-SFTP-op (glob/stat/open/read/close) hard ceiling
+    # The connection test of one source, end to end (connect, list, and the questions after an
+    # empty listing). The dialog runs it after every save, so it must end and say so.
+    ssh_test_timeout_seconds: float = 30.0
     ssh_keepalive_interval_seconds: float = 15.0  # asyncssh keepalive probe cadence
     ssh_keepalive_count_max: int = 3              # drop the connection after this many missed probes
     ssh_fingerprint_bytes: int = 4096             # head bytes hashed to detect log rotation (per file/poll)

@@ -127,8 +127,31 @@ async def _host_lock(source: LogSshSource, *, skip_if_busy: bool):
 _ROTATED_COPY_SUFFIX = re.compile(r"\.\d+$")
 
 
-class QueueOnlyLogFormat(RuntimeError):
+class SourceNotFetched(RuntimeError):
+    """A source is left out of a fetch on purpose; the server itself is not at fault."""
+
+
+class QueueOnlyLogFormat(SourceNotFetched):
     """A source of a queue-only kind was about to be fetched with the parse queue switched off."""
+
+
+class LogKindSwitchedOff(SourceNotFetched):
+    """A source holds a kind of log that is switched off on this server."""
+
+
+class WaitingForFiles(SourceNotFetched):
+    """The server answered, and the folder or the file of this source is not there yet."""
+
+
+def _refuse_switched_off_kind(source: LogSshSource) -> None:
+    """Refuse to fetch a source whose kind of log is switched off on this server.
+
+    (telemetry source, switch off) -> raises LogKindSwitchedOff ; (WMS source) -> None
+    """
+    if not log_formats.is_switched_on(source.log_format):
+        raise LogKindSwitchedOff(
+            f"source {source.name!r} holds {source.log_format!r}, which is switched off on this "
+            "server (handheld_telemetry_sources_enabled=False); nothing is fetched from it")
 
 
 def _is_rotated_copy(remote_path: str) -> bool:
@@ -645,18 +668,45 @@ async def _pull_range(client, remote_path: str, start: int, size: int, *,
     return offset, bytes_read, inserted
 
 
+async def _matches_or_wait(client, source: LogSshSource, pattern: str) -> list:
+    """The paths the pattern matches; for a kind that waits, "nothing yet" raises WaitingForFiles.
+
+    (WMS source, nothing matches) -> a failure as always, saying what is missing ; (telemetry
+    source, folder missing or empty) -> raises WaitingForFiles ; (telemetry source, folder not
+    readable) -> the permission error, a failure.
+    """
+    waits = log_formats.traits_of(source.log_format).waits_for_its_files
+    try:
+        matches = await ssh_client.op(client.glob(pattern), "glob")
+        if matches or not waits:
+            return matches
+    except ssh_client.NOTHING_MATCHED:
+        pass
+    # The library gives one answer for a missing folder, an empty one and a denied one, so the
+    # server is asked again; only true absence comes back as a reason, a fault raises.
+    reason = await ssh_client.reason_nothing_is_there_yet(client, source)
+    if waits:
+        raise WaitingForFiles(reason)
+    # A kind that does not wait fails as it always did; only the words changed, from the
+    # library's "No matches found" to which of the two it is.
+    raise ssh_client.SshConnectionError(f"Nothing to fetch: {ssh_client.as_a_fault(reason)}")
+
+
 async def _list(client, source: LogSshSource) -> list[tuple[str, int, float]]:
     """(path, size, mtime) for every file matching the source's dir/glob. Glob and per-file stat are
     each bounded by ssh_client.op; a file that vanishes between glob and stat is skipped, but an op
     TIMEOUT propagates (it means a hung connection, not a missing file)."""
     pattern = f"{source.remote_log_dir.rstrip('/')}/{source.file_glob}"
     out: list[tuple[str, int, float]] = []
-    for m in await ssh_client.op(client.glob(pattern), "glob"):
+    for m in await _matches_or_wait(client, source, pattern):
         path = str(m)
         try:
             attrs = await ssh_client.op(client.stat(path), "stat")
-        except (OSError, asyncssh.Error):
-            continue  # vanished between glob and stat
+        except ssh_client.NOTHING_MATCHED:
+            continue  # vanished between glob and stat: a rotation in progress
+        # Any other error propagates and fails the poll, for every kind of log. A file that
+        # is listed and then refused was once passed over here as if it had vanished, so a
+        # source that might read none of its files reported healthy polls.
         if attrs.size is None:  # directories etc.
             continue
         out.append((path, int(attrs.size), float(attrs.mtime or 0.0)))
@@ -860,7 +910,8 @@ async def _fetch_source(source: LogSshSource, mode: LogSshFetchMode,
     # Queue mode: download + save + record a work row, and let the parse worker do Stage 1. With the
     # flag off, every line below behaves exactly as it did before this feature existed.
     queue_mode = bool(settings.log_parse_worker_enabled)
-    _refuse_queue_only_inline(source)  # before any connection, download or checkpoint
+    _refuse_switched_off_kind(source)  # before any connection, download or checkpoint
+    _refuse_queue_only_inline(source)
     checkpoints_complete_lines = log_formats.traits_of(source.log_format).checkpoints_complete_lines
     ckpts = await _load_ckpts(source)  # {path: (last_size, last_mtime, last_offset, head_fingerprint)}
     # Only a kind whose records are deduplicated by their own key may resume across a rename, and
@@ -1053,7 +1104,43 @@ async def _local_min_ts(db: AsyncSession, customer_code: str) -> datetime | None
     )
 
 
-async def _record_success(source: LogSshSource, *, drive_breaker: bool) -> None:
+_STARTS_WORTH_KEEPING = (LogSshFetchMode.seed, LogSshFetchMode.timestamp)
+#: A start point as the source row stores it: (mode value or None, its time or None).
+_Start = tuple[str | None, datetime | None]
+_NO_START: _Start = (None, None)
+
+
+def _start_still_owed(mode: LogSshFetchMode, from_ts: datetime | None, pending: _Start, *,
+                      was_applied: bool) -> _Start:
+    r"""The start point a source still owes after one fetch, to store on its row.
+
+    A start ("from now", "from this time") is owed until a fetch has applied it to every file
+    it listed. A fetch that waited, failed, or lost a file to a rotation has not, so the start
+    stays, and the next fetch that can apply it does; otherwise that fetch would read from
+    byte zero although no backfill was asked for.
+
+    >>> seed, poll, full = (LogSshFetchMode.seed, LogSshFetchMode.incremental,
+    ...                     LogSshFetchMode.full)
+    >>> _start_still_owed(seed, None, (None, None), was_applied=False)   # setup failed or waited
+    ('seed', None)
+    >>> _start_still_owed(seed, None, (None, None), was_applied=True)    # setup marked the files
+    (None, None)
+    >>> _start_still_owed(poll, None, ("seed", None), was_applied=False) # the poll waited again
+    ('seed', None)
+    >>> _start_still_owed(poll, None, ("seed", None), was_applied=True)  # the poll applied it
+    (None, None)
+    >>> _start_still_owed(full, None, ("seed", None), was_applied=False) # everything was asked
+    (None, None)
+    """
+    if mode == LogSshFetchMode.full or was_applied:
+        return _NO_START
+    if mode in _STARTS_WORTH_KEEPING:
+        return (mode.value, from_ts)
+    return pending
+
+
+async def _record_success(source: LogSshSource, *, drive_breaker: bool,
+                          start_owed: _Start = _NO_START) -> None:
     """Stamp a successful attempt: last_ok_at + last_attempt_at now, clear last_error. When driven by
     the poller, reset the circuit breaker (consecutive_failures=0, auto_disabled_at=None). Reads the
     row fresh so it is safe to call repeatedly on the same source object."""
@@ -1063,13 +1150,52 @@ async def _record_success(source: LogSshSource, *, drive_breaker: bool) -> None:
         if row is None:
             return
         row.last_ok_at, row.last_error, row.last_attempt_at = now, None, now
+        row.waiting_reason = None
+        row.pending_start_mode, row.pending_start_from = start_owed
         if drive_breaker:
             row.consecutive_failures, row.auto_disabled_at = 0, None
         await db.commit()
     source.consecutive_failures, source.auto_disabled_at = 0, None  # keep caller's copy in sync
 
 
-async def _record_failure(source: LogSshSource, exc: Exception, *, drive_breaker: bool) -> bool:
+def _start_to_apply(source: LogSshSource, mode: LogSshFetchMode,
+                    from_ts: datetime | None) -> tuple[LogSshFetchMode, datetime | None]:
+    """The start this fetch runs with: its own, or one that was chosen while nothing was there.
+
+    (incremental fetch, "from now" chosen earlier on a missing folder) -> (seed, None) ;
+    (incremental fetch, nothing pending) -> (incremental, None) ; (any explicit start) -> itself.
+    """
+    if mode != LogSshFetchMode.incremental or not source.pending_start_mode:
+        return mode, from_ts
+    return LogSshFetchMode(source.pending_start_mode), source.pending_start_from
+
+
+async def _record_waiting(source: LogSshSource, reason: str, *, drive_breaker: bool,
+                          start_owed: _Start = _NO_START) -> None:
+    """Stamp a poll that reached the server and found nothing to fetch yet.
+
+    (telemetry row, folder not there) -> attempt stamped, reason stored, no error, failure
+    counter back to 0. `last_ok_at` is left alone: nothing was fetched. A "from now" or
+    "from this time" start that found nothing to apply to is kept for the first file.
+    """
+    now = datetime.now(timezone.utc)
+    async with async_session() as db:
+        row = await db.get(LogSshSource, source.id)
+        if row is None:
+            return
+        row.last_attempt_at, row.last_error, row.waiting_reason = now, None, reason[:2000]
+        row.pending_start_mode, row.pending_start_from = start_owed
+        # The server answered, so an earlier run of failures is over; otherwise ten polls of
+        # waiting after nine failures would switch off a source that has nothing wrong.
+        if drive_breaker:
+            row.consecutive_failures, row.auto_disabled_at = 0, None
+        await db.commit()
+    if drive_breaker:
+        source.consecutive_failures, source.auto_disabled_at = 0, None
+
+
+async def _record_failure(source: LogSshSource, exc: Exception, *, drive_breaker: bool,
+                          start_owed: _Start = _NO_START) -> bool:
     """Stamp a failed attempt: last_attempt_at + last_error. When driven by the poller, increment
     consecutive_failures and — once it reaches ssh_auto_disable_after_failures (breaker, 0=off) on a
     still-enabled source — flip enabled=False + auto_disabled_at (manual-only, so no retry storm and
@@ -1082,6 +1208,8 @@ async def _record_failure(source: LogSshSource, exc: Exception, *, drive_breaker
         if row is None:
             return False
         row.last_attempt_at, row.last_error = now, str(exc)[:2000]
+        row.waiting_reason = None
+        row.pending_start_mode, row.pending_start_from = start_owed
         if drive_breaker:
             row.consecutive_failures = (row.consecutive_failures or 0) + 1
             thr = settings.ssh_auto_disable_after_failures
@@ -1189,13 +1317,18 @@ async def fetch_now(db: AsyncSession, customer_code: str, *, source_id: UUID | N
                               "bytes_so_far": base["bytes"] + src_bytes,
                               "entries_so_far": base["entries"] + src_entries})
 
+        # What this source owes if this fetch cannot apply a start: its own choice, or the one
+        # it was already carrying. Worked out before the fetch so every way out stores it.
+        pending_start: _Start = (source.pending_start_mode, source.pending_start_from)
+        not_applied = _start_still_owed(mode, from_ts, pending_start, was_applied=False)
         try:
-            # A queue-only kind is not fetched while the queue is off. Reported as a skip, not
-            # raised: the server is fine, so this must not feed its failure counter and switch
-            # the source off after ten polls.
+            # A kind that is switched off, or a queue-only kind while the queue is off, is not
+            # fetched. Reported as a skip, not raised: the server is fine, so this must not
+            # feed its failure counter and switch the source off after ten polls.
             try:
+                _refuse_switched_off_kind(source)
                 _refuse_queue_only_inline(source)
-            except QueueOnlyLogFormat as refused:
+            except SourceNotFetched as refused:
                 agg.setdefault("skipped", []).append({"source": source.name, "reason": str(refused)})
                 continue
             # Backpressure: in queue mode the fetcher no longer waits for the database, so nothing
@@ -1211,9 +1344,15 @@ async def fetch_now(db: AsyncSession, customer_code: str, *, source_id: UUID | N
                     agg.setdefault("skipped", []).append(
                         {"source": source.name, "reason": "another fetch for this host is in progress"})
                     continue
-                stats = await _fetch_source(source, mode, from_ts, on_listed=on_listed, on_file=on_file)
-            # lock released; record success (+ reset breaker when driven by the poller)
-            await _record_success(source, drive_breaker=drive_breaker)
+                start_mode, start_from = _start_to_apply(source, mode, from_ts)
+                stats = await _fetch_source(source, start_mode, start_from,
+                                            on_listed=on_listed, on_file=on_file)
+            # lock released; record success (+ reset breaker when driven by the poller).
+            # A file that vanished mid-poll was not marked as read, so a start is still owed.
+            await _record_success(
+                source, drive_breaker=drive_breaker,
+                start_owed=_start_still_owed(mode, from_ts, pending_start,
+                                             was_applied=not stats.get("vanished")))
             agg["by_source"].append(stats)
             agg["files_considered"] += stats["files_considered"]
             agg["files_fetched"] += stats["files_fetched"]
@@ -1227,9 +1366,16 @@ async def fetch_now(db: AsyncSession, customer_code: str, *, source_id: UUID | N
             base["considered"] += stats["files_considered"]
             base["bytes"] += stats["bytes_fetched"]
             base["entries"] += stats["entries_ingested"]
+        except WaitingForFiles as waiting:
+            # Not a failure: the server answered and this kind's folder or file is not there
+            # yet. The source stays enabled and the next poll looks again.
+            await _record_waiting(source, str(waiting), drive_breaker=drive_breaker,
+                                  start_owed=not_applied)
+            agg.setdefault("waiting", []).append({"source": source.name, "reason": str(waiting)})
         except Exception as exc:  # isolate one bad server
             logger.exception("SSH fetch failed for source %s/%s", customer_code, source.name)
-            auto_disabled = await _record_failure(source, exc, drive_breaker=drive_breaker)
+            auto_disabled = await _record_failure(source, exc, drive_breaker=drive_breaker,
+                                                  start_owed=not_applied)
             agg["errors"].append({"source": source.name, "error": str(exc)})
             if auto_disabled:
                 agg.setdefault("auto_disabled", []).append(source.name)

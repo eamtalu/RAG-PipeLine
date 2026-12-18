@@ -303,6 +303,52 @@ _REFRESH_DEVICES = text("""
 """)
 
 
+async def _handhelds_of(db: AsyncSession, customer_code: str, session_ids: list[str]) -> set[str]:
+    """The handhelds these sessions name right now."""
+    return set((await db.execute(
+        select(HandheldSession.device_name).where(
+            HandheldSession.customer_code == customer_code,
+            HandheldSession.session_id.in_(session_ids)))).scalars().all())
+
+
+async def refresh_sessions(db: AsyncSession, customer_code: str,
+                           session_ids: list[str]) -> list[str]:
+    """Recompute these sessions from their stored events; returns every handheld to recompute.
+
+    That is the handhelds the sessions named BEFORE and the ones they name AFTER: a session
+    takes its handheld from its latest line, so new or expired lines can move it, and the
+    handheld it left must be recomputed too or it would go on counting a session it lost.
+    A session with no event left is not recreated; removing its row is retention's job.
+    """
+    if not session_ids:
+        return []
+    before = await _handhelds_of(db, customer_code, session_ids)
+    await db.execute(_REFRESH_SESSIONS,
+                     {"customer_code": customer_code, "session_ids": session_ids})
+    return sorted(before | await _handhelds_of(db, customer_code, session_ids))
+
+
+_DELETE_HANDHELDS_WITHOUT_SESSIONS = text("""
+    DELETE FROM handheld_devices d
+    WHERE d.customer_code = :customer_code AND d.device_name = ANY(:device_names)
+      AND NOT EXISTS (SELECT 1 FROM handheld_sessions s
+                      WHERE s.customer_code = d.customer_code AND s.device_name = d.device_name)
+""")
+
+
+async def refresh_devices(db: AsyncSession, customer_code: str, device_names: list[str]) -> int:
+    """Recompute these handhelds from their stored sessions; returns how many were removed.
+
+    A handheld no session names any more is removed: its row is a summary of sessions, and a
+    summary of none would be a count that nothing backs.
+    """
+    if not device_names:
+        return 0
+    params = {"customer_code": customer_code, "device_names": device_names}
+    await db.execute(_REFRESH_DEVICES, params)
+    return (await db.execute(_DELETE_HANDHELDS_WITHOUT_SESSIONS, params)).rowcount or 0
+
+
 async def refresh_summaries(db: AsyncSession, customer_code: str,
                             touched: list[HandheldEvent]) -> None:
     """Recompute the sessions the given events belong to, then the handhelds of those sessions.
@@ -310,19 +356,75 @@ async def refresh_summaries(db: AsyncSession, customer_code: str,
     Recomputed from what is stored, not added to, so a range read twice or two ranges read in
     the other order leave the same rows.
     """
-    if not touched:
-        return
     session_ids = sorted({event.session_id for event in touched})
-    await db.execute(_REFRESH_SESSIONS,
-                     {"customer_code": customer_code, "session_ids": session_ids})
-    # Every handheld a touched session names now, read back after the refresh, because the
-    # session's handheld is decided by its latest line and that may not be in this range.
-    device_names = sorted(set((await db.execute(
-        select(HandheldSession.device_name).where(
-            HandheldSession.customer_code == customer_code,
-            HandheldSession.session_id.in_(session_ids)))).scalars().all()))
-    await db.execute(_REFRESH_DEVICES,
-                     {"customer_code": customer_code, "device_names": device_names})
+    device_names = await refresh_sessions(db, customer_code, session_ids)
+    await refresh_devices(db, customer_code, device_names)
+
+
+#: The WMS servers one source has shown, read from its `session.app_start` events alone. A
+#: session says its server once, in that event, so the partial index
+#: `ix_handheld_events_app_start_server` (one entry per app start, holding the server) answers
+#: this without touching the rest of the event history, however much of it is kept.
+SERVERS_OF_SOURCE_SQL = """
+    SELECT DISTINCT left(attrs->>'server', 512) AS server_url
+    FROM handheld_events
+    WHERE customer_code = :customer_code AND source_name = :source_name
+      AND event = 'session.app_start' AND left(attrs->>'server', 512) IS NOT NULL
+"""
+
+_SERVERS_BY_SOURCE = text("""
+    SELECT source_name, left(attrs->>'server', 512) AS server_url, count(DISTINCT session_id)
+    FROM handheld_events
+    WHERE customer_code = :customer_code AND event = 'session.app_start'
+      AND left(attrs->>'server', 512) IS NOT NULL
+    GROUP BY source_name, left(attrs->>'server', 512)
+""")
+
+
+async def servers_of_source(db: AsyncSession, customer_code: str, source_name: str) -> list[str]:
+    """The distinct WMS servers the sessions of one source pointed at.
+
+    ("tmp-test", "wms-1-handhelds") -> ["http://wms-test:80"]
+    """
+    rows = await db.execute(text(SERVERS_OF_SOURCE_SQL),
+                            {"customer_code": customer_code, "source_name": source_name})
+    return sorted(rows.scalars().all())
+
+
+async def servers_by_source(db: AsyncSession, customer_code: str) -> dict[str, dict[str, int]]:
+    """Per source, the WMS servers its sessions pointed at and how many sessions each.
+
+    -> {"wms-1-handhelds": {"http://wms-live:80": 41}}
+    This is the check that live and test handhelds do not share a file: a source that reads the
+    live machine's folder must show the live server only. A session whose app start line is not
+    stored says no server and is not counted here.
+    """
+    seen: dict[str, dict[str, int]] = {}
+    rows = await db.execute(_SERVERS_BY_SOURCE, {"customer_code": customer_code})
+    for source, server_url, sessions in rows.all():
+        seen.setdefault(source, {})[server_url] = sessions
+    return seen
+
+
+#: Advisory-lock class of "one writer of a data space's handheld telemetry at a time". The
+#: two-integer keyspace is shared with the worker singleton (0x7A9B) and the SSH fetch lock
+#: (0x55AA); this class is neither, so it can collide with no other lock in the application.
+_DATA_SPACE_LOCK_CLASSID = 0x48A1
+
+
+async def lock_data_space(db: AsyncSession, customer_code: str) -> None:
+    """Hold this data space's telemetry until the transaction ends; wait if another holds it.
+
+    Ingestion and retention both change events and then recompute summaries from what they
+    see. Run at the same moment, each sees the events without the other's change: ingestion
+    still counts the event retention is deleting, retention misses the one ingestion is adding,
+    and whichever writes last stores a count that matches no moment. Taking this lock BEFORE
+    either changes an event makes them take turns, so each recomputes from the other's
+    committed result. Released by commit or rollback; other data spaces are not held up.
+    """
+    await db.execute(
+        text("SELECT pg_advisory_xact_lock(:classid, hashtext(:customer_code))"),
+        {"classid": _DATA_SPACE_LOCK_CLASSID, "customer_code": customer_code})
 
 
 async def flag_conflicting_sessions(db: AsyncSession, customer_code: str,

@@ -12,6 +12,7 @@ from app.services.source_ingestion.contract import SourceObjectIngestor
 from app.services.source_ingestion.handheld_telemetry.ingestor import HandheldTelemetryIngestor
 from app.services.source_ingestion.log_formats import HANDHELD_TELEMETRY
 from app.services.source_ingestion.wms_server_log import WmsServerLogIngestor
+from app.settings import settings
 
 #: The kind every source had before kinds existed, and the database default of both columns.
 WMS_SERVER_LOG = WMS_SERVER_LOG_FORMAT
@@ -21,10 +22,11 @@ _INGESTORS: dict[str, type[SourceObjectIngestor]] = {
     HANDHELD_TELEMETRY: HandheldTelemetryIngestor,
 }
 
-#: The kinds a source may be CREATED with. Narrower than the kinds that can be read: the
-#: handheld telemetry ingestor exists and is tested, but no source may have that kind until it
-#: is switched on here, so nothing of it can be fetched or stored on a server yet.
-_CREATABLE: tuple[str, ...] = (WMS_SERVER_LOG,)
+#: What a person sees for each kind, in the order they are offered.
+_LABELS: dict[str, str] = {
+    WMS_SERVER_LOG: "WMS server log",
+    HANDHELD_TELEMETRY: "Handheld telemetry",
+}
 
 
 class UnknownLogFormat(ValueError):
@@ -45,12 +47,25 @@ def known_log_formats() -> tuple[str, ...]:
 
 
 def creatable_log_formats() -> tuple[str, ...]:
-    """The kinds a source may be created with today.
+    """The kinds a source may be created with on this server, the WMS server log first.
 
-    >>> creatable_log_formats()
-    ('m3_dotnet',)
+    (switch off) -> ("m3_dotnet",) ; (switch on) -> ("m3_dotnet", "handheld_telemetry")
+    Narrower than the kinds that can be read: the handheld telemetry ingestor always exists, so
+    it is tested and a queued range of it is never stranded, but a source may have that kind
+    only where `handheld_telemetry_sources_enabled` is on.
     """
-    return _CREATABLE
+    if settings.handheld_telemetry_sources_enabled:
+        return (WMS_SERVER_LOG, HANDHELD_TELEMETRY)
+    return (WMS_SERVER_LOG,)
+
+
+def label_of(log_format: str) -> str:
+    """The name a person sees for a kind; the key itself for one nobody named.
+
+    >>> label_of("handheld_telemetry"), label_of("printer_log")
+    ('Handheld telemetry', 'printer_log')
+    """
+    return _LABELS.get(log_format, log_format)
 
 
 def ingestor_for(log_format: str) -> SourceObjectIngestor:

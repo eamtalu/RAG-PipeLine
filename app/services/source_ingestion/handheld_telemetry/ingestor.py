@@ -49,6 +49,21 @@ def _refused_lines(range_text: str, parsed: parser.ParsedRange,
     return refused
 
 
+async def _servers_if_a_session_started(db, obj: LogSourceObject,
+                                        inserted: list[parser.HandheldEvent]) -> list[str]:
+    """The WMS servers this SOURCE has shown so far, looked up only when a session started.
+
+    (range with an app start) -> every server of the source, old ranges included ; (none) -> []
+    A session says its server once, in its app start line, so only a range that holds one can
+    add a server; every other range skips the lookup. All earlier ranges of the source are
+    included, because one range alone usually holds one server even when the file is mixed.
+    The lookup reads the app start index only, not the event history.
+    """
+    if not any(event.event == "session.app_start" for event in inserted):
+        return []
+    return await storage.servers_of_source(db, obj.customer_code, obj.source_name)
+
+
 class HandheldTelemetryIngestor:
     """Parses a range of the handheld telemetry log and stores its events once each."""
 
@@ -71,14 +86,28 @@ class HandheldTelemetryIngestor:
             raw_zone = await get_customer_timezone_raw(db, obj.customer_code)
             server_zone = ZoneInfo(raw_zone or settings.display_timezone)
 
-            # Step 3: Store events and refused lines, then the summaries, in ONE transaction,
+            # Step 3: Take this data space's telemetry for the rest of the transaction, before
+            # any event changes, otherwise a retention pass running now and this range would
+            # each recompute a session from events that lack the other's change.
+            await storage.lock_data_space(db, obj.customer_code)
+
+            # Step 4: Store events and refused lines, then the summaries, in ONE transaction,
             # so a failure leaves nothing behind and the retried range starts clean.
             stored = await storage.store_events(db, obj, server_zone, parsed.events)
             refused = _refused_lines(range_text, parsed, stored)
             new_refused = await storage.store_rejected_lines(db, obj, refused)
             await storage.refresh_summaries(db, obj.customer_code, stored.inserted)
             await storage.flag_conflicting_sessions(db, obj.customer_code, stored.conflicting)
+            servers = await _servers_if_a_session_started(db, obj, stored.inserted)
             await db.commit()
+
+        if len(servers) > 1:
+            # One source should show the handhelds of one WMS server: a live file with test
+            # sessions in it (or the reverse) would put test activity into the live data space.
+            logger.warning(
+                "handheld.server_mixed customer=%s source=%s servers=%s - this source has shown "
+                "sessions of more than one WMS server; check that live and test handhelds do "
+                "not upload into the same file", obj.customer_code, obj.source_name, servers)
 
         logger.info(
             "handheld.range_stored customer=%s source=%s lines=%d inserted=%d already_stored=%d "

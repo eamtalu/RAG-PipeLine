@@ -48,6 +48,8 @@ from app.services import consumer_cursors
 from app.persistence.models.log_regroup_pending import LogRegroupPending
 from app.settings import settings
 
+from app.services.source_ingestion.handheld_telemetry import retention as handheld_retention
+
 logger = logging.getLogger(__name__)
 
 #: Tables whose partitions must outlive the transactions that can reference them by one day.
@@ -488,6 +490,23 @@ async def _tick() -> None:
         logger.exception("Partition worker tick failed — retrying next tick")
         return
     report(stats)
+    await _prune_handheld_telemetry()
+
+
+async def _prune_handheld_telemetry() -> None:
+    """The retention of the one log table that is not partitioned, on the same hourly tick.
+
+    `handheld_events` cannot be split by day (the only time in a line is the handheld's own
+    clock), so its old rows are deleted in small batches instead of dropped. In its own try:
+    a failure here must never stop the partition work above, and the next tick simply goes on.
+    """
+    try:
+        pruned = await handheld_retention.prune_once()
+    except Exception:
+        logger.exception("Handheld telemetry retention failed - retrying next tick")
+        return
+    if any(pruned.values()):
+        logger.info("handheld.retention_pruned %s", pruned)
 
 
 async def run_log_partition_worker() -> None:

@@ -26,6 +26,7 @@ class SourceRejectedLine(Base):
         UniqueConstraint("customer_code", "log_format", "line_hash", "reason",
                          name="uq_source_rejected_lines_line"),
         Index("ix_source_rejected_lines_customer_created", "customer_code", "created_at"),
+        Index("ix_source_rejected_lines_created_at", "created_at"),  # retention
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)

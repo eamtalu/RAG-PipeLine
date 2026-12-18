@@ -462,6 +462,7 @@ async def test_a_telemetry_file_goes_from_the_fetcher_through_the_queue_into_its
 
     patch = pytest.MonkeyPatch()
     try:
+        patch.setattr(settings, "handheld_telemetry_sources_enabled", True)
         _patch_sftp(patch, files)
         await remote_fetcher._fetch_source(src, LogSshFetchMode.incremental, None)
         await _drain()
