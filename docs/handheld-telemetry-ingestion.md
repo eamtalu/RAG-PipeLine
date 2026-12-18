@@ -125,8 +125,15 @@ A fifth difference is about a folder with nothing in it.
 - A start point survives the wait.
   "From now" (and "from this time") can only be applied to files that exist.
   Chosen while the folder is missing, it is kept on the row (`pending_start_mode`) and the first fetch that finds a file runs as that start: with "from now" every file present at that moment is marked as read and only what is written afterwards is fetched.
-  What the first file already held when it was first seen is therefore not fetched, including lines written in the minute before that poll.
+  Everything the files hold at the first poll that can apply the start is skipped, however long that poll was delayed; this is not limited to one minute.
   A row that waits without such a choice reads the first file from its start.
+- A start is owed until a fetch has applied it to every file it listed (`_start_still_owed` in `remote_fetcher.py`).
+  A setup run that fails (a refused file, a server that cannot be reached), that waits, or that loses a file to a rotation between the listing and the read has not applied it, so the start stays on the row and the next fetch that can apply it does.
+  Enabling a row after such a run therefore never reads from byte zero.
+  When a start is applied again after a poll that lost a file, the files it had already marked are marked again at their new end, so lines added to them in between are skipped too.
+  This holds for every kind of log, the WMS server log included; before, a failed "from now" followed by enabling the row read the whole history.
+- "All existing history" replaces an owed start: the dialog sends `pending_start_mode: null` with the enable, and a "full" fetch drops it too.
+  A plain enable is a resume and keeps it.
 - A listed file that cannot be read fails the poll.
   Only a file that has vanished between the listing and the read (a rotation in progress) is passed over; a permission error on a telemetry file is reported and counts as a failure.
   The WMS log still passes over a file it cannot read, as it always did.

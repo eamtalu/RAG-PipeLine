@@ -100,6 +100,7 @@ Auto-poll is controlled **entirely from the frontend** by each source's `enabled
   - Setting `private_key_path` and `private_key` are mutually exclusive (setting one clears the other).
   - Changing `host`/`port`/`username` clears the pinned `host_key_fingerprint` (it re-pins on next connect/test).
   - `log_format` is fixed: sending a value other than the source's own returns **409**. Sending the same value, or leaving it out, changes nothing. To change the kind, delete the source and create it again.
+  - `pending_start_mode: null` drops a start point the source still owes (see §7). Send it together with `enabled: true` for the choice "all existing history"; a plain `enabled: true` is a resume and keeps it. Any value other than null is refused with `422`: a start is set by a fetch, never by an update.
   - **Setting `enabled: true` re-arms the circuit breaker** (resets `consecutive_failures` to 0 and clears `auto_disabled_at`). This is the "resume after an outage" action.
 
 ---
@@ -179,7 +180,7 @@ Auto-poll is controlled **entirely from the frontend** by each source's `enabled
 | `disabled` | operator-disabled (manual-only), intentional (`enabled=false`, `auto_disabled_at=null`) | grey; offer **Fetch now** / **Enable** |
 
 `waiting` is reported only while the last attempt is recent (within three polling intervals); after that the status is `stale`, although `waiting_reason` is still set.
-A `mode: "seed"` or `mode: "timestamp"` fetch that finds nothing to apply to completes normally and is kept as `pending_start_mode`; the first fetch that finds a file applies it. Enabling the source after such a run is correct: it will not backfill.
+A `mode: "seed"` or `mode: "timestamp"` fetch that could not apply its start to every listed file (it waited, it failed, or a file vanished mid-fetch) is kept as `pending_start_mode`, and the next fetch that can apply it does. Enabling the source after such a run is therefore safe even when the run reported errors: it will not backfill. Tell the operator that "from now" skips everything the files hold at the first successful poll.
 
 `waiting_reason` can also be set on a source that is not `waiting`, namely a `disabled` one whose last test found nothing yet. Show it there too. It is cleared when `host`, `port`, `remote_log_dir` or `file_glob` change.
 

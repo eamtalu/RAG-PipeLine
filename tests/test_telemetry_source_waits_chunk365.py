@@ -302,7 +302,8 @@ async def test_the_test_button_still_fails_for_a_wms_row_with_nothing_to_match(
 # =============================================================== the hint stays on the row
 async def _press_test(source_id) -> dict:
     async with async_session() as s:
-        return await sources_api.test_ssh_source(source_id, customer=CC, repo=LogSshSourceRepository(s))
+        return await sources_api.test_ssh_source(
+            source_id, customer=CC, repo=LogSshSourceRepository(s))
 
 
 async def test_a_test_of_a_row_with_auto_poll_off_leaves_its_hint_on_the_row(
@@ -507,3 +508,102 @@ async def test_a_waiting_status_ages_into_stale_when_polling_has_stopped(telemet
         await s.commit()
     assert _status(await _row(telemetry_row)) == "stale", \
         "nobody has looked for an hour on a one-minute cadence: 'waiting' would be a guess"
+
+
+# =============================================================== the start choice is never lost
+async def _poll_reads_only_what_comes_after(source_id, files, monkeypatch, tmp_path) -> None:
+    """The first poll that can read the old file fetches nothing; the next fetches the new line."""
+    agg = await _poll()
+    assert agg["errors"] == [] and agg["objects_queued"] == 0 and await _queued() == 0, \
+        "the start that was chosen is applied; the file is not read from byte zero"
+    assert (await _row(source_id)).pending_start_mode is None
+
+    data, mtime = files[ACTIVE]
+    new_line = b'{"seq":9}\n' if data.startswith(b"{") else b"a new line\n"
+    files[ACTIVE] = (data + new_line, mtime + 1)
+    assert (await _poll())["objects_queued"] == 1
+    async with async_session() as s:
+        obj = (await s.execute(select(LogSourceObject).where(
+            LogSourceObject.customer_code == CC))).scalar_one()
+    assert (tmp_path / obj.storage_key).read_bytes() == new_line
+
+
+async def test_from_now_that_failed_on_a_refused_file_is_kept_and_applied_once_it_can_be(
+        telemetry_row, monkeypatch, tmp_path):
+    files = {ACTIVE: (b'{"seq":1}\n{"seq":2}\n', 1000.0)}
+    _serve_with(monkeypatch, _OneFileDenied(
+        files, asyncssh.SFTPPermissionDenied("Permission denied")))
+
+    agg = await _start_from_now(telemetry_row)
+
+    assert "Permission denied" in agg["errors"][0]["error"]
+    assert (await _row(telemetry_row)).pending_start_mode == "seed", \
+        "setup did not apply the start, so it is saved: enabling the row must not backfill"
+
+    _serve(monkeypatch, files, folder="readable")          # the permission was repaired
+    await _poll_reads_only_what_comes_after(telemetry_row, files, monkeypatch, tmp_path)
+
+
+async def test_from_now_on_a_wms_server_that_could_not_be_reached_is_kept_too(
+        wms_row, monkeypatch, tmp_path):
+    @asynccontextmanager
+    async def unreachable(source):
+        raise ssh_client.SshConnectionError("Could not connect: timed out")
+        yield  # pragma: no cover
+    monkeypatch.setattr(remote_fetcher.ssh_client, "sftp", unreachable)
+
+    agg = await _start_from_now(wms_row)
+
+    assert "timed out" in agg["errors"][0]["error"]
+    assert (await _row(wms_row)).pending_start_mode == "seed"
+
+    files = {ACTIVE: (b"an old line\nanother old line\n", 1000.0)}
+    _serve(monkeypatch, files, folder="readable")
+    await _poll_reads_only_what_comes_after(wms_row, files, monkeypatch, tmp_path)
+
+
+async def test_a_kept_start_is_not_dropped_by_a_poll_whose_file_vanished(
+        telemetry_row, monkeypatch, tmp_path):
+    _serve(monkeypatch, {}, folder="missing")
+    await _start_from_now(telemetry_row)
+
+    files = {ACTIVE: (b'{"seq":1}\n{"seq":2}\n', 1000.0)}
+    rotating = _ServerLikeTheRealOne(dict(files), "readable")
+    rotating.before_open = lambda path: rotating.files.pop(path, None)   # gone before the read
+    _serve_with(monkeypatch, rotating)
+    agg = await _poll()
+
+    assert agg["errors"] == [] and agg["vanished"] == 1
+    assert (await _row(telemetry_row)).pending_start_mode == "seed", \
+        "nothing was marked as read, so the choice has not been applied yet"
+
+    _serve(monkeypatch, files, folder="readable")
+    await _poll_reads_only_what_comes_after(telemetry_row, files, monkeypatch, tmp_path)
+
+
+async def test_choosing_all_history_replaces_a_kept_from_now(telemetry_row, monkeypatch):
+    _serve(monkeypatch, {}, folder="missing")
+    await _start_from_now(telemetry_row)
+    assert (await _row(telemetry_row)).pending_start_mode == "seed"
+
+    async with async_session() as s:        # a plain enable keeps it: it is a resume
+        out = await update_ssh_source(telemetry_row, SshSourceUpdate(enabled=True),
+                                      customer=CC, repo=LogSshSourceRepository(s))
+    assert out["pending_start_mode"] == "seed"
+
+    async with async_session() as s:        # "all existing history" says so, and replaces it
+        out = await update_ssh_source(
+            telemetry_row, SshSourceUpdate(enabled=True, pending_start_mode=None),
+            customer=CC, repo=LogSshSourceRepository(s))
+    assert out["pending_start_mode"] is None and out["pending_start_from"] is None
+
+    files = {ACTIVE: (b'{"seq":1}\n{"seq":2}\n', 1000.0)}
+    _serve(monkeypatch, files, folder="readable")
+    assert (await _poll())["objects_queued"] == 1, "the history is read, as chosen"
+
+
+def test_a_start_cannot_be_set_through_an_update_only_removed():
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        SshSourceUpdate(pending_start_mode="seed")

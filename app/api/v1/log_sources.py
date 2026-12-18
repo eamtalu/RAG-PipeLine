@@ -59,6 +59,10 @@ class SshSourceUpdate(BaseModel):
     username: str | None = Field(default=None, min_length=1)
     remote_log_dir: str | None = Field(default=None, min_length=1)
     file_glob: str | None = None
+    #: Sent as null to drop a start point the source still owes ("from now" chosen while there
+    #: was nothing to apply it to). "All existing history" sends it; a plain enable does not,
+    #: because that is a resume. Only null is accepted: a start is set by a fetch, never here.
+    pending_start_mode: None = None
     # accepted only so that an attempt to change it is refused by name instead of ignored
     log_format: str | None = Field(default=None, max_length=32)
     enabled: bool | None = None
@@ -236,6 +240,8 @@ async def update_ssh_source(source_id: uuid.UUID, body: SshSourceUpdate,
     if key_path is not None or key_pem is not None or passphrase is not None:
         # if the connection details change, an old pinned fingerprint may no longer apply
         _encrypt_auth(values, key_path=key_path, key_pem=key_pem, passphrase=passphrase)
+    if "pending_start_mode" in fields:
+        values["pending_start_from"] = None  # the pair goes together
     if any(k in fields for k in ("host", "port", "username")):
         values["host_key_fingerprint"] = None  # re-pin on next connect
     # A hint about what was not there describes the old place; the next test or poll says anew.
