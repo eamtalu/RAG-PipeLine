@@ -123,6 +123,9 @@ class HandheldSession(Base):
     __tablename__ = "handheld_sessions"
     __table_args__ = (
         Index("ix_handheld_sessions_customer_device", "customer_code", "device_name"),
+        # the sessions of one source with their server: finds the server a source usually shows
+        Index("ix_handheld_sessions_customer_source", "customer_code", "source_name",
+              "server_url"),
     )
 
     customer_code: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -145,6 +148,13 @@ class HandheldSession(Base):
     first_event_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     last_event_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     event_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    #: The source (the folder of one machine) the session's latest line was fetched through.
+    source_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    #: The session points at another WMS server than most sessions of its source. A line does
+    #: not say "live" or "test"; the data space is the folder's, so a few sessions of another
+    #: environment can sit in a folder. Marked, never moved: a count can leave them out.
+    is_on_other_server: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false")
     #: A line arrived that claimed an identity of this session with other content.
     has_conflicting_duplicates: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false")

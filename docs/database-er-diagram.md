@@ -645,6 +645,8 @@ erDiagram
         datetime first_event_at
         datetime last_event_at
         int event_count
+        string source_name "the source its latest line was fetched through"
+        boolean is_on_other_server "points at another WMS server than most sessions of its source"
         bool has_conflicting_duplicates
         datetime updated_at
     }
@@ -687,6 +689,7 @@ Access (migration `c1e3a5b7d9f0`, chunk 365): all four are in the scoped data re
 Retention: `handheld_events` rows are deleted in small batches by `ingested_at` (when the row was stored, never the handheld's clock) on the hourly partition worker tick, and the sessions and handhelds that lost events are recomputed or removed in the same transaction (`app/services/source_ingestion/handheld_telemetry/retention.py`).
 Indexes `ix_handheld_events_ingested_at` and `ix_source_rejected_lines_created_at` serve those deletes.
 Ingestion and retention of one data space take turns under a transaction-scoped advisory lock, so a session's count is never recomputed from events that lack the other's change.
+The index `ix_handheld_sessions_customer_source` on `(customer_code, source_name, server_url)` finds the server a source usually shows, for the `is_on_other_server` mark.
 The partial index `ix_handheld_events_customer_user` on `(customer_code, user_name, device_at)` serves "the events of one person in a time range"; it leaves out the lines written before anyone signed in.
 The partial index `ix_handheld_events_app_start_server` holds one entry per app start with the WMS server the session pointed at, for the check that a source shows one server only.
 

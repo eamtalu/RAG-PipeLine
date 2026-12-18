@@ -240,7 +240,7 @@ async def store_rejected_lines(db: AsyncSession, obj: LogSourceObject,
 _REFRESH_SESSIONS = text("""
     INSERT INTO handheld_sessions (
         customer_code, session_id, device_name, device_number, user_name, warehouse, app_version,
-        server_url, manufacturer, model, os_sdk, build,
+        server_url, manufacturer, model, os_sdk, build, source_name,
         first_event_at, last_event_at, event_count, updated_at)
     SELECT e.customer_code, e.session_id,
         (array_agg(e.device_name ORDER BY e.seq DESC) FILTER (WHERE e.device_name IS NOT NULL))[1],
@@ -259,6 +259,7 @@ _REFRESH_SESSIONS = text("""
             FILTER (WHERE e.event = 'session.app_start'))[1],
         (array_agg(left(e.attrs->>'build', 32) ORDER BY e.seq)
             FILTER (WHERE e.event = 'session.app_start'))[1],
+        (array_agg(e.source_name ORDER BY e.seq DESC) FILTER (WHERE e.source_name IS NOT NULL))[1],
         min(e.device_at), max(e.device_at), count(*), now()
     FROM handheld_events e
     WHERE e.customer_code = :customer_code AND e.session_id = ANY(:session_ids)
@@ -268,7 +269,7 @@ _REFRESH_SESSIONS = text("""
         user_name = EXCLUDED.user_name, warehouse = EXCLUDED.warehouse,
         app_version = EXCLUDED.app_version, server_url = EXCLUDED.server_url,
         manufacturer = EXCLUDED.manufacturer, model = EXCLUDED.model,
-        os_sdk = EXCLUDED.os_sdk, build = EXCLUDED.build,
+        os_sdk = EXCLUDED.os_sdk, build = EXCLUDED.build, source_name = EXCLUDED.source_name,
         first_event_at = EXCLUDED.first_event_at, last_event_at = EXCLUDED.last_event_at,
         event_count = EXCLUDED.event_count, updated_at = EXCLUDED.updated_at
 """)
@@ -318,7 +319,8 @@ async def refresh_sessions(db: AsyncSession, customer_code: str,
 
     That is the handhelds the sessions named BEFORE and the ones they name AFTER: a session
     takes its handheld from its latest line that names one, so new or expired lines can move
-    it, and the handheld it left must be recomputed too or it would go on counting a session it lost.
+    it, and the handheld it left must be recomputed too or it would go on counting a session
+    it lost.
     A session with no event left is not recreated; removing its row is retention's job.
     """
     if not session_ids:
@@ -348,6 +350,60 @@ async def refresh_devices(db: AsyncSession, customer_code: str, device_names: li
     params = {"customer_code": customer_code, "device_names": device_names}
     await db.execute(_REFRESH_DEVICES, params)
     return (await db.execute(_DELETE_HANDHELDS_WITHOUT_SESSIONS, params)).rowcount or 0
+
+
+#: The server most sessions of one source point at. Read from one index, per source.
+USUAL_SERVER_OF_SOURCE_SQL = """
+    SELECT server_url FROM handheld_sessions
+    WHERE customer_code = :customer_code AND source_name = :source_name
+      AND server_url IS NOT NULL
+    GROUP BY server_url ORDER BY count(*) DESC, server_url LIMIT 1
+"""
+
+_FLAG_SESSIONS_ON_OTHER_SERVERS = text("""
+    WITH counted AS (
+        SELECT source_name, server_url, count(*) AS sessions FROM handheld_sessions
+        WHERE customer_code = :customer_code AND source_name = ANY(:source_names)
+          AND server_url IS NOT NULL
+        GROUP BY source_name, server_url),
+    usual AS (
+        SELECT DISTINCT ON (source_name) source_name, server_url FROM counted
+        ORDER BY source_name, sessions DESC, server_url),
+    marked AS (
+        SELECT s.session_id,
+               (s.server_url IS NOT NULL AND u.server_url IS NOT NULL
+                AND s.server_url <> u.server_url) AS is_on_other_server
+        FROM handheld_sessions s LEFT JOIN usual u ON u.source_name = s.source_name
+        WHERE s.customer_code = :customer_code AND s.source_name = ANY(:source_names))
+    UPDATE handheld_sessions s SET is_on_other_server = marked.is_on_other_server
+    FROM marked
+    WHERE s.customer_code = :customer_code AND s.session_id = marked.session_id
+      AND s.is_on_other_server IS DISTINCT FROM marked.is_on_other_server
+""")
+
+
+async def flag_sessions_on_other_servers(db: AsyncSession, customer_code: str,
+                                         source_names: list[str]) -> int:
+    """Mark the sessions that point at another server than their source usually shows.
+
+    (source with 3 sessions on wms-test, 1 on wms-live) -> the 1 is marked ; returns how many
+    marks changed. Recomputed for the whole source, not added to, so the marks do not depend
+    on which file arrived first and a replay leaves them as they are. Only rows whose mark
+    changes are written. A tie goes to the server whose address sorts first.
+    """
+    if not source_names:
+        return 0
+    result = await db.execute(_FLAG_SESSIONS_ON_OTHER_SERVERS,
+                              {"customer_code": customer_code, "source_names": source_names})
+    return result.rowcount or 0
+
+
+async def sources_with_sessions(db: AsyncSession, customer_code: str) -> list[str]:
+    """Every source that has a session in this data space."""
+    return sorted((await db.execute(
+        select(HandheldSession.source_name).where(
+            HandheldSession.customer_code == customer_code,
+            HandheldSession.source_name.is_not(None)).distinct())).scalars().all())
 
 
 async def refresh_summaries(db: AsyncSession, customer_code: str,
