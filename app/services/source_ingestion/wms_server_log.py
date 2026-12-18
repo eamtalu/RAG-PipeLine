@@ -16,6 +16,10 @@ from app.services.source_ingestion.contract import IngestOutcome
 from app.services.source_ingestion.handheld_telemetry import parser as telemetry_parser
 
 
+#: How much of a range the telemetry guard looks at. A telemetry event is a few KiB at most.
+_GUARD_PREFIX_BYTES = 64 * 1024
+
+
 class WrongLogFormat(ValueError):
     """A range queued as the WMS server log holds another kind of log.
 
@@ -33,9 +37,15 @@ def _refuse_handheld_telemetry(data: bytes) -> None:
     nothing: a range may begin inside a multi-line WMS entry whose body is JSON. Only a line the
     telemetry parser accepts as an event, with its session, sequence, handheld and time, does.
     """
-    first_line = data.lstrip(b"\xef\xbb\xbf \r\n\t").split(b"\n", 1)[0]
-    if not first_line.startswith(b"{") or len(first_line) > 65536:
+    # Only a bounded prefix is ever copied: a slice of the first bytes, never a split of the
+    # whole range, which would allocate the megabytes after the first newline just to drop them.
+    prefix = data[:_GUARD_PREFIX_BYTES].lstrip(b"\xef\xbb\xbf \r\n\t")
+    if not prefix.startswith(b"{"):
         return
+    line_end = prefix.find(b"\n")
+    if line_end == -1 and len(data) > _GUARD_PREFIX_BYTES:
+        return  # one line longer than the prefix: no telemetry event is that long
+    first_line = prefix if line_end == -1 else prefix[:line_end]
     parsed = telemetry_parser.parse_line(first_line.decode("utf-8", errors="replace").strip(), 1)
     if isinstance(parsed, telemetry_parser.HandheldEvent):
         raise WrongLogFormat(

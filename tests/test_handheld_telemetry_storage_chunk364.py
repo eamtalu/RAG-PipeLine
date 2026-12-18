@@ -616,3 +616,34 @@ async def test_a_full_wipe_of_a_data_space_removes_its_telemetry_too(clean):
     assert await _events() == [] and await _rejected() == []
     assert await _summaries() == ([], [])
     assert not any(clean.rglob("TelemetryLog.txt"))
+
+
+def test_the_telemetry_guard_looks_at_a_bounded_prefix_and_copies_nothing_else():
+    """Splitting 32 MiB on its first newline allocates the other 32 MiB just to drop it."""
+    import tracemalloc
+
+    from app.services.source_ingestion import wms_server_log
+
+    first_line = _WMS_LINE.encode()
+    big = first_line + b"x" * (32 * 1024 * 1024)
+
+    tracemalloc.start()
+    wms_server_log._refuse_handheld_telemetry(big)
+    _current, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    assert peak < 1024 * 1024, f"the guard allocated {peak} bytes for a first-line check"
+
+
+def test_the_guard_still_refuses_telemetry_and_passes_everything_else():
+    from app.services.source_ingestion import wms_server_log
+
+    refuse = wms_server_log._refuse_handheld_telemetry
+    with pytest.raises(wms_server_log.WrongLogFormat):
+        refuse((_event(1) + "\n" + _event(2) + "\n").encode())
+    with pytest.raises(wms_server_log.WrongLogFormat):
+        refuse(b"\xef\xbb\xbf\r\n  " + _event(1).encode())          # byte order mark, no newline
+    refuse(_WMS_LINE.encode())
+    refuse(b"")
+    refuse(b'{"Result":"OK"}\n' + _WMS_LINE.encode())                # JSON, but not an event
+    refuse(b"{" + b"x" * 200_000)                                    # one endless line
