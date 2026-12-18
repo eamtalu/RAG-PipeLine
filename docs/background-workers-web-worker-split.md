@@ -6,6 +6,7 @@ This explains how the background loops run in production, why they are separated
 
 The app runs several background loops: the SSH poll supervisor, Stage 2 stitching (via the poller / watcher), the embedding worker, the log watcher, the notification worker, and log-space cleanup.
 These are meant to run in exactly one process.
+The log partition worker is one of them too; since chunk 365 its hourly tick also prunes old handheld telemetry (`docs/handheld-telemetry-ingestion.md`).
 
 The web tier runs under `gunicorn -w N -k uvicorn.workers.UvicornWorker`, and gunicorn runs the FastAPI `lifespan` in every worker process.
 So with `-w 4`, four copies of every background loop used to start at once: four poll supervisors, four stitch workers, four notification workers, all hitting the same database.

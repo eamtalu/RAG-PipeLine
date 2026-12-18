@@ -15,17 +15,67 @@ It shows what the WMS server log cannot: calls that never reached the server, ho
 ## How it travels
 
 ```
- SSH source row, kind handheld_telemetry          (its own row, same machine as the WMS source)
-        │  fetcher: lock per machine, checkpoints, rotation        shared with the WMS log
-        ▼
- log_source_objects (queue), log_format copied onto each range    shared
-        │  parse worker: claim, lease, retry, dead letter          shared
-        ▼
- ingestor_for(log_format)                                         the one switch
-   ├─ m3_dotnet           → log_entries → stitch → analytics      unchanged
-   └─ handheld_telemetry  → handheld_events, handheld_sessions,
-                            handheld_devices, source_rejected_lines
+        WMS machine
+ ┌───────────────────────────────┬─────────────────────────────────────┐
+ │ WMS server log folder         │ telemetry folder                    │
+ │   server log   .1 .2          │   telemetry log   .1 .2             │
+ └───────────────┬───────────────┴──────────────────┬──────────────────┘
+                 │ SSH                              │ SSH
+ ┌───────────────┴───────────────┐ ┌────────────────┴──────────────────┐
+ │ source row  wms-1             │ │ source row  wms-1-handhelds       │
+ │ kind: WMS server log          │ │ kind: Handheld telemetry          │
+ │                               │ │ can be added only when the switch │
+ │                               │ │ is on; kind is fixed for the row  │
+ └───────────────┬───────────────┘ └────────────────┬──────────────────┘
+                 └─────────────────┬────────────────┘
+                                   ▼
+ ┌─────────────────────────────────────────────────────────────────────┐
+ │ SSH FETCHER   one loop per data space, rows in name order   shared  │
+ │ lock per machine · list · probe · checkpoint · download new bytes   │
+ │ WMS rows: rules exactly as before                                   │
+ │ telemetry rows only                                                 │
+ │   · checkpoint stops at the last complete line                      │
+ │   · a skipped or resumed part is proven by a content check,         │
+ │     otherwise the file is read again from the start                 │
+ │   · a record longer than the read window is dropped and logged      │
+ │   · always through the queue, never parsed inline                   │
+ │   · switch off: the row is skipped, not failed                      │
+ └──────────────────────────────────┬──────────────────────────────────┘
+                                    ▼
+ ┌─────────────────────────────────────────────────────────────────────┐
+ │ QUEUE  log_source_objects      shared · log_format on each range    │
+ │ one limit of waiting ranges per data space, both kinds              │
+ └──────────────────────────────────┬──────────────────────────────────┘
+                                    ▼
+ ┌─────────────────────────────────────────────────────────────────────┐
+ │ PARSE WORKER  one loop · first in first out · claim · lease ·       │
+ │               retry · dead letter                          shared   │
+ │               ingestor_for(log_format)            the only switch   │
+ └───────────────┬──────────────────────────────────┬──────────────────┘
+                 ▼                                  ▼
+ ┌───────────────────────────────┐ ┌───────────────────────────────────┐
+ │ WMS server log reader         │ │ Handheld telemetry reader         │
+ │ guard: a range whose first    │ │ one JSON line = one event         │
+ │ line is a telemetry event     │ │ lock per data space               │
+ │ is refused                    │ │ handheld_events                   │
+ │ log_entries                   │ │ handheld_sessions                 │
+ │   ▼ stitch worker             │ │ handheld_devices                  │
+ │ log_transactions              │ │ source_rejected_lines             │
+ │   ▼ analytics workers         │ │ warns when one source shows two   │
+ │ facts · rollups · forecast    │ │ WMS servers                       │
+ └───────────────────────────────┘ └────────────────┬──────────────────┘
+                                                    ▼
+                                   ┌───────────────────────────────────┐
+                                   │ RETENTION  hourly tick            │
+                                   │ counted from when we stored it    │
+                                   │ small batches · data spaces in    │
+                                   │ turns · same lock as the reader   │
+                                   └───────────────────────────────────┘
 ```
+
+The left lane is the WMS server log as it always was, with one addition: the guard.
+The right lane is new.
+Everything between the source rows and the two readers is one shared path.
 
 - A data space (`customer_code`) comes from the source row a file was fetched through, never from the handheld.
 - A handheld is not tied to a company or a site; `warehouse` is a value of each event, as the line states it.
@@ -46,6 +96,17 @@ The fetcher treats a telemetry source differently in four ways, and a WMS source
   This costs one extra read of the already-read part of a file whenever it has new bytes.
 - A record longer than one read window is dropped whole and reported (`fetch.record_oversized`).
 
+```
+ poll 1  file ends with a complete line        checkpoint = end of file
+ poll 2  file ends with half a line            checkpoint = the last newline
+         (still being written)
+ poll 3  the line is complete now              read whole, once
+ rotated copy ends without a newline           read to its end: it will
+                                               not grow again
+ one record longer than the read window        dropped whole and logged,
+                                               never split into pieces
+```
+
 "Start from now" (seed) stops at the last complete line and stores the content check, so it still holds after the file rotates.
 
 ## What is stored, and why a replay is harmless
@@ -59,6 +120,54 @@ The fetcher treats a telemetry source differently in four ways, and a WMS source
 - A line the parser cannot read, or a record the database refuses, is kept in `source_rejected_lines` with its reason and its text (at most 8 KiB).
   An outage or a timeout is not a refusal: the range fails and the queue retries it.
 - `device_at` is the handheld's own clock, which runs ahead by minutes on real devices; `server_at` is the WMS server's clock from the reply.
+
+The layers that keep a file from being counted twice, or skipped, in the order they apply:
+
+```
+ same size, same time, same head            skip                 layer 1
+ file grew                                  prove the part       layer 2
+                                            already read by its
+                                            content check, then
+                                            read the new tail
+ renamed to name.1, a new active file       name.1 is matched    layer 3
+                                            by content check,
+                                            not by its head only
+ proof fails or is missing                  read from the start  layer 4
+ crash before the commit                    nothing was marked   layer 5
+ line (session, seq) read again             insert ignored       layer 6
+ same (session, seq), different content     first stored wins,   layer 7
+                                            the other is kept
+                                            aside, not counted
+```
+
+Layer 1 is the one assumption left: a file at the same path with the same head, size and modification time is taken as unchanged without being read.
+
+## What the two kinds share
+
+The two kinds are separate in what they store and shared in how they get there.
+
+- Separate: the tables, the reader, the retention and the lock.
+  A telemetry line that cannot be read is kept aside; it never reaches a WMS table.
+  A telemetry file fed to a WMS source by mistake is refused by the guard.
+- Shared: the fetch loop of a data space (sources in name order), the limit of waiting ranges per data space, the one parse loop (first in, first out), and the database.
+  A large telemetry backfill can therefore make WMS ranges wait: the fetcher reaches the WMS source later in a round, WMS fetching pauses while the queue is at its limit, and a WMS range queued behind many telemetry ranges is parsed after them.
+
+So telemetry cannot change what the WMS log stores, but it can delay it.
+How much is measured before a live source is enabled (see the checks below); limits per kind are added only if that measurement asks for them.
+
+## Adding another log kind
+
+```
+ 1. the kind and its fetch rules   log_formats.py: two yes/no traits
+ 2. its reader                     a class that meets contract.py,
+                                   registered under its kind in ingestors.py
+ 3. its table(s)                   with an access rule and a retention
+ 4. a source row                   folder + pattern + kind, in the dialog
+ untouched: fetch loop, queue, parse worker, retries, rotation
+```
+
+All three files are in `app/services/source_ingestion/`.
+A kind nobody described in `log_formats.py` is fetched as the WMS log always was.
 
 ## Switching it on
 

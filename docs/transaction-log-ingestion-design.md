@@ -97,6 +97,9 @@ Soft results live inside `DEBUG` `LogAPIResult` lines and are usually expected/h
 
 The pipeline is **split**, which is what makes cross-file transactions and deferred grouping work.
 
+Since Dec 2026 the parse worker picks its reader by the kind of log a range holds (`log_format`).
+Everything in this document describes the WMS server log (`m3_dotnet`), which is unchanged; the second kind, the handheld telemetry log, is described in [`handheld-telemetry-ingestion.md`](handheld-telemetry-ingestion.md).
+
 ```
 STAGE 1 — parse & insert  (per file, parallel-safe, idempotent)
    file N  ─┐

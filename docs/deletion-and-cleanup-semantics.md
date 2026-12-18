@@ -18,6 +18,7 @@ Removes:
 
 Keeps:
 - **All ingested logs** (`log_entries` / `log_transactions`). They are keyed by `(customer_code, entry_hash)` and only carry the source as a text label (`log_entries.source_file`) — there is **no FK to the source**, so deleting the server does not touch the data it collected.
+- **Stored handheld telemetry**, when the server is a telemetry source (`handheld_events`, `handheld_sessions`, `handheld_devices`, `source_rejected_lines`). These carry the source as a text label (`source_name`) only, like the WMS logs.
 - **Fetch-run history** (`log_ssh_fetch_runs`). `source_id` has **no FK**, so past runs remain (now referencing a deleted source id). The history list still shows them.
 
 Functional impact:
@@ -40,14 +41,27 @@ In one committed transaction it deletes, for the `customer_code`:
 3. **All checkpoints** — `log_ssh_file_checkpoints`.
 4. **All fetch-run history** — `log_ssh_fetch_runs`.
 5. **Regroup state** — `log_regroup_runs`, `log_regroup_pending`.
-6. **Saved views & notifications** — `saved_views`, notification events / rules / channels.
-7. **The logspace itself** — the `customers` registry row for that `customer_code`.
+6. **Handheld telemetry** - `handheld_events`, `handheld_sessions`, `handheld_devices`, `source_rejected_lines` (`purge_handheld_telemetry` in `logspace_cleanup.py`). The full wipe of a logspace's logs, `DELETE /api/v1/logs/data?confirm=true`, removes them too and reports `handheld_events_deleted`.
+7. **Saved views & notifications** — `saved_views`, notification events / rules / channels.
+8. **The logspace itself** — the `customers` registry row for that `customer_code`.
 
 Functional impact:
 - **The `customer_code` no longer exists.** Every subsequent API call carrying that `X-Customer-Code` returns **404** (all endpoints are gated by the customer-exists dependency).
 - **Polling stops for the tenant** (no enabled sources remain → its poll loop is reaped next reconcile tick).
 - **In-flight fetches during a purge** degrade gracefully (source/customer gone → bookkeeping no-ops, stray writes fail in isolation, tracked runs load 0 sources and finish).
 - **Irreversible** — nothing is recoverable. The frontend must gate this behind a strong confirmation ("permanently deletes all logs and servers for this space — cannot be undone").
+
+---
+
+## 3. Retention of handheld telemetry (not a delete action, but it deletes)
+
+**Scope: old telemetry rows only, on every logspace, without anyone asking.**
+
+- `handheld_events` is not partitioned by day, so its old rows are deleted in small batches on the hourly partition worker tick (`app/services/source_ingestion/handheld_telemetry/retention.py`).
+- A row goes `handheld_events_retention_days` (60) after it was stored (`ingested_at`), never by the handheld's own clock.
+- Sessions and handhelds are recomputed in the same transaction; a session or handheld with nothing left is removed.
+- `source_rejected_lines` are pruned by their own `created_at` with the same number of days.
+- WMS data is not touched by this; its retention is the daily partitions.
 
 ---
 
@@ -59,6 +73,7 @@ Functional impact:
 | Checkpoints | that source's removed (cascade) | all removed |
 | Fetch-run history | **kept** (no FK) | all removed (by `customer_code`) |
 | Ingested logs (`log_entries`/`log_transactions`) | **kept** | all removed (Job cascade) |
+| Handheld telemetry (4 tables) | **kept** | all removed |
 | Embeddings / chunks / jobs | untouched | all removed |
 | Saved views / notifications | untouched | all removed |
 | The logspace (`customers` row) | untouched | removed |

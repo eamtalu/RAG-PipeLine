@@ -72,6 +72,7 @@ Auto-poll is controlled **entirely from the frontend** by each source's `enabled
 | `username` | string | yes | — | non-empty |
 | `remote_log_dir` | string | yes | — | POSIX path, e.g. `C:/logs/m3` |
 | `file_glob` | string | no | `"*.log"` | |
+| `log_format` | string | no | `"m3_dotnet"` | the kind of log in the folder; one of the keys from §6a; cannot be changed later |
 | `enabled` | bool | no | `false` | include in the poller |
 | `poll_interval_seconds` | float\|null | no | `null` | `>= 5` if set |
 | `private_key_path` | string\|null | no | `null` | key file **on the backend host** |
@@ -79,7 +80,7 @@ Auto-poll is controlled **entirely from the frontend** by each source's `enabled
 | `key_passphrase` | string\|null | no | `null` | for the inline PEM |
 
 - **Auth rule:** provide **exactly one** of `private_key_path` OR `private_key` (with optional `key_passphrase`). Providing neither → **400** `"Provide private_key_path or private_key for SSH key auth."`
-- **Errors:** `409` if `name` already exists for the tenant; `400` on missing key or (if inline) when the server's encryption key is unconfigured.
+- **Errors:** `422` if `log_format` is not one of the kinds this server offers (unknown, or switched off); `409` if `name` already exists for the tenant; `400` on missing key or (if inline) when the server's encryption key is unconfigured.
 - **Note:** key material is **never** returned in any response.
 
 ---
@@ -98,6 +99,7 @@ Auto-poll is controlled **entirely from the frontend** by each source's `enabled
 - **Behavior to know:**
   - Setting `private_key_path` and `private_key` are mutually exclusive (setting one clears the other).
   - Changing `host`/`port`/`username` clears the pinned `host_key_fingerprint` (it re-pins on next connect/test).
+  - `log_format` is fixed: sending a value other than the source's own returns **409**. Sending the same value, or leaving it out, changes nothing. To change the kind, delete the source and create it again.
   - **Setting `enabled: true` re-arms the circuit breaker** (resets `consecutive_failures` to 0 and clears `auto_disabled_at`). This is the "resume after an outage" action.
 
 ---
@@ -116,6 +118,15 @@ Auto-poll is controlled **entirely from the frontend** by each source's `enabled
 
 ---
 
+## 6a. `GET /logs/ssh-sources/log-formats` - the kinds a new source may have
+
+- **Auth:** current-customer. **Returns 200.**
+- **Response:** `{ "log_formats": [ { "key": "m3_dotnet", "label": "WMS server log" }, … ] }`.
+- The list holds only the kinds that can be created on this server right now. `handheld_telemetry` ("Handheld telemetry") is in it only while the server has telemetry switched on.
+- **UI rule:** show a "log kind" choice in the add form only when the list has more than one entry; send `log_format` on create only for a kind other than `m3_dotnet`. A backend too old to have this route returns 404: treat that as "WMS server log only".
+
+---
+
 ## 7. `SourceOut` object (returned by §1–§4)
 
 ```jsonc
@@ -128,6 +139,8 @@ Auto-poll is controlled **entirely from the frontend** by each source's `enabled
   "username": "svc-logs",
   "remote_log_dir": "C:/logs/m3",
   "file_glob": "*.log",
+  "log_format": "m3_dotnet",              // the kind of log; fixed at creation
+  "log_format_label": "WMS server log",   // the kind in words, for a badge or the edit view
   "enabled": false,
   "poll_interval_seconds": null,          // null = use the global cadence
   "effective_poll_seconds": 60.0,         // NEW: resolved cadence (source interval or global)
