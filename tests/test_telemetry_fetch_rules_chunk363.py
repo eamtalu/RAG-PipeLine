@@ -1,0 +1,302 @@
+"""Chunk 363: how the fetcher treats a source of the handheld telemetry kind.
+
+Two rules, reached only by a source whose kind asks for them; a WMS source takes the path it
+always took, and one test here pins that.
+
+1. Complete lines only. The fetcher takes everything up to the end of a file, including a last
+   line the server is still writing. For the WMS log that is today's behaviour and stays. For
+   telemetry it would lose the event: the first half is checkpointed past, the second half
+   arrives alone, and neither is JSON. So for the ACTIVE telemetry file the range, and the
+   checkpoint, stop at the last newline. A rotated copy (`name.1`, `name.2`) will not grow again,
+   so it is taken to its end even without a final newline.
+
+2. Queue only. With the parse queue switched off the fetcher parses inline, with the WMS parser.
+   A telemetry source is refused before any connection, download or checkpoint, and the refusal
+   is reported as a skip, not counted as a failure of the server.
+"""
+
+import uuid
+
+import pytest
+from sqlalchemy import delete, select
+
+from app.settings import settings
+from app.config.database import async_session
+from app.persistence.models.log_source_object import LogSourceObject
+from app.persistence.models.log_ssh_fetch_run import LogSshFetchMode
+from app.persistence.models.log_ssh_source import LogSshSource
+from app.services.mnp_log_ingestion.remote import remote_fetcher
+from app.services.source_ingestion import log_formats
+
+from tests.test_ssh_hardening_chunk2 import _patch_sftp
+
+CC = "TEST_CHUNK363"
+ACTIVE = "C:/logs/Telemetry/TelemetryLog.txt"
+ROTATED = "C:/logs/Telemetry/TelemetryLog.txt.1"
+
+A, B, C = b'{"seq":1}\n', b'{"seq":2}\n', b'{"seq":3}\n'
+D_HALF, D_REST = b'{"seq":4,"ev', b'ent":"net.call"}\n'
+D = D_HALF + D_REST
+
+
+async def _make_source(log_format: str) -> LogSshSource:
+    src = LogSshSource(
+        customer_code=CC, name=f"src-{uuid.uuid4().hex[:8]}",
+        host=f"h-{uuid.uuid4().hex[:6]}.example", username="svc",
+        remote_log_dir="C:/logs/Telemetry", file_glob="TelemetryLog.txt*", log_format=log_format)
+    async with async_session() as s:
+        s.add(src)
+        await s.commit()
+        await s.refresh(src)
+    return src
+
+
+async def _cleanup() -> None:
+    async with async_session() as s:
+        await s.execute(delete(LogSourceObject).where(LogSourceObject.customer_code == CC))
+        await s.execute(delete(LogSshSource).where(LogSshSource.customer_code == CC))
+        await s.commit()
+
+
+@pytest.fixture
+async def telemetry_source(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "log_parse_worker_enabled", True)
+    monkeypatch.setattr(settings, "upload_dir", tmp_path)
+    await _cleanup()
+    yield await _make_source(log_formats.HANDHELD_TELEMETRY)
+    await _cleanup()
+
+
+@pytest.fixture
+async def wms_source(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "log_parse_worker_enabled", True)
+    monkeypatch.setattr(settings, "upload_dir", tmp_path)
+    await _cleanup()
+    yield await _make_source(log_formats.WMS_SERVER_LOG)
+    await _cleanup()
+
+
+async def _poll(src, mode=LogSshFetchMode.incremental) -> dict:
+    return await remote_fetcher._fetch_source(src, mode, None)
+
+
+async def _ranges(tmp_path, path: str | None = None) -> list[tuple[int, int, bytes]]:
+    """Every queued range in the order it was written: (start, end, the bytes saved for it)."""
+    async with async_session() as s:
+        rows = (await s.execute(
+            select(LogSourceObject).where(LogSourceObject.customer_code == CC)
+            .order_by(LogSourceObject.created_at))).scalars().all()
+    return [(r.start_offset, r.end_offset, (tmp_path / r.storage_key).read_bytes())
+            for r in rows if path is None or r.remote_path == path]
+
+
+async def _offset(src, path: str) -> int:
+    return (await remote_fetcher._load_ckpts(src))[path][2]
+
+
+# =============================================================== what each kind asks for
+def test_only_the_telemetry_kind_asks_for_the_two_rules():
+    wms = log_formats.traits_of(log_formats.WMS_SERVER_LOG)
+    telemetry = log_formats.traits_of(log_formats.HANDHELD_TELEMETRY)
+
+    assert (wms.checkpoints_complete_lines, wms.is_queue_only) == (False, False)
+    assert (telemetry.checkpoints_complete_lines, telemetry.is_queue_only) == (True, True)
+    # a kind nobody described gets no special treatment from the fetcher; the parse worker
+    # abandons its ranges by name (chunk 361)
+    assert log_formats.traits_of("no_such_kind") == wms
+
+
+def test_a_rotated_copy_is_told_from_the_active_file_by_its_numeric_suffix():
+    assert remote_fetcher._is_rotated_copy("C:/logs/Telemetry/TelemetryLog.txt.1")
+    assert remote_fetcher._is_rotated_copy("C:/logs/Telemetry/TelemetryLog.txt.100")
+    assert not remote_fetcher._is_rotated_copy("C:/logs/Telemetry/TelemetryLog.txt")
+    assert not remote_fetcher._is_rotated_copy("C:/logs.2/Telemetry/TelemetryLog.txt")
+
+
+# =============================================================== rule 1: complete lines only
+async def test_a_half_written_line_is_left_for_the_poll_that_sees_it_whole(
+        telemetry_source, monkeypatch, tmp_path):
+    src = telemetry_source
+    files = {ACTIVE: (A + B, 1000.0)}
+    _patch_sftp(monkeypatch, files)
+
+    # poll 1: the file ends with a complete line -> everything is taken
+    assert (await _poll(src))["objects_queued"] == 1
+    assert await _offset(src, ACTIVE) == len(A + B)
+
+    # poll 2: a new complete line, then a line the server is still writing
+    files[ACTIVE] = (A + B + C + D_HALF, 1001.0)
+    assert (await _poll(src))["objects_queued"] == 1
+    assert await _offset(src, ACTIVE) == len(A + B + C), "the checkpoint stops at the last newline"
+
+    # poll 3: the line is complete now -> it is read whole, once
+    files[ACTIVE] = (A + B + C + D, 1002.0)
+    assert (await _poll(src))["objects_queued"] == 1
+    assert await _offset(src, ACTIVE) == len(A + B + C + D)
+
+    ranges = await _ranges(tmp_path)
+    assert [data for _, _, data in ranges] == [A + B, C, D]
+    assert all(data.endswith(b"\n") for _, _, data in ranges), "no range may end inside a line"
+    assert b"".join(data for _, _, data in ranges) == A + B + C + D, "nothing lost, nothing twice"
+    assert [(start, end) for start, end, _ in ranges] == [
+        (0, len(A + B)), (len(A + B), len(A + B + C)), (len(A + B + C), len(A + B + C + D))]
+
+
+async def test_new_bytes_with_no_complete_line_queue_nothing_and_move_nothing(
+        telemetry_source, monkeypatch, tmp_path):
+    src = telemetry_source
+    files = {ACTIVE: (A, 1000.0)}
+    _patch_sftp(monkeypatch, files)
+    await _poll(src)
+
+    files[ACTIVE] = (A + D_HALF, 1001.0)
+    stats = await _poll(src)
+
+    assert stats["objects_queued"] == 0
+    assert await _offset(src, ACTIVE) == len(A)
+    assert len(await _ranges(tmp_path)) == 1
+
+    # and it is picked up in full when it completes
+    files[ACTIVE] = (A + D, 1002.0)
+    await _poll(src)
+    assert [data for _, _, data in await _ranges(tmp_path)] == [A, D]
+
+
+async def test_a_first_poll_that_lands_inside_a_line_takes_only_the_complete_lines(
+        telemetry_source, monkeypatch, tmp_path):
+    src = telemetry_source
+    _patch_sftp(monkeypatch, {ACTIVE: (A + B + D_HALF, 1000.0)})
+
+    await _poll(src)
+
+    assert [data for _, _, data in await _ranges(tmp_path)] == [A + B]
+    assert await _offset(src, ACTIVE) == len(A + B)
+
+
+async def test_an_unchanged_file_with_a_held_back_tail_is_not_downloaded_again(
+        telemetry_source, monkeypatch, tmp_path):
+    src = telemetry_source
+    _patch_sftp(monkeypatch, {ACTIVE: (A + D_HALF, 1000.0)})
+    await _poll(src)
+
+    again = await _poll(src)
+
+    assert again["files_fetched"] == 0 and again["objects_queued"] == 0
+
+
+async def test_a_rotated_copy_is_taken_to_its_end_even_without_a_final_newline(
+        telemetry_source, monkeypatch, tmp_path):
+    """It will not grow again, so holding its last line back would lose it for good."""
+    src = telemetry_source
+    last_line_without_newline = b'{"seq":9}'
+    _patch_sftp(monkeypatch, {ROTATED: (A + last_line_without_newline, 900.0)})
+
+    await _poll(src)
+
+    assert [data for _, _, data in await _ranges(tmp_path)] == [A + last_line_without_newline]
+    assert await _offset(src, ROTATED) == len(A + last_line_without_newline)
+
+
+async def test_a_held_back_line_is_not_lost_when_the_file_rotates_before_the_next_poll(
+        telemetry_source, monkeypatch, tmp_path):
+    src = telemetry_source
+    files = {ACTIVE: (A + D_HALF, 1000.0)}
+    _patch_sftp(monkeypatch, files)
+    await _poll(src)                                   # A taken, half of D held back
+
+    # the server finishes D, rotates the file, and starts a new active one
+    files.clear()
+    files.update({ROTATED: (A + D, 1001.0), ACTIVE: (B, 1002.0)})
+    await _poll(src)
+
+    rotated = b"".join(data for _, _, data in await _ranges(tmp_path, ROTATED))
+    assert D in rotated, "the line that was held back must arrive through the rotated copy"
+    assert [data for _, _, data in await _ranges(tmp_path, ACTIVE)][-1] == B
+    assert all(data.endswith(b"\n") for _, _, data in await _ranges(tmp_path))
+
+
+async def test_a_full_re_read_also_stops_at_the_last_complete_line(
+        telemetry_source, monkeypatch, tmp_path):
+    src = telemetry_source
+    _patch_sftp(monkeypatch, {ACTIVE: (A + B + D_HALF, 1000.0)})
+    await _poll(src)
+
+    await _poll(src, LogSshFetchMode.full)
+
+    assert [data for _, _, data in await _ranges(tmp_path)] == [A + B, A + B]
+    assert await _offset(src, ACTIVE) == len(A + B)
+
+
+# =============================================================== the WMS path is untouched
+async def test_a_wms_source_still_takes_the_file_to_its_end(wms_source, monkeypatch, tmp_path):
+    """Pinned on purpose: the server log's checkpoint behaviour is not changed in this rollout."""
+    src = wms_source
+    half = b"2026-08-05 12:00:00,000 (USER) [1] DEBUG Server.Lo"
+    whole = b"2026-08-05 11:59:59,000 (USER) [1] INFO  Server.Logger Method - done\n"
+    _patch_sftp(monkeypatch, {ACTIVE: (whole + half, 1000.0)})
+
+    await _poll(src)
+
+    assert [data for _, _, data in await _ranges(tmp_path)] == [whole + half]
+    assert await _offset(src, ACTIVE) == len(whole + half)
+
+
+# =============================================================== rule 2: queue only
+async def test_with_the_queue_off_a_telemetry_source_is_refused_before_any_connection(
+        telemetry_source, monkeypatch, tmp_path):
+    src = telemetry_source
+    monkeypatch.setattr(settings, "log_parse_worker_enabled", False)
+    opened = {"n": 0}
+
+    def _count_opens(path):
+        opened["n"] += 1
+    connected = {"n": 0}
+    _patch_sftp(monkeypatch, {ACTIVE: (A, 1000.0)}, before_open=_count_opens)
+    real_sftp = remote_fetcher.ssh_client.sftp
+
+    def _spy_sftp(source):
+        connected["n"] += 1
+        return real_sftp(source)
+    monkeypatch.setattr(remote_fetcher.ssh_client, "sftp", _spy_sftp)
+
+    with pytest.raises(remote_fetcher.QueueOnlyLogFormat) as err:
+        await _poll(src)
+
+    assert log_formats.HANDHELD_TELEMETRY in str(err.value)
+    assert connected["n"] == 0 and opened["n"] == 0
+    assert await remote_fetcher._load_ckpts(src) == {}
+    assert await _ranges(tmp_path) == []
+
+
+async def test_fetch_now_reports_the_refusal_as_a_skip_and_not_as_a_failing_server(
+        telemetry_source, monkeypatch, tmp_path):
+    src = telemetry_source
+    monkeypatch.setattr(settings, "log_parse_worker_enabled", False)
+    _patch_sftp(monkeypatch, {ACTIVE: (A, 1000.0)})
+
+    async with async_session() as s:
+        agg = await remote_fetcher.fetch_now(s, CC, source_id=src.id, drive_breaker=True)
+
+    assert agg["errors"] == []
+    assert [x["source"] for x in agg["skipped"]] == [src.name]
+    assert "queue" in agg["skipped"][0]["reason"].lower()
+    async with async_session() as s:
+        row = await s.get(LogSshSource, src.id)
+    assert row.consecutive_failures == 0 and row.last_error is None
+    assert await _ranges(tmp_path) == []
+
+
+async def test_with_the_queue_off_a_wms_source_still_ingests_inline(wms_source, monkeypatch):
+    src = wms_source
+    monkeypatch.setattr(settings, "log_parse_worker_enabled", False)
+    seen = []
+
+    async def _fake_ingest(source, remote_path, data):
+        seen.append(data)
+        return data.count(b"\n")
+    monkeypatch.setattr(remote_fetcher, "_ingest_chunk", _fake_ingest)
+    _patch_sftp(monkeypatch, {ACTIVE: (b"line1\nline2\n", 1000.0)})
+
+    stats = await _poll(src)
+
+    assert stats["entries_ingested"] == 2 and seen == [b"line1\nline2\n"]

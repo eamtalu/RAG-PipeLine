@@ -20,6 +20,7 @@
 import asyncio
 import hashlib
 import logging
+import re
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -52,6 +53,7 @@ from app.persistence.storage.local import LocalStorage
 from app.services.mnp_log_ingestion.LogIngestion import LogIngestion
 from app.services.mnp_log_ingestion.io_errors import is_disk_io_error, disk_io_detail
 from app.services.mnp_log_ingestion.remote import ssh_client
+from app.services.source_ingestion import log_formats
 
 logger = logging.getLogger(__name__)
 
@@ -118,6 +120,36 @@ async def _host_lock(source: LogSshSource, *, skip_if_busy: bool):
             except Exception:  # the connection close below releases the lock regardless
                 pass
         await conn.close()
+
+
+#: Rotation renames the active file to the same name plus a number: app.txt -> app.txt.1 -> .2
+_ROTATED_COPY_SUFFIX = re.compile(r"\.\d+$")
+
+
+class QueueOnlyLogFormat(RuntimeError):
+    """A source of a queue-only kind was about to be fetched with the parse queue switched off."""
+
+
+def _is_rotated_copy(remote_path: str) -> bool:
+    """Whether a path is a rotated copy, which will not grow again, not the active file.
+
+    >>> _is_rotated_copy("C:/logs/app.txt.1"), _is_rotated_copy("C:/logs/app.txt")
+    (True, False)
+    """
+    return _ROTATED_COPY_SUFFIX.search(_basename(remote_path)) is not None
+
+
+def _refuse_queue_only_inline(source: LogSshSource) -> None:
+    """Refuse to fetch a queue-only kind inline, where the WMS parser would read its bytes.
+
+    (telemetry source, queue off) -> raises QueueOnlyLogFormat ; (any source, queue on) -> None
+    """
+    if settings.log_parse_worker_enabled:
+        return
+    if log_formats.traits_of(source.log_format).is_queue_only:
+        raise QueueOnlyLogFormat(
+            f"source {source.name!r} holds {source.log_format!r}, which is read only through the "
+            "parse queue, and the queue is switched off (log_parse_worker_enabled=False)")
 
 
 def _basename(remote_path: str) -> str:
@@ -198,7 +230,8 @@ async def _queue_backlog_exceeded(customer_code: str) -> bool:
 
 
 async def _stage_range(client, remote_path: str, start: int, size: int, *,
-                       source: LogSshSource, mtime: float, head_fp: str | None) -> tuple[int, int, int]:
+                       source: LogSshSource, mtime: float, head_fp: str | None,
+                       holds_unterminated_tail: bool = False) -> tuple[int, int, int]:
     """Queue-mode counterpart of _pull_range: download the newline-aligned windows and SAVE them,
     but do NOT parse. Returns (new_offset, bytes_read, objects_queued).
 
@@ -210,6 +243,11 @@ async def _stage_range(client, remote_path: str, start: int, size: int, *,
     independently retryable units and partial progress survives a crash mid-file.
 
     The handle comes from `_open_verified`, so the bytes saved here are the bytes `head_fp` names.
+
+    `holds_unterminated_tail` (chunk 363) is set for the ACTIVE file of a kind whose records must
+    not be cut: the last window then also stops at its last newline, and the checkpoint with it,
+    so a line the server is still writing is read whole by a later poll. With it off, which is
+    every WMS file, the last window is taken to the end of the file exactly as before.
     """
     storage = LocalStorage(settings.upload_dir)
     offset, bytes_read, queued = start, 0, 0
@@ -224,6 +262,10 @@ async def _stage_range(client, remote_path: str, start: int, size: int, *,
             if not at_eof:
                 nl = data.rfind(b"\n")
                 data = data[: nl + 1] if nl != -1 else data
+            elif holds_unterminated_tail:
+                data = data[: data.rfind(b"\n") + 1]
+                if not data:
+                    break  # only an unfinished line is new: queue nothing, move no checkpoint
             chunk_start, chunk_end = offset, offset + len(data)
             key = f"{source.customer_code}/{uuid4().hex}/{source.name}-{_basename(remote_path)}"
             await storage.save(key, data)
@@ -471,6 +513,8 @@ async def _fetch_source(source: LogSshSource, mode: LogSshFetchMode,
     # Queue mode: download + save + record a work row, and let the parse worker do Stage 1. With the
     # flag off, every line below behaves exactly as it did before this feature existed.
     queue_mode = bool(settings.log_parse_worker_enabled)
+    _refuse_queue_only_inline(source)  # before any connection, download or checkpoint
+    checkpoints_complete_lines = log_formats.traits_of(source.log_format).checkpoints_complete_lines
     ckpts = await _load_ckpts(source)  # {path: (last_size, last_mtime, last_offset, head_fingerprint)}
     # Content-identity index from the SAME pre-poll snapshot: (head_fp, size, mtime) -> max consumed
     # offset. Built once and immutable during the loop, so a file processed later still sees a content
@@ -546,7 +590,9 @@ async def _fetch_source(source: LogSshSource, mode: LogSshFetchMode,
                         # Download + save + queue. _stage_range advances the checkpoint itself, in
                         # the same transaction as each queue row, so no _save_ckpt call follows.
                         new_off, read, ins = await _stage_range(
-                            client, path, start, size, source=source, mtime=mtime, head_fp=head_fp)
+                            client, path, start, size, source=source, mtime=mtime, head_fp=head_fp,
+                            holds_unterminated_tail=(checkpoints_complete_lines
+                                                     and not _is_rotated_copy(path)))
                     else:
                         new_off, read, ins = await _pull_range(
                             client, path, start, size, source=source, head_fp=head_fp)
@@ -770,6 +816,14 @@ async def fetch_now(db: AsyncSession, customer_code: str, *, source_id: UUID | N
                               "entries_so_far": base["entries"] + src_entries})
 
         try:
+            # A queue-only kind is not fetched while the queue is off. Reported as a skip, not
+            # raised: the server is fine, so this must not feed its failure counter and switch
+            # the source off after ten polls.
+            try:
+                _refuse_queue_only_inline(source)
+            except QueueOnlyLogFormat as refused:
+                agg.setdefault("skipped", []).append({"source": source.name, "reason": str(refused)})
+                continue
             # Backpressure: in queue mode the fetcher no longer waits for the database, so nothing
             # else stops it downloading faster than the parse worker drains. Skip the source for
             # this tick rather than piling more bytes onto a disk that is already struggling.
