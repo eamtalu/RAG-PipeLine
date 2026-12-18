@@ -70,6 +70,10 @@ class LogSshSource(Base):
     # --- bookkeeping ---
     last_ok_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #: Why the last poll had nothing to fetch although the server answered: the folder or the
+    #: file is not there yet. Set only for a kind that waits for its files; cleared by the next
+    #: poll that fetches or fails. Not an error: it never feeds the failure counter.
+    waiting_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     # --- outage / circuit breaker + computed status (see design doc §4.5, §9.6) ---
     # last time a fetch was ATTEMPTED (success or failure); last_ok_at remains last SUCCESS.

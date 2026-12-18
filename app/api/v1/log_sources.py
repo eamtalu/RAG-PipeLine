@@ -89,13 +89,15 @@ def _effective_poll_seconds(src: LogSshSource) -> float:
 
 def _status(src: LogSshSource) -> str:
     """Server-computed connection status the frontend renders (single source of truth):
-    live | stale | degraded | pending | auto_disabled | disabled. See the design doc §9.6."""
+    live | stale | degraded | waiting | pending | auto_disabled | disabled. See the design doc §9.6."""
     if not src.enabled:
         return "auto_disabled" if src.auto_disabled_at else "disabled"
     if src.last_attempt_at is None:
         return "pending"                 # enabled but never polled yet
     if src.last_error:
         return "degraded"                # enabled and currently failing (last_error clears on success)
+    if src.waiting_reason:
+        return "waiting"                 # the server answers; the folder or file is not there yet
     if src.last_ok_at is not None:
         age = (datetime.now(timezone.utc) - src.last_ok_at).total_seconds()
         if age <= 3 * _effective_poll_seconds(src):
@@ -122,6 +124,7 @@ def _to_out(src: LogSshSource) -> dict:
         "auth_method": _auth_method(src),
         "host_key_fingerprint": src.host_key_fingerprint,
         "status": _status(src),
+        "waiting_reason": src.waiting_reason,
         "last_ok_at": src.last_ok_at.isoformat() if src.last_ok_at else None,
         "last_attempt_at": src.last_attempt_at.isoformat() if src.last_attempt_at else None,
         "last_error": src.last_error,

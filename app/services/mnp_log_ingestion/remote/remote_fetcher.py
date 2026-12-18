@@ -139,6 +139,10 @@ class LogKindSwitchedOff(SourceNotFetched):
     """A source holds a kind of log that is switched off on this server."""
 
 
+class WaitingForFiles(SourceNotFetched):
+    """The server answered, and the folder or the file of this source is not there yet."""
+
+
 def _refuse_switched_off_kind(source: LogSshSource) -> None:
     """Refuse to fetch a source whose kind of log is switched off on this server.
 
@@ -664,13 +668,34 @@ async def _pull_range(client, remote_path: str, start: int, size: int, *,
     return offset, bytes_read, inserted
 
 
+async def _matches_or_wait(client, source: LogSshSource, pattern: str) -> list:
+    """The paths the pattern matches; for a kind that waits, "nothing yet" raises WaitingForFiles.
+
+    (WMS source, nothing matches) -> the library's error, a failure as always ; (telemetry
+    source, folder missing or empty) -> raises WaitingForFiles ; (telemetry source, folder not
+    readable) -> the permission error, a failure.
+    """
+    waits = log_formats.traits_of(source.log_format).waits_for_its_files
+    try:
+        matches = await ssh_client.op(client.glob(pattern), "glob")
+    except ssh_client.NOTHING_MATCHED:
+        if not waits:
+            raise
+        matches = []
+    if matches or not waits:
+        return matches
+    # The library gives one answer for a missing folder, an empty one and a denied one, so the
+    # server is asked again; only true absence comes back as a reason, a fault raises.
+    raise WaitingForFiles(await ssh_client.reason_nothing_is_there_yet(client, source))
+
+
 async def _list(client, source: LogSshSource) -> list[tuple[str, int, float]]:
     """(path, size, mtime) for every file matching the source's dir/glob. Glob and per-file stat are
     each bounded by ssh_client.op; a file that vanishes between glob and stat is skipped, but an op
     TIMEOUT propagates (it means a hung connection, not a missing file)."""
     pattern = f"{source.remote_log_dir.rstrip('/')}/{source.file_glob}"
     out: list[tuple[str, int, float]] = []
-    for m in await ssh_client.op(client.glob(pattern), "glob"):
+    for m in await _matches_or_wait(client, source, pattern):
         path = str(m)
         try:
             attrs = await ssh_client.op(client.stat(path), "stat")
@@ -1083,10 +1108,32 @@ async def _record_success(source: LogSshSource, *, drive_breaker: bool) -> None:
         if row is None:
             return
         row.last_ok_at, row.last_error, row.last_attempt_at = now, None, now
+        row.waiting_reason = None
         if drive_breaker:
             row.consecutive_failures, row.auto_disabled_at = 0, None
         await db.commit()
     source.consecutive_failures, source.auto_disabled_at = 0, None  # keep caller's copy in sync
+
+
+async def _record_waiting(source: LogSshSource, reason: str, *, drive_breaker: bool) -> None:
+    """Stamp a poll that reached the server and found nothing to fetch yet.
+
+    (telemetry row, folder not there) -> attempt stamped, reason stored, no error, failure
+    counter back to 0. `last_ok_at` is left alone: nothing was fetched.
+    """
+    now = datetime.now(timezone.utc)
+    async with async_session() as db:
+        row = await db.get(LogSshSource, source.id)
+        if row is None:
+            return
+        row.last_attempt_at, row.last_error, row.waiting_reason = now, None, reason[:2000]
+        # The server answered, so an earlier run of failures is over; otherwise ten polls of
+        # waiting after nine failures would switch off a source that has nothing wrong.
+        if drive_breaker:
+            row.consecutive_failures, row.auto_disabled_at = 0, None
+        await db.commit()
+    if drive_breaker:
+        source.consecutive_failures, source.auto_disabled_at = 0, None
 
 
 async def _record_failure(source: LogSshSource, exc: Exception, *, drive_breaker: bool) -> bool:
@@ -1102,6 +1149,7 @@ async def _record_failure(source: LogSshSource, exc: Exception, *, drive_breaker
         if row is None:
             return False
         row.last_attempt_at, row.last_error = now, str(exc)[:2000]
+        row.waiting_reason = None
         if drive_breaker:
             row.consecutive_failures = (row.consecutive_failures or 0) + 1
             thr = settings.ssh_auto_disable_after_failures
@@ -1248,6 +1296,11 @@ async def fetch_now(db: AsyncSession, customer_code: str, *, source_id: UUID | N
             base["considered"] += stats["files_considered"]
             base["bytes"] += stats["bytes_fetched"]
             base["entries"] += stats["entries_ingested"]
+        except WaitingForFiles as waiting:
+            # Not a failure: the server answered and this kind's folder or file is not there
+            # yet. The source stays enabled and the next poll looks again.
+            await _record_waiting(source, str(waiting), drive_breaker=drive_breaker)
+            agg.setdefault("waiting", []).append({"source": source.name, "reason": str(waiting)})
         except Exception as exc:  # isolate one bad server
             logger.exception("SSH fetch failed for source %s/%s", customer_code, source.name)
             auto_disabled = await _record_failure(source, exc, drive_breaker=drive_breaker)

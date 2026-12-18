@@ -40,6 +40,7 @@ It shows what the WMS server log cannot: calls that never reached the server, ho
  │   · a record longer than the read window is dropped and logged      │
  │   · always through the queue, never parsed inline                   │
  │   · switch off: the row is skipped, not failed                      │
+ │   · folder or file not there yet: the row waits, not failed         │
  └──────────────────────────────────┬──────────────────────────────────┘
                                     ▼
  ┌─────────────────────────────────────────────────────────────────────┐
@@ -83,7 +84,7 @@ Everything between the source rows and the two readers is one shared path.
 
 ## Rules that differ from the WMS log
 
-The fetcher treats a telemetry source differently in four ways, and a WMS source in none (`app/services/source_ingestion/log_formats.py`, `remote_fetcher.py`).
+The fetcher treats a telemetry source differently in these ways, and a WMS source in none (`app/services/source_ingestion/log_formats.py`, `remote_fetcher.py`).
 
 - Complete lines only.
   The checkpoint of the active file stops at the last newline, so a line the server is still writing is read whole by a later poll.
@@ -106,6 +107,17 @@ The fetcher treats a telemetry source differently in four ways, and a WMS source
  one record longer than the read window        dropped whole and logged,
                                                never split into pieces
 ```
+
+A fifth difference is about a folder with nothing in it.
+
+- A telemetry source waits.
+  Not every machine has the telemetry folder, and one that will have it may not have it today.
+  When the server answers and the folder is missing, or holds no matching file yet, the source is not a failing server: its status is "waiting" with the reason, its failure counter stays at zero, it is never switched off for this, and the first poll that finds a file starts fetching.
+- The SSH library gives the same "No matches found" for a missing folder, an empty folder and a folder the account may not read.
+  So the fetcher asks the server again (the folder itself, then its listing) and only true absence is a wait.
+  A folder that cannot be read, a wrong password and a server that cannot be reached are failures as before.
+- A machine with no telemetry source row is never asked about telemetry at all.
+- A WMS source does not wait: nothing matched is a failure, as it always was.
 
 "Start from now" (seed) stops at the last complete line and stores the content check, so it still holds after the file rotates.
 
@@ -180,14 +192,18 @@ A kind nobody described in `log_formats.py` is fetched as the WMS log always was
 ## Pausing it
 
 - One source: turn its auto-poll off in the dialog.
-  Nothing more is fetched from it; its checkpoint stays, so turning it on again continues where it stopped.
+  The poller no longer fetches from it; its checkpoint stays, so turning it on again continues where it stopped.
+  This does not stop a manual fetch: "fetch now" pulls from every source that has auto-poll off, this one included.
+  To make sure nothing is fetched from a source at all, delete its row (what it collected is kept), or switch the kind off as below.
 - All of telemetry on a server: set `HANDHELD_TELEMETRY_SOURCES_ENABLED=false` and restart the backend units.
   Every telemetry source is then skipped on each poll, reported as a skip and not as a failing server, so no source is switched off by the failure counter.
   Ranges already in the queue are still parsed, because their checkpoints have moved past those bytes.
   What is stored stays, and retention goes on.
 - To remove what was stored for a data space, the full wipe of its logs (`DELETE /api/v1/logs/data?confirm=true`) removes WMS data and telemetry alike.
 
-A WMS source whose folder also holds the telemetry file is protected: a WMS range whose first line is a telemetry event is abandoned before anything reaches `log_entries`.
+A WMS source whose folder also holds the telemetry file is protected in the usual case: a WMS range whose first line is a telemetry event is abandoned before anything reaches `log_entries`.
+The guard looks at the first line only, within the first 64 KiB of the range.
+A range that begins with anything else, for example in the middle of a WMS entry, is not refused even if telemetry lines follow, so the guard is a safety net and not a reason to point a WMS source at a folder that holds both files.
 
 ## Retention and access
 

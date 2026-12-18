@@ -475,6 +475,7 @@ erDiagram
         float poll_interval_seconds
         datetime last_ok_at
         text last_error
+        text waiting_reason "why the last poll had nothing to fetch yet; null otherwise"
         datetime last_attempt_at "last fetch attempt (success or fail)"
         int consecutive_failures "circuit-breaker counter"
         datetime auto_disabled_at "set when breaker auto-disabled"

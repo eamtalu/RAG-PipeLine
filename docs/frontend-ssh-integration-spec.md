@@ -114,6 +114,7 @@ Auto-poll is controlled **entirely from the frontend** by each source's `enabled
 
 - **Auth:** active-customer. Use as the **"is it reachable right now?"** button.
 - **200** → `{ "ok": true, "fingerprint": "SHA256:…", "matched_files": <int>, "sample": ["C:/logs/m3/app.log", …] }` (sample capped at 25). Pins the host fingerprint on first success.
+- **A kind that waits for its files** (`handheld_telemetry`): when the folder is missing or holds no matching file yet, the test still returns **200** with `"matched_files": 0, "sample": []` and an extra `"waiting": "<reason>"`. Show it as "connected, nothing there yet", not as an error. A folder the account may not read is still `502`.
 - **Errors:** `409` on host-key mismatch (server key changed vs pinned); `502` on connection/config/secret failure (detail is a human-readable reason). `404` if the source isn't the tenant's.
 
 ---
@@ -150,6 +151,7 @@ Auto-poll is controlled **entirely from the frontend** by each source's `enabled
   "last_ok_at": "2026-07-08T09:15:00+00:00",   // last SUCCESSFUL fetch, or null
   "last_attempt_at": "2026-07-08T09:16:00+00:00", // NEW: last ATTEMPT (success or fail), or null
   "last_error": null,                     // text; cleared on success
+  "waiting_reason": null,                 // text; set while status is "waiting", else null
   "consecutive_failures": 0,              // NEW: breaker counter
   "auto_disabled_at": null,               // NEW: set when the breaker auto-disabled (else null)
   "created_at": "…",
@@ -163,6 +165,7 @@ Auto-poll is controlled **entirely from the frontend** by each source's `enabled
 |---|---|---|
 | `live` | enabled, healthy, recent successful poll | green |
 | `stale` | enabled, no recent successful poll (poller lagging / just resumed) | amber; offer **Test** |
+| `waiting` | enabled, the server answers, but the folder or file of this source is not there yet (`waiting_reason` set). Only a kind that waits for its files, i.e. handheld telemetry. Not a failure: it is never auto-disabled for this and starts by itself when a file appears | neutral/blue; show `waiting_reason` |
 | `degraded` | enabled but currently failing (`last_error` set, below the auto-disable threshold) | amber/red; show `consecutive_failures` |
 | `pending` | enabled, never polled yet | grey; offer **Test** |
 | `auto_disabled` | **broken** — breaker disabled it after a sustained outage (`enabled=false`, `auto_disabled_at` set) | red; show `last_error`; offer **Resume** then **Enable** |
