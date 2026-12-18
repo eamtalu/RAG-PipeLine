@@ -3,6 +3,7 @@
 Written 18 Dec 2026, chunks 361 to 365.
 This describes a second kind of log beside the WMS server log, how it travels through the existing pipeline, and how it is switched on.
 It holds no server addresses, folders or customer names: this repository is public.
+The fetch rules that both kinds of log share, and how to add a machine, a kind or a route, are in [`ssh-log-fetch-rules-and-reuse.md`](ssh-log-fetch-rules-and-reuse.md).
 
 ## What it is
 
