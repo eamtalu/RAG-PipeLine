@@ -34,14 +34,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.settings import settings
 from app.config.database import async_session
-from app.persistence.models.job import Job
 from app.persistence.models.log_source_object import LogSourceObject, SourceObjectStatus
 from app.persistence.storage.base import ObjectStorage
 from app.persistence.storage.local import LocalStorage
 from app.services.mnp_log_ingestion.io_errors import is_disk_io_error, disk_io_detail
-from app.services.mnp_log_ingestion.LogIngestion import DOCUMENT_TYPE
-from app.services.mnp_log_ingestion.pipeline.parse_insert import run_log_parse_insert
 from app.services.queueing import retry_policy
+from app.services.source_ingestion.ingestors import ingestor_for
 
 logger = logging.getLogger(__name__)
 
@@ -182,7 +180,7 @@ async def record_failure(db: AsyncSession, row_id: uuid.UUID, exc: BaseException
     return status
 
 
-async def record_success(db: AsyncSession, row_id: uuid.UUID, job_id: uuid.UUID,
+async def record_success(db: AsyncSession, row_id: uuid.UUID, job_id: uuid.UUID | None,
                          entries_inserted: int) -> None:
     obj = (await db.execute(
         select(LogSourceObject).where(LogSourceObject.id == row_id))).scalars().one()
@@ -225,27 +223,23 @@ async def reset_abandoned_objects(db: AsyncSession, customer_code: str) -> int:
 
 # ============================================================ processing
 async def process_claimed(obj: LogSourceObject, storage: ObjectStorage) -> str:
-    """Run Stage 1 for one leased row. Never raises — the outcome is recorded on the row.
+    """Store one leased range with the ingestor of its log kind; the outcome lands on the row.
 
-    The bytes are already on disk at obj.storage_key, so this does NOT go through
-    LogIngestion.ingest (which would save a second copy). It creates the Job for the existing key
-    and calls the unchanged run_log_parse_insert, so Stage 1 behaviour is byte-for-byte the same as
-    the inline path.
+    (WMS range, 3 new lines) -> "ingested" ; (range of a kind with no ingestor) -> "abandoned"
     """
-    filename = f"{obj.source_name}/{obj.remote_path.rstrip('/').rsplit('/', 1)[-1]}"
     try:
-        async with async_session() as s:
-            job = Job(customer_code=obj.customer_code, filename=filename,
-                      storage_key=obj.storage_key, document_type=DOCUMENT_TYPE)
-            s.add(job)
-            await s.commit()
-            job_id = job.id
+        # Step 1: Pick the ingestor from the kind stamped on the row, inside the try, so that a
+        # kind nobody registered is recorded on the row and abandoned instead of killing the loop.
+        ingestor = ingestor_for(obj.log_format)
 
-        async with async_session() as s:
-            inserted = await run_log_parse_insert(job_id, s, storage)
+        # Step 2: Let it read the bytes already on disk at obj.storage_key and write its rows;
+        # each ingestor skips what it stored before, so a range parsed twice changes nothing.
+        outcome = await ingestor.ingest(obj, storage)
 
+        # Step 3: Mark the row done only after the rows are committed, otherwise a crash here
+        # would leave a range "ingested" whose rows never reached the database.
         async with async_session() as s:
-            await record_success(s, obj.id, job_id, inserted)
+            await record_success(s, obj.id, outcome.job_id, outcome.rows_inserted)
         return SourceObjectStatus.ingested
     except Exception as exc:  # noqa: BLE001 — the row records every outcome; the loop must go on
         async with async_session() as s:

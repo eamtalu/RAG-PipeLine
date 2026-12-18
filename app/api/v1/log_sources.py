@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.settings import settings
 from app.config.database import get_session
 from app.api.deps import get_current_customer, get_active_customer
-from app.persistence.models.log_ssh_source import LogSshSource
+from app.persistence.models.log_ssh_source import LogSshSource, WMS_SERVER_LOG_FORMAT
 from app.persistence.models.log_ssh_fetch_run import (
     LogSshFetchRun, LogSshFetchRunStatus, LogSshFetchMode, LogSshFetchPhase,
 )
@@ -26,6 +26,7 @@ from app.persistence.repositories.log_ssh_source_repository import (
 )
 from app.services.mnp_log_ingestion.remote import ssh_client, secrets
 from app.services.mnp_log_ingestion.remote.remote_fetcher import run_ssh_fetch_tracked
+from app.services.source_ingestion.ingestors import known_log_formats
 
 router = APIRouter(prefix="/logs", tags=["log-sources"])
 
@@ -42,6 +43,8 @@ class SshSourceCreate(BaseModel):
     username: str = Field(..., min_length=1)
     remote_log_dir: str = Field(..., min_length=1, description="POSIX path on the server, e.g. 'C:/logs/m3'")
     file_glob: str = Field(default="*.log")
+    log_format: str = Field(default=WMS_SERVER_LOG_FORMAT, min_length=1, max_length=32,
+                            description="the kind of log in this folder; fixed once created")
     enabled: bool = Field(default=False, description="include in the background poller")
     poll_interval_seconds: float | None = Field(default=None, ge=5)
     # auth — provide a key file path on the backend host, OR inline PEM material (encrypted at rest)
@@ -56,6 +59,8 @@ class SshSourceUpdate(BaseModel):
     username: str | None = Field(default=None, min_length=1)
     remote_log_dir: str | None = Field(default=None, min_length=1)
     file_glob: str | None = None
+    # accepted only so that an attempt to change it is refused by name instead of ignored
+    log_format: str | None = Field(default=None, max_length=32)
     enabled: bool | None = None
     poll_interval_seconds: float | None = Field(default=None, ge=5)
     private_key_path: str | None = None
@@ -109,6 +114,7 @@ def _to_out(src: LogSshSource) -> dict:
         "username": src.username,
         "remote_log_dir": src.remote_log_dir,
         "file_glob": src.file_glob,
+        "log_format": src.log_format,
         "enabled": src.enabled,
         "poll_interval_seconds": src.poll_interval_seconds,
         "effective_poll_seconds": _effective_poll_seconds(src),
@@ -157,8 +163,12 @@ async def create_ssh_source(body: SshSourceCreate,
         raise HTTPException(409, detail=f"A source named {body.name!r} already exists for this customer.")
     if not body.private_key_path and not body.private_key:
         raise HTTPException(400, detail="Provide private_key_path or private_key for SSH key auth.")
+    if body.log_format not in known_log_formats():
+        raise HTTPException(422, detail=f"Unknown log_format {body.log_format!r}. "
+                                        f"Known: {', '.join(known_log_formats())}.")
     values = dict(customer_code=customer, name=body.name, host=body.host, port=body.port,
                   username=body.username, remote_log_dir=body.remote_log_dir, file_glob=body.file_glob,
+                  log_format=body.log_format,
                   enabled=body.enabled, poll_interval_seconds=body.poll_interval_seconds)
     _encrypt_auth(values, key_path=body.private_key_path, key_pem=body.private_key,
                   passphrase=body.key_passphrase)
@@ -182,6 +192,13 @@ async def update_ssh_source(source_id: uuid.UUID, body: SshSourceUpdate,
     if not src:
         raise HTTPException(404, detail="SSH source not found")
     fields = body.model_dump(exclude_unset=True)
+    # The kind is fixed for the life of a source: its checkpoints say how many bytes were read AS
+    # that kind, so the same bytes would never be read as the new one.
+    requested_format = fields.pop("log_format", None)
+    if requested_format is not None and requested_format != src.log_format:
+        raise HTTPException(409, detail=(
+            f"The log_format of a source cannot be changed (it is {src.log_format!r}). "
+            "Delete this source and create a new one with the other kind."))
     # secrets handled separately so they're encrypted, not stored raw
     key_path = fields.pop("private_key_path", None) if "private_key_path" in fields else None
     key_pem = fields.pop("private_key", None) if "private_key" in fields else None
