@@ -34,6 +34,10 @@ class LogFormatTraits:
     #: A folder that is missing, or holds no matching file yet, is not a failing server: the
     #: source waits and is polled again, because not every machine writes this kind of log yet.
     waits_for_its_files: bool = False
+    #: A listed file that cannot be read (permission, a broken path) fails the poll. Without
+    #: this the file is passed over as if it had vanished, and a source that reads nothing
+    #: reports a healthy poll.
+    fails_on_unreadable_file: bool = False
 
 
 _AS_BEFORE_KINDS_EXISTED = LogFormatTraits()
@@ -41,7 +45,8 @@ _AS_BEFORE_KINDS_EXISTED = LogFormatTraits()
 _TRAITS: dict[str, LogFormatTraits] = {
     WMS_SERVER_LOG: _AS_BEFORE_KINDS_EXISTED,
     HANDHELD_TELEMETRY: LogFormatTraits(checkpoints_complete_lines=True, is_queue_only=True,
-                                        waits_for_its_files=True),
+                                        waits_for_its_files=True,
+                                        fails_on_unreadable_file=True),
 }
 
 

@@ -343,3 +343,167 @@ async def test_changing_the_folder_of_a_row_drops_the_hint_about_the_old_one(
             customer=CC, repo=LogSshSourceRepository(s))
 
     assert out["waiting_reason"] is None
+
+
+# =============================================================== a file that cannot be read
+class _OneFileDenied(_ServerLikeTheRealOne):
+    """The listing finds the file, and asking about it is refused."""
+
+    def __init__(self, files, error):
+        super().__init__(files, "readable")
+        self.error = error
+
+    async def stat(self, path):
+        if path in self.files:
+            raise self.error
+        return await super().stat(path)
+
+
+def _serve_with(monkeypatch, server) -> None:
+    @asynccontextmanager
+    async def fake_sftp(source):
+        yield server, "SHA256:fakefingerprint"
+    monkeypatch.setattr(remote_fetcher.ssh_client, "sftp", fake_sftp)
+
+
+async def test_a_telemetry_file_the_account_may_not_read_is_a_failure_not_a_quiet_success(
+        telemetry_row, monkeypatch):
+    _serve_with(monkeypatch, _OneFileDenied(
+        {ACTIVE: (b'{"seq":1}\n', 1000.0)}, asyncssh.SFTPPermissionDenied("Permission denied")))
+
+    agg = await _poll()
+
+    assert agg["by_source"] == [], "a poll that read nothing it was refused is not a success"
+    assert "Permission denied" in agg["errors"][0]["error"]
+    row = await _row(telemetry_row)
+    assert row.consecutive_failures == 1 and row.last_ok_at is None
+    assert _status(row) == "degraded"
+
+
+async def test_a_telemetry_file_that_vanished_between_listing_and_reading_is_still_skipped(
+        telemetry_row, monkeypatch):
+    """A rotation in progress: the listed name is gone a moment later. Not a failure."""
+    _serve_with(monkeypatch, _OneFileDenied(
+        {ACTIVE: (b'{"seq":1}\n', 1000.0)}, asyncssh.SFTPNoSuchFile("No such file")))
+
+    agg = await _poll()
+
+    assert agg["errors"] == [] and (await _row(telemetry_row)).consecutive_failures == 0
+
+
+async def test_a_wms_file_that_cannot_be_read_is_skipped_as_it_always_was(wms_row, monkeypatch):
+    _serve_with(monkeypatch, _OneFileDenied(
+        {ACTIVE: (b"line\n", 1000.0)}, asyncssh.SFTPPermissionDenied("Permission denied")))
+
+    agg = await _poll()
+
+    assert agg["errors"] == [], "the WMS log keeps its behaviour in this rollout"
+
+
+# =============================================================== "from now" survives the wait
+async def _start_from_now(source_id) -> dict:
+    """What the dialog runs for "from now": a seed fetch of that one source."""
+    async with async_session() as s:
+        return await remote_fetcher.fetch_now(
+            s, CC, source_id=source_id, mode=LogSshFetchMode.seed)
+
+
+async def test_from_now_chosen_while_the_folder_is_missing_still_means_no_backfill(
+        telemetry_row, monkeypatch, tmp_path):
+    files: dict = {}
+    _serve(monkeypatch, files, folder="missing")
+
+    agg = await _start_from_now(telemetry_row)
+
+    assert [w["source"] for w in agg["waiting"]] == ["wms-1-handhelds"]
+    assert (await _row(telemetry_row)).pending_start_mode == "seed", \
+        "nothing could be marked as read, so the choice is kept for the first file"
+    assert _to_out(await _row(telemetry_row))["pending_start_mode"] == "seed"
+
+    old = b'{"seq":1}\n{"seq":2}\n'
+    files[ACTIVE] = (old, 1000.0)                 # a file that already holds older events
+    _serve(monkeypatch, files, folder="readable")
+    agg = await _poll()
+
+    assert agg["errors"] == [] and agg["objects_queued"] == 0 and await _queued() == 0, \
+        "the first poll that sees the file marks it as read; it does not read from byte zero"
+    row = await _row(telemetry_row)
+    assert row.pending_start_mode is None and row.waiting_reason is None
+
+    files[ACTIVE] = (old + b'{"seq":3}\n', 1001.0)
+    agg = await _poll()
+    assert agg["objects_queued"] == 1
+    async with async_session() as s:
+        obj = (await s.execute(select(LogSourceObject).where(
+            LogSourceObject.customer_code == CC))).scalar_one()
+    assert (tmp_path / obj.storage_key).read_bytes() == b'{"seq":3}\n', "only what came after"
+
+
+async def test_a_row_that_waits_without_from_now_reads_the_file_from_its_start(
+        telemetry_row, monkeypatch):
+    files: dict = {}
+    _serve(monkeypatch, files, folder="missing")
+    await _poll()
+    assert (await _row(telemetry_row)).pending_start_mode is None
+
+    files[ACTIVE] = (b'{"seq":1}\n{"seq":2}\n', 1000.0)
+    _serve(monkeypatch, files, folder="readable")
+
+    assert (await _poll())["objects_queued"] == 1, "nobody asked to skip the history"
+
+
+# =============================================================== the test cannot hang
+async def test_a_listing_that_never_answers_ends_the_test_with_a_timeout(
+        telemetry_row, monkeypatch):
+    import asyncio
+
+    class _Hangs(_ServerLikeTheRealOne):
+        async def glob(self, pattern):
+            await asyncio.sleep(30)
+
+    @asynccontextmanager
+    async def fake_sftp(source):
+        yield _Hangs({}, "readable"), "SHA256:fakefingerprint"
+    monkeypatch.setattr(ssh_client, "sftp", fake_sftp)
+    monkeypatch.setattr(settings, "ssh_operation_timeout_seconds", 0.05)
+
+    with pytest.raises(ssh_client.SshConnectionError, match="exceeded"):
+        await asyncio.wait_for(
+            ssh_client.test_connection(await _row(telemetry_row)), timeout=5)
+
+
+async def test_the_test_route_is_bounded_end_to_end_and_says_it_timed_out(
+        telemetry_row, monkeypatch):
+    import asyncio
+    from fastapi import HTTPException
+
+    @asynccontextmanager
+    async def never_connects(source):
+        await asyncio.sleep(30)
+        yield  # pragma: no cover
+    monkeypatch.setattr(ssh_client, "sftp", never_connects)
+    monkeypatch.setattr(settings, "ssh_test_timeout_seconds", 0.05)
+
+    with pytest.raises(HTTPException) as refused:
+        await asyncio.wait_for(_press_test(telemetry_row), timeout=5)
+
+    assert refused.value.status_code == 502 and "timed out" in refused.value.detail
+
+
+# =============================================================== waiting does not stay fresh
+async def test_a_waiting_status_ages_into_stale_when_polling_has_stopped(telemetry_row):
+    from datetime import datetime, timedelta, timezone
+
+    async with async_session() as s:
+        row = await s.get(LogSshSource, telemetry_row)
+        row.waiting_reason = "the folder 'C:/logs/Telemetry' does not exist yet"
+        row.last_attempt_at = datetime.now(timezone.utc)
+        await s.commit()
+    assert _status(await _row(telemetry_row)) == "waiting"
+
+    async with async_session() as s:
+        row = await s.get(LogSshSource, telemetry_row)
+        row.last_attempt_at = datetime.now(timezone.utc) - timedelta(hours=1)
+        await s.commit()
+    assert _status(await _row(telemetry_row)) == "stale", \
+        "nobody has looked for an hour on a one-minute cadence: 'waiting' would be a guess"

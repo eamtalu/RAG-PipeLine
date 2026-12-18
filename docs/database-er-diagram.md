@@ -476,6 +476,8 @@ erDiagram
         datetime last_ok_at
         text last_error
         text waiting_reason "why the last poll had nothing to fetch yet; null otherwise"
+        string pending_start_mode "a start kept for the first file, seed or timestamp; null otherwise"
+        timestamptz pending_start_from "the time of a kept timestamp start"
         datetime last_attempt_at "last fetch attempt (success or fail)"
         int consecutive_failures "circuit-breaker counter"
         datetime auto_disabled_at "set when breaker auto-disabled"

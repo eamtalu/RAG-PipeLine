@@ -122,6 +122,16 @@ A fifth difference is about a folder with nothing in it.
 - The hint stays on the row (`waiting_reason`).
   A connection test stores it too, so a row with auto-poll off, which is never polled, shows the hint of its last test.
   It is cleared by a poll or test that finds a file, by a failure, and when the host, folder or pattern of the row is changed.
+- A start point survives the wait.
+  "From now" (and "from this time") can only be applied to files that exist.
+  Chosen while the folder is missing, it is kept on the row (`pending_start_mode`) and the first fetch that finds a file runs as that start: with "from now" every file present at that moment is marked as read and only what is written afterwards is fetched.
+  What the first file already held when it was first seen is therefore not fetched, including lines written in the minute before that poll.
+  A row that waits without such a choice reads the first file from its start.
+- A listed file that cannot be read fails the poll.
+  Only a file that has vanished between the listing and the read (a rotation in progress) is passed over; a permission error on a telemetry file is reported and counts as a failure.
+  The WMS log still passes over a file it cannot read, as it always did.
+- "Waiting" is said only while the poller is looking: when the last attempt is older than three polling intervals the row reads "stale".
+- The connection test is bounded end to end by `ssh_test_timeout_seconds` (30) and each of its steps by the SFTP operation timeout, so it always ends with a result or a timeout message.
 - The dialog runs the connection test right after a server is added, so a mistyped folder shows on the new row at once.
   The server is saved either way.
 

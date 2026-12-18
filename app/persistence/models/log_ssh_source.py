@@ -74,6 +74,13 @@ class LogSshSource(Base):
     #: file is not there yet. Set only for a kind that waits for its files; cleared by the next
     #: poll that fetches or fails. Not an error: it never feeds the failure counter.
     waiting_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #: A start point that was chosen while there was nothing to apply it to ("from now" on a
+    #: folder that did not exist yet): "seed" or "timestamp", with its time for the latter.
+    #: The first fetch that finds a file runs as that start and clears it, otherwise the
+    #: first file would be read from byte zero although no backfill was asked for.
+    pending_start_mode: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    pending_start_from: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True)
 
     # --- outage / circuit breaker + computed status (see design doc §4.5, §9.6) ---
     # last time a fetch was ATTEMPTED (success or failure); last_ok_at remains last SUCCESS.

@@ -117,6 +117,8 @@ Auto-poll is controlled **entirely from the frontend** by each source's `enabled
 - **A kind that waits for its files** (`handheld_telemetry`): when the folder is missing or holds no matching file yet, the test still returns **200** with `"matched_files": 0, "sample": []` and an extra `"waiting": "<reason>"`. Show it as "connected, nothing there yet", not as an error. A folder the account may not read is still `502`.
 - **Any other kind** (the WMS server log) still answers `502` when nothing matches; the detail now says which it is: `Connected, but the folder '<dir>' does not exist` or `Connected, but no file in '<dir>' matches '<glob>'`.
 - **The test's finding is stored on the source** as `waiting_reason` (set when the test returns `waiting`, cleared when it finds a file), so a later `GET /ssh-sources` still carries it.
+- **Bounded:** the whole test ends within `ssh_test_timeout_seconds` (30 s); past that it answers `502` with `The connection test timed out after 30s: ...`.
+- **UI rule:** show only the latest outcome of a test: a new test clears the previous result before it runs.
 - **UI rule:** run this test right after a successful create and show its result on the new row; do not block or undo the create when it fails.
 - **Errors:** `409` on host-key mismatch (server key changed vs pinned); `502` on connection/config/secret failure (detail is a human-readable reason). `404` if the source isn't the tenant's.
 
@@ -155,6 +157,8 @@ Auto-poll is controlled **entirely from the frontend** by each source's `enabled
   "last_attempt_at": "2026-07-08T09:16:00+00:00", // NEW: last ATTEMPT (success or fail), or null
   "last_error": null,                     // text; cleared on success
   "waiting_reason": null,                 // text; set while status is "waiting", else null
+  "pending_start_mode": null,             // "seed" | "timestamp" | null: a start kept for the first file
+  "pending_start_from": null,             // ISO time of a kept "timestamp" start
   "consecutive_failures": 0,              // NEW: breaker counter
   "auto_disabled_at": null,               // NEW: set when the breaker auto-disabled (else null)
   "created_at": "…",
@@ -173,6 +177,9 @@ Auto-poll is controlled **entirely from the frontend** by each source's `enabled
 | `pending` | enabled, never polled yet | grey; offer **Test** |
 | `auto_disabled` | **broken** — breaker disabled it after a sustained outage (`enabled=false`, `auto_disabled_at` set) | red; show `last_error`; offer **Resume** then **Enable** |
 | `disabled` | operator-disabled (manual-only), intentional (`enabled=false`, `auto_disabled_at=null`) | grey; offer **Fetch now** / **Enable** |
+
+`waiting` is reported only while the last attempt is recent (within three polling intervals); after that the status is `stale`, although `waiting_reason` is still set.
+A `mode: "seed"` or `mode: "timestamp"` fetch that finds nothing to apply to completes normally and is kept as `pending_start_mode`; the first fetch that finds a file applies it. Enabling the source after such a run is correct: it will not backfill.
 
 `waiting_reason` can also be set on a source that is not `waiting`, namely a `disabled` one whose last test found nothing yet. Show it there too. It is cleared when `host`, `port`, `remote_log_dir` or `file_glob` change.
 

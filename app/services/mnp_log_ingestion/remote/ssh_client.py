@@ -179,7 +179,9 @@ async def test_connection(source: LogSshSource) -> dict:
     async with sftp(source) as (client, fp):
         try:
             pattern = f"{source.remote_log_dir.rstrip('/')}/{source.file_glob}"
-            matches = await client.glob(pattern)
+            # Bounded like every other SFTP call: a listing that never answers must end the
+            # test with a timeout, not hold the request (and the dialog's row) for ever.
+            matches = await op(client.glob(pattern), "glob")
         except NOTHING_MATCHED:
             # The library's "No matches found" does not say what is missing, so ask.
             try:

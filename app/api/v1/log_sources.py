@@ -96,13 +96,23 @@ def _status(src: LogSshSource) -> str:
         return "pending"                 # enabled but never polled yet
     if src.last_error:
         return "degraded"                # enabled and currently failing (last_error clears on success)
-    if src.waiting_reason:
+    if src.waiting_reason and _was_attempted_lately(src):
         return "waiting"                 # the server answers; the folder or file is not there yet
     if src.last_ok_at is not None:
         age = (datetime.now(timezone.utc) - src.last_ok_at).total_seconds()
         if age <= 3 * _effective_poll_seconds(src):
             return "live"
     return "stale"                       # enabled, no recent successful poll
+
+
+def _was_attempted_lately(src: LogSshSource) -> bool:
+    """Whether the last poll is recent enough for what it found to still be said as a fact.
+
+    (polled 30 s ago, every 60 s) -> True ; (polled an hour ago, every 60 s) -> False: the
+    poller has stopped looking, so "waiting" would be a guess and the row reads "stale".
+    """
+    age = (datetime.now(timezone.utc) - src.last_attempt_at).total_seconds()
+    return age <= 3 * _effective_poll_seconds(src)
 
 
 def _to_out(src: LogSshSource) -> dict:
@@ -125,6 +135,10 @@ def _to_out(src: LogSshSource) -> dict:
         "host_key_fingerprint": src.host_key_fingerprint,
         "status": _status(src),
         "waiting_reason": src.waiting_reason,
+        # a start point kept for the first file: "seed" (from now), "timestamp", or null
+        "pending_start_mode": src.pending_start_mode,
+        "pending_start_from": (src.pending_start_from.isoformat()
+                               if src.pending_start_from else None),
         "last_ok_at": src.last_ok_at.isoformat() if src.last_ok_at else None,
         "last_attempt_at": src.last_attempt_at.isoformat() if src.last_attempt_at else None,
         "last_error": src.last_error,
@@ -252,7 +266,14 @@ async def test_ssh_source(source_id: uuid.UUID, customer: str = Depends(get_acti
     if not src:
         raise HTTPException(404, detail="SSH source not found")
     try:
-        result = await ssh_client.test_connection(src)
+        # One bound for the whole test. Each step has its own timeout, but they add up to
+        # minutes, and the dialog runs this test after every save.
+        result = await asyncio.wait_for(ssh_client.test_connection(src),
+                                        timeout=settings.ssh_test_timeout_seconds)
+    except asyncio.TimeoutError:
+        raise HTTPException(502, detail=(
+            f"The connection test timed out after {settings.ssh_test_timeout_seconds:.0f}s: "
+            f"{src.host} did not answer in time."))
     except ssh_client.SshHostKeyMismatch as exc:
         raise HTTPException(409, detail=str(exc))
     except (ssh_client.SshConnectionError, ssh_client.SshConfigError, secrets.SecretsError) as exc:

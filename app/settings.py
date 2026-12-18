@@ -455,6 +455,9 @@ class Settings(BaseSettings):
 
     # --- SSH hardening (see docs/ssh-log-fetch-hardening-and-per-customer-poller.md) ---
     ssh_operation_timeout_seconds: float = 60.0   # per-SFTP-op (glob/stat/open/read/close) hard ceiling
+    # The connection test of one source, end to end (connect, list, and the questions after an
+    # empty listing). The dialog runs it after every save, so it must end and say so.
+    ssh_test_timeout_seconds: float = 30.0
     ssh_keepalive_interval_seconds: float = 15.0  # asyncssh keepalive probe cadence
     ssh_keepalive_count_max: int = 3              # drop the connection after this many missed probes
     ssh_fingerprint_bytes: int = 4096             # head bytes hashed to detect log rotation (per file/poll)
