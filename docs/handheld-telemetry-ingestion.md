@@ -187,6 +187,20 @@ How much is measured before a live source is enabled (see the checks below); lim
 All three files are in `app/services/source_ingestion/`.
 A kind nobody described in `log_formats.py` is fetched as the WMS log always was.
 
+## Searching it
+
+The searches that have an index today, all inside one data space:
+
+- By date: a time range (`ix_handheld_events_customer_device_at`).
+- By person and date: one person's events in a time range (`ix_handheld_events_customer_user`).
+- By handheld and date (`ix_handheld_events_customer_device`).
+- One session in line order (the unique key), and the handheld side of one WMS call (`ix_handheld_events_customer_req_id`).
+
+The time in these searches is `device_at`, the handheld's own clock, which runs minutes ahead on real devices.
+A search for one hour can therefore miss or include events at its edges.
+A search by event type, failure, warehouse, app version or a value inside `attrs` has no index of its own: it reads the time range asked for and filters.
+An index is added with the screen or question that needs it, because each one slows every insert.
+
 ## Switching it on
 
 1. Set `HANDHELD_TELEMETRY_SOURCES_ENABLED=true` in the backend's environment and restart the backend units.

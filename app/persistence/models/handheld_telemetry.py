@@ -43,6 +43,9 @@ class HandheldEvent(Base):
         Index("ix_handheld_events_customer_device_at", "customer_code", "device_at"),
         # one handheld's history
         Index("ix_handheld_events_customer_device", "customer_code", "device_name", "device_at"),
+        # one person's events by time: with date, the first search the owner named
+        Index("ix_handheld_events_customer_user", "customer_code", "user_name", "device_at",
+              postgresql_where=text("user_name IS NOT NULL")),
         # retention deletes by when WE stored the row, never by the handheld's clock
         Index("ix_handheld_events_ingested_at", "ingested_at"),
         # one entry per app start, with the WMS server the session pointed at: answers "which

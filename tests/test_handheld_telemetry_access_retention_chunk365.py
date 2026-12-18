@@ -674,3 +674,38 @@ async def test_the_source_check_reads_the_app_start_index_not_the_event_history(
 
     assert "ix_handheld_events_app_start_server" in plan, plan
     assert seen == ["http://wms-test:80"]
+
+
+# =============================================================== search by person and date
+EVENTS_OF_A_PERSON_SQL = """
+    SELECT session_id, seq FROM handheld_events
+    WHERE customer_code = :cc AND user_name = :user
+      AND device_at >= CAST(:day AS timestamptz)
+      AND device_at < CAST(:day AS timestamptz) + interval '1 day'
+    ORDER BY device_at DESC LIMIT 100
+"""
+
+
+async def test_the_events_of_one_person_on_one_day_are_found_through_their_own_index(clean):
+    """The owner's two first searches are by date and by person; date had an index already."""
+    day = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    async with async_session() as db:
+        # 60 days of 50 people in one data space, rolled back at the end: enough for the
+        # planner to prefer the index that leads to one person over reading a whole day.
+        await db.execute(text("""
+            INSERT INTO handheld_events (id, customer_code, session_id, seq, line_hash,
+                device_at, event, event_raw, device_name, user_name, attrs, ingested_at)
+            SELECT gen_random_uuid(), :cc, 's' || (n % 500), n, lpad(n::text, 64, '0'),
+                   CAST(:day AS timestamptz) - interval '30 days'
+                       + (n % 86400) * interval '60 seconds',
+                   'net.call', 'net.call', 'DEV' || (n % 14), 'USER' || (n % 50), '{}', now()
+            FROM generate_series(1, 60000) AS n
+        """), {"cc": CC, "day": day})
+        await db.execute(text("ANALYZE handheld_events"))
+        plan = "\n".join((await db.execute(
+            text("EXPLAIN " + EVENTS_OF_A_PERSON_SQL),
+            {"cc": CC, "user": "USER7", "day": day})).scalars().all())
+        await db.rollback()
+
+    assert "ix_handheld_events_customer_user" in plan, plan
+    assert "Sort" not in plan, "the index gives the rows in time order already:\n" + plan
