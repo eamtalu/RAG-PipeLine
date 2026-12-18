@@ -601,7 +601,7 @@ erDiagram
         string level
         string event "area.action"
         string event_raw "the name as sent"
-        string device_name "the serial"
+        string device_name "the serial; null on a line written before the app knew it"
         int device_number
         string user_name
         string warehouse
@@ -632,7 +632,7 @@ erDiagram
     handheld_sessions {
         string customer_code PK "soft tenant key"
         string session_id PK
-        string device_name
+        string device_name "from the latest line that names a handheld; null while none does"
         int device_number
         string user_name "latest named"
         string warehouse "latest named"

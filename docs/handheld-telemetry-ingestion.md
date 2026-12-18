@@ -151,6 +151,9 @@ A fifth difference is about a folder with nothing in it.
 - An event is one row per `(customer_code, session_id, seq)`.
   The app numbers the lines of one run of itself, so that triple is the event; reading a line again stores nothing.
 - The identity fields are taken exactly as sent or the line is refused: nothing in `session`, `device_name` or `seq` is trimmed, cut or cleaned.
+- One exception, found in real data: the app writes the first line of a start, the app start, before it knows the handheld's name, with `device_name` as the empty string.
+  Such a line is stored with no handheld name; an absent, null or malformed name is still refused.
+  A session takes its handheld from its latest line that names one, and a session with no such line is kept without a handheld and belongs to none.
 - A line that claims a stored identity with other content is not stored and not counted; it is kept in `source_rejected_lines` and its session is flagged.
 - `handheld_sessions` is recomputed from the events of a session, and `handheld_devices` from the sessions of a handheld.
   So a range read twice, or the parts of a file in another order, end in identical rows.

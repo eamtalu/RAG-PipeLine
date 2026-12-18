@@ -61,7 +61,9 @@ class HandheldEvent:
     event_raw: str               # the name exactly as sent
     session_id: str
     seq: int
-    device_name: str             # the serial: the only stable identity of a handheld
+    #: The serial: the only stable identity of a handheld. None on a line the app wrote before
+    #: it knew its own name (the first line of a session, the app start, on some starts).
+    device_name: str | None
     device_number: int | None    # 0 until the handheld is configured
     user_name: str | None
     warehouse: str | None
@@ -213,6 +215,20 @@ def _identity_text(record: dict, key: str) -> str:
     return value
 
 
+def _handheld_name(record: dict) -> str | None:
+    """The handheld's name exactly as sent, or None when the app did not know it yet.
+
+    ({"device_name": "DEV0001"}) -> "DEV0001" ; ({"device_name": ""}) -> None
+    ({}) or ({"device_name": null}) -> missing device_name ; (" DEV0001") -> malformed
+    Only the empty string means "not known yet": that is what the app writes on the first
+    line of a start. The name is not part of the event's key (session and seq are), so a line
+    without it is still one event; its session takes the name from a line that has one.
+    """
+    if record.get("device_name") == "":
+        return None
+    return _identity_text(record, "device_name")
+
+
 def _required_text(record: dict, key: str, max_length: int) -> str:
     """A describing text the line cannot be stored without; refuses a missing or empty one."""
     value = _text(record.get(key), max_length)
@@ -340,7 +356,7 @@ def _build_event(sent: dict, line_number: int, *, may_hold_unstorable_text: bool
     # because a session or handheld that had to be rewritten could collide with a real one.
     session_id = _identity_text(sent, "session")
     seq = _required_seq(sent)
-    device_name = _identity_text(sent, "device_name")
+    device_name = _handheld_name(sent)
     device_at = _device_instant(sent.get("ts"))
 
     # Step 2: Make every describing text storable, otherwise one NUL in a crash message would

@@ -114,7 +114,7 @@ async def _prune_events_batch(customer_code: str, cutoff: datetime) -> tuple[int
         emptied = (await db.execute(
             _DELETE_EMPTY_SESSIONS,
             {"customer_code": customer_code, "session_ids": session_ids})).scalars().all()
-        device_names |= set(emptied)
+        device_names |= {name for name in emptied if name is not None}
 
         # Step 4: The same for the handhelds, including the one a session named before it was
         # recomputed, otherwise that handheld would go on counting a session it lost.
