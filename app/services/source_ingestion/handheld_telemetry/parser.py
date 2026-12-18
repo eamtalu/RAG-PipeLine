@@ -10,6 +10,7 @@ Used by the handheld telemetry ingestor.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -18,6 +19,14 @@ from app.services.source_ingestion.handheld_telemetry.event_names import normali
 
 #: How much of an unreadable line is kept; enough to see what went wrong, bounded for the row.
 MAX_REJECTED_TEXT_BYTES = 8192
+
+#: What an INTEGER column holds; a number outside it is left empty, never stored wrong.
+_INT32_MIN, _INT32_MAX = -(2 ** 31), 2 ** 31 - 1
+#: What the BIGINT `seq` column holds.
+_INT64_MAX = 2 ** 63 - 1
+#: Digits a person would call a number. `str.isdigit` also accepts "²" and "٣", which `int`
+#: refuses or reads as something the sender did not mean; 18 digits always fit the conversion.
+_PLAIN_INTEGER = re.compile(r"^-?[0-9]{1,18}$")
 
 #: The envelope keys this parser understands. Any other top-level key is kept in `attrs`.
 _ENVELOPE_KEYS = frozenset({
@@ -93,23 +102,37 @@ def _text(value: Any, max_length: int) -> str | None:
     return str(value).strip()[:max_length] or None
 
 
-def _whole_number(value: Any) -> int | None:
-    """An integer the handheld sent as a number or as digits; anything else is None.
+def _any_whole_number(value: Any) -> int | None:
+    """An integer sent as a number or as plain digits, of any size; anything else is None.
 
-    >>> _whole_number(49), _whole_number("127"), _whole_number(12.0)
+    >>> _any_whole_number(49), _any_whole_number("127"), _any_whole_number(12.0)
     (49, 127, 12)
-    >>> _whole_number(True), _whole_number("fast")
+    >>> _any_whole_number("-5"), _any_whole_number(True), _any_whole_number("fast")
+    (-5, None, None)
+    >>> _any_whole_number("²"), _any_whole_number("--5")
     (None, None)
     """
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
         return value
-    if isinstance(value, float) and value.is_integer():
-        return int(value)
-    if isinstance(value, str) and value.strip().lstrip("-").isdigit():
-        return int(value)
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else None
+    if isinstance(value, str) and _PLAIN_INTEGER.match(value.strip()):
+        return int(value.strip())
     return None
+
+
+def _whole_number(value: Any) -> int | None:
+    """An integer that fits an INTEGER column; a wrong type or a number too big is None.
+
+    >>> _whole_number(49), _whole_number("127"), _whole_number(2 ** 31), _whole_number("fast")
+    (49, 127, None, None)
+    """
+    number = _any_whole_number(value)
+    if number is None or not _INT32_MIN <= number <= _INT32_MAX:
+        return None
+    return number
 
 
 def _device_instant(value: Any) -> datetime:
@@ -129,7 +152,11 @@ def _device_instant(value: Any) -> datetime:
     if moment.tzinfo is None:
         # the app writes UTC with a Z; a time without a zone is taken as that same convention
         return moment.replace(tzinfo=timezone.utc)
-    return moment.astimezone(timezone.utc)
+    try:
+        return moment.astimezone(timezone.utc)
+    except OverflowError:
+        # 0001-01-01+05:00 is a valid text whose UTC instant lies before the calendar starts
+        raise _Unreadable("unreadable ts") from None
 
 
 def _server_wall_clock(value: Any) -> datetime | None:
@@ -158,9 +185,11 @@ def _required_text(record: dict, key: str, max_length: int) -> str:
 
 def _required_seq(record: dict) -> int:
     """The line's place in its session; without it the line has no identity."""
-    seq = _whole_number(record.get("seq"))
+    seq = _any_whole_number(record.get("seq"))
     if seq is None:
         raise _Unreadable("missing seq")
+    if not 0 <= seq <= _INT64_MAX:
+        raise _Unreadable("seq out of range")
     return seq
 
 
@@ -250,6 +279,9 @@ def _capped(text: str) -> str:
 def parse_line(line: str, line_number: int) -> HandheldEvent | RejectedLine:
     """One line as an event, or as a rejected line with the reason; never raises.
 
+    Never, including for a fault nobody foresaw: a line that breaks this code is rejected under
+    the name of what it raised, because the lines after it in the range are not at fault.
+
     >>> parse_line('{"ts":"2026-12-18T10:20:34', 5)
     RejectedLine(line_number=5, reason='not valid JSON', raw_text='{"ts":"2026-12-18T10:20:34')
     """
@@ -257,6 +289,9 @@ def parse_line(line: str, line_number: int) -> HandheldEvent | RejectedLine:
         return _build_event(_load_object(line), line_number)
     except _Unreadable as refused:
         return RejectedLine(line_number=line_number, reason=str(refused), raw_text=_capped(line))
+    except Exception as fault:  # noqa: BLE001 - one line must never cost the range around it
+        return RejectedLine(line_number=line_number, raw_text=_capped(line),
+                            reason=f"unreadable line ({type(fault).__name__})")
 
 
 def parse_range(text: str) -> ParsedRange:

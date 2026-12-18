@@ -233,3 +233,67 @@ def test_an_empty_range_is_empty():
     parsed = parser.parse_range("")
 
     assert parsed.events == [] and parsed.rejected == []
+
+
+# =============================================================== one bad line never costs another
+def _good_after(bad_line: str):
+    """Parse a range of [bad line, good line]; the good one must come back whatever the bad did."""
+    parsed = parser.parse_range(bad_line + "\n" + _line(seq=2) + "\n")
+    assert [e.seq for e in parsed.events if e.line_number == 2] == [2], "the line after was lost"
+    return parsed
+
+
+def test_digits_that_are_not_plain_numbers_leave_the_field_empty():
+    """`"²".isdigit()` is true and `int("²")` raises: the check and the conversion must agree."""
+    for odd in ("²", "--5", "٣", "1e3", "0x10", " "):
+        parsed = _good_after(_line(seq=1, attrs={"status": odd, "total_ms": odd}))
+        first = parsed.events[0]
+        assert (first.seq, first.status, first.total_ms) == (1, None, None), odd
+        assert first.attrs["status"] == odd
+
+
+def test_a_plain_negative_number_in_text_is_read():
+    assert parser.parse_line(_line(attrs={"total_ms": "-5"}), 1).total_ms == -5
+
+
+def test_a_number_too_big_for_its_column_is_left_empty_not_stored_wrong():
+    event = parser.parse_line(_line(device_number=10 ** 12, attrs={
+        "status": 2 ** 31, "resp_bytes": 10 ** 30, "total_ms": 2 ** 31 - 1}), 1)
+
+    assert (event.device_number, event.status, event.resp_bytes) == (None, None, None)
+    assert event.total_ms == 2 ** 31 - 1
+
+
+def test_a_seq_that_is_not_a_usable_number_rejects_only_its_own_line():
+    for odd, reason in (("²", "missing seq"), (10 ** 30, "seq out of range"),
+                        (-1, "seq out of range")):
+        parsed = _good_after(_line(seq=odd))
+        assert [(r.line_number, r.reason) for r in parsed.rejected] == [(1, reason)], odd
+
+
+def test_a_time_at_the_edge_of_the_calendar_rejects_only_its_own_line():
+    """Moving 0001-01-01+05:00 or 9999-12-31-05:00 to UTC leaves the calendar: OverflowError."""
+    for edge in ("0001-01-01T00:00:00+05:00", "9999-12-31T23:59:59-05:00"):
+        parsed = _good_after(_line(seq=1, ts=edge))
+        assert [(r.line_number, r.reason) for r in parsed.rejected] == [(1, "unreadable ts")], edge
+
+
+def test_json_nested_too_deep_to_decode_rejects_only_its_own_line():
+    parsed = _good_after("[" * 100_000)
+    assert [r.line_number for r in parsed.rejected] == [1]
+
+
+def test_a_fault_nobody_foresaw_still_rejects_only_its_own_line(monkeypatch):
+    """The last line of defence: whatever a line does to the code, the range goes on."""
+    real = parser._build_event
+
+    def _explode_on_seq_1(record, line_number):
+        if record.get("seq") == 1:
+            raise ZeroDivisionError("something nobody foresaw")
+        return real(record, line_number)
+    monkeypatch.setattr(parser, "_build_event", _explode_on_seq_1)
+
+    parsed = _good_after(_line(seq=1))
+
+    assert [(r.line_number, r.reason) for r in parsed.rejected] == [
+        (1, "unreadable line (ZeroDivisionError)")]
