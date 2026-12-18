@@ -346,10 +346,52 @@ async def _is_replaced_small_file(client, remote_path: str, ck: tuple | None, si
     return await _prefix_hash(client, remote_path, last_size) != stored_fp
 
 
+def _resume_candidates(ckpts: dict[str, tuple]) -> tuple[tuple[int, int, str], ...]:
+    """Every checkpointed file state a file found under another name could have grown from.
+
+    ({"a.txt": (20, 1000.0, 20, "fp1"), "b.txt": (9, 1.0, 0, "fp2")}) -> ((20, 20, "fp1"),)
+    As (size then, bytes read, fingerprint then). A state with nothing read is left out: there
+    is nothing to resume from. A state without a fingerprint cannot be verified, so it is too.
+    """
+    return tuple(sorted({(last_size, last_offset, stored_fp)
+                         for (last_size, _mtime, last_offset, stored_fp) in ckpts.values()
+                         if stored_fp is not None and last_offset > 0}))
+
+
+async def _verified_resume_offset(f, size: int,
+                                  candidates: tuple[tuple[int, int, str], ...]) -> int:
+    """How far into this open file a previous checkpoint already read, or 0 when none matches.
+
+    (file "A B", candidate: 1 line read of a file that was "A") -> len("A") ; (no match) -> 0
+    Rotation renames a file, and a checkpoint belongs to a path, so a renamed file that also
+    grew has no checkpoint of its own and would be read from byte zero: after "start from now"
+    that imports the history the seed was there to skip. A candidate matches only when this
+    file BEGINS with exactly the bytes the candidate's fingerprint was taken over, hashed here
+    from the same handle the range is then read from, and only when this file is at least as
+    long as the candidate was. Several candidates can match (the same file was checkpointed
+    under more than one name as it rotated); all of them describe this file, so the one that
+    read furthest is the resume point.
+    """
+    hash_of_first: dict[int, str] = {}
+    resume_at = 0
+    for last_size, last_offset, stored_fp in candidates:
+        if last_size > size:
+            continue  # this file is shorter than that one was: it cannot be its continuation
+        length = min(settings.ssh_fingerprint_bytes, last_size)
+        if length not in hash_of_first:
+            head = await ssh_client.op(f.read(size=length, offset=0), "read-resume-head")
+            hash_of_first[length] = _head_hash(head)
+        if hash_of_first[length] == stored_fp:
+            resume_at = max(resume_at, min(last_offset, size))
+    return resume_at
+
+
 async def _stage_range(client, remote_path: str, start: int, size: int, *,
                        source: LogSshSource, mtime: float, head_fp: str | None,
                        keeps_records_whole: bool = False,
-                       holds_unterminated_tail: bool = False) -> tuple[int, int, int]:
+                       holds_unterminated_tail: bool = False,
+                       resume_candidates: tuple[tuple[int, int, str], ...] = ()
+                       ) -> tuple[int, int, int]:
     """Queue-mode counterpart of _pull_range: download the newline-aligned windows and SAVE them,
     but do NOT parse. Returns (new_offset, bytes_read, objects_queued).
 
@@ -368,12 +410,21 @@ async def _stage_range(client, remote_path: str, start: int, size: int, *,
     it, so a line the server is still writing is read whole by a later poll; and a record longer
     than a whole window is dropped and reported instead of being staged as fragments. With both
     off, which is every WMS file, each window is cut exactly as before.
+
+    `resume_candidates` (chunk 363) is passed when the plan is to read a file of such a kind from
+    its start: if the open file is a checkpointed file under a new name, reading starts where
+    that checkpoint ended (`_verified_resume_offset`). Empty for every WMS file.
     """
     storage = LocalStorage(settings.upload_dir)
     offset, bytes_read, queued = start, 0, 0
-    checkpointed_offset, is_inside_oversized_record = start, False
+    checkpointed_offset, is_inside_oversized_record, oversized_record_start = start, False, start
     f = await _open_verified(client, remote_path, size, head_fp)
     try:
+        if resume_candidates and start == 0:
+            offset = await _verified_resume_offset(f, size, resume_candidates)
+            if offset:
+                logger.info("fetch.resumed_after_rename source=%s file=%s offset=%d size=%d",
+                            source.name, _basename(remote_path), offset, size)
         while offset < size:
             window = min(settings.ssh_max_file_size, size - offset)
             data = await ssh_client.op(f.read(size=window, offset=offset), "read")
@@ -386,6 +437,7 @@ async def _stage_range(client, remote_path: str, start: int, size: int, *,
                     data, at_eof=at_eof, is_inside_oversized_record=was_inside,
                     holds_unterminated_tail=holds_unterminated_tail)
                 if is_inside_oversized_record and not was_inside:
+                    oversized_record_start = offset
                     logger.critical(
                         "fetch.record_oversized source=%s file=%s offset=%d window_bytes=%d - a "
                         "record is longer than the read window; it is dropped whole, because "
@@ -412,9 +464,15 @@ async def _stage_range(client, remote_path: str, start: int, size: int, *,
             bytes_read += len(data)
     finally:
         await f.close()
+    if is_inside_oversized_record and holds_unterminated_tail:
+        # The poll ended inside an oversized record the server is still writing. Stay at its
+        # start, so the next poll sees it whole and drops it whole; moving past the part read so
+        # far would make its remaining tail arrive alone and be staged as a broken line.
+        offset = oversized_record_start
     if offset != checkpointed_offset:
-        # Bytes of an oversized record were dropped after the last queued range. Record that
-        # they are handled, otherwise every poll would download and drop them again.
+        # The position moved without a queued range: an oversized record was dropped, or reading
+        # resumed where a renamed file's checkpoint ended. Record it, otherwise every poll would
+        # do the same work again.
         await _save_ckpt(source, remote_path, size, mtime, offset, head_fp)
     return offset, bytes_read, queued
 
@@ -654,7 +712,12 @@ async def _fetch_source(source: LogSshSource, mode: LogSshFetchMode,
     queue_mode = bool(settings.log_parse_worker_enabled)
     _refuse_queue_only_inline(source)  # before any connection, download or checkpoint
     checkpoints_complete_lines = log_formats.traits_of(source.log_format).checkpoints_complete_lines
-    ckpts = await _load_ckpts(source)  # {path: (last_size, last_mtime, last_offset, head_fingerprint)}
+    ckpts = await _load_ckpts(source)
+    # Only a kind whose records are deduplicated by their own key may resume across a rename, and
+    # only an incremental read: "full" means every byte again, whatever was read before.
+    resume_candidates = (_resume_candidates(ckpts)
+                         if checkpoints_complete_lines and mode == LogSshFetchMode.incremental
+                         else ())  # {path: (last_size, last_mtime, last_offset, head_fingerprint)}
     # Content-identity index from the SAME pre-poll snapshot: (head_fp, size, mtime) -> max consumed
     # offset. Built once and immutable during the loop, so a file processed later still sees a content
     # signature even after we've upserted the checkpoint of the path that used to hold it this poll.
@@ -741,7 +804,8 @@ async def _fetch_source(source: LogSshSource, mode: LogSshFetchMode,
                         new_off, read, ins = await _stage_range(
                             client, path, start, size, source=source, mtime=mtime, head_fp=head_fp,
                             keeps_records_whole=checkpoints_complete_lines,
-                            holds_unterminated_tail=holds_unterminated_tail)
+                            holds_unterminated_tail=holds_unterminated_tail,
+                            resume_candidates=resume_candidates)
                     else:
                         new_off, read, ins = await _pull_range(
                             client, path, start, size, source=source, head_fp=head_fp)

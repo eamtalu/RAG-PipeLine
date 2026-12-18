@@ -484,3 +484,173 @@ async def test_dropping_an_oversized_record_moves_the_checkpoint_even_when_nothi
     files[ACTIVE] = (A + oversized + C, 1001.0)
     await _poll(src)
     assert [data for _, _, data in await _ranges(tmp_path)] == [A, C]
+
+
+# =============================================================== review round 2 (Codex, 18 Dec)
+# --- "start from now" must still mean it after the seeded file is renamed by rotation
+async def test_a_file_seeded_then_appended_then_rotated_gives_only_what_came_after_the_seed(
+        telemetry_source, monkeypatch, tmp_path):
+    """A checkpoint belongs to a path. Renamed and grown, the file has no checkpoint under its
+    new name, and read from byte zero it would import the history the seed was there to skip."""
+    src = telemetry_source
+    files = {ACTIVE: (A, 1000.0)}
+    _patch_sftp(monkeypatch, files)
+    await _poll(src, LogSshFetchMode.seed)
+
+    files.clear()
+    files.update({ROTATED: (A + B, 1001.0), ACTIVE: (C, 1002.0)})   # appended, then rotated
+    await _poll(src)
+
+    assert [data for _, _, data in await _ranges(tmp_path, ROTATED)] == [B]
+    assert [data for _, _, data in await _ranges(tmp_path, ACTIVE)] == [C]
+    assert await _offset(src, ROTATED) == len(A + B)
+
+
+async def test_the_same_holds_for_files_large_enough_to_have_a_head_fingerprint(
+        telemetry_source, monkeypatch, tmp_path):
+    src = telemetry_source
+    monkeypatch.setattr(settings, "ssh_fingerprint_bytes", 8)
+    files = {ACTIVE: (A + B, 1000.0)}
+    _patch_sftp(monkeypatch, files)
+    await _poll(src, LogSshFetchMode.seed)
+
+    files.clear()
+    files.update({ROTATED: (A + B + C + D, 1001.0), ACTIVE: (X, 1002.0)})
+    await _poll(src)
+
+    assert [data for _, _, data in await _ranges(tmp_path, ROTATED)] == [C + D]
+    assert [data for _, _, data in await _ranges(tmp_path, ACTIVE)] == [X]
+
+
+async def test_a_small_file_seeded_then_rotated_without_growing_gives_nothing(
+        telemetry_source, monkeypatch, tmp_path):
+    src = telemetry_source
+    files = {ACTIVE: (A + B, 1000.0)}
+    _patch_sftp(monkeypatch, files)
+    await _poll(src, LogSshFetchMode.seed)
+
+    files.clear()
+    files.update({ROTATED: (A + B, 1000.0), ACTIVE: (C, 1002.0)})
+    await _poll(src)
+
+    assert await _ranges(tmp_path, ROTATED) == []
+    assert await _offset(src, ROTATED) == len(A + B)
+    again = await _poll(src)
+    assert again["files_fetched"] == 0, "the rotated copy is known now and is not looked at again"
+
+
+async def test_an_ordinary_rotation_of_a_grown_file_reads_only_its_new_tail(
+        telemetry_source, monkeypatch, tmp_path):
+    src = telemetry_source
+    files = {ACTIVE: (A + D_HALF, 1000.0)}
+    _patch_sftp(monkeypatch, files)
+    await _poll(src)                                       # A read, half of D held back
+
+    files.clear()
+    files.update({ROTATED: (A + D + B, 1001.0), ACTIVE: (C, 1002.0)})
+    await _poll(src)
+
+    assert [data for _, _, data in await _ranges(tmp_path, ROTATED)] == [D + B]
+
+
+async def test_a_file_that_does_not_begin_like_a_checkpointed_one_is_read_from_its_start(
+        telemetry_source, monkeypatch, tmp_path):
+    """The resume is only for a verified match; anything else is a new file."""
+    src = telemetry_source
+    files = {ACTIVE: (A + B, 1000.0)}
+    _patch_sftp(monkeypatch, files)
+    await _poll(src)
+
+    files.clear()
+    files.update({ROTATED: (X + Y + Z, 1001.0), ACTIVE: (C, 1002.0)})   # not A + B continued
+    await _poll(src)
+
+    assert [data for _, _, data in await _ranges(tmp_path, ROTATED)] == [X + Y + Z]
+
+
+async def test_a_file_shorter_than_the_checkpointed_one_is_never_taken_for_its_continuation(
+        telemetry_source, monkeypatch, tmp_path):
+    src = telemetry_source
+    files = {ACTIVE: (A + B + C, 1000.0)}
+    _patch_sftp(monkeypatch, files)
+    await _poll(src)
+
+    files.clear()
+    files.update({ROTATED: (A + B, 1001.0), ACTIVE: (Z, 1002.0)})       # same start, but shorter
+    await _poll(src)
+
+    assert [data for _, _, data in await _ranges(tmp_path, ROTATED)] == [A + B]
+
+
+async def test_a_full_re_read_ignores_the_resume_and_reads_from_the_start(
+        telemetry_source, monkeypatch, tmp_path):
+    src = telemetry_source
+    files = {ACTIVE: (A, 1000.0)}
+    _patch_sftp(monkeypatch, files)
+    await _poll(src, LogSshFetchMode.seed)
+
+    files.clear()
+    files.update({ROTATED: (A + B, 1001.0)})
+    await _poll(src, LogSshFetchMode.full)
+
+    assert [data for _, _, data in await _ranges(tmp_path, ROTATED)] == [A + B]
+
+
+async def test_the_match_is_checked_on_the_handle_the_bytes_are_read_from(
+        telemetry_source, monkeypatch, tmp_path):
+    """If the path is swapped between the plan and the download, the handle that is read from
+    decides: the swapped-in file does not begin like the checkpointed one, so it is read whole."""
+    src = telemetry_source
+    files = {ACTIVE: (A, 1000.0)}
+    swap = {"armed": False, "opens": 0}
+
+    def _swap_before_the_download(path):
+        if swap["armed"] and path == ROTATED:
+            swap["opens"] += 1
+            if swap["opens"] == 2:                         # 1 = the probe, 2 = the download
+                files[ROTATED] = (X + Y, 1001.0)           # same size as A + B, other content
+    _patch_sftp(monkeypatch, files, before_open=_swap_before_the_download)
+    await _poll(src, LogSshFetchMode.seed)
+
+    files.clear()
+    files.update({ROTATED: (A + B, 1001.0)})
+    swap["armed"] = True
+    await _poll(src)
+
+    assert [data for _, _, data in await _ranges(tmp_path, ROTATED)] == [X + Y]
+
+
+async def test_a_wms_source_seeded_then_rotated_is_still_read_as_before(
+        wms_source, monkeypatch, tmp_path):
+    """Pinned: the server log's rotation handling is not changed in this rollout."""
+    src = wms_source
+    files = {ACTIVE: (b"line1\n", 1000.0)}
+    _patch_sftp(monkeypatch, files)
+    await _poll(src, LogSshFetchMode.seed)
+
+    files.clear()
+    files.update({ROTATED: (b"line1\nline2\n", 1001.0)})
+    await _poll(src)
+
+    assert [data for _, _, data in await _ranges(tmp_path, ROTATED)] == [b"line1\nline2\n"]
+
+
+# --- an oversized record that is still being written when a poll ends
+async def test_an_oversized_record_spanning_two_polls_never_leaves_a_fragment(
+        telemetry_source, monkeypatch, tmp_path):
+    src = telemetry_source
+    monkeypatch.setattr(settings, "ssh_max_file_size", 16)
+    first_part = b'{"seq":2,"text":"' + b"x" * 30                  # 47 bytes, no newline yet
+    oversized = first_part + b"x" * 10 + b'"}\n'
+    files = {ACTIVE: (A + first_part, 1000.0)}
+    _patch_sftp(monkeypatch, files)
+
+    await _poll(src)
+    assert [data for _, _, data in await _ranges(tmp_path)] == [A]
+    assert await _offset(src, ACTIVE) == len(A), "the checkpoint stays at the record's start"
+
+    files[ACTIVE] = (A + oversized + C, 1001.0)
+    await _poll(src)
+
+    assert [data for _, _, data in await _ranges(tmp_path)] == [A, C]
+    assert await _offset(src, ACTIVE) == len(A + oversized + C)
