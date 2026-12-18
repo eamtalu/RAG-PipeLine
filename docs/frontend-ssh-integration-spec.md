@@ -115,6 +115,9 @@ Auto-poll is controlled **entirely from the frontend** by each source's `enabled
 - **Auth:** active-customer. Use as the **"is it reachable right now?"** button.
 - **200** → `{ "ok": true, "fingerprint": "SHA256:…", "matched_files": <int>, "sample": ["C:/logs/m3/app.log", …] }` (sample capped at 25). Pins the host fingerprint on first success.
 - **A kind that waits for its files** (`handheld_telemetry`): when the folder is missing or holds no matching file yet, the test still returns **200** with `"matched_files": 0, "sample": []` and an extra `"waiting": "<reason>"`. Show it as "connected, nothing there yet", not as an error. A folder the account may not read is still `502`.
+- **Any other kind** (the WMS server log) still answers `502` when nothing matches; the detail now says which it is: `Connected, but the folder '<dir>' does not exist` or `Connected, but no file in '<dir>' matches '<glob>'`.
+- **The test's finding is stored on the source** as `waiting_reason` (set when the test returns `waiting`, cleared when it finds a file), so a later `GET /ssh-sources` still carries it.
+- **UI rule:** run this test right after a successful create and show its result on the new row; do not block or undo the create when it fails.
 - **Errors:** `409` on host-key mismatch (server key changed vs pinned); `502` on connection/config/secret failure (detail is a human-readable reason). `404` if the source isn't the tenant's.
 
 ---
@@ -170,6 +173,8 @@ Auto-poll is controlled **entirely from the frontend** by each source's `enabled
 | `pending` | enabled, never polled yet | grey; offer **Test** |
 | `auto_disabled` | **broken** — breaker disabled it after a sustained outage (`enabled=false`, `auto_disabled_at` set) | red; show `last_error`; offer **Resume** then **Enable** |
 | `disabled` | operator-disabled (manual-only), intentional (`enabled=false`, `auto_disabled_at=null`) | grey; offer **Fetch now** / **Enable** |
+
+`waiting_reason` can also be set on a source that is not `waiting`, namely a `disabled` one whose last test found nothing yet. Show it there too. It is cleared when `host`, `port`, `remote_log_dir` or `file_glob` change.
 
 - **Live vs broken:** live ⇔ `status==="live"` (or run a `test`); broken ⇔ `status ∈ {degraded, auto_disabled}`.
 - **When to offer manual Fetch:** only when `enabled===false` (i.e. `status ∈ {disabled, auto_disabled}`). If `enabled===true`, hide/disable Fetch (the API 409s it).

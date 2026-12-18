@@ -118,6 +118,12 @@ A fifth difference is about a folder with nothing in it.
   A folder that cannot be read, a wrong password and a server that cannot be reached are failures as before.
 - A machine with no telemetry source row is never asked about telemetry at all.
 - A WMS source does not wait: nothing matched is a failure, as it always was.
+  Only its wording changed: the error says "the folder ... does not exist" or "no file in ... matches ..." where it used to say "No matches found".
+- The hint stays on the row (`waiting_reason`).
+  A connection test stores it too, so a row with auto-poll off, which is never polled, shows the hint of its last test.
+  It is cleared by a poll or test that finds a file, by a failure, and when the host, folder or pattern of the row is changed.
+- The dialog runs the connection test right after a server is added, so a mistyped folder shows on the new row at once.
+  The server is saved either way.
 
 "Start from now" (seed) stops at the last complete line and stores the content check, so it still holds after the file rotates.
 

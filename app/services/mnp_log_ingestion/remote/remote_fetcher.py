@@ -671,22 +671,25 @@ async def _pull_range(client, remote_path: str, start: int, size: int, *,
 async def _matches_or_wait(client, source: LogSshSource, pattern: str) -> list:
     """The paths the pattern matches; for a kind that waits, "nothing yet" raises WaitingForFiles.
 
-    (WMS source, nothing matches) -> the library's error, a failure as always ; (telemetry
+    (WMS source, nothing matches) -> a failure as always, saying what is missing ; (telemetry
     source, folder missing or empty) -> raises WaitingForFiles ; (telemetry source, folder not
     readable) -> the permission error, a failure.
     """
     waits = log_formats.traits_of(source.log_format).waits_for_its_files
     try:
         matches = await ssh_client.op(client.glob(pattern), "glob")
+        if matches or not waits:
+            return matches
     except ssh_client.NOTHING_MATCHED:
-        if not waits:
-            raise
-        matches = []
-    if matches or not waits:
-        return matches
+        pass
     # The library gives one answer for a missing folder, an empty one and a denied one, so the
     # server is asked again; only true absence comes back as a reason, a fault raises.
-    raise WaitingForFiles(await ssh_client.reason_nothing_is_there_yet(client, source))
+    reason = await ssh_client.reason_nothing_is_there_yet(client, source)
+    if waits:
+        raise WaitingForFiles(reason)
+    # A kind that does not wait fails as it always did; only the words changed, from the
+    # library's "No matches found" to which of the two it is.
+    raise ssh_client.SshConnectionError(f"Nothing to fetch: {ssh_client.as_a_fault(reason)}")
 
 
 async def _list(client, source: LogSshSource) -> list[tuple[str, int, float]]:

@@ -13,6 +13,9 @@ appears.
   on the first poll that finds a file.
 - A folder that cannot be read, and any connection problem, is still a failure.
 - The WMS server log keeps its behaviour: nothing matched is a failure, as it always was.
+  Only its wording is clearer: the error says whether the folder is missing or holds no file.
+- The hint is kept on the row: a connection test stores it too, a row with auto-poll off still
+  shows it, and it goes when the folder or pattern of the row is changed.
 """
 
 import uuid
@@ -23,11 +26,13 @@ import pytest
 from sqlalchemy import delete, select
 
 from app.settings import settings
-from app.api.v1.log_sources import _status, _to_out
+from app.api.v1 import log_sources as sources_api  # not by name: pytest would collect test_*
+from app.api.v1.log_sources import SshSourceUpdate, _status, _to_out, update_ssh_source
 from app.config.database import async_session
 from app.persistence.models.log_source_object import LogSourceObject
 from app.persistence.models.log_ssh_fetch_run import LogSshFetchMode
 from app.persistence.models.log_ssh_source import LogSshSource
+from app.persistence.repositories.log_ssh_source_repository import LogSshSourceRepository
 from app.services.mnp_log_ingestion.remote import remote_fetcher, ssh_client
 from app.services.source_ingestion import log_formats
 
@@ -238,16 +243,33 @@ async def test_files_that_are_listed_but_do_not_match_through_glob_are_a_failure
 
 
 # =============================================================== the WMS log is as it was
-async def test_a_wms_row_with_nothing_to_match_fails_as_it_always_did(wms_row, monkeypatch):
-    _serve(monkeypatch, {}, folder="missing")
+@pytest.mark.parametrize("folder, files, says", [
+    ("missing", {}, f"the folder {FOLDER!r} does not exist"),
+    ("readable", {}, f"no file in {FOLDER!r} matches 'TelemetryLog.txt*'"),
+    ("denied", {ACTIVE: (b"line\n", 1000.0)}, "Permission denied"),
+])
+async def test_a_wms_row_with_nothing_to_match_still_fails_and_says_which_it_is(
+        wms_row, monkeypatch, folder, files, says):
+    _serve(monkeypatch, files, folder=folder)
 
     agg = await _poll()
 
     assert agg.get("waiting", []) == []
-    assert "No matches found" in agg["errors"][0]["error"]
+    assert says in agg["errors"][0]["error"] and "yet" not in agg["errors"][0]["error"]
     row = await _row(wms_row)
     assert row.consecutive_failures == 1 and row.waiting_reason is None
-    assert _status(row) == "degraded"
+    assert says in row.last_error and _status(row) == "degraded"
+
+
+async def test_a_wms_row_is_still_switched_off_after_ten_polls_of_a_missing_folder(
+        wms_row, monkeypatch):
+    _serve(monkeypatch, {}, folder="missing")
+
+    for _ in range(settings.ssh_auto_disable_after_failures):
+        await _poll()
+
+    row = await _row(wms_row)
+    assert row.enabled is False and row.auto_disabled_at is not None
 
 
 # =============================================================== the test button
@@ -272,5 +294,52 @@ async def test_the_test_button_still_fails_for_a_wms_row_with_nothing_to_match(
         yield _ServerLikeTheRealOne({}, "missing"), "SHA256:fakefingerprint"
     monkeypatch.setattr(ssh_client, "sftp", fake_sftp)
 
-    with pytest.raises(ssh_client.SshConnectionError, match="No matches found"):
+    with pytest.raises(ssh_client.SshConnectionError, match="does not exist") as refused:
         await ssh_client.test_connection(await _row(wms_row))
+    assert FOLDER in str(refused.value) and "yet" not in str(refused.value)
+
+
+# =============================================================== the hint stays on the row
+async def _press_test(source_id) -> dict:
+    async with async_session() as s:
+        return await sources_api.test_ssh_source(source_id, customer=CC, repo=LogSshSourceRepository(s))
+
+
+async def test_a_test_of_a_row_with_auto_poll_off_leaves_its_hint_on_the_row(
+        telemetry_row, monkeypatch):
+    async with async_session() as s:
+        row = await s.get(LogSshSource, telemetry_row)
+        row.enabled = False
+        await s.commit()
+
+    @asynccontextmanager
+    async def nothing_there(source):
+        yield _ServerLikeTheRealOne({}, "missing"), "SHA256:fakefingerprint"
+    monkeypatch.setattr(ssh_client, "sftp", nothing_there)
+    assert "does not exist yet" in (await _press_test(telemetry_row))["waiting"]
+
+    out = _to_out(await _row(telemetry_row))
+    assert out["status"] == "disabled", "the row is off, and that is still what it says"
+    assert "does not exist yet" in out["waiting_reason"], "but the hint is there to read"
+
+    @asynccontextmanager
+    async def file_arrived(source):
+        yield (_ServerLikeTheRealOne({ACTIVE: (b'{"seq":1}\n', 1000.0)}, "readable"),
+               "SHA256:fakefingerprint")
+    monkeypatch.setattr(ssh_client, "sftp", file_arrived)
+    assert (await _press_test(telemetry_row))["matched_files"] == 1
+    assert (await _row(telemetry_row)).waiting_reason is None, "a test that finds a file ends it"
+
+
+async def test_changing_the_folder_of_a_row_drops_the_hint_about_the_old_one(
+        telemetry_row, monkeypatch):
+    _serve(monkeypatch, {}, folder="missing")
+    await _poll()
+    assert (await _row(telemetry_row)).waiting_reason
+
+    async with async_session() as s:
+        out = await update_ssh_source(
+            telemetry_row, SshSourceUpdate(remote_log_dir="C:/logs/Telemetry2"),
+            customer=CC, repo=LogSshSourceRepository(s))
+
+    assert out["waiting_reason"] is None

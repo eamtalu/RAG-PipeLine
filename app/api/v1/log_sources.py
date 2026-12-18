@@ -224,6 +224,9 @@ async def update_ssh_source(source_id: uuid.UUID, body: SshSourceUpdate,
         _encrypt_auth(values, key_path=key_path, key_pem=key_pem, passphrase=passphrase)
     if any(k in fields for k in ("host", "port", "username")):
         values["host_key_fingerprint"] = None  # re-pin on next connect
+    # A hint about what was not there describes the old place; the next test or poll says anew.
+    if any(k in fields for k in ("host", "port", "remote_log_dir", "file_glob")):
+        values["waiting_reason"] = None
     # Re-enabling arms the circuit breaker afresh: clear the failure counter and the auto-disable
     # marker so a source resumed after an outage starts clean (see design doc §4.5).
     if fields.get("enabled") is True:
@@ -254,8 +257,13 @@ async def test_ssh_source(source_id: uuid.UUID, customer: str = Depends(get_acti
         raise HTTPException(409, detail=str(exc))
     except (ssh_client.SshConnectionError, ssh_client.SshConfigError, secrets.SecretsError) as exc:
         raise HTTPException(502, detail=str(exc))
+    # The test's finding stays on the row, so it can be read later without testing again: the
+    # hint of a kind that waits, or nothing once a file was found. A row with auto-poll off
+    # is never polled, so this is the only way it gets one.
+    found = {"waiting_reason": result.get("waiting")}
     if not src.host_key_fingerprint and result.get("fingerprint"):
-        await repo.update(src, host_key_fingerprint=result["fingerprint"])
+        found["host_key_fingerprint"] = result["fingerprint"]
+    await repo.update(src, **found)
     return {"ok": True, **result}
 
 

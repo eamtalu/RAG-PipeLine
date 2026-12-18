@@ -161,6 +161,17 @@ async def reason_nothing_is_there_yet(client, source: LogSshSource) -> str:
     return f"no file in {folder!r} matches {source.file_glob!r} yet"
 
 
+def as_a_fault(reason: str) -> str:
+    """The same finding worded for a kind that does not wait: it is wrong now, not "not yet".
+
+    >>> as_a_fault("the folder 'C:/logs' does not exist yet")
+    "the folder 'C:/logs' does not exist"
+    >>> as_a_fault("no file in 'C:/logs' matches '*.log' yet")
+    "no file in 'C:/logs' matches '*.log'"
+    """
+    return reason.removesuffix(" yet")
+
+
 async def test_connection(source: LogSshSource) -> dict:
     """Connect, open SFTP, and list the remote dir — used by POST /logs/ssh-source/test. Returns the
     server fingerprint (to pin) and a sample of the matched files; raises SshConnectionError on
@@ -169,19 +180,19 @@ async def test_connection(source: LogSshSource) -> dict:
         try:
             pattern = f"{source.remote_log_dir.rstrip('/')}/{source.file_glob}"
             matches = await client.glob(pattern)
-        except NOTHING_MATCHED as exc:
-            # A kind that waits for its files: connected and nothing there yet is a good test.
-            if not log_formats.traits_of(source.log_format).waits_for_its_files:
-                raise SshConnectionError(
-                    f"Connected, but listing {source.remote_log_dir!r} failed: {exc}"
-                ) from exc
+        except NOTHING_MATCHED:
+            # The library's "No matches found" does not say what is missing, so ask.
             try:
-                waiting = await reason_nothing_is_there_yet(client, source)
+                reason = await reason_nothing_is_there_yet(client, source)
             except (OSError, asyncssh.Error) as fault:
                 raise SshConnectionError(
                     f"Connected, but listing {source.remote_log_dir!r} failed: {fault}"
                 ) from fault
-            return {"fingerprint": fp, "matched_files": 0, "sample": [], "waiting": waiting}
+            # A kind that waits for its files: connected and nothing there yet is a good test.
+            # Any other kind fails as it always did, now saying which of the two it is.
+            if not log_formats.traits_of(source.log_format).waits_for_its_files:
+                raise SshConnectionError(f"Connected, but {as_a_fault(reason)}")
+            return {"fingerprint": fp, "matched_files": 0, "sample": [], "waiting": reason}
         except (OSError, asyncssh.Error) as exc:
             raise SshConnectionError(
                 f"Connected, but listing {source.remote_log_dir!r} failed: {exc}"
