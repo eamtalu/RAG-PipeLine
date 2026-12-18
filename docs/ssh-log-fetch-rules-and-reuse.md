@@ -255,7 +255,7 @@ What a second route would need first:
 - The fetch file split by job, so the read plan and the checkpoints can be used without the transport.
 
 The stand-in server used by the tests already has that shape, so this is a move of code, not a redesign.
-It was deliberately not done in this rollout; see section 12.
+It was deliberately not done in this rollout; see section 13.
 
 ## 11. Managing, scaling and resilience: what to consider
 
@@ -264,7 +264,7 @@ Known limits of the design as it stands, each with the sign that it has been rea
 | Limit | Why | Sign | What to do |
 | --- | --- | --- | --- |
 | Rows of one data space are polled one after another | One loop per data space | The time between two polls of a row grows past its interval | Poll rows of different machines in parallel; keep one connection per machine. |
-| One parse loop for everything | Kept simple on purpose | Waiting ranges stay high; the fetcher reports "backlog exceeds" | Several parse workers (the claim is already safe for it), or a claim priority per kind. |
+| One parse loop for everything | Kept simple on purpose | Waiting ranges stay high; the fetcher reports "backlog exceeds". Measured: a WMS range waited 70 seconds behind a telemetry backfill (section 12) | A claim priority per kind and smaller telemetry ranges (section 12), or several parse workers (the claim is already safe for it). |
 | One queue limit per data space, for all kinds | Kept as it was | A backfill of one kind pauses the other | A limit per kind. |
 | Polls are fixed-interval | Simple | A failing server is asked every interval until it is switched off | A growing delay per failing row before the switch-off. |
 | A row is switched off after 10 failures and stays off | No retry storm, no surprise backfill | A row found off days later | An alert when a row is switched off; today it is only visible in the dialog. |
@@ -272,7 +272,7 @@ Known limits of the design as it stands, each with the sign that it has been rea
 | Status is visible only in the dialog and the logs | No metrics yet | Problems are found by looking | Export per row: last success age, failure count, bytes fetched, queue age. |
 | The poller, the parser and the web tier share one database | One Postgres | Slow inserts slow everything | Watch insert time during backfills; batch sizes are settings. |
 | Telemetry time is the device's clock | The line has no other | Time ranges are off by minutes | Use the server's clock from the reply where there is one. |
-| The fetcher has no transport interface | Section 10.3 | A new route needs fetcher edits | The restructuring in section 12. |
+| The fetcher has no transport interface | Section 10.3 | A new route needs fetcher edits | The restructuring in section 13. |
 
 Practices to keep when changing this code:
 
@@ -285,9 +285,75 @@ Practices to keep when changing this code:
 - A change to fetching is checked against a real WMS log: the same entries and the same transactions before and after.
 - The test stand-in must answer as the real library does. One test double that returned an empty list where the library raises hid a bug for a day.
 
-Not yet verified anywhere but a developer machine, as of this writing: the six migrations, the behaviour against a real Windows SSH server (error wording, permissions), and WMS delay during a telemetry backfill.
+The first run on a real server is recorded in section 12.
+Still not verified there: a folder the service account may not read, a file that is refused, and a source that waits for a folder that does not exist yet; these are covered by tests against a stand-in server only.
 
-## 12. Known debt
+## 12. Measured on the first trial (18 Dec 2026)
+
+The first run on a real server, with telemetry switched on for one test machine in one test data space.
+Kept here as the reference for the decisions that were taken from it.
+
+### What was run
+
+- Four existing telemetry files of one machine, 17.7 MB together, were read in full three times.
+- Stored: 32,480 events over 38 days, 595 sessions, 53 handhelds, 43 people.
+- Fetching the 17.7 MB took 3 to 4 seconds; parsing and storing took about 75 seconds, one file after another, about 20 seconds for a 5 MB file.
+
+### The four checks
+
+| Check | Result | What was seen |
+| --- | --- | --- |
+| The WMS server log works on the new code | passed | 28 WMS ranges in half an hour, no retry, stored within 0.7 to 2.6 seconds. |
+| WMS delay during a telemetry backfill | one part failed | See below. |
+| A replay is harmless | passed | Three full reads; counts and content fingerprints of events and sessions identical. |
+| Each source shows one WMS server | open | 5 of 595 sessions pointed at another server. See below. |
+
+### WMS waited behind the telemetry backfill - accepted, not fixed
+
+The agreed marks were: 95 in 100 WMS ranges stored within 10 seconds while telemetry backfills, none over 5 minutes, and no WMS source paused by a full queue.
+Before the trial the server stored 95 in 100 WMS ranges within 2.8 seconds, and the longest in seven days took 67 seconds.
+
+- Two WMS ranges of another data space were fetched ten seconds after a telemetry backfill started and were stored 69.6 and 70.2 seconds later.
+  So the first mark failed during the backfill; the other two held.
+- Outside a backfill every WMS range was stored within 2.6 seconds, as before.
+- The cause is the one parse loop: it takes the oldest waiting range, whatever its kind and whatever its data space, so one busy data space delays all others.
+- It happens once per machine, when its old telemetry files are first read: about 20 seconds per 5 MB file.
+  Starting a source "from now" avoids it, because nothing old is read.
+- No data was lost and no source was paused; it was a delay.
+
+The owner accepted this on 18 Dec 2026 and chose not to change the code.
+If it is to be fixed later, two changes together bring the wait down to a few seconds:
+
+1. The parse worker claims WMS ranges before telemetry ranges (oldest first inside each kind), so a WMS range waits for at most the one range in progress.
+2. A large telemetry file is queued as several smaller ranges, cut at line ends, so that "the one range in progress" is short.
+
+The first alone would bring the worst case from about 75 seconds to about 20.
+Until then: read the history of a machine outside the hours when fresh WMS data matters, or start it "from now".
+
+### A folder can hold sessions of another server
+
+- In the folder of the test machine, 5 of 595 sessions pointed at another server address, and 4 of their 5 request ids were found in the WMS transactions of the live data space.
+  A control showed the opposite for the normal sessions: 2,684 request ids, all found in the test data space and none in the live one.
+- They were two handhelds being set up: their only calls were "check this server" on the setup screen, with nobody signed in.
+- So the rule "a folder holds only its own server's sessions" is not strictly true, and a line does not say which environment it belongs to.
+- Decision: store everything and mark such a session (`handheld_sessions.is_on_other_server`), so a count can leave it out.
+  Dropping them was considered and rejected: a server that is renamed, or a first file that starts with the odd sessions, would lose real data without a trace.
+  Naming the expected server on the source row was considered and not chosen.
+
+### An app start without a handheld name
+
+- On 27 of 594 sessions the first line, the app start, came with an empty handheld name and number 0: the app does not know its own name at that moment.
+  They were refused, so those sessions had no server, model or build.
+- Fixed the same day: an empty name is "not known yet" and the line is stored; the session takes its name from its latest line that has one.
+- After the fix one session of 595 has no handheld (the app wrote only its start line) and one has no server (its start line is not in the files that were read).
+
+### Other things the trial showed
+
+- The fetch rules had only been tested against a stand-in server; the real Windows SSH server behaved as expected for listing, reading and the connection test.
+- One line of 32,481 could not be read: a network call cut off in the middle of a file.
+- The auto-poll summary in the web app showed a failing source only while it was still switched on; it now also shows one that was switched off by repeated failures.
+
+## 13. Known debt
 
 - `remote_fetcher.py` is about 1,440 lines and does seven jobs; its main function is about 180 lines.
   The behaviour is tested and correct, but a change to one rule means reading all of it.

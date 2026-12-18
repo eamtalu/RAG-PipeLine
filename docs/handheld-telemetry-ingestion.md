@@ -264,6 +264,9 @@ A range that begins with anything else, for example in the middle of a WMS entry
 
 ## Checks before a live source is enabled
 
+The first run of these checks on a real server, and what was decided from it, is in [`ssh-log-fetch-rules-and-reuse.md`](ssh-log-fetch-rules-and-reuse.md), section 12.
+In short: a backfill of old telemetry files delays WMS data by about a minute once per machine (accepted, with the fix written down), and a folder can hold a few sessions of another server (stored and marked).
+
 - The WMS server log stores the same entries and transactions as before.
 - WMS fetch-to-parse lag stays acceptable during a telemetry backfill (the parse queue and the backlog limit are shared).
 - A half-written line, a rotation and a full re-read lose no event and change no count.
