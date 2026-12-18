@@ -10,6 +10,7 @@ Used by the handheld telemetry ingestor.
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -27,6 +28,12 @@ _INT64_MAX = 2 ** 63 - 1
 #: Digits a person would call a number. `str.isdigit` also accepts "²" and "٣", which `int`
 #: refuses or reads as something the sender did not mean; 18 digits always fit the conversion.
 _PLAIN_INTEGER = re.compile(r"^-?[0-9]{1,18}$")
+
+#: Characters PostgreSQL refuses in text and in JSONB: a NUL, and a surrogate that has no partner
+#: (JSON decoding joins a real pair into one character, so any surrogate still present is alone).
+_UNSTORABLE_CHARACTERS = re.compile("[\x00\ud800-\udfff]")
+#: What each of them is replaced by, so the rest of the text is kept.
+_REPLACEMENT_CHARACTER = "\ufffd"
 
 #: The envelope keys this parser understands. Any other top-level key is kept in `attrs`.
 _ENVELOPE_KEYS = frozenset({
@@ -212,18 +219,77 @@ def _attrs_of(record: dict) -> dict[str, Any]:
     return attrs
 
 
-def _load_object(line: str) -> dict:
-    """The JSON object a line holds; refuses anything else with the reason."""
+def _refuse_constant(name: str) -> float:
+    """Refuses NaN, Infinity and -Infinity, which Python reads although they are not JSON."""
+    raise _Unreadable("not valid JSON")
+
+
+def _finite_number(digits: str) -> float:
+    """A JSON number as a float; refuses one too large to be anything but infinity.
+
+    >>> _finite_number("1.5"), _finite_number("1e308")
+    (1.5, 1e+308)
+    >>> try:
+    ...     _finite_number("1e309")
+    ... except ValueError as refused:
+    ...     print(refused)
+    number outside what can be stored
+    """
+    number = float(digits)
+    if math.isinf(number):
+        raise _Unreadable("number outside what can be stored")
+    return number
+
+
+def _storable_text(text: str) -> str:
+    r"""The text with every character the database refuses replaced by U+FFFD.
+
+    >>> _storable_text("a\x00b") == "a\ufffdb", _storable_text("plain")
+    (True, 'plain')
+    """
+    return _UNSTORABLE_CHARACTERS.sub(_REPLACEMENT_CHARACTER, text)
+
+
+def _storable(value: Any) -> Any:
+    r"""A decoded JSON value with every text and key in it made storable, at any depth.
+
+    >>> _storable({"k\x00": ["a\x00", 1, None, {"x": True}]}) == {
+    ...     "k\ufffd": ["a\ufffd", 1, None, {"x": True}]}
+    True
+    """
+    if isinstance(value, str):
+        return _storable_text(value)
+    if isinstance(value, list):
+        return [_storable(item) for item in value]
+    if isinstance(value, dict):
+        return {_storable_text(key): _storable(item) for key, item in value.items()}
+    return value
+
+
+def _load_object(line: str) -> tuple[dict, bool]:
+    """The JSON object a line holds, storable, and whether any character had to be replaced.
+
+    (line with plain text) -> (record, False) ; (line with an escaped NUL) -> (cleaned, True)
+    Refuses anything that is not one JSON object of finite numbers, with the reason.
+    """
     try:
-        record = json.loads(line)
+        record = json.loads(line, parse_constant=_refuse_constant, parse_float=_finite_number)
+    except _Unreadable:
+        raise
     except ValueError:
         raise _Unreadable("not valid JSON") from None
     if not isinstance(record, dict):
         raise _Unreadable("not a JSON object")
-    return record
+    # A NUL or a lone surrogate can only come from a \u escape, so a line without one is clean
+    # and the walk over every value is skipped for it.
+    if "\\u" not in line:
+        return record, False
+    cleaned = _storable(record)
+    return cleaned, cleaned != record
 
 
-def _build_event(record: dict, line_number: int) -> HandheldEvent:
+def _build_event(record: dict, line_number: int, *,
+                 has_replaced_characters: bool = False) -> HandheldEvent:
     """A typed event from a decoded line; raises `_Unreadable` when its identity is missing."""
     # Step 1: Read the fields a row cannot exist without first, so that a line with no session,
     # sequence, handheld, event or time is rejected by name before anything else is looked at.
@@ -236,6 +302,8 @@ def _build_event(record: dict, line_number: int) -> HandheldEvent:
     # Step 2: Lift the countable fields out of attrs leniently, because a wrong type in one of
     # them must leave that one field empty, not cost the whole line; attrs keeps the original.
     attrs = _attrs_of(record)
+    if has_replaced_characters:
+        attrs["_replaced_characters"] = True  # so a reader knows the text is not as it was sent
     is_conn_reused = attrs.get("conn_reused")
     return HandheldEvent(
         line_number=line_number,
@@ -272,8 +340,9 @@ def _build_event(record: dict, line_number: int) -> HandheldEvent:
 
 
 def _capped(text: str) -> str:
-    """The text cut to `MAX_REJECTED_TEXT_BYTES` of UTF-8, never in the middle of a character."""
-    return text.encode("utf-8")[:MAX_REJECTED_TEXT_BYTES].decode("utf-8", errors="ignore")
+    """The text made storable and cut to `MAX_REJECTED_TEXT_BYTES`, never inside a character."""
+    storable = _storable_text(text).encode("utf-8")
+    return storable[:MAX_REJECTED_TEXT_BYTES].decode("utf-8", errors="ignore")
 
 
 def parse_line(line: str, line_number: int) -> HandheldEvent | RejectedLine:
@@ -286,7 +355,8 @@ def parse_line(line: str, line_number: int) -> HandheldEvent | RejectedLine:
     RejectedLine(line_number=5, reason='not valid JSON', raw_text='{"ts":"2026-12-18T10:20:34')
     """
     try:
-        return _build_event(_load_object(line), line_number)
+        record, has_replaced_characters = _load_object(line)
+        return _build_event(record, line_number, has_replaced_characters=has_replaced_characters)
     except _Unreadable as refused:
         return RejectedLine(line_number=line_number, reason=str(refused), raw_text=_capped(line))
     except Exception as fault:  # noqa: BLE001 - one line must never cost the range around it

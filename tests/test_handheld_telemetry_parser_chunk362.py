@@ -287,13 +287,113 @@ def test_a_fault_nobody_foresaw_still_rejects_only_its_own_line(monkeypatch):
     """The last line of defence: whatever a line does to the code, the range goes on."""
     real = parser._build_event
 
-    def _explode_on_seq_1(record, line_number):
+    def _explode_on_seq_1(record, line_number, **options):
         if record.get("seq") == 1:
             raise ZeroDivisionError("something nobody foresaw")
-        return real(record, line_number)
+        return real(record, line_number, **options)
     monkeypatch.setattr(parser, "_build_event", _explode_on_seq_1)
 
     parsed = _good_after(_line(seq=1))
 
     assert [(r.line_number, r.reason) for r in parsed.rejected] == [
         (1, "unreadable line (ZeroDivisionError)")]
+
+
+# =============================================================== values the database refuses
+# PostgreSQL refuses NaN and Infinity in JSONB, a NUL in JSONB and in text, and text that is not
+# valid UTF-8 (an unpaired surrogate). Python's JSON decoder accepts all of them, so the parser is
+# where they stop: per line, before anything is batched for an insert.
+def _storable_in_postgres(event: HandheldEvent) -> None:
+    as_json = json.dumps(event.attrs, allow_nan=False)        # raises on NaN / Infinity
+    as_json.encode("utf-8")                                    # raises on an unpaired surrogate
+    assert "\\u0000" not in as_json and "\x00" not in as_json
+    for value in (event.user_name, event.warehouse, event.transaction_name, event.event_raw,
+                  event.session_id, event.device_name, event.req_id, event.path, event.exception):
+        if value is not None:
+            assert "\x00" not in value
+            value.encode("utf-8")
+
+
+def _raw(attrs_json: str, user_json: str = '"JSMITH"', seq: int = 1) -> str:
+    """A line written by hand, for values `json.dumps` would refuse to write itself."""
+    return ('{"ts":"2026-12-16T11:47:59.202Z","level":"INFO","event":"net.call","seq":%d,'
+            '"session":"s-1","device_number":1,"device_name":"DEV0001","user":%s,"attrs":%s}'
+            % (seq, user_json, attrs_json))
+
+
+def test_numbers_that_are_not_finite_reject_only_their_own_line():
+    """1e309 matters most: it is valid JSON text, and Python reads it as infinity."""
+    for odd, reason in (("NaN", "not valid JSON"), ("Infinity", "not valid JSON"),
+                        ("-Infinity", "not valid JSON"),
+                        ("1e309", "number outside what can be stored"),
+                        ("-1e309", "number outside what can be stored")):
+        parsed = _good_after(_raw('{"x":%s}' % odd))
+        assert [(r.line_number, r.reason) for r in parsed.rejected] == [(1, reason)], odd
+    nested = _good_after(_raw('{"deep":{"list":[1,{"x":1e309}]}}'))
+    assert [r.reason for r in nested.rejected] == ["number outside what can be stored"]
+
+
+def test_an_ordinary_large_or_small_number_is_still_read():
+    event = parser.parse_line(_raw('{"big":1e308,"small":1e-320,"n":-0.0}'), 1)
+
+    assert isinstance(event, HandheldEvent)
+    assert event.attrs["big"] == 1e308
+    _storable_in_postgres(event)
+
+
+def test_a_nul_inside_text_is_replaced_and_the_event_is_kept_and_marked():
+    event = parser.parse_line(_raw('{"message":"a\\u0000b","stack":["x\\u0000"]}',
+                                   user_json='"JS\\u0000MITH"'), 1)
+
+    assert isinstance(event, HandheldEvent)
+    assert event.attrs["message"] == "a\ufffdb" and event.attrs["stack"] == ["x\ufffd"]
+    assert event.user_name == "JS\ufffdMITH"
+    assert event.attrs["_replaced_characters"] is True
+    _storable_in_postgres(event)
+
+
+def test_an_unpaired_surrogate_is_replaced_and_a_real_pair_is_left_alone():
+    broken = parser.parse_line(_raw('{"message":"half \\ud83d pair"}'), 1)
+    whole = parser.parse_line(_raw('{"message":"smile \\ud83d\\ude00"}'), 1)
+
+    assert broken.attrs["message"] == "half \ufffd pair"
+    assert broken.attrs["_replaced_characters"] is True
+    assert whole.attrs["message"] == "smile \U0001F600"
+    assert "_replaced_characters" not in whole.attrs
+    _storable_in_postgres(broken)
+    _storable_in_postgres(whole)
+
+
+def test_a_key_the_database_would_refuse_is_cleaned_too():
+    event = parser.parse_line(_raw('{"bad\\u0000key":1}'), 1)
+
+    assert event.attrs["bad\ufffdkey"] == 1
+    _storable_in_postgres(event)
+
+
+def test_an_ordinary_line_is_not_marked():
+    assert "_replaced_characters" not in parser.parse_line(_line(), 1).attrs
+
+
+def test_the_kept_text_of_a_rejected_line_is_storable_too():
+    rejected = parser.parse_line('{"half\x00 line \udcff', 1)
+
+    assert isinstance(rejected, RejectedLine)
+    assert "\x00" not in rejected.raw_text
+    rejected.raw_text.encode("utf-8")
+    assert rejected.raw_text.startswith('{"half\ufffd line')
+
+
+def test_whatever_a_line_holds_what_comes_out_is_storable():
+    nasty = [_raw('{"x":"\\u0000"}'), _raw('{"x":"\\udfff\\ud800"}'), _raw('{"x":NaN}'),
+             _raw('{"x":1e309}'), _raw('{"x":"ok"}', user_json='"\\ud800"'),
+             _raw('{"\\u0000":{"\\ud800":["\\u0000",null,true,1.5]}}')]
+
+    parsed = parser.parse_range("\n".join(nasty) + "\n" + _line(seq=99) + "\n")
+
+    assert len(parsed.events) + len(parsed.rejected) == len(nasty) + 1, "no line may vanish"
+    assert parsed.events[-1].seq == 99
+    for event in parsed.events:
+        _storable_in_postgres(event)
+    for rejected in parsed.rejected:
+        rejected.raw_text.encode("utf-8")
