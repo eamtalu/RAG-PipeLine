@@ -160,6 +160,7 @@ async def _queue_and_checkpoint(source: LogSshSource, remote_path: str, *, size:
             source_id=source.id,
             source_name=source.name,
             remote_path=remote_path,
+            log_format=source.log_format,
             start_offset=start_offset,
             end_offset=end_offset,
             observed_size=size,

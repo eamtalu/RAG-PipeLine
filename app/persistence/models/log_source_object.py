@@ -38,6 +38,7 @@ from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.config.database import Base
+from app.persistence.models.log_ssh_source import WMS_SERVER_LOG_FORMAT
 
 
 class SourceObjectStatus:
@@ -91,6 +92,12 @@ class LogSourceObject(Base):
     source_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)  # soft, no FK
     source_name: Mapped[str] = mapped_column(String(255))
     remote_path: Mapped[str] = mapped_column(String(1024))
+    # The log kind of the source at the moment the range was queued (chunk 361). Copied here, not
+    # looked up, for the same reason as source_name: the range must stay readable after its source
+    # is deleted. The database default makes a row queued by older code a WMS server-log row.
+    log_format: Mapped[str] = mapped_column(
+        String(32), default=WMS_SERVER_LOG_FORMAT, server_default=WMS_SERVER_LOG_FORMAT,
+        nullable=False)
     start_offset: Mapped[int] = mapped_column(BigInteger, default=0)
     end_offset: Mapped[int] = mapped_column(BigInteger)
     observed_size: Mapped[int | None] = mapped_column(BigInteger, nullable=True)

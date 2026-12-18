@@ -19,6 +19,10 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.config.database import Base
 
+#: The log kind of every source that existed before kinds did: the WMS server log. It is the
+#: database default of `log_ssh_sources.log_format` and of `log_source_objects.log_format`.
+WMS_SERVER_LOG_FORMAT = "m3_dotnet"
+
 
 # Entity
 class LogSshSource(Base):
@@ -51,6 +55,13 @@ class LogSshSource(Base):
     # remote path is POSIX-style over SFTP even on Windows OpenSSH, e.g. "C:/logs/m3".
     remote_log_dir: Mapped[str] = mapped_column(String(1024))
     file_glob: Mapped[str] = mapped_column(String(255), default="*.log")
+    # The kind of log this folder holds, which decides the ingestor that reads its ranges
+    # (services/source_ingestion/ingestors.py). Set when the source is created and never changed:
+    # the checkpoints of a source describe bytes read as this kind, so a different kind is a new
+    # source with a fresh checkpoint.
+    log_format: Mapped[str] = mapped_column(
+        String(32), default=WMS_SERVER_LOG_FORMAT, server_default=WMS_SERVER_LOG_FORMAT,
+        nullable=False)
 
     # --- poller ---
     enabled: Mapped[bool] = mapped_column(Boolean, default=False)  # drives the background poller

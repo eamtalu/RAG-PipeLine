@@ -466,6 +466,7 @@ erDiagram
         text private_key_enc
         string remote_log_dir
         string file_glob
+        string log_format "kind of log in the folder; default m3_dotnet; fixed once created"
         bool enabled
         float poll_interval_seconds
         datetime last_ok_at
@@ -537,6 +538,7 @@ erDiagram
         uuid source_id "soft -> log_ssh_sources.id (no FK)"
         string source_name "denormalized; survives a source rename/delete"
         string remote_path
+        string log_format "copy of the source's kind; picks the ingestor"
         bigint start_offset
         bigint end_offset
         bigint observed_size
