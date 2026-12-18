@@ -14,6 +14,10 @@ summary from events that lack the other's change. After a batch the sessions tha
 are recomputed from what is left, a session with nothing left is removed, and the same for the
 handhelds of those sessions, so the summaries never count an event that is gone. Refused lines
 are pruned by their own `created_at`.
+
+A pass has a fixed number of batches and the data spaces share them in turns, one batch each,
+and the next pass starts after the data space that was served last. Otherwise the first name
+in the list would spend every pass while it has a backlog and the others would never be pruned.
 """
 
 from __future__ import annotations
@@ -51,6 +55,27 @@ _DELETE_REJECTED_LINES = text("""
     WHERE id IN (SELECT id FROM source_rejected_lines WHERE created_at < :cutoff
                  LIMIT :batch_rows)
 """)
+
+
+# The data space that got the last batch, so the next pass starts after it. It lives in the
+# one partition worker process; after a restart the turns simply start from the first name.
+_served_last: str | None = None
+
+
+def _in_turn_order(customer_codes: list[str], served_last: str | None) -> list[str]:
+    """The data spaces by name, starting after the one that was served last.
+
+    >>> _in_turn_order(["tmp-test", "tmp-live", "acme"], "tmp-live")
+    ['tmp-test', 'acme', 'tmp-live']
+    >>> _in_turn_order(["tmp-test", "tmp-live"], None)
+    ['tmp-live', 'tmp-test']
+    >>> _in_turn_order(["tmp-test", "acme"], "tmp-live")
+    ['tmp-test', 'acme']
+    """
+    by_name = sorted(customer_codes)
+    if served_last is None:
+        return by_name
+    return ([c for c in by_name if c > served_last] + [c for c in by_name if c <= served_last])
 
 
 async def _data_spaces_with_expired_events(cutoff: datetime) -> list[str]:
@@ -103,6 +128,33 @@ async def _prune_rejected_lines_batch(cutoff: datetime) -> int:
     return deleted or 0
 
 
+async def _prune_events_in_turns(cutoff: datetime, pruned: dict[str, int]) -> None:
+    """Spend one pass's batches on the data spaces in turns, adding what was removed to `pruned`.
+
+    (tmp-live and tmp-test both with a backlog, 2 batches) -> one batch each ; (3 data spaces,
+    2 batches) -> two are served, and the next pass starts with the third.
+    """
+    global _served_last
+    # Step 1: Start after the data space served last, otherwise with more data spaces than
+    # batches the same first names would be served on every pass.
+    waiting = _in_turn_order(await _data_spaces_with_expired_events(cutoff), _served_last)
+    batches_left = max(1, settings.handheld_retention_max_batches)
+
+    # Step 2: One batch per data space, then the next one, because a data space with a large
+    # backlog would otherwise spend the whole pass and the others would never be pruned.
+    while waiting and batches_left > 0:
+        customer_code = waiting.pop(0)
+        batches_left -= 1
+        events, sessions, devices = await _prune_events_batch(customer_code, cutoff)
+        _served_last = customer_code
+        pruned["events"] += events
+        pruned["sessions"] += sessions
+        pruned["devices"] += devices
+        # Step 3: A full batch means there may be more, so it joins the end of the line.
+        if events >= settings.handheld_retention_batch_rows:
+            waiting.append(customer_code)
+
+
 async def prune_once(now: datetime | None = None) -> dict[str, int]:
     """One retention pass over all data spaces, bounded in batches; returns what was removed.
 
@@ -112,21 +164,10 @@ async def prune_once(now: datetime | None = None) -> dict[str, int]:
     cutoff = (now or datetime.now(timezone.utc)) - timedelta(
         days=settings.handheld_events_retention_days)
     pruned = {"events": 0, "sessions": 0, "devices": 0, "rejected_lines": 0}
-    batches_left = max(1, settings.handheld_retention_max_batches)
 
     # Step 1: Events, one data space at a time, because a batch runs under that data space's
     # lock and must not make another data space's ingestion wait.
-    for customer_code in await _data_spaces_with_expired_events(cutoff):
-        while batches_left > 0:
-            batches_left -= 1
-            events, sessions, devices = await _prune_events_batch(customer_code, cutoff)
-            pruned["events"] += events
-            pruned["sessions"] += sessions
-            pruned["devices"] += devices
-            if events < settings.handheld_retention_batch_rows:
-                break
-        if batches_left <= 0:
-            break
+    await _prune_events_in_turns(cutoff, pruned)
 
     # Step 2: Refused lines, which belong to no summary and need no lock.
     for _ in range(max(1, settings.handheld_retention_max_batches)):

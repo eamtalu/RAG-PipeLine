@@ -176,6 +176,60 @@ async def test_one_pass_is_bounded_and_the_next_pass_takes_the_rest(clean, monke
     assert await _events() == [] and await _summaries() == ([], [])
 
 
+FAIR_SPACES = ("TEST_CHUNK365_FAIR_A", "TEST_CHUNK365_FAIR_B", "TEST_CHUNK365_FAIR_C")
+
+
+@pytest.fixture
+async def expired_backlogs(clean, monkeypatch):
+    """Six expired events in each of three data spaces, batches of two, two batches a pass."""
+    monkeypatch.setattr(settings, "handheld_events_retention_days", 60)
+    monkeypatch.setattr(settings, "handheld_retention_batch_rows", 2)
+    monkeypatch.setattr(settings, "handheld_retention_max_batches", 2)
+    monkeypatch.setattr(retention, "_served_last", None, raising=False)
+    stored_at = datetime.now(timezone.utc) - timedelta(days=61)
+
+    async def _left(spaces=FAIR_SPACES) -> list[int]:
+        async with async_session() as s:
+            return [await s.scalar(select(func.count()).select_from(HandheldEvent).where(
+                HandheldEvent.customer_code == space)) for space in spaces]
+
+    async def _fill(spaces) -> None:
+        async with async_session() as s:
+            s.add_all(HandheldEvent(
+                customer_code=space, session_id="s", seq=seq, line_hash=f"{seq:064d}",
+                device_at=stored_at, event="net.call", event_raw="net.call",
+                device_name="DEV9", attrs={}, ingested_at=stored_at)
+                for space in spaces for seq in range(1, 7))
+            await s.commit()
+
+    _left.fill = _fill
+    yield _left
+    async with async_session() as s:
+        await s.execute(delete(HandheldEvent).where(
+            HandheldEvent.customer_code.in_(FAIR_SPACES)))
+        await s.commit()
+
+
+async def test_one_pass_shares_its_batches_between_the_data_spaces(expired_backlogs):
+    await expired_backlogs.fill(FAIR_SPACES[:2])
+
+    assert (await retention.prune_once())["events"] == 4
+
+    assert await expired_backlogs(FAIR_SPACES[:2]) == [4, 4], \
+        "one batch each: the first data space must not spend the whole pass"
+
+
+async def test_a_data_space_a_pass_did_not_reach_goes_first_in_the_next_pass(expired_backlogs):
+    await expired_backlogs.fill(FAIR_SPACES)                # three data spaces, two batches
+
+    await retention.prune_once()
+    assert await expired_backlogs() == [4, 4, 6]
+
+    await retention.prune_once()
+    assert await expired_backlogs() == [2, 4, 4], \
+        "the pass starts after the data space served last, so none waits for ever"
+
+
 async def test_old_refused_lines_go_and_fresh_ones_stay(clean, monkeypatch):
     monkeypatch.setattr(settings, "handheld_events_retention_days", 60)
     await _queue(clean, [_event(1), '{"old half', '{"fresh half'])
