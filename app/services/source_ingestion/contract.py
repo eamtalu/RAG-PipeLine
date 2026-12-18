@@ -15,7 +15,7 @@ from app.persistence.storage.base import ObjectStorage
 
 @dataclass(frozen=True, slots=True)
 class IngestOutcome:
-    """What one range produced: how many new rows, and the Job it ran under when the kind has one."""
+    """What one range produced: the new rows, and the Job it ran under when the kind has one."""
 
     rows_inserted: int
     job_id: uuid.UUID | None = None
@@ -27,5 +27,5 @@ class SourceObjectIngestor(Protocol):
     async def ingest(self, obj: LogSourceObject, storage: ObjectStorage) -> IngestOutcome:
         """Store the rows of one range, skipping any it already stored.
 
-        (range of 3 new lines) -> IngestOutcome(3, job) ; (same range again) -> IngestOutcome(0, job)
+        (range of 3 new lines) -> IngestOutcome(3, job) ; (same range) -> IngestOutcome(0, job)
         """

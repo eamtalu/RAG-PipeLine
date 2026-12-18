@@ -21,7 +21,7 @@ class WmsServerLogIngestor:
     async def ingest(self, obj: LogSourceObject, storage: ObjectStorage) -> IngestOutcome:
         """Run Stage 1 on the range's stored bytes under a new Job.
 
-        (range of 3 new lines) -> IngestOutcome(3, job) ; (same range again) -> IngestOutcome(0, job)
+        (range of 3 new lines) -> IngestOutcome(3, job) ; (same range) -> IngestOutcome(0, job)
         """
         # Step 1: Create the Job for the key that is already on disk, because Stage 1 and every
         # table downstream of it are keyed by a job; going through LogIngestion.ingest instead
