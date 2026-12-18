@@ -703,13 +703,10 @@ async def _list(client, source: LogSshSource) -> list[tuple[str, int, float]]:
         try:
             attrs = await ssh_client.op(client.stat(path), "stat")
         except ssh_client.NOTHING_MATCHED:
-            continue  # vanished between glob and stat
-        except (OSError, asyncssh.Error):
-            # Listed, and then refused: for a kind that says so this is a fault to report,
-            # otherwise a source that may read none of its files would report healthy polls.
-            if log_formats.traits_of(source.log_format).fails_on_unreadable_file:
-                raise
-            continue  # the WMS log passes it over, as it always did
+            continue  # vanished between glob and stat: a rotation in progress
+        # Any other error propagates and fails the poll, for every kind of log. A file that
+        # is listed and then refused was once passed over here as if it had vanished, so a
+        # source that might read none of its files reported healthy polls.
         if attrs.size is None:  # directories etc.
             continue
         out.append((path, int(attrs.size), float(attrs.mtime or 0.0)))

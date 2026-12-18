@@ -392,13 +392,35 @@ async def test_a_telemetry_file_that_vanished_between_listing_and_reading_is_sti
     assert agg["errors"] == [] and (await _row(telemetry_row)).consecutive_failures == 0
 
 
-async def test_a_wms_file_that_cannot_be_read_is_skipped_as_it_always_was(wms_row, monkeypatch):
+async def test_a_wms_file_the_server_refuses_fails_the_poll_too(wms_row, monkeypatch):
+    """One rule for every kind (the owner's decision): a refused file is never passed over.
+
+    A WMS file that could be listed but not opened always failed the poll; one whose size and
+    time were refused was skipped without a word. Now both fail.
+    """
     _serve_with(monkeypatch, _OneFileDenied(
         {ACTIVE: (b"line\n", 1000.0)}, asyncssh.SFTPPermissionDenied("Permission denied")))
 
     agg = await _poll()
 
-    assert agg["errors"] == [], "the WMS log keeps its behaviour in this rollout"
+    assert agg["by_source"] == [] and "Permission denied" in agg["errors"][0]["error"]
+    row = await _row(wms_row)
+    assert row.consecutive_failures == 1 and _status(row) == "degraded"
+
+
+async def test_a_wms_file_that_vanished_between_listing_and_reading_is_still_skipped(
+        wms_row, monkeypatch):
+    _serve_with(monkeypatch, _OneFileDenied(
+        {ACTIVE: (b"line\n", 1000.0)}, asyncssh.SFTPNoSuchFile("No such file")))
+
+    agg = await _poll()
+
+    assert agg["errors"] == [] and (await _row(wms_row)).consecutive_failures == 0
+
+
+def test_no_kind_of_log_may_pass_over_a_refused_file():
+    assert not hasattr(log_formats.LogFormatTraits(), "fails_on_unreadable_file"), \
+        "it is the rule for every kind now, not a choice per kind"
 
 
 # =============================================================== "from now" survives the wait

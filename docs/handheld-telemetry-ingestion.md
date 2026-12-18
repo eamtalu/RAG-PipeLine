@@ -135,8 +135,9 @@ A fifth difference is about a folder with nothing in it.
 - "All existing history" replaces an owed start: the dialog sends `pending_start_mode: null` with the enable, and a "full" fetch drops it too.
   A plain enable is a resume and keeps it.
 - A listed file that cannot be read fails the poll.
-  Only a file that has vanished between the listing and the read (a rotation in progress) is passed over; a permission error on a telemetry file is reported and counts as a failure.
-  The WMS log still passes over a file it cannot read, as it always did.
+  Only a file that has vanished between the listing and the read (a rotation in progress) is passed over; a permission error on a file is reported and counts as a failure.
+  This is one rule for every kind of log.
+  For the WMS server log it changed one rare case: a file that could be listed but not opened always failed the poll, and a file whose size and time the server refused was passed over silently; now that fails too.
 - "Waiting" is said only while the poller is looking: when the last attempt is older than three polling intervals the row reads "stale".
 - The connection test is bounded end to end by `ssh_test_timeout_seconds` (30) and each of its steps by the SFTP operation timeout, so it always ends with a result or a timeout message.
 - The dialog runs the connection test right after a server is added, so a mistyped folder shows on the new row at once.
