@@ -1,0 +1,235 @@
+"""Chunk 362: reading one line of the handheld telemetry log (pure code, no database).
+
+The handheld app writes one JSON object per line: an envelope that is the same for every event
+(`ts, level, event, seq, session, device_number, device_name, user, warehouse, transaction,
+app_version`) and `attrs`, whose keys depend on the event. This chunk turns a line into a typed
+record and a range of lines into records plus the lines that could not be read. Nothing is stored
+here and no source can have this kind yet.
+
+What the parser must hold to:
+- a line is never dropped silently: it becomes an event or a rejected line with its reason;
+- the handheld's own time is kept exactly (it is part of the row's identity later);
+- an empty text means "not known" (before sign-in there is no user and no warehouse);
+- an event name that is not `area.action` is filed under one, and the raw name is kept;
+- a field of the wrong type is left empty and the line is still stored, because `attrs` keeps
+  the original value.
+"""
+
+import json
+from datetime import datetime, timezone
+
+from app.services.source_ingestion.handheld_telemetry import parser
+from app.services.source_ingestion.handheld_telemetry.event_names import normalise_event_name
+from app.services.source_ingestion.handheld_telemetry.parser import HandheldEvent, RejectedLine
+
+
+def _line(**changes) -> str:
+    record = {
+        "ts": "2026-12-16T11:47:59.202Z", "level": "INFO", "event": "net.call", "seq": 127,
+        "session": "5dc37eca-c03f-4f63-959c-cc5701373133", "device_number": 22,
+        "device_name": "DEV0001", "user": "JSMITH", "warehouse": "AAA", "transaction": "Putaway",
+        "app_version": "0.1.72",
+        "attrs": {"req_id": "22-2026-12-16_11:47:59.120-642", "method": "GetToken", "http": "GET",
+                  "path": "/api/server/GetToken", "status": 200, "ttfb_ms": 48, "total_ms": 49,
+                  "resp_bytes": 129, "conn_reused": True,
+                  "server_time": "2026-12-16 10:55:08.234"},
+    }
+    for key, value in changes.items():
+        if value is _ABSENT:
+            record.pop(key, None)
+        else:
+            record[key] = value
+    return json.dumps(record)
+
+
+_ABSENT = object()
+
+
+# =============================================================== one good line
+def test_a_call_line_becomes_a_typed_event():
+    event = parser.parse_line(_line(), line_number=7)
+
+    assert isinstance(event, HandheldEvent)
+    assert event.line_number == 7
+    assert event.device_at == datetime(2026, 12, 16, 11, 47, 59, 202000, tzinfo=timezone.utc)
+    assert event.server_time == datetime(2026, 12, 16, 10, 55, 8, 234000)
+    assert event.server_time.tzinfo is None, "server wall-clock; the zone is the customer's"
+    assert (event.level, event.event, event.event_raw) == ("INFO", "net.call", "net.call")
+    assert (event.session_id, event.seq) == ("5dc37eca-c03f-4f63-959c-cc5701373133", 127)
+    assert (event.device_name, event.device_number) == ("DEV0001", 22)
+    assert (event.user_name, event.warehouse) == ("JSMITH", "AAA")
+    assert event.transaction_name == "Putaway"
+    assert event.app_version == "0.1.72"
+    assert event.req_id == "22-2026-12-16_11:47:59.120-642"
+    assert (event.http_method, event.api_method) == ("GET", "GetToken")
+    assert event.path == "/api/server/GetToken"
+    assert (event.status, event.total_ms, event.ttfb_ms, event.resp_bytes) == (200, 49, 48, 129)
+    assert event.is_conn_reused is True
+    assert (event.dns_ms, event.connect_ms, event.req_bytes) == (None, None, None)
+    assert event.attrs["server_time"] == "2026-12-16 10:55:08.234"
+
+
+def test_a_call_that_never_reached_the_server_keeps_its_failure():
+    event = parser.parse_line(_line(level="ERROR", attrs={
+        "req_id": "90-x", "http": "POST", "status": 0, "total_ms": 5, "conn_reused": False,
+        "failure": "unknown_host", "exception": "UnknownHostException"}), 1)
+
+    assert (event.status, event.failure) == (0, "unknown_host")
+    assert event.exception == "UnknownHostException"
+    assert event.server_time is None
+    assert event.is_conn_reused is False
+
+
+def test_an_api_refusal_keeps_its_error_code():
+    event = parser.parse_line(_line(level="WARN", attrs={
+        "req_id": "22-y", "status": 400, "api_error_code": "3090",
+        "api_error_msg": "Receiving number is invalid"}), 1)
+
+    assert (event.status, event.api_error_code) == (400, "3090")
+    assert event.attrs["api_error_msg"] == "Receiving number is invalid"
+
+
+def test_before_sign_in_there_is_no_person_and_no_warehouse():
+    event = parser.parse_line(_line(user="", warehouse="", transaction="  ", device_number=0), 1)
+
+    assert (event.user_name, event.warehouse, event.transaction_name) == (None, None, None)
+    assert event.device_number == 0, "0 is what an unconfigured handheld sends; it is kept as sent"
+
+
+def test_an_event_without_call_fields_leaves_them_empty():
+    event = parser.parse_line(_line(event="session.app_start", attrs={
+        "sdk": 34, "model": "CK67", "manufacturer": "Honeywell", "server": "http://wms:80",
+        "build": "release"}), 1)
+
+    assert event.event == "session.app_start"
+    assert (event.req_id, event.status, event.total_ms) == (None, None, None)
+    assert event.is_conn_reused is None
+    assert event.attrs["server"] == "http://wms:80"
+
+
+# =============================================================== event names
+def test_names_that_are_already_area_action_are_kept():
+    for name in ("net.call", "session.app_start", "telemetry.upload", "app.crash"):
+        assert normalise_event_name(name) == name
+
+
+def test_a_picking_configuration_sentence_is_filed_under_one_name():
+    event = parser.parse_line(_line(event="Picking Configuration for Split Pick",
+                                    transaction="Split Pick", attrs={"route_enabled": True}), 1)
+
+    assert event.event == "picking.configuration"
+    assert event.event_raw == "Picking Configuration for Split Pick"
+    assert event.transaction_name == "Split Pick"
+
+
+def test_a_name_nobody_has_seen_is_stored_under_other_and_never_dropped():
+    assert normalise_event_name("Battery Low Warning!") == "other.battery_low_warning"
+    assert normalise_event_name("  ") == "other.unnamed"
+    assert len(normalise_event_name("x" * 300)) <= 64
+
+
+# =============================================================== lines that cannot be read
+def _reason(line: str) -> str:
+    rejected = parser.parse_line(line, 3)
+    assert isinstance(rejected, RejectedLine), rejected
+    assert rejected.line_number == 3
+    return rejected.reason
+
+
+def test_half_a_json_object_is_rejected_with_its_text_kept():
+    half = '{"ts":"2026-12-18T10:20:34'
+    rejected = parser.parse_line(half, 3)
+
+    assert isinstance(rejected, RejectedLine)
+    assert rejected.reason == "not valid JSON"
+    assert rejected.raw_text == half
+
+
+def test_json_that_is_not_an_object_is_rejected():
+    assert _reason("[1, 2, 3]") == "not a JSON object"
+    assert _reason('"just text"') == "not a JSON object"
+
+
+def test_a_line_without_its_identity_is_rejected_by_name():
+    assert _reason(_line(session=_ABSENT)) == "missing session"
+    assert _reason(_line(session="")) == "missing session"
+    assert _reason(_line(seq=_ABSENT)) == "missing seq"
+    assert _reason(_line(seq="twelve")) == "missing seq"
+    assert _reason(_line(seq=True)) == "missing seq"
+    assert _reason(_line(device_name="")) == "missing device_name"
+    assert _reason(_line(event=_ABSENT)) == "missing event"
+    assert _reason(_line(ts=_ABSENT)) == "missing ts"
+    assert _reason(_line(ts="yesterday")) == "unreadable ts"
+
+
+def test_a_very_long_broken_line_is_kept_only_up_to_the_cap():
+    rejected = parser.parse_line("{" + "x" * 50_000, 1)
+
+    assert len(rejected.raw_text.encode()) <= parser.MAX_REJECTED_TEXT_BYTES
+
+
+def test_a_seq_written_as_digits_in_text_is_read():
+    assert parser.parse_line(_line(seq="127"), 1).seq == 127
+
+
+# =============================================================== tolerant fields
+def test_a_field_of_the_wrong_type_is_left_empty_and_the_line_is_still_stored():
+    event = parser.parse_line(_line(attrs={
+        "status": "OK", "total_ms": "fast", "conn_reused": "yes", "req_id": 12345,
+        "server_time": "soon"}), 1)
+
+    assert isinstance(event, HandheldEvent)
+    assert (event.status, event.total_ms) == (None, None)
+    assert (event.is_conn_reused, event.server_time) == (None, None)
+    assert event.req_id == "12345"
+    assert event.attrs["status"] == "OK", "the original value stays in attrs"
+
+
+def test_attrs_that_are_not_an_object_do_not_lose_the_line():
+    event = parser.parse_line(_line(attrs="oops"), 1)
+
+    assert isinstance(event, HandheldEvent)
+    assert event.attrs == {"_unreadable_attrs": "oops"}
+
+
+def test_envelope_keys_a_newer_app_adds_are_kept_in_attrs():
+    event = parser.parse_line(_line(server="http://wms:80", battery=81), 1)
+
+    assert event.attrs["_envelope"] == {"server": "http://wms:80", "battery": 81}
+
+
+def test_text_longer_than_its_column_is_cut_not_refused():
+    event = parser.parse_line(_line(user="U" * 500, transaction="T" * 500), 1)
+
+    assert len(event.user_name) == 64 and len(event.transaction_name) == 128
+
+
+def test_a_time_with_an_offset_is_stored_as_the_same_instant_in_utc():
+    event = parser.parse_line(_line(ts="2026-12-16T12:47:59.202+01:00"), 1)
+
+    assert event.device_at == datetime(2026, 12, 16, 11, 47, 59, 202000, tzinfo=timezone.utc)
+
+
+# =============================================================== a range of lines
+def test_a_range_gives_events_and_rejects_and_counts_physical_lines():
+    text = "\n".join([_line(seq=1), "", '{"ts":"2026-12-18T10:20:34', _line(seq=2), "   "]) + "\n"
+
+    parsed = parser.parse_range(text)
+
+    assert [e.seq for e in parsed.events] == [1, 2]
+    assert [e.line_number for e in parsed.events] == [1, 4]
+    assert [(r.line_number, r.reason) for r in parsed.rejected] == [(3, "not valid JSON")]
+
+
+def test_windows_line_ends_and_a_byte_order_mark_do_not_break_a_range():
+    text = "\ufeff" + _line(seq=1) + "\r\n" + _line(seq=2) + "\r\n"
+
+    parsed = parser.parse_range(text)
+
+    assert [e.seq for e in parsed.events] == [1, 2] and parsed.rejected == []
+
+
+def test_an_empty_range_is_empty():
+    parsed = parser.parse_range("")
+
+    assert parsed.events == [] and parsed.rejected == []
