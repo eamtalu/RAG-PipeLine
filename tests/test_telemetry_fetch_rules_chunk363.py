@@ -761,3 +761,146 @@ def test_the_content_check_of_a_whole_is_the_check_of_its_parts_in_order():
     other_order = remote_fetcher._extend_content_check(
         remote_fetcher._EMPTY_CONTENT_CHECK, A + C + B)
     assert other_order != whole
+
+
+# =============================================================== review round 4 (Codex, 18 Dec)
+# Two shortcuts of the planner still skipped bytes nobody had looked at:
+# - a file with the same head, size and modified time as a fully read one was skipped as "the
+#   same file under a new name";
+# - a file at the same path with the same head and a larger size was read from the old offset
+#   as "the same file, grown".
+# Both are right for the same file and lose events for another file that only looks like it.
+# For this kind each of them must now prove the skipped bytes by their content check, read from
+# the file itself; without proof the file is read from its start and the event key drops what
+# is already stored. The WMS log keeps both shortcuts as they are.
+async def _checkpoint_row(src, path: str):
+    async with async_session() as s:
+        return (await s.execute(text(
+            "SELECT last_size, last_mtime, last_offset, consumed_checksum "
+            "FROM log_ssh_file_checkpoints WHERE source_id = :id AND remote_path = :p"),
+            {"id": src.id, "p": path})).one()
+
+
+async def test_a_file_with_the_same_head_size_and_time_but_other_events_is_not_skipped(
+        telemetry_source, monkeypatch, tmp_path):
+    src = telemetry_source
+    monkeypatch.setattr(settings, "ssh_fingerprint_bytes", len(S))
+    files = {ACTIVE: (S + A + B, 1000.0)}
+    _patch_sftp(monkeypatch, files)
+    await _poll(src)                                              # read whole: size 30
+
+    look_alike = S + X + Y                                        # same head, size and time
+    files.clear()
+    files.update({ROTATED: (look_alike, 1000.0), ACTIVE: (D, 1002.0)})
+    stats = await _poll(src)
+
+    assert [data for _, _, data in await _ranges(tmp_path, ROTATED)] == [look_alike]
+    assert stats["content_skipped"] == 0
+
+
+async def test_the_same_file_under_a_new_name_is_still_not_read_again(
+        telemetry_source, monkeypatch, tmp_path):
+    src = telemetry_source
+    monkeypatch.setattr(settings, "ssh_fingerprint_bytes", len(S))
+    files = {ACTIVE: (S + A + B, 1000.0)}
+    _patch_sftp(monkeypatch, files)
+    await _poll(src)
+
+    files.clear()
+    files.update({ROTATED: (S + A + B, 1000.0), ACTIVE: (D, 1002.0)})   # a plain rename
+    await _poll(src)
+
+    assert await _ranges(tmp_path, ROTATED) == [], "proven to be the same bytes: nothing to read"
+    size, _mtime, offset, check = await _checkpoint_row(src, ROTATED)
+    assert (size, offset) == (30, 30) and check is not None
+    again = await _poll(src)
+    assert again["files_fetched"] == 0
+
+
+async def test_a_larger_file_at_the_same_path_with_the_same_head_is_not_read_from_the_old_offset(
+        telemetry_source, monkeypatch, tmp_path):
+    src = telemetry_source
+    monkeypatch.setattr(settings, "ssh_fingerprint_bytes", len(S))
+    files = {ACTIVE: (S + A + B, 1000.0)}
+    _patch_sftp(monkeypatch, files)
+    await _poll(src)                                              # read to offset 30
+
+    replacement = S + X + Y + C                                   # same head, larger, other events
+    files[ACTIVE] = (replacement, 1001.0)
+    await _poll(src)
+
+    assert [data for _, _, data in await _ranges(tmp_path)] == [S + A + B, replacement], \
+        "X and Y lie before the old offset and must not be skipped"
+    assert await _offset(src, ACTIVE) == len(replacement)
+
+
+async def test_a_file_that_really_only_grew_is_still_read_from_the_old_offset(
+        telemetry_source, monkeypatch, tmp_path):
+    src = telemetry_source
+    monkeypatch.setattr(settings, "ssh_fingerprint_bytes", len(S))
+    files = {ACTIVE: (S + A + B, 1000.0)}
+    _patch_sftp(monkeypatch, files)
+    await _poll(src)
+
+    files[ACTIVE] = (S + A + B + C, 1001.0)
+    await _poll(src)
+
+    assert [data for _, _, data in await _ranges(tmp_path)] == [S + A + B, C]
+
+
+async def test_an_append_whose_earlier_bytes_cannot_be_proven_is_read_from_the_start(
+        telemetry_source, monkeypatch, tmp_path):
+    """A checkpoint from before the content check existed: no proof, so a safe re-read, once."""
+    src = telemetry_source
+    files = {ACTIVE: (A + B, 1000.0)}
+    _patch_sftp(monkeypatch, files)
+    await _poll(src)
+    async with async_session() as s:
+        await s.execute(text("UPDATE log_ssh_file_checkpoints SET consumed_checksum = NULL "
+                             "WHERE source_id = :id"), {"id": src.id})
+        await s.commit()
+
+    files[ACTIVE] = (A + B + C, 1001.0)
+    await _poll(src)
+    files[ACTIVE] = (A + B + C + D, 1002.0)
+    await _poll(src)
+
+    assert [data for _, _, data in await _ranges(tmp_path)] == [A + B, A + B + C, D], \
+        "one full re-read, and from then on only the new tail"
+
+
+async def test_seeding_stores_a_content_check_for_a_large_rotated_copy_too(
+        telemetry_source, monkeypatch, tmp_path):
+    """Otherwise its next rename could not be proven and "start from now" would import it."""
+    src = telemetry_source
+    monkeypatch.setattr(settings, "ssh_fingerprint_bytes", len(S))
+    second = "C:/logs/Telemetry/TelemetryLog.txt.2"
+    files = {ROTATED: (S + A + B, 900.0)}
+    _patch_sftp(monkeypatch, files)
+    await _poll(src, LogSshFetchMode.seed)
+    assert (await _checkpoint_row(src, ROTATED))[3] is not None
+
+    files.clear()
+    files.update({second: (S + A + B, 900.0)})                    # the cascade moves .1 to .2
+    await _poll(src)
+
+    assert await _ranges(tmp_path) == [], "seeded history must stay out after a rename"
+
+
+async def test_a_wms_source_keeps_both_shortcuts_exactly_as_they_were(
+        wms_source, monkeypatch, tmp_path):
+    """Pinned on purpose, including what they get wrong: WMS behaviour does not change here."""
+    src = wms_source
+    monkeypatch.setattr(settings, "ssh_fingerprint_bytes", len(S))
+    files = {ACTIVE: (S + A + B, 1000.0)}
+    _patch_sftp(monkeypatch, files)
+    await _poll(src)
+
+    files.clear()
+    files.update({ROTATED: (S + X + Y, 1000.0), ACTIVE: (S + A + B + C, 1001.0)})
+    stats = await _poll(src)
+
+    assert stats["content_skipped"] == 1, "same head, size and time: skipped as a rename"
+    assert await _ranges(tmp_path, ROTATED) == []
+    assert [data for _, _, data in await _ranges(tmp_path, ACTIVE)] == [S + A + B, C]
+    assert (await _checkpoint_row(src, ACTIVE))[3] is None, "no content check for the WMS log"

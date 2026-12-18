@@ -324,10 +324,10 @@ async def _seed_checkpoint(client, source: LogSshSource, remote_path: str, size:
     """Mark a file as read up to now without ingesting it ("start from now").
 
     (WMS file of 16 bytes) -> checkpoint at 16 ; (active telemetry "a\nb\nhal") -> at 4, checked
-    For a kind whose records must stay whole the bytes skipped are read once to store their
-    content check, where a later rename could not be recognised without it: the active file,
-    which will grow and rotate, and any file too small for a head fingerprint. Otherwise "start
-    from now" would hold only until the first rotation.
+    For a kind whose records must stay whole the bytes skipped are read once, without being
+    stored or parsed, to keep their content check. Every later skip of those bytes (an append,
+    a rename by rotation) has to be proven against it; without it the file would be read from
+    its start at the next change, and "start from now" would hold only until then.
     """
     # Step 1: Find where "now" is, because for the active file of such a kind it is the last
     # line end and not the end of the file.
@@ -337,9 +337,7 @@ async def _seed_checkpoint(client, source: LogSshSource, remote_path: str, size:
         # Step 2: Read the skipped bytes once for their content check where a rename needs it;
         # elsewhere store none, so a check of other bytes can never be taken for this position.
         content_check = None
-        needs_check = checkpoints_complete_lines and (
-            holds_unterminated_tail or size < settings.ssh_fingerprint_bytes)
-        if seed_at is not None and needs_check:
+        if seed_at is not None and checkpoints_complete_lines:
             f = await _open_verified(client, remote_path, size, head_fp)
             try:
                 content_check = await _content_check_between(f, 0, seed_at, _EMPTY_CONTENT_CHECK)
@@ -499,6 +497,27 @@ async def _verified_resume(f, size: int,
     return resume_at, resume_check
 
 
+async def _proven_start(f, size: int, start: int, check_at_start: str | None,
+                        candidates: tuple[tuple[int, int, str, str], ...]) -> tuple[int, str]:
+    """Where reading this open file may begin, with the content check there: the planned
+    offset if the bytes before it are proven, else the furthest proven one, else the start.
+
+    (planned 30, bytes 0..30 match the stored check) -> (30, check)
+    (planned 30, they differ or no check is stored)   -> a proven resume point, or (0, empty)
+
+    The planner decides from head fingerprint, size and modified time. That is enough to say a
+    file is NOT the one read before, but not that it IS: another file can share all three, or
+    share the head and be larger. So every byte the plan wants to skip is read here and checked
+    against the checkpoint before it is skipped. This costs one read of the already-read part of
+    a file each time it has new bytes, and nothing is parsed twice. Without proof the file is
+    read from its start, and the event key drops what is already stored.
+    """
+    if start > 0 and check_at_start is not None:
+        if await _content_check_between(f, 0, start, _EMPTY_CONTENT_CHECK) == check_at_start:
+            return start, check_at_start
+    return await _verified_resume(f, size, candidates)
+
+
 async def _stage_range(client, remote_path: str, start: int, size: int, *,
                        source: LogSshSource, mtime: float, head_fp: str | None,
                        keeps_records_whole: bool = False,
@@ -524,26 +543,25 @@ async def _stage_range(client, remote_path: str, start: int, size: int, *,
     than a whole window is dropped and reported instead of being staged as fragments. With both
     off, which is every WMS file, each window is cut exactly as before.
 
-    For such a kind the checkpoint also carries a content check of every byte it has passed
-    (`content_check_at_start` is the one for the bytes before `start`; unknown stays unknown),
-    and `resume_candidates` is passed when the plan is to read the file from its start: if the
-    open file is proven to be a checkpointed file under a new name, reading starts where that
-    checkpoint ended (`_verified_resume`). Both stay empty for every WMS file.
+    For such a kind the checkpoint also carries a content check of every byte it has passed,
+    and no byte is skipped unproven (`_proven_start`): reading begins at `start` only when the
+    bytes before it match `content_check_at_start`; otherwise where one of `resume_candidates`
+    (the checkpointed file states, for a file found under a new name) is proven to end; otherwise
+    at the start of the file. None of this is reached by a WMS file.
     """
     storage = LocalStorage(settings.upload_dir)
     offset, bytes_read, queued = start, 0, 0
-    check = None
-    if keeps_records_whole:
-        check = _EMPTY_CONTENT_CHECK if start == 0 else content_check_at_start
+    check: str | None = None
     checkpointed_offset, is_inside_oversized_record = start, False
-    oversized_record_start, check_at_oversized_record_start = start, check
     f = await _open_verified(client, remote_path, size, head_fp)
     try:
-        if resume_candidates and start == 0:
-            offset, check = await _verified_resume(f, size, resume_candidates)
-            if offset:
-                logger.info("fetch.resumed_after_rename source=%s file=%s offset=%d size=%d",
-                            source.name, _basename(remote_path), offset, size)
+        if keeps_records_whole:
+            offset, check = await _proven_start(f, size, start, content_check_at_start,
+                                                resume_candidates)
+            if offset != start:
+                logger.info("fetch.start_moved source=%s file=%s planned=%d proven=%d size=%d",
+                            source.name, _basename(remote_path), start, offset, size)
+        oversized_record_start, check_at_oversized_record_start = offset, check
         while offset < size:
             window = min(settings.ssh_max_file_size, size - offset)
             data = await ssh_client.op(f.read(size=window, offset=offset), "read")
@@ -919,6 +937,11 @@ async def _fetch_source(source: LogSshSource, mode: LogSshFetchMode,
                 if checkpoints_complete_lines and await _is_replaced_small_file(
                         client, path, ckpts.get(path), size, head_fp):
                     plan = _FetchPlan(True, start=0, reason="replaced-small-file")
+                if checkpoints_complete_lines and plan.reason == "rotated-content-skip":
+                    # Head, size and time say "a fully read file under a new name". For this
+                    # kind that is a claim to prove, not a reason to skip: open it, and
+                    # `_proven_start` reads nothing only if every byte matches.
+                    plan = _FetchPlan(True, start=0, reason="rotated-content-verify")
                 do_pull, start = plan.do_pull, plan.start
                 if not do_pull and plan.save_offset is not None:
                     # A content check describes the bytes up to ONE offset. It is kept where the
