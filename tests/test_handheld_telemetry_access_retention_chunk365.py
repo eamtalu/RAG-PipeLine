@@ -1,0 +1,263 @@
+"""Chunk 365: who may read handheld telemetry, how it is switched on, and how long it is kept.
+
+- The four telemetry tables join the scoped data registry as "a person who may see every site";
+  a table outside the registry cannot be read through a scoped session at all.
+- Switching telemetry on is one setting, `handheld_telemetry_sources_enabled`. Off (the
+  default), no source can be created with the kind, and the form is not offered it.
+- `handheld_events` is not partitioned, so retention deletes in small batches by `ingested_at`
+  (when we stored the row, never the handheld's own clock) and brings sessions and handhelds
+  in step in the same transaction.
+- A range that holds sessions of more than one WMS server is reported.
+"""
+
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from fastapi import HTTPException
+from sqlalchemy import delete, func, select, text
+
+from app.settings import settings
+from app.config.database import async_session
+from app.api.v1.log_sources import SshSourceCreate, create_ssh_source, list_log_formats
+from app.persistence.models.handheld_telemetry import (
+    HandheldDevice, HandheldEvent, HandheldSession,
+)
+from app.persistence.models.log_ssh_source import LogSshSource
+from app.persistence.models.source_rejected_line import SourceRejectedLine
+from app.persistence.repositories.log_ssh_source_repository import LogSshSourceRepository
+from app.services.scoped_data import registry
+from app.services.source_ingestion import ingestors
+from app.services.source_ingestion.handheld_telemetry import retention
+from app.services.workers import log_partition_worker
+
+from tests.test_handheld_telemetry_storage_chunk364 import (  # noqa: F401 - `clean` is a fixture
+    CC, SESSION_1, SESSION_2, _app_start, _drain, _event, _events, _queue, _rejected, _summaries,
+    clean,
+)
+
+TELEMETRY_TABLES = ("handheld_events", "handheld_sessions", "handheld_devices",
+                    "source_rejected_lines")
+
+
+# =============================================================== who may read it
+def test_the_telemetry_tables_are_read_only_by_a_person_who_sees_every_site():
+    for table in TELEMETRY_TABLES:
+        assert isinstance(registry.BY_TABLE[table], registry.AllSitesOnly), table
+
+
+async def test_the_database_has_the_reader_policy_on_each_of_them():
+    async with async_session() as db:
+        with_policy = set((await db.execute(text(
+            "SELECT tablename FROM pg_policies WHERE schemaname = 'public' "
+            "AND tablename = ANY(:tables)"), {"tables": list(TELEMETRY_TABLES)})).scalars().all())
+    assert with_policy == set(TELEMETRY_TABLES)
+
+
+# =============================================================== switching it on
+def _telemetry_source() -> SshSourceCreate:
+    return SshSourceCreate(name="wms-1-handhelds", host="h.example", username="svc",
+                           remote_log_dir="C:/logs/Telemetry", file_glob="TelemetryLog.txt*",
+                           private_key_path="/keys/id", log_format="handheld_telemetry")
+
+
+async def test_with_the_switch_off_a_telemetry_source_is_refused_and_not_offered(clean):
+    assert settings.handheld_telemetry_sources_enabled is False, "off is the shipped default"
+    assert ingestors.creatable_log_formats() == ("m3_dotnet",)
+    assert await list_log_formats(customer=CC) == {
+        "log_formats": [{"key": "m3_dotnet", "label": "WMS server log"}]}
+    async with async_session() as s:
+        with pytest.raises(HTTPException) as err:
+            await create_ssh_source(_telemetry_source(), customer=CC,
+                                    repo=LogSshSourceRepository(s))
+    assert err.value.status_code == 422
+
+
+async def test_with_the_switch_on_a_telemetry_source_can_be_created_and_is_offered(
+        clean, monkeypatch):
+    monkeypatch.setattr(settings, "handheld_telemetry_sources_enabled", True)
+
+    assert await list_log_formats(customer=CC) == {"log_formats": [
+        {"key": "m3_dotnet", "label": "WMS server log"},
+        {"key": "handheld_telemetry", "label": "Handheld telemetry"}]}
+    async with async_session() as s:
+        out = await create_ssh_source(_telemetry_source(), customer=CC,
+                                      repo=LogSshSourceRepository(s))
+
+    assert (out["log_format"], out["log_format_label"]) == (
+        "handheld_telemetry", "Handheld telemetry")
+    async with async_session() as s:
+        stored = await s.scalar(select(LogSshSource.log_format).where(
+            LogSshSource.customer_code == CC))
+    assert stored == "handheld_telemetry"
+
+
+async def test_a_wms_source_says_its_kind_in_words(clean):
+    body = SshSourceCreate(name="wms-1", host="h.example", username="svc",
+                           remote_log_dir="C:/logs", private_key_path="/keys/id")
+    async with async_session() as s:
+        out = await create_ssh_source(body, customer=CC, repo=LogSshSourceRepository(s))
+    assert (out["log_format"], out["log_format_label"]) == ("m3_dotnet", "WMS server log")
+
+
+# =============================================================== retention
+async def _age(days: int, *, session: str | None = None, seqs: tuple[int, ...] = ()) -> None:
+    """Make stored events look as if we stored them `days` ago."""
+    stored_at = datetime.now(timezone.utc) - timedelta(days=days)
+    statement = "UPDATE handheld_events SET ingested_at = :at WHERE customer_code = :cc"
+    params: dict = {"at": stored_at, "cc": CC}
+    if session is not None:
+        statement += " AND session_id = :session"
+        params["session"] = session
+    if seqs:
+        statement += " AND seq = ANY(:seqs)"
+        params["seqs"] = list(seqs)
+    async with async_session() as s:
+        await s.execute(text(statement), params)
+        await s.commit()
+
+
+async def test_expired_events_go_and_the_summaries_follow(clean, monkeypatch):
+    monkeypatch.setattr(settings, "handheld_events_retention_days", 60)
+    await _queue(clean, [
+        _event(1), _event(2), _event(3),                                  # session 1, DEV0001
+        _event(1, session=SESSION_2, device="DEV0002", user="KLEE"),      # session 2, DEV0002
+        _event(2, session=SESSION_2, device="DEV0002", user="KLEE"),
+        _event(3, session=SESSION_2, device="DEV0002", user="MJONES"),
+    ])
+    await _drain()
+    await _age(61, session=SESSION_1)                 # all of session 1 is past retention
+    await _age(61, session=SESSION_2, seqs=(1, 2))    # and two of the three of session 2
+
+    pruned = await retention.prune_once()
+
+    assert pruned == {"events": 5, "sessions": 1, "devices": 1, "rejected_lines": 0}
+    assert [(e.session_id, e.seq) for e in await _events()] == [(SESSION_2, 3)]
+    (session,), (device,) = await _summaries()
+    assert (session["session_id"], session["event_count"]) == (SESSION_2, 1), \
+        "a session that lost events counts only what is left"
+    assert session["user_name"] == "MJONES"
+    assert (device["device_name"], device["session_count"]) == ("DEV0002", 1)
+
+    assert await retention.prune_once() == {
+        "events": 0, "sessions": 0, "devices": 0, "rejected_lines": 0}
+
+
+async def test_age_is_counted_from_when_we_stored_the_row_not_from_the_handhelds_clock(
+        clean, monkeypatch):
+    monkeypatch.setattr(settings, "handheld_events_retention_days", 60)
+    await _queue(clean, [
+        _event(1, ts="2019-01-01T00:00:00.000Z"),     # a handheld whose clock is years behind
+        _event(2, ts="2031-01-01T00:00:00.000Z"),     # and one years ahead
+    ])
+    await _drain()
+
+    assert (await retention.prune_once())["events"] == 0, "both were stored a moment ago"
+
+    await _age(61)
+    assert (await retention.prune_once())["events"] == 2, "both go once WE had them 61 days"
+
+
+async def test_one_pass_is_bounded_and_the_next_pass_takes_the_rest(clean, monkeypatch):
+    monkeypatch.setattr(settings, "handheld_events_retention_days", 60)
+    monkeypatch.setattr(settings, "handheld_retention_batch_rows", 2)
+    await _queue(clean, [_event(n) for n in range(1, 8)])               # 7 events
+    await _drain()
+    await _age(61)
+
+    monkeypatch.setattr(settings, "handheld_retention_max_batches", 2)
+    assert (await retention.prune_once())["events"] == 4, "two batches of two, then it stops"
+    (session,), _devices = await _summaries()
+    assert session["event_count"] == 3, "the summary is right between passes too"
+
+    monkeypatch.setattr(settings, "handheld_retention_max_batches", 20)
+    pruned = await retention.prune_once()
+    assert (pruned["events"], pruned["sessions"], pruned["devices"]) == (3, 1, 1)
+    assert await _events() == [] and await _summaries() == ([], [])
+
+
+async def test_old_refused_lines_go_and_fresh_ones_stay(clean, monkeypatch):
+    monkeypatch.setattr(settings, "handheld_events_retention_days", 60)
+    await _queue(clean, [_event(1), '{"old half', '{"fresh half'])
+    await _drain()
+    async with async_session() as s:
+        await s.execute(text("UPDATE source_rejected_lines SET created_at = :at "
+                             "WHERE customer_code = :cc AND raw_text = :raw"),
+                        {"at": datetime.now(timezone.utc) - timedelta(days=61), "cc": CC,
+                         "raw": '{"old half'})
+        await s.commit()
+
+    pruned = await retention.prune_once()
+
+    assert pruned["rejected_lines"] == 1
+    assert [line.raw_text for line in await _rejected()] == ['{"fresh half']
+
+
+async def test_another_data_space_inside_its_retention_is_not_touched(clean, monkeypatch):
+    monkeypatch.setattr(settings, "handheld_events_retention_days", 60)
+    other = "TEST_CHUNK365_KEPT"
+    now = datetime.now(timezone.utc)
+    async with async_session() as s:
+        s.add(HandheldEvent(customer_code=other, session_id="s", seq=1, line_hash="h" * 64,
+                            device_at=now, event="net.call", event_raw="net.call",
+                            device_name="DEV9", attrs={}, ingested_at=now))
+        await s.commit()
+    try:
+        await _queue(clean, [_event(1)])
+        await _drain()
+        await _age(61)
+
+        await retention.prune_once()
+
+        async with async_session() as s:
+            assert await s.scalar(select(func.count()).select_from(HandheldEvent).where(
+                HandheldEvent.customer_code == other)) == 1
+    finally:
+        async with async_session() as s:
+            await s.execute(delete(HandheldEvent).where(HandheldEvent.customer_code == other))
+            await s.commit()
+
+
+async def test_the_hourly_partition_tick_also_prunes_telemetry_and_survives_its_failure(
+        monkeypatch):
+    calls = {"partition": 0, "prune": 0}
+
+    async def _partition_pass(db):
+        calls["partition"] += 1
+        return {}
+
+    async def _prune():
+        calls["prune"] += 1
+        raise RuntimeError("the database went away")
+    monkeypatch.setattr(log_partition_worker, "run_once", _partition_pass)
+    monkeypatch.setattr(log_partition_worker, "report", lambda stats: None)
+    monkeypatch.setattr(log_partition_worker.handheld_retention, "prune_once", _prune)
+
+    await log_partition_worker._tick()          # must not raise
+
+    assert calls == {"partition": 1, "prune": 1}
+
+
+# =============================================================== live and test in one file
+async def test_a_range_with_sessions_of_two_wms_servers_is_reported(clean, caplog):
+    other_server = _event(1, session=SESSION_2, event="session.app_start", user="", warehouse="",
+                          number=0, sdk=34, model="CK67", manufacturer="Honeywell",
+                          server="http://wms-live:80", build="release")
+    await _queue(clean, [_app_start(1), _event(2), other_server])
+
+    with caplog.at_level("WARNING"):
+        await _drain()
+
+    mixed = [r.getMessage() for r in caplog.records if "handheld.server_mixed" in r.getMessage()]
+    assert len(mixed) == 1
+    assert "http://wms-live:80" in mixed[0] and "http://wms-test:80" in mixed[0]
+    assert len(await _events()) == 3, "it is a warning; the events are stored"
+
+
+async def test_a_range_of_one_wms_server_is_not_reported(clean, caplog):
+    await _queue(clean, [_app_start(1), _event(2), _event(1, session=SESSION_2)])
+
+    with caplog.at_level("WARNING"):
+        await _drain()
+
+    assert not [r for r in caplog.records if "handheld.server_mixed" in r.getMessage()]

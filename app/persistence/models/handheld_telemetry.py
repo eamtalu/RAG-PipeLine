@@ -43,6 +43,8 @@ class HandheldEvent(Base):
         Index("ix_handheld_events_customer_device_at", "customer_code", "device_at"),
         # one handheld's history
         Index("ix_handheld_events_customer_device", "customer_code", "device_name", "device_at"),
+        # retention deletes by when WE stored the row, never by the handheld's clock
+        Index("ix_handheld_events_ingested_at", "ingested_at"),
         # the join to the WMS's record of the same call
         Index("ix_handheld_events_customer_req_id", "customer_code", "req_id",
               postgresql_where=text("req_id IS NOT NULL")),

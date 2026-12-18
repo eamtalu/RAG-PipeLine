@@ -78,7 +78,17 @@ class HandheldTelemetryIngestor:
             new_refused = await storage.store_rejected_lines(db, obj, refused)
             await storage.refresh_summaries(db, obj.customer_code, stored.inserted)
             await storage.flag_conflicting_sessions(db, obj.customer_code, stored.conflicting)
+            servers = await storage.servers_of(
+                db, obj.customer_code, sorted({event.session_id for event in stored.inserted}))
             await db.commit()
+
+        if len(servers) > 1:
+            # One file should hold the handhelds of one WMS server: a live file with test
+            # sessions in it (or the reverse) would put test activity into the live data space.
+            logger.warning(
+                "handheld.server_mixed customer=%s source=%s servers=%s - one range holds "
+                "sessions of more than one WMS server; check that live and test handhelds do "
+                "not upload into the same file", obj.customer_code, obj.source_name, servers)
 
         logger.info(
             "handheld.range_stored customer=%s source=%s lines=%d inserted=%d already_stored=%d "

@@ -26,7 +26,7 @@ from app.persistence.repositories.log_ssh_source_repository import (
 )
 from app.services.mnp_log_ingestion.remote import ssh_client, secrets
 from app.services.mnp_log_ingestion.remote.remote_fetcher import run_ssh_fetch_tracked
-from app.services.source_ingestion.ingestors import creatable_log_formats
+from app.services.source_ingestion.ingestors import creatable_log_formats, label_of
 
 router = APIRouter(prefix="/logs", tags=["log-sources"])
 
@@ -115,6 +115,7 @@ def _to_out(src: LogSshSource) -> dict:
         "remote_log_dir": src.remote_log_dir,
         "file_glob": src.file_glob,
         "log_format": src.log_format,
+        "log_format_label": label_of(src.log_format),
         "enabled": src.enabled,
         "poll_interval_seconds": src.poll_interval_seconds,
         "effective_poll_seconds": _effective_poll_seconds(src),
@@ -153,6 +154,16 @@ def _encrypt_auth(values: dict, *, key_path: str | None, key_pem: str | None, pa
 async def list_ssh_sources(customer: str = Depends(get_current_customer),
                            repo: LogSshSourceRepository = Depends(get_log_ssh_source_repository)):
     return {"sources": [_to_out(s) for s in await repo.list_for_customer(customer)]}
+
+
+@router.get("/ssh-sources/log-formats")
+async def list_log_formats(customer: str = Depends(get_current_customer)):
+    """The kinds of log a new source may be created with on this server, for the form's choice.
+
+    Declared before `/ssh-sources/{source_id}`, or that route would take "log-formats" for an id.
+    """
+    return {"log_formats": [{"key": key, "label": label_of(key)}
+                            for key in creatable_log_formats()]}
 
 
 @router.post("/ssh-sources", status_code=201)

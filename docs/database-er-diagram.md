@@ -577,7 +577,7 @@ A **date-range** log delete deliberately leaves it alone - these rows describe b
 The handheld app writes its own log, one JSON object per line: a network call, a crash, a sign-in.
 It is fetched like the WMS server log, through an SSH source and the `log_source_objects` queue, and the queue row's `log_format` sends it to its own ingestor (`app/services/source_ingestion/handheld_telemetry/`).
 Nothing of it reaches `log_entries`, the stitch worker or the analytics tables.
-No source can be created with this kind yet (chunk 364), so on a server these tables are empty.
+A source can be created with this kind only where the setting `handheld_telemetry_sources_enabled` is on; it is off by default, so on a server these tables are empty until someone switches it on.
 
 - `handheld_events` holds one row per line, and a line IS `(customer_code, session_id, seq)`: reading a file again, or its parts in another order, stores nothing twice.
 - `handheld_sessions` is recomputed from the events of a session, and `handheld_devices` from the sessions of a handheld, so neither holds a value that a replay could change.
@@ -680,6 +680,9 @@ erDiagram
 ```
 
 Deletion: none of these four tables has a foreign key, so a tenant purge and the full wipe of a data space's logs (`DELETE /logs/data?confirm=true`) both delete them explicitly (`app/services/logspace_cleanup.py`).
+Access (migration `c1e3a5b7d9f0`, chunk 365): all four are in the scoped data registry as "read only by a person who may see every site", so they carry the `agent_reader` row policy like every other registry table.
+Retention: `handheld_events` rows are deleted in small batches by `ingested_at` (when the row was stored, never the handheld's clock) on the hourly partition worker tick, and the sessions and handhelds that lost events are recomputed or removed in the same transaction (`app/services/source_ingestion/handheld_telemetry/retention.py`).
+Indexes `ix_handheld_events_ingested_at` and `ix_source_rejected_lines_created_at` serve those deletes.
 
 ## Subsystem 4: Customer registry
 

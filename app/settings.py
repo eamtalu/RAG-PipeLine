@@ -206,6 +206,19 @@ class Settings(BaseSettings):
     # Runway below which the worker alarms CRITICAL. Ingestion does not fail until it hits zero, so
     # this is the margin in which someone can still notice and fix creation before Stage 1 stops.
     log_partition_min_runway_days: int = 3
+    # Handheld telemetry (chunks 361-365): a second kind of log, with its own tables.
+    # The switch that lets an SSH source be CREATED with the handheld telemetry kind. Off by
+    # default: with it off the kind can be read by the parse worker (so it is tested), but no
+    # source can have it, so nothing of it is fetched or stored on this server.
+    handheld_telemetry_sources_enabled: bool = False
+    # How long a handheld event is kept, counted from when WE stored it. Not from the time in
+    # the line: that is the handheld's own clock, which is known to be wrong by minutes and can
+    # be wrong by years. Kept equal to the log tables' retention unless decided otherwise.
+    handheld_events_retention_days: int = 60
+    # Rows per DELETE and DELETEs per hourly pass, so retention never holds a long lock or
+    # writes one huge transaction: 20 x 5000 rows an hour is far above what handhelds produce.
+    handheld_retention_batch_rows: int = 5000
+    handheld_retention_max_batches: int = 20
     # Stage 2 grouping staleness guard: an open transaction idle longer than this is ABANDONED
     # (flushed as incomplete) so a far-later RESPONSE — especially a user-less one matched by FIFO —
     # can't bind across a huge time gap and create a bloated multi-day transaction. This is a

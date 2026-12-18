@@ -303,6 +303,31 @@ _REFRESH_DEVICES = text("""
 """)
 
 
+async def refresh_sessions(db: AsyncSession, customer_code: str,
+                           session_ids: list[str]) -> list[str]:
+    """Recompute these sessions from their stored events; returns the handhelds they name now.
+
+    A session with no event left is not recreated (the SELECT finds nothing for it); removing
+    its row is retention's job. The handhelds are read back after the refresh, because a
+    session's handheld is decided by its latest line.
+    """
+    if not session_ids:
+        return []
+    await db.execute(_REFRESH_SESSIONS,
+                     {"customer_code": customer_code, "session_ids": session_ids})
+    return sorted(set((await db.execute(
+        select(HandheldSession.device_name).where(
+            HandheldSession.customer_code == customer_code,
+            HandheldSession.session_id.in_(session_ids)))).scalars().all()))
+
+
+async def refresh_devices(db: AsyncSession, customer_code: str, device_names: list[str]) -> None:
+    """Recompute these handhelds from their stored sessions."""
+    if device_names:
+        await db.execute(_REFRESH_DEVICES,
+                         {"customer_code": customer_code, "device_names": device_names})
+
+
 async def refresh_summaries(db: AsyncSession, customer_code: str,
                             touched: list[HandheldEvent]) -> None:
     """Recompute the sessions the given events belong to, then the handhelds of those sessions.
@@ -310,19 +335,20 @@ async def refresh_summaries(db: AsyncSession, customer_code: str,
     Recomputed from what is stored, not added to, so a range read twice or two ranges read in
     the other order leave the same rows.
     """
-    if not touched:
-        return
     session_ids = sorted({event.session_id for event in touched})
-    await db.execute(_REFRESH_SESSIONS,
-                     {"customer_code": customer_code, "session_ids": session_ids})
-    # Every handheld a touched session names now, read back after the refresh, because the
-    # session's handheld is decided by its latest line and that may not be in this range.
-    device_names = sorted(set((await db.execute(
-        select(HandheldSession.device_name).where(
+    device_names = await refresh_sessions(db, customer_code, session_ids)
+    await refresh_devices(db, customer_code, device_names)
+
+
+async def servers_of(db: AsyncSession, customer_code: str, session_ids: list[str]) -> list[str]:
+    """The distinct WMS servers these sessions pointed at, where a session said which."""
+    if not session_ids:
+        return []
+    return sorted(set((await db.execute(
+        select(HandheldSession.server_url).where(
             HandheldSession.customer_code == customer_code,
-            HandheldSession.session_id.in_(session_ids)))).scalars().all()))
-    await db.execute(_REFRESH_DEVICES,
-                     {"customer_code": customer_code, "device_names": device_names})
+            HandheldSession.session_id.in_(session_ids),
+            HandheldSession.server_url.is_not(None)))).scalars().all()))
 
 
 async def flag_conflicting_sessions(db: AsyncSession, customer_code: str,
