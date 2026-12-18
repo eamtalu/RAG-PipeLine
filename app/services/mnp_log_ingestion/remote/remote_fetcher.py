@@ -20,6 +20,8 @@
 import asyncio
 import hashlib
 import logging
+import re
+import zlib
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -52,6 +54,7 @@ from app.persistence.storage.local import LocalStorage
 from app.services.mnp_log_ingestion.LogIngestion import LogIngestion
 from app.services.mnp_log_ingestion.io_errors import is_disk_io_error, disk_io_detail
 from app.services.mnp_log_ingestion.remote import ssh_client
+from app.services.source_ingestion import log_formats
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +123,36 @@ async def _host_lock(source: LogSshSource, *, skip_if_busy: bool):
         await conn.close()
 
 
+#: Rotation renames the active file to the same name plus a number: app.txt -> app.txt.1 -> .2
+_ROTATED_COPY_SUFFIX = re.compile(r"\.\d+$")
+
+
+class QueueOnlyLogFormat(RuntimeError):
+    """A source of a queue-only kind was about to be fetched with the parse queue switched off."""
+
+
+def _is_rotated_copy(remote_path: str) -> bool:
+    """Whether a path is a rotated copy, which will not grow again, not the active file.
+
+    >>> _is_rotated_copy("C:/logs/app.txt.1"), _is_rotated_copy("C:/logs/app.txt")
+    (True, False)
+    """
+    return _ROTATED_COPY_SUFFIX.search(_basename(remote_path)) is not None
+
+
+def _refuse_queue_only_inline(source: LogSshSource) -> None:
+    """Refuse to fetch a queue-only kind inline, where the WMS parser would read its bytes.
+
+    (telemetry source, queue off) -> raises QueueOnlyLogFormat ; (any source, queue on) -> None
+    """
+    if settings.log_parse_worker_enabled:
+        return
+    if log_formats.traits_of(source.log_format).is_queue_only:
+        raise QueueOnlyLogFormat(
+            f"source {source.name!r} holds {source.log_format!r}, which is read only through the "
+            "parse queue, and the queue is switched off (log_parse_worker_enabled=False)")
+
+
 def _basename(remote_path: str) -> str:
     """POSIX basename — SFTP paths are forward-slash even on Windows OpenSSH."""
     return remote_path.rstrip("/").rsplit("/", 1)[-1] or remote_path
@@ -140,7 +173,8 @@ async def _ingest_chunk(source: LogSshSource, remote_path: str, data: bytes) -> 
 
 async def _queue_and_checkpoint(source: LogSshSource, remote_path: str, *, size: int, mtime: float,
                                 offset: int, head_fp: str | None, storage_key: str,
-                                start_offset: int, end_offset: int) -> None:
+                                start_offset: int, end_offset: int,
+                                content_check: str | None = None) -> None:
     """Record "these bytes still need parsing" AND advance the file checkpoint, atomically.
 
     This single transaction is the load-bearing guarantee of the whole decoupling. The checkpoint is
@@ -173,11 +207,11 @@ async def _queue_and_checkpoint(source: LogSshSource, remote_path: str, *, size:
         stmt = pg_insert(LogSshFileCheckpoint).values(
             source_id=source.id, customer_code=source.customer_code, remote_path=remote_path,
             last_size=size, last_mtime=mtime, last_offset=offset, last_fetched_at=now,
-            head_fingerprint=head_fp,
+            head_fingerprint=head_fp, consumed_checksum=content_check,
         ).on_conflict_do_update(
             index_elements=["source_id", "remote_path"],
             set_=dict(last_size=size, last_mtime=mtime, last_offset=offset, last_fetched_at=now,
-                      head_fingerprint=head_fp),
+                      head_fingerprint=head_fp, consumed_checksum=content_check),
         )
         await db.execute(stmt)
         await db.commit()          # both, or neither
@@ -197,8 +231,299 @@ async def _queue_backlog_exceeded(customer_code: str) -> bool:
     return False
 
 
+def _cut_whole_records(data: bytes, *, at_eof: bool, is_inside_oversized_record: bool,
+                       holds_unterminated_tail: bool) -> tuple[int, int, bool]:
+    r"""Where one read window is cut for a kind whose records must stay whole (pure, no I/O).
+
+    Returns (bytes to drop from the front, bytes to keep after that, still inside an oversized
+    record). A record longer than a whole window cannot be staged without cutting it, so it is
+    dropped up to and including its newline; everything else is kept up to the last newline, or
+    to the end of a file that will not grow again.
+
+    >>> _cut_whole_records(b"a\nb\nhal", at_eof=False, is_inside_oversized_record=False,
+    ...                    holds_unterminated_tail=True)
+    (0, 4, False)
+    >>> _cut_whole_records(b"no newline here", at_eof=False, is_inside_oversized_record=False,
+    ...                    holds_unterminated_tail=True)
+    (15, 0, True)
+    >>> _cut_whole_records(b"its end\nnext\n", at_eof=False, is_inside_oversized_record=True,
+    ...                    holds_unterminated_tail=True)
+    (8, 0, False)
+    >>> _cut_whole_records(b"a\nhalf", at_eof=True, is_inside_oversized_record=False,
+    ...                    holds_unterminated_tail=True)
+    (0, 2, False)
+    >>> _cut_whole_records(b"a\nlast", at_eof=True, is_inside_oversized_record=False,
+    ...                    holds_unterminated_tail=False)
+    (0, 6, False)
+    """
+    if is_inside_oversized_record:
+        first_newline = data.find(b"\n")
+        if first_newline == -1:
+            return len(data), 0, True
+        return first_newline + 1, 0, False
+    if at_eof and not holds_unterminated_tail:
+        return 0, len(data), False
+    last_newline = data.rfind(b"\n")
+    if last_newline == -1 and not at_eof:
+        return len(data), 0, True
+    return 0, last_newline + 1, False
+
+
+#: How far back one read goes when looking for the last line end of a file being seeded.
+_SEED_SCAN_BLOCK_BYTES = 64 * 1024
+
+
+async def _last_line_end(client, remote_path: str, size: int, head_fp: str | None) -> int:
+    r"""The offset just after the file's last newline, reading backwards from its end.
+
+    (file "a\nb\nhal") -> 4 ; (file "half") -> 0 ; (file "a\nb\n") -> 4
+    """
+    f = await _open_verified(client, remote_path, size, head_fp)
+    try:
+        end = size
+        while end > 0:
+            begin = max(0, end - _SEED_SCAN_BLOCK_BYTES)
+            block = await ssh_client.op(f.read(size=end - begin, offset=begin), "read-seed-tail")
+            last_newline = block.rfind(b"\n")
+            if last_newline != -1:
+                return begin + last_newline + 1
+            end = begin
+        return 0
+    finally:
+        await f.close()
+
+
+async def _seed_offset(client, remote_path: str, size: int, head_fp: str | None, *,
+                       holds_unterminated_tail: bool) -> int:
+    r"""Where "start from now" puts the checkpoint of a file; raises _FileChanged if it was swapped.
+
+    (WMS file of 16 bytes) -> 16 ; (active telemetry file "a\nb\nhal") -> 4
+    The end of the file for every kind that takes a file to its end. For the active file of a
+    kind whose records must stay whole it is the last line end, otherwise the line being written
+    at this moment would be marked as read and its second half would arrive alone.
+    """
+    if not holds_unterminated_tail:
+        return size
+    return await _last_line_end(client, remote_path, size, head_fp)
+
+
+def _content_check_at(state: tuple | None, offset: int) -> str | None:
+    """The stored content check of a path, if it describes exactly the bytes before `offset`.
+
+    ((20, 20, "fp", "check"), 20) -> "check" ; (same state, 0) -> None ; (None, 0) -> None
+    """
+    if state is None or state[1] != offset:
+        return None
+    return state[3]
+
+
+async def _seed_checkpoint(client, source: LogSshSource, remote_path: str, size: int,
+                           mtime: float, head_fp: str | None, *,
+                           checkpoints_complete_lines: bool,
+                           holds_unterminated_tail: bool) -> None:
+    """Mark a file as read up to now without ingesting it ("start from now").
+
+    (WMS file of 16 bytes) -> checkpoint at 16 ; (active telemetry "a\nb\nhal") -> at 4, checked
+    For a kind whose records must stay whole the bytes skipped are read once, without being
+    stored or parsed, to keep their content check. Every later skip of those bytes (an append,
+    a rename by rotation) has to be proven against it; without it the file would be read from
+    its start at the next change, and "start from now" would hold only until then.
+    """
+    # Step 1: Find where "now" is, because for the active file of such a kind it is the last
+    # line end and not the end of the file.
+    try:
+        seed_at = await _seed_offset(client, remote_path, size, head_fp,
+                                     holds_unterminated_tail=holds_unterminated_tail)
+        # Step 2: Read the skipped bytes once for their content check where a rename needs it;
+        # elsewhere store none, so a check of other bytes can never be taken for this position.
+        content_check = None
+        if seed_at is not None and checkpoints_complete_lines:
+            f = await _open_verified(client, remote_path, size, head_fp)
+            try:
+                content_check = await _content_check_between(f, 0, seed_at, _EMPTY_CONTENT_CHECK)
+            finally:
+                await f.close()
+    except _FileChanged:
+        seed_at = None
+    if seed_at is None:
+        logger.warning("%s changed while being seeded (rotation in progress); the next poll "
+                       "seeds it", _basename(remote_path))
+        return
+    await _save_ckpt(source, remote_path, size, mtime, seed_at, head_fp,
+                     content_check=content_check)
+
+
+async def _prefix_hash(client, remote_path: str, length: int) -> str | None:
+    """The head hash of a file's first `length` bytes, or None when the path is gone."""
+    try:
+        f = await ssh_client.op(client.open(remote_path, "rb"), f"open-prefix {remote_path}")
+    except asyncssh.SFTPNoSuchFile:
+        return None
+    try:
+        return _head_hash(await ssh_client.op(f.read(size=length, offset=0), "read-prefix"))
+    finally:
+        await f.close()
+
+
+async def _is_replaced_small_file(client, remote_path: str, ck: tuple | None, size: int,
+                                  head_fp: str | None) -> bool:
+    """Whether a file too small for a reliable fingerprint is another file than the one read.
+
+    (read 20 bytes "ab..", now 20 other bytes) -> True ; (read 20, now the same 20 + 10) -> False
+    `_plan_incremental` trusts the head fingerprint only when both the checkpointed and the
+    current size reach ssh_fingerprint_bytes. Below that it falls back to size and time, which
+    skips a replacement of equal size and reads a larger one from the old offset. The stored
+    fingerprint of a small file is the hash of ALL the bytes it had, so hashing the same number
+    of bytes of the current file answers the question exactly. Unknown identity counts as
+    replaced: reading a small file again is cheap, skipping its bytes is not recoverable.
+    """
+    if ck is None:
+        return False
+    last_size, _last_mtime, _last_offset, stored_fp = ck
+    if last_size >= settings.ssh_fingerprint_bytes or size < last_size:
+        return False  # the fingerprint is reliable, or the shrink rule already re-reads it
+    if stored_fp is None:
+        return True
+    if size == last_size:
+        return head_fp != stored_fp
+    return await _prefix_hash(client, remote_path, last_size) != stored_fp
+
+
+#: The content check of no bytes: crc32 of nothing is 0, adler32 of nothing is 1.
+_EMPTY_CONTENT_CHECK = "0000000000000001"
+#: How much of a file one read takes when only its content check is wanted.
+_CONTENT_CHECK_BLOCK_BYTES = 1024 * 1024
+
+
+def _extend_content_check(check: str, data: bytes) -> str:
+    r"""The content check of some bytes followed by `data`, from the check of those bytes alone.
+
+    >>> whole = _extend_content_check(_EMPTY_CONTENT_CHECK, b"first line\nsecond line\n")
+    >>> _extend_content_check(_extend_content_check(_EMPTY_CONTENT_CHECK, b"first line\n"),
+    ...                       b"second line\n") == whole
+    True
+
+    crc32 and adler32, as 16 hex digits. Chosen because both can be continued from their own
+    result: a file is read a tail at a time over many polls, and a cryptographic hash cannot be
+    resumed from a stored digest. It guards against two different logs being taken for one, not
+    against someone forging a file.
+    """
+    crc = zlib.crc32(data, int(check[:8], 16))
+    adler = zlib.adler32(data, int(check[8:], 16))
+    return f"{crc:08x}{adler:08x}"
+
+
+def _fold(check: str | None, data: bytes) -> str | None:
+    """`_extend_content_check`, staying unknown when the check of the bytes before is unknown."""
+    return None if check is None else _extend_content_check(check, data)
+
+
+async def _content_check_between(f, start: int, end: int, check: str) -> str:
+    """The content check of an open file through `end`, given its check through `start`."""
+    offset = start
+    while offset < end:
+        block = await ssh_client.op(
+            f.read(size=min(_CONTENT_CHECK_BLOCK_BYTES, end - offset), offset=offset),
+            "read-content-check")
+        if not block:
+            break
+        check = _extend_content_check(check, block)
+        offset += len(block)
+    return check
+
+
+async def _load_resume_states(source: LogSshSource) -> dict[str, tuple]:
+    """This source's checkpoints as {path: (size then, bytes read, head hash, content check)}.
+
+    Read apart from `_load_ckpts`, whose four-value shape the planner and the WMS path rely on.
+    """
+    async with async_session() as db:
+        rows = (await db.execute(select(LogSshFileCheckpoint).where(
+            LogSshFileCheckpoint.source_id == source.id))).scalars().all()
+        return {r.remote_path: (r.last_size, r.last_offset, r.head_fingerprint, r.consumed_checksum)
+                for r in rows}
+
+
+def _resume_candidates(states: dict[str, tuple]) -> tuple[tuple[int, int, str, str], ...]:
+    """Every checkpointed file state a file found under another name could have grown from.
+
+    ({"a": (20, 20, "fp", "check"), "b": (9, 0, "fp", "c"), "c": (9, 9, "fp", None)})
+        -> ((20, 20, "fp", "check"),)
+    As (size then, bytes read, head fingerprint, content check), by bytes read. Left out: a state
+    with nothing read (nothing to resume from), and a state without a fingerprint or without a
+    content check, because what was read under it cannot be verified.
+    """
+    usable = {(last_size, last_offset, head_fp, check)
+              for (last_size, last_offset, head_fp, check) in states.values()
+              if head_fp is not None and check is not None and last_offset > 0}
+    return tuple(sorted(usable, key=lambda state: (state[1], state[0], state[2], state[3])))
+
+
+async def _verified_resume(f, size: int,
+                           candidates: tuple[tuple[int, int, str, str], ...]) -> tuple[int, str]:
+    """How far into this open file a checkpoint already read, with the check there; (0, empty)
+    when no checkpoint is proven to describe it.
+
+    (file "A B", candidate: file "A" read whole) -> (len("A"), check of "A") ; (no proof) -> (0, ..)
+
+    Rotation renames a file and a checkpoint belongs to a path, so a renamed file that also grew
+    has no checkpoint of its own and would be read from byte zero: after "start from now" that
+    imports the history the seed was there to skip. A candidate is accepted only when all of
+    this holds, read from the same handle the range is then read from:
+    - the file is at least as long as the candidate was;
+    - it begins with the bytes the candidate's head fingerprint was taken over;
+    - the content check of EVERY byte up to the candidate's offset equals the stored one.
+    The head alone is not enough: two logs can share their first lines and differ afterwards,
+    and skipping to a trusted offset would lose what lies between. The check costs one read of
+    the bytes that would otherwise be read AND parsed again. Candidates are tried from the
+    shortest read to the longest, so the file is read once; the furthest proven one wins.
+    """
+    hash_of_first: dict[int, str] = {}
+    checked_to, check = 0, _EMPTY_CONTENT_CHECK
+    resume_at, resume_check = 0, _EMPTY_CONTENT_CHECK
+    for last_size, last_offset, head_fp, stored_check in candidates:
+        if last_size > size or last_offset > size:
+            continue  # this file is shorter than that one was: it cannot be its continuation
+        length = min(settings.ssh_fingerprint_bytes, last_size)
+        if length not in hash_of_first:
+            head = await ssh_client.op(f.read(size=length, offset=0), "read-resume-head")
+            hash_of_first[length] = _head_hash(head)
+        if hash_of_first[length] != head_fp:
+            continue
+        check = await _content_check_between(f, checked_to, last_offset, check)
+        checked_to = last_offset
+        if check == stored_check:
+            resume_at, resume_check = last_offset, check
+    return resume_at, resume_check
+
+
+async def _proven_start(f, size: int, start: int, check_at_start: str | None,
+                        candidates: tuple[tuple[int, int, str, str], ...]) -> tuple[int, str]:
+    """Where reading this open file may begin, with the content check there: the planned
+    offset if the bytes before it are proven, else the furthest proven one, else the start.
+
+    (planned 30, bytes 0..30 match the stored check) -> (30, check)
+    (planned 30, they differ or no check is stored)   -> a proven resume point, or (0, empty)
+
+    The planner decides from head fingerprint, size and modified time. That is enough to say a
+    file is NOT the one read before, but not that it IS: another file can share all three, or
+    share the head and be larger. So every byte the plan wants to skip is read here and checked
+    against the checkpoint before it is skipped. This costs one read of the already-read part of
+    a file each time it has new bytes, and nothing is parsed twice. Without proof the file is
+    read from its start, and the event key drops what is already stored.
+    """
+    if start > 0 and check_at_start is not None:
+        if await _content_check_between(f, 0, start, _EMPTY_CONTENT_CHECK) == check_at_start:
+            return start, check_at_start
+    return await _verified_resume(f, size, candidates)
+
+
 async def _stage_range(client, remote_path: str, start: int, size: int, *,
-                       source: LogSshSource, mtime: float, head_fp: str | None) -> tuple[int, int, int]:
+                       source: LogSshSource, mtime: float, head_fp: str | None,
+                       keeps_records_whole: bool = False,
+                       holds_unterminated_tail: bool = False,
+                       resume_candidates: tuple[tuple[int, int, str, str], ...] = (),
+                       content_check_at_start: str | None = None) -> tuple[int, int, int]:
     """Queue-mode counterpart of _pull_range: download the newline-aligned windows and SAVE them,
     but do NOT parse. Returns (new_offset, bytes_read, objects_queued).
 
@@ -210,18 +535,60 @@ async def _stage_range(client, remote_path: str, start: int, size: int, *,
     independently retryable units and partial progress survives a crash mid-file.
 
     The handle comes from `_open_verified`, so the bytes saved here are the bytes `head_fp` names.
+
+    `keeps_records_whole` (chunk 363) is set for a kind whose records must not be cut, and
+    `holds_unterminated_tail` for the ACTIVE file of such a kind. The window is then cut by
+    `_cut_whole_records`: the last window also stops at its last newline, and the checkpoint with
+    it, so a line the server is still writing is read whole by a later poll; and a record longer
+    than a whole window is dropped and reported instead of being staged as fragments. With both
+    off, which is every WMS file, each window is cut exactly as before.
+
+    For such a kind the checkpoint also carries a content check of every byte it has passed,
+    and no byte is skipped unproven (`_proven_start`): reading begins at `start` only when the
+    bytes before it match `content_check_at_start`; otherwise where one of `resume_candidates`
+    (the checkpointed file states, for a file found under a new name) is proven to end; otherwise
+    at the start of the file. None of this is reached by a WMS file.
     """
     storage = LocalStorage(settings.upload_dir)
     offset, bytes_read, queued = start, 0, 0
+    check: str | None = None
+    checkpointed_offset, is_inside_oversized_record = start, False
     f = await _open_verified(client, remote_path, size, head_fp)
     try:
+        if keeps_records_whole:
+            offset, check = await _proven_start(f, size, start, content_check_at_start,
+                                                resume_candidates)
+            if offset != start:
+                logger.info("fetch.start_moved source=%s file=%s planned=%d proven=%d size=%d",
+                            source.name, _basename(remote_path), start, offset, size)
+        oversized_record_start, check_at_oversized_record_start = offset, check
         while offset < size:
             window = min(settings.ssh_max_file_size, size - offset)
             data = await ssh_client.op(f.read(size=window, offset=offset), "read")
             if not data:
                 break
             at_eof = offset + len(data) >= size
-            if not at_eof:
+            if keeps_records_whole:
+                was_inside = is_inside_oversized_record
+                dropped, kept, is_inside_oversized_record = _cut_whole_records(
+                    data, at_eof=at_eof, is_inside_oversized_record=was_inside,
+                    holds_unterminated_tail=holds_unterminated_tail)
+                if is_inside_oversized_record and not was_inside:
+                    oversized_record_start, check_at_oversized_record_start = offset, check
+                    logger.critical(
+                        "fetch.record_oversized source=%s file=%s offset=%d window_bytes=%d - a "
+                        "record is longer than the read window; it is dropped whole, because "
+                        "staging it would cut it into fragments", source.name,
+                        _basename(remote_path), offset, window)
+                if dropped:
+                    check = _fold(check, data[:dropped])  # dropped bytes are still file bytes
+                    offset += dropped
+                    continue
+                if not kept:
+                    break  # only an unfinished line is new: queue nothing, move no checkpoint
+                data = data[:kept]
+                check = _fold(check, data)
+            elif not at_eof:
                 nl = data.rfind(b"\n")
                 data = data[: nl + 1] if nl != -1 else data
             chunk_start, chunk_end = offset, offset + len(data)
@@ -229,12 +596,24 @@ async def _stage_range(client, remote_path: str, start: int, size: int, *,
             await storage.save(key, data)
             await _queue_and_checkpoint(
                 source, remote_path, size=size, mtime=mtime, offset=chunk_end, head_fp=head_fp,
-                storage_key=key, start_offset=chunk_start, end_offset=chunk_end)
+                storage_key=key, start_offset=chunk_start, end_offset=chunk_end,
+                content_check=check)
             queued += 1
             offset = chunk_end
+            checkpointed_offset = chunk_end
             bytes_read += len(data)
     finally:
         await f.close()
+    if is_inside_oversized_record and holds_unterminated_tail:
+        # The poll ended inside an oversized record the server is still writing. Stay at its
+        # start, so the next poll sees it whole and drops it whole; moving past the part read so
+        # far would make its remaining tail arrive alone and be staged as a broken line.
+        offset, check = oversized_record_start, check_at_oversized_record_start
+    if offset != checkpointed_offset:
+        # The position moved without a queued range: an oversized record was dropped, or reading
+        # resumed where a renamed file's checkpoint ended. Record it, otherwise every poll would
+        # do the same work again.
+        await _save_ckpt(source, remote_path, size, mtime, offset, head_fp, content_check=check)
     return offset, bytes_read, queued
 
 
@@ -295,20 +674,30 @@ async def _load_ckpts(source: LogSshSource) -> dict[str, tuple[int, float, int, 
                 for r in rows}
 
 
+#: "Leave the stored content check as it is": the default of `_save_ckpt`, so the callers that
+#: only refresh size, time or fingerprint of an unchanged position do not wipe it.
+_KEEP_CONTENT_CHECK = object()
+
+
 async def _save_ckpt(source: LogSshSource, remote_path: str, size: int, mtime: float, offset: int,
-                     head_fingerprint: str | None = None) -> None:
+                     head_fingerprint: str | None = None, *,
+                     content_check: object = _KEEP_CONTENT_CHECK) -> None:
     """Upsert the file checkpoint on its OWN short session. ON CONFLICT DO UPDATE so an overlapping
-    write (should the per-host lock ever be bypassed) can never raise a unique-constraint error."""
+    write (should the per-host lock ever be bypassed) can never raise a unique-constraint error.
+
+    `content_check` (chunk 363) is written only when given; a kept check stays valid exactly as
+    long as the offset does not move, which is what the callers that keep it guarantee."""
     now = datetime.now(timezone.utc)
+    changed = dict(last_size=size, last_mtime=mtime, last_offset=offset, last_fetched_at=now,
+                   head_fingerprint=head_fingerprint)
+    if content_check is not _KEEP_CONTENT_CHECK:
+        changed["consumed_checksum"] = content_check
     async with async_session() as db:
         stmt = pg_insert(LogSshFileCheckpoint).values(
             source_id=source.id, customer_code=source.customer_code, remote_path=remote_path,
-            last_size=size, last_mtime=mtime, last_offset=offset, last_fetched_at=now,
-            head_fingerprint=head_fingerprint,
+            **changed,
         ).on_conflict_do_update(
-            index_elements=["source_id", "remote_path"],
-            set_=dict(last_size=size, last_mtime=mtime, last_offset=offset, last_fetched_at=now,
-                      head_fingerprint=head_fingerprint),
+            index_elements=["source_id", "remote_path"], set_=changed,
         )
         await db.execute(stmt)
         await db.commit()
@@ -471,7 +860,14 @@ async def _fetch_source(source: LogSshSource, mode: LogSshFetchMode,
     # Queue mode: download + save + record a work row, and let the parse worker do Stage 1. With the
     # flag off, every line below behaves exactly as it did before this feature existed.
     queue_mode = bool(settings.log_parse_worker_enabled)
+    _refuse_queue_only_inline(source)  # before any connection, download or checkpoint
+    checkpoints_complete_lines = log_formats.traits_of(source.log_format).checkpoints_complete_lines
     ckpts = await _load_ckpts(source)  # {path: (last_size, last_mtime, last_offset, head_fingerprint)}
+    # Only a kind whose records are deduplicated by their own key may resume across a rename, and
+    # only an incremental read: "full" means every byte again, whatever was read before.
+    resume_states = await _load_resume_states(source) if checkpoints_complete_lines else {}
+    resume_candidates = (_resume_candidates(resume_states)
+                         if mode == LogSshFetchMode.incremental else ())
     # Content-identity index from the SAME pre-poll snapshot: (head_fp, size, mtime) -> max consumed
     # offset. Built once and immutable during the loop, so a file processed later still sees a content
     # signature even after we've upserted the checkpoint of the path that used to hold it this poll.
@@ -513,17 +909,22 @@ async def _fetch_source(source: LogSshSource, mode: LogSshFetchMode,
                     await on_file(idx + 1, considered, path, total_bytes, entries)
                 continue
             size, mtime, head_fp = probe.size, probe.mtime, probe.head_fp
+            holds_unterminated_tail = checkpoints_complete_lines and not _is_rotated_copy(path)
             if mode == LogSshFetchMode.seed:
                 # "start from now": mark this file as fully consumed up to its current end WITHOUT
                 # ingesting anything, so a later poll only picks up new appends (zero backfill).
                 do_pull = False
-                await _save_ckpt(source, path, size, mtime, size, head_fp)
+                await _seed_checkpoint(client, source, path, size, mtime, head_fp,
+                                       checkpoints_complete_lines=checkpoints_complete_lines,
+                                       holds_unterminated_tail=holds_unterminated_tail)
             elif selected is not None and path not in selected:
                 # timestamp resume: seed this pre-window file's checkpoint to its current end WITHOUT
                 # ingesting, so once auto-polling resumes the incremental poller only appends new
                 # bytes and never backfills the pre-window history (forward-only resume, §4.4).
                 do_pull = False
-                await _save_ckpt(source, path, size, mtime, size, head_fp)
+                await _seed_checkpoint(client, source, path, size, mtime, head_fp,
+                                       checkpoints_complete_lines=checkpoints_complete_lines,
+                                       holds_unterminated_tail=holds_unterminated_tail)
             elif mode == LogSshFetchMode.incremental:
                 # The head hash (first N bytes) identifies content: it detects a reused path
                 # (rotation) even when size + mtime coincidentally match, AND — via sig_consumed —
@@ -533,9 +934,23 @@ async def _fetch_source(source: LogSshSource, mode: LogSshFetchMode,
                 # size/mtime and never mistake a small-file append for a rotation.
                 plan = _plan_incremental(ckpts.get(path), sig_consumed, size, mtime, head_fp,
                                          settings.ssh_fingerprint_bytes)
+                if checkpoints_complete_lines and await _is_replaced_small_file(
+                        client, path, ckpts.get(path), size, head_fp):
+                    plan = _FetchPlan(True, start=0, reason="replaced-small-file")
+                if checkpoints_complete_lines and plan.reason == "rotated-content-skip":
+                    # Head, size and time say "a fully read file under a new name". For this
+                    # kind that is a claim to prove, not a reason to skip: open it, and
+                    # `_proven_start` reads nothing only if every byte matches.
+                    plan = _FetchPlan(True, start=0, reason="rotated-content-verify")
                 do_pull, start = plan.do_pull, plan.start
                 if not do_pull and plan.save_offset is not None:
-                    await _save_ckpt(source, path, size, mtime, plan.save_offset, head_fp)
+                    # A content check describes the bytes up to ONE offset. It is kept where the
+                    # offset stays where it was, and cleared where this path takes over another
+                    # file's position, because the check stored here belongs to other bytes.
+                    stays_put = plan.reason in ("unchanged", "no-new-bytes")
+                    await _save_ckpt(
+                        source, path, size, mtime, plan.save_offset, head_fp,
+                        content_check=_KEEP_CONTENT_CHECK if stays_put else None)
                 if plan.reason == "rotated-content-skip":
                     content_skipped += 1
             # timestamp (selected) / full: do_pull stays True, start stays 0 — dedup drops any overlap
@@ -546,7 +961,12 @@ async def _fetch_source(source: LogSshSource, mode: LogSshFetchMode,
                         # Download + save + queue. _stage_range advances the checkpoint itself, in
                         # the same transaction as each queue row, so no _save_ckpt call follows.
                         new_off, read, ins = await _stage_range(
-                            client, path, start, size, source=source, mtime=mtime, head_fp=head_fp)
+                            client, path, start, size, source=source, mtime=mtime, head_fp=head_fp,
+                            keeps_records_whole=checkpoints_complete_lines,
+                            holds_unterminated_tail=holds_unterminated_tail,
+                            resume_candidates=resume_candidates,
+                            content_check_at_start=_content_check_at(
+                                resume_states.get(path), start))
                     else:
                         new_off, read, ins = await _pull_range(
                             client, path, start, size, source=source, head_fp=head_fp)
@@ -770,6 +1190,14 @@ async def fetch_now(db: AsyncSession, customer_code: str, *, source_id: UUID | N
                               "entries_so_far": base["entries"] + src_entries})
 
         try:
+            # A queue-only kind is not fetched while the queue is off. Reported as a skip, not
+            # raised: the server is fine, so this must not feed its failure counter and switch
+            # the source off after ten polls.
+            try:
+                _refuse_queue_only_inline(source)
+            except QueueOnlyLogFormat as refused:
+                agg.setdefault("skipped", []).append({"source": source.name, "reason": str(refused)})
+                continue
             # Backpressure: in queue mode the fetcher no longer waits for the database, so nothing
             # else stops it downloading faster than the parse worker drains. Skip the source for
             # this tick rather than piling more bytes onto a disk that is already struggling.

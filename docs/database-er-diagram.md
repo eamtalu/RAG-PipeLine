@@ -488,6 +488,7 @@ erDiagram
         bigint last_offset
         datetime last_fetched_at
         string head_fingerprint "sha256 of file head; rotation guard"
+        string consumed_checksum "crc32+adler32 of all bytes before last_offset; NULL for WMS"
     }
 
     log_ssh_fetch_runs {
