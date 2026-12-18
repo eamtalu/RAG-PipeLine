@@ -75,16 +75,16 @@ async def _entries(customer_code: str) -> list[tuple]:
 
 
 # =============================================================== the registry
-def test_the_wms_kind_is_the_default_and_the_only_one_registered():
+def test_the_wms_kind_is_the_default_and_the_only_one_a_source_can_be_created_with():
     assert ingestors.WMS_SERVER_LOG == "m3_dotnet"
-    assert ingestors.known_log_formats() == ("m3_dotnet",)
+    assert ingestors.creatable_log_formats() == ("m3_dotnet",)
     assert isinstance(ingestors.ingestor_for("m3_dotnet"), WmsServerLogIngestor)
 
 
 def test_an_unknown_kind_is_refused_by_name():
     with pytest.raises(ingestors.UnknownLogFormat) as err:
-        ingestors.ingestor_for("handheld_telemetry")
-    assert "handheld_telemetry" in str(err.value)
+        ingestors.ingestor_for("printer_log")
+    assert "printer_log" in str(err.value)
     # ValueError is what the shared retry policy treats as "retrying cannot help"
     assert isinstance(err.value, ValueError)
 
