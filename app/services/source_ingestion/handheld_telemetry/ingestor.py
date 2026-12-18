@@ -49,6 +49,21 @@ def _refused_lines(range_text: str, parsed: parser.ParsedRange,
     return refused
 
 
+async def _servers_if_a_session_started(db, obj: LogSourceObject,
+                                        inserted: list[parser.HandheldEvent]) -> list[str]:
+    """The WMS servers this SOURCE has shown so far, looked up only when a session started.
+
+    (range with an app start) -> every server of the source, old ranges included ; (none) -> []
+    A session says its server once, in its app start line, so only a range that holds one can
+    add a server; every other range skips the lookup. All earlier ranges of the source are
+    included, because one range alone usually holds one server even when the file is mixed.
+    """
+    if not any(event.event == "session.app_start" for event in inserted):
+        return []
+    seen = await storage.servers_by_source(db, obj.customer_code, obj.source_name)
+    return sorted(server for server in seen.get(obj.source_name, {}) if server is not None)
+
+
 class HandheldTelemetryIngestor:
     """Parses a range of the handheld telemetry log and stores its events once each."""
 
@@ -78,15 +93,14 @@ class HandheldTelemetryIngestor:
             new_refused = await storage.store_rejected_lines(db, obj, refused)
             await storage.refresh_summaries(db, obj.customer_code, stored.inserted)
             await storage.flag_conflicting_sessions(db, obj.customer_code, stored.conflicting)
-            servers = await storage.servers_of(
-                db, obj.customer_code, sorted({event.session_id for event in stored.inserted}))
+            servers = await _servers_if_a_session_started(db, obj, stored.inserted)
             await db.commit()
 
         if len(servers) > 1:
-            # One file should hold the handhelds of one WMS server: a live file with test
+            # One source should show the handhelds of one WMS server: a live file with test
             # sessions in it (or the reverse) would put test activity into the live data space.
             logger.warning(
-                "handheld.server_mixed customer=%s source=%s servers=%s - one range holds "
+                "handheld.server_mixed customer=%s source=%s servers=%s - this source has shown "
                 "sessions of more than one WMS server; check that live and test handhelds do "
                 "not upload into the same file", obj.customer_code, obj.source_name, servers)
 

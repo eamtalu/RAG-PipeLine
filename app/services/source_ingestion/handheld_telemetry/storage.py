@@ -303,29 +303,50 @@ _REFRESH_DEVICES = text("""
 """)
 
 
+async def _handhelds_of(db: AsyncSession, customer_code: str, session_ids: list[str]) -> set[str]:
+    """The handhelds these sessions name right now."""
+    return set((await db.execute(
+        select(HandheldSession.device_name).where(
+            HandheldSession.customer_code == customer_code,
+            HandheldSession.session_id.in_(session_ids)))).scalars().all())
+
+
 async def refresh_sessions(db: AsyncSession, customer_code: str,
                            session_ids: list[str]) -> list[str]:
-    """Recompute these sessions from their stored events; returns the handhelds they name now.
+    """Recompute these sessions from their stored events; returns every handheld to recompute.
 
-    A session with no event left is not recreated (the SELECT finds nothing for it); removing
-    its row is retention's job. The handhelds are read back after the refresh, because a
-    session's handheld is decided by its latest line.
+    That is the handhelds the sessions named BEFORE and the ones they name AFTER: a session
+    takes its handheld from its latest line, so new or expired lines can move it, and the
+    handheld it left must be recomputed too or it would go on counting a session it lost.
+    A session with no event left is not recreated; removing its row is retention's job.
     """
     if not session_ids:
         return []
+    before = await _handhelds_of(db, customer_code, session_ids)
     await db.execute(_REFRESH_SESSIONS,
                      {"customer_code": customer_code, "session_ids": session_ids})
-    return sorted(set((await db.execute(
-        select(HandheldSession.device_name).where(
-            HandheldSession.customer_code == customer_code,
-            HandheldSession.session_id.in_(session_ids)))).scalars().all()))
+    return sorted(before | await _handhelds_of(db, customer_code, session_ids))
 
 
-async def refresh_devices(db: AsyncSession, customer_code: str, device_names: list[str]) -> None:
-    """Recompute these handhelds from their stored sessions."""
-    if device_names:
-        await db.execute(_REFRESH_DEVICES,
-                         {"customer_code": customer_code, "device_names": device_names})
+_DELETE_HANDHELDS_WITHOUT_SESSIONS = text("""
+    DELETE FROM handheld_devices d
+    WHERE d.customer_code = :customer_code AND d.device_name = ANY(:device_names)
+      AND NOT EXISTS (SELECT 1 FROM handheld_sessions s
+                      WHERE s.customer_code = d.customer_code AND s.device_name = d.device_name)
+""")
+
+
+async def refresh_devices(db: AsyncSession, customer_code: str, device_names: list[str]) -> int:
+    """Recompute these handhelds from their stored sessions; returns how many were removed.
+
+    A handheld no session names any more is removed: its row is a summary of sessions, and a
+    summary of none would be a count that nothing backs.
+    """
+    if not device_names:
+        return 0
+    params = {"customer_code": customer_code, "device_names": device_names}
+    await db.execute(_REFRESH_DEVICES, params)
+    return (await db.execute(_DELETE_HANDHELDS_WITHOUT_SESSIONS, params)).rowcount or 0
 
 
 async def refresh_summaries(db: AsyncSession, customer_code: str,
@@ -340,15 +361,32 @@ async def refresh_summaries(db: AsyncSession, customer_code: str,
     await refresh_devices(db, customer_code, device_names)
 
 
-async def servers_of(db: AsyncSession, customer_code: str, session_ids: list[str]) -> list[str]:
-    """The distinct WMS servers these sessions pointed at, where a session said which."""
-    if not session_ids:
-        return []
-    return sorted(set((await db.execute(
-        select(HandheldSession.server_url).where(
-            HandheldSession.customer_code == customer_code,
-            HandheldSession.session_id.in_(session_ids),
-            HandheldSession.server_url.is_not(None)))).scalars().all()))
+_SERVERS_BY_SOURCE = text("""
+    SELECT e.source_name, s.server_url, count(DISTINCT s.session_id)
+    FROM handheld_sessions s
+    JOIN handheld_events e
+      ON e.customer_code = s.customer_code AND e.session_id = s.session_id
+    WHERE s.customer_code = :customer_code
+      AND (CAST(:source_name AS text) IS NULL OR e.source_name = :source_name)
+    GROUP BY e.source_name, s.server_url
+""")
+
+
+async def servers_by_source(db: AsyncSession, customer_code: str,
+                            source_name: str | None = None) -> dict[str, dict[str | None, int]]:
+    """Per source, the WMS servers its sessions pointed at and how many sessions each.
+
+    -> {"wms-1-handhelds": {"http://wms-live:80": 41, None: 3}}
+    None counts the sessions whose app start line is not stored, so their server is not known.
+    This is the check that live and test handhelds do not share a file: a source that reads the
+    live machine's folder must show the live server only. `source_name` keeps it to one source.
+    """
+    seen: dict[str, dict[str | None, int]] = {}
+    rows = await db.execute(_SERVERS_BY_SOURCE,
+                            {"customer_code": customer_code, "source_name": source_name})
+    for source, server_url, sessions in rows.all():
+        seen.setdefault(source, {})[server_url] = sessions
+    return seen
 
 
 async def flag_conflicting_sessions(db: AsyncSession, customer_code: str,

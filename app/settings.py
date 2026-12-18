@@ -207,9 +207,10 @@ class Settings(BaseSettings):
     # this is the margin in which someone can still notice and fix creation before Stage 1 stops.
     log_partition_min_runway_days: int = 3
     # Handheld telemetry (chunks 361-365): a second kind of log, with its own tables.
-    # The switch that lets an SSH source be CREATED with the handheld telemetry kind. Off by
-    # default: with it off the kind can be read by the parse worker (so it is tested), but no
-    # source can have it, so nothing of it is fetched or stored on this server.
+    # The ONE switch for the handheld telemetry kind. Off by default. With it off no SSH source
+    # can be created with the kind, and a source that already has it is not fetched (skipped,
+    # not failed). Ranges already queued are still parsed, because their checkpoints have moved
+    # past those bytes, and what is stored stays. Turning it off is how telemetry is paused.
     handheld_telemetry_sources_enabled: bool = False
     # How long a handheld event is kept, counted from when WE stored it. Not from the time in
     # the line: that is the handheld's own clock, which is known to be wrong by minutes and can

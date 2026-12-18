@@ -60,6 +60,7 @@ async def _cleanup() -> None:
 
 @pytest.fixture
 async def telemetry_source(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "handheld_telemetry_sources_enabled", True)
     monkeypatch.setattr(settings, "log_parse_worker_enabled", True)
     monkeypatch.setattr(settings, "upload_dir", tmp_path)
     await _cleanup()

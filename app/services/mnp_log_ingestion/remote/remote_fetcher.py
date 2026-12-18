@@ -127,8 +127,27 @@ async def _host_lock(source: LogSshSource, *, skip_if_busy: bool):
 _ROTATED_COPY_SUFFIX = re.compile(r"\.\d+$")
 
 
-class QueueOnlyLogFormat(RuntimeError):
+class SourceNotFetched(RuntimeError):
+    """A source is left out of a fetch on purpose; the server itself is not at fault."""
+
+
+class QueueOnlyLogFormat(SourceNotFetched):
     """A source of a queue-only kind was about to be fetched with the parse queue switched off."""
+
+
+class LogKindSwitchedOff(SourceNotFetched):
+    """A source holds a kind of log that is switched off on this server."""
+
+
+def _refuse_switched_off_kind(source: LogSshSource) -> None:
+    """Refuse to fetch a source whose kind of log is switched off on this server.
+
+    (telemetry source, switch off) -> raises LogKindSwitchedOff ; (WMS source) -> None
+    """
+    if not log_formats.is_switched_on(source.log_format):
+        raise LogKindSwitchedOff(
+            f"source {source.name!r} holds {source.log_format!r}, which is switched off on this "
+            "server (handheld_telemetry_sources_enabled=False); nothing is fetched from it")
 
 
 def _is_rotated_copy(remote_path: str) -> bool:
@@ -860,7 +879,8 @@ async def _fetch_source(source: LogSshSource, mode: LogSshFetchMode,
     # Queue mode: download + save + record a work row, and let the parse worker do Stage 1. With the
     # flag off, every line below behaves exactly as it did before this feature existed.
     queue_mode = bool(settings.log_parse_worker_enabled)
-    _refuse_queue_only_inline(source)  # before any connection, download or checkpoint
+    _refuse_switched_off_kind(source)  # before any connection, download or checkpoint
+    _refuse_queue_only_inline(source)
     checkpoints_complete_lines = log_formats.traits_of(source.log_format).checkpoints_complete_lines
     ckpts = await _load_ckpts(source)  # {path: (last_size, last_mtime, last_offset, head_fingerprint)}
     # Only a kind whose records are deduplicated by their own key may resume across a rename, and
@@ -1190,12 +1210,13 @@ async def fetch_now(db: AsyncSession, customer_code: str, *, source_id: UUID | N
                               "entries_so_far": base["entries"] + src_entries})
 
         try:
-            # A queue-only kind is not fetched while the queue is off. Reported as a skip, not
-            # raised: the server is fine, so this must not feed its failure counter and switch
-            # the source off after ten polls.
+            # A kind that is switched off, or a queue-only kind while the queue is off, is not
+            # fetched. Reported as a skip, not raised: the server is fine, so this must not
+            # feed its failure counter and switch the source off after ten polls.
             try:
+                _refuse_switched_off_kind(source)
                 _refuse_queue_only_inline(source)
-            except QueueOnlyLogFormat as refused:
+            except SourceNotFetched as refused:
                 agg.setdefault("skipped", []).append({"source": source.name, "reason": str(refused)})
                 continue
             # Backpressure: in queue mode the fetcher no longer waits for the database, so nothing

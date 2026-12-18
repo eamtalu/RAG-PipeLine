@@ -261,3 +261,186 @@ async def test_a_range_of_one_wms_server_is_not_reported(clean, caplog):
         await _drain()
 
     assert not [r for r in caplog.records if "handheld.server_mixed" in r.getMessage()]
+
+
+# =============================================================== review fixes (Codex, 18 Dec)
+# --- rolling the access migration back must not leave the reader able to read everything
+def _access_migration():
+    import importlib.util
+    from pathlib import Path
+
+    path = next(Path("alembic/versions").glob("c1e3a5b7d9f0_*.py"))
+    spec = importlib.util.spec_from_file_location("chunk365_access_migration", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_rollback_takes_the_readers_rights_away_before_the_row_rule():
+    statements = _access_migration().access_removal_statements(has_reader_role=True)
+
+    revokes = [s for s in statements if s.startswith("REVOKE")]
+    assert revokes == [f"REVOKE ALL ON {table} FROM rag_agent" for table in TELEMETRY_TABLES]
+    first_disable = next(i for i, s in enumerate(statements) if "DISABLE ROW LEVEL SECURITY" in s)
+    assert max(statements.index(s) for s in revokes) < first_disable, \
+        "with the rule gone and the right still there, one customer would read another"
+    assert not [s for s in _access_migration().access_removal_statements(has_reader_role=False)
+                if s.startswith("REVOKE")]
+
+
+async def test_after_a_rollback_the_reader_can_read_no_customers_telemetry():
+    """Two data spaces. Before the rollback the reader sees its own; after it, nothing at all,
+    which is the only safe answer once the row rule is gone."""
+    from sqlalchemy.exc import DBAPIError
+
+    now = datetime.now(timezone.utc)
+    mine, theirs = "TEST_CHUNK365_MINE", "TEST_CHUNK365_THEIRS"
+    async with async_session() as db:
+        if not await db.scalar(text("SELECT 1 FROM pg_roles WHERE rolname = 'rag_agent'")):
+            pytest.skip("the reader role does not exist in this database")
+        try:
+            for customer in (mine, theirs):
+                db.add(HandheldEvent(customer_code=customer, session_id="s", seq=1,
+                                     line_hash="h" * 64, device_at=now, event="net.call",
+                                     event_raw="net.call", device_name="DEV", attrs={},
+                                     ingested_at=now))
+            await db.flush()
+            read = text("SELECT customer_code FROM handheld_events "
+                        "WHERE customer_code LIKE 'TEST_CHUNK365_%'")
+
+            await db.execute(text("SET LOCAL ROLE rag_agent"))
+            await db.execute(text("SELECT set_config('app.reader_customer', :c, true)"),
+                             {"c": mine})
+            assert (await db.execute(read)).scalars().all() == [mine], "the row rule, before"
+            await db.execute(text("RESET ROLE"))
+
+            for statement in _access_migration().access_removal_statements(has_reader_role=True):
+                await db.execute(text(statement))
+
+            await db.execute(text("SET LOCAL ROLE rag_agent"))
+            with pytest.raises(DBAPIError) as refused:
+                await db.execute(read)
+            assert "permission denied" in str(refused.value)
+        finally:
+            await db.rollback()      # the rollback of the migration is undone: nothing is changed
+
+
+# --- a handheld a session no longer names must not keep counting it
+async def test_retention_drops_the_handheld_a_session_no_longer_names(clean, monkeypatch):
+    """A session takes its handheld from its latest line. When that line expires the session
+    names the earlier handheld again, and the later one has no session left."""
+    monkeypatch.setattr(settings, "handheld_events_retention_days", 60)
+    await _queue(clean, [_event(1, device="DEV-EARLIER"), _event(2, device="DEV-LATER")])
+    await _drain()
+    assert [d["device_name"] for d in (await _summaries())[1]] == ["DEV-LATER"]
+    await _age(61, seqs=(2,))
+
+    pruned = await retention.prune_once()
+
+    sessions, devices = await _summaries()
+    assert sessions[0]["device_name"] == "DEV-EARLIER"
+    assert [d["device_name"] for d in devices] == ["DEV-EARLIER"], \
+        "DEV-LATER has no session left and must not stay as a summary"
+    assert (pruned["events"], pruned["devices"]) == (1, 1)
+
+
+async def test_a_later_range_that_moves_a_session_drops_the_handheld_it_left(clean):
+    await _queue(clean, [_event(1, device="DEV-EARLIER")])
+    await _drain()
+    assert [d["device_name"] for d in (await _summaries())[1]] == ["DEV-EARLIER"]
+
+    await _queue(clean, [_event(2, device="DEV-LATER")])
+    await _drain()
+
+    assert [d["device_name"] for d in (await _summaries())[1]] == ["DEV-LATER"]
+
+
+async def test_a_handheld_with_another_session_stays_when_one_session_leaves_it(clean):
+    await _queue(clean, [_event(1, device="DEV-EARLIER"),
+                         _event(1, session=SESSION_2, device="DEV-EARLIER")])
+    await _drain()
+
+    await _queue(clean, [_event(2, device="DEV-LATER")])
+    await _drain()
+
+    devices = {d["device_name"]: d["session_count"] for d in (await _summaries())[1]}
+    assert devices == {"DEV-EARLIER": 1, "DEV-LATER": 1}
+
+
+# --- a source that shows another WMS server than before, one range at a time
+def _start(session: str, server: str, seq: int = 1) -> str:
+    return _event(seq, session=session, event="session.app_start", user="", warehouse="",
+                  number=0, sdk=34, model="CK67", manufacturer="Honeywell", server=server,
+                  build="release")
+
+
+async def test_a_source_that_shows_another_wms_server_than_before_is_reported(clean, caplog):
+    """Each range alone holds one server, so a check inside one range would stay silent."""
+    await _queue(clean, [_start(SESSION_1, "http://wms-test:80"), _event(2)])
+    with caplog.at_level("WARNING"):
+        await _drain()
+    assert not [r for r in caplog.records if "handheld.server_mixed" in r.getMessage()]
+
+    await _queue(clean, [_start(SESSION_2, "http://wms-live:80")])
+    with caplog.at_level("WARNING"):
+        await _drain()
+
+    mixed = [r.getMessage() for r in caplog.records if "handheld.server_mixed" in r.getMessage()]
+    assert len(mixed) == 1
+    assert "http://wms-live:80" in mixed[0] and "http://wms-test:80" in mixed[0]
+
+
+async def test_the_servers_each_source_has_shown_can_be_listed(clean):
+    from app.services.source_ingestion.handheld_telemetry import storage
+
+    await _queue(clean, [_start(SESSION_1, "http://wms-test:80"), _event(2),
+                         _start(SESSION_2, "http://wms-live:80"), _event(1, session="sess-0003")])
+    await _drain()
+
+    async with async_session() as db:
+        seen = await storage.servers_by_source(db, CC)
+
+    assert seen == {"src-handhelds": {"http://wms-live:80": 1, "http://wms-test:80": 1, None: 1}}
+
+
+# --- the switch stops existing telemetry sources too, not only new ones
+async def test_with_the_switch_off_an_existing_telemetry_source_is_not_fetched(
+        clean, monkeypatch):
+    from app.persistence.models.log_source_object import LogSourceObject
+    from app.persistence.models.log_ssh_fetch_run import LogSshFetchMode
+    from app.services.mnp_log_ingestion.remote import remote_fetcher
+    from tests.test_ssh_hardening_chunk2 import _patch_sftp
+
+    async with async_session() as s:
+        telemetry = LogSshSource(customer_code=CC, name="a-handhelds", host="h1.example",
+                                 username="svc", remote_log_dir="C:/logs/Telemetry",
+                                 file_glob="TelemetryLog.txt*", log_format="handheld_telemetry")
+        wms = LogSshSource(customer_code=CC, name="b-wms", host="h2.example", username="svc",
+                           remote_log_dir="C:/logs", file_glob="*.log")
+        s.add_all([telemetry, wms])
+        await s.commit()
+    _patch_sftp(monkeypatch, {"C:/logs/file.txt": (b"line\n", 1000.0)})
+
+    assert settings.handheld_telemetry_sources_enabled is False
+    async with async_session() as s:
+        agg = await remote_fetcher.fetch_now(s, CC, mode=LogSshFetchMode.incremental,
+                                             drive_breaker=True)
+
+    assert [x["source"] for x in agg["skipped"]] == ["a-handhelds"]
+    assert "switched off" in agg["skipped"][0]["reason"]
+    assert agg["errors"] == [] and [b["source"] for b in agg["by_source"]] == ["b-wms"]
+    async with async_session() as s:
+        queued = (await s.execute(select(LogSourceObject.source_name).where(
+            LogSourceObject.customer_code == CC))).scalars().all()
+        failures = await s.scalar(select(LogSshSource.consecutive_failures).where(
+            LogSshSource.name == "a-handhelds", LogSshSource.customer_code == CC))
+    assert queued == ["b-wms"] and failures == 0, "skipped, not failed: the server is fine"
+
+
+async def test_with_the_switch_off_telemetry_already_queued_is_still_stored(clean):
+    """A queued range's checkpoint has already moved past its bytes; not parsing it loses them."""
+    assert settings.handheld_telemetry_sources_enabled is False
+    await _queue(clean, [_event(1), _event(2)])
+
+    assert (await _drain())["ingested"] == 1
+    assert len(await _events()) == 2

@@ -38,13 +38,6 @@ _DELETE_EMPTY_SESSIONS = text("""
     RETURNING s.device_name
 """)
 
-_DELETE_EMPTY_DEVICES = text("""
-    DELETE FROM handheld_devices d
-    WHERE d.customer_code = :customer_code AND d.device_name = ANY(:device_names)
-      AND NOT EXISTS (SELECT 1 FROM handheld_sessions s
-                      WHERE s.customer_code = d.customer_code AND s.device_name = d.device_name)
-""")
-
 _DELETE_REJECTED_LINES = text("""
     DELETE FROM source_rejected_lines
     WHERE id IN (SELECT id FROM source_rejected_lines WHERE created_at < :cutoff
@@ -79,12 +72,10 @@ async def _prune_events_batch(cutoff: datetime) -> tuple[int, int, int]:
             sessions_removed += len(emptied)
             device_names |= set(emptied)
 
-            # Step 3: The same for the handhelds of those sessions, for the same reason.
-            names = sorted(device_names)
-            await storage.refresh_devices(db, customer_code, names)
-            devices_removed += (await db.execute(
-                _DELETE_EMPTY_DEVICES,
-                {"customer_code": customer_code, "device_names": names})).rowcount or 0
+            # Step 3: The same for the handhelds, including the one a session named before it
+            # was recomputed, otherwise that handheld would go on counting a session it lost.
+            devices_removed += await storage.refresh_devices(
+                db, customer_code, sorted(device_names))
         await db.commit()
     return len(deleted), sessions_removed, devices_removed
 

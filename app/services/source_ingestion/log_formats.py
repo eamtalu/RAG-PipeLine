@@ -12,6 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from app.persistence.models.log_ssh_source import WMS_SERVER_LOG_FORMAT
+from app.settings import settings
 
 #: The WMS server log: the kind of every source that existed before kinds did.
 WMS_SERVER_LOG = WMS_SERVER_LOG_FORMAT
@@ -37,6 +38,19 @@ _TRAITS: dict[str, LogFormatTraits] = {
     WMS_SERVER_LOG: _AS_BEFORE_KINDS_EXISTED,
     HANDHELD_TELEMETRY: LogFormatTraits(checkpoints_complete_lines=True, is_queue_only=True),
 }
+
+
+def is_switched_on(log_format: str) -> bool:
+    """Whether sources of this kind are fetched on this server at all.
+
+    (WMS server log) -> True, always ; (handheld telemetry) -> the setting
+    `handheld_telemetry_sources_enabled` is one switch for the kind: off, no source can be
+    created with it AND the ones that exist are not fetched. Ranges already queued are still
+    parsed, because their checkpoints have moved past those bytes.
+    """
+    if log_format == HANDHELD_TELEMETRY:
+        return bool(settings.handheld_telemetry_sources_enabled)
+    return True
 
 
 def traits_of(log_format: str) -> LogFormatTraits:

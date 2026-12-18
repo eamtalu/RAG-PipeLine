@@ -63,10 +63,20 @@ The fetcher treats a telemetry source differently in four ways, and a WMS source
 ## Switching it on
 
 1. Set `HANDHELD_TELEMETRY_SOURCES_ENABLED=true` in the backend's environment and restart the backend units.
-   With it off (the default) no source can be created with the kind, and `GET /api/v1/logs/ssh-sources/log-formats` offers only the WMS server log.
+   With it off (the default) no source can be created with the kind, a source that already has the kind is not fetched, and `GET /api/v1/logs/ssh-sources/log-formats` offers only the WMS server log.
 2. Create a second source row for the machine, with the kind "Handheld telemetry", the telemetry folder and its file pattern.
    The kind cannot be changed afterwards; a wrong row is deleted and created again.
 3. Use "start from now" if the history is not wanted, then enable the row.
+
+## Pausing it
+
+- One source: turn its auto-poll off in the dialog.
+  Nothing more is fetched from it; its checkpoint stays, so turning it on again continues where it stopped.
+- All of telemetry on a server: set `HANDHELD_TELEMETRY_SOURCES_ENABLED=false` and restart the backend units.
+  Every telemetry source is then skipped on each poll, reported as a skip and not as a failing server, so no source is switched off by the failure counter.
+  Ranges already in the queue are still parsed, because their checkpoints have moved past those bytes.
+  What is stored stays, and retention goes on.
+- To remove what was stored for a data space, the full wipe of its logs (`DELETE /api/v1/logs/data?confirm=true`) removes WMS data and telemetry alike.
 
 A WMS source whose folder also holds the telemetry file is protected: a WMS range whose first line is a telemetry event is abandoned before anything reaches `log_entries`.
 
@@ -81,14 +91,20 @@ A WMS source whose folder also holds the telemetry file is protected: a WMS rang
 - The WMS server log stores the same entries and transactions as before.
 - WMS fetch-to-parse lag stays acceptable during a telemetry backfill (the parse queue and the backlog limit are shared).
 - A half-written line, a rotation and a full re-read lose no event and change no count.
-- A telemetry source shows sessions of one WMS server only:
+- Each telemetry source shows sessions of its expected WMS server only.
+  This is checked per source, against the server that source is meant to read, with `storage.servers_by_source` or:
 
 ```sql
-SELECT server_url, count(*) FROM handheld_sessions
-WHERE customer_code = :data_space GROUP BY server_url;
+SELECT e.source_name, s.server_url, count(DISTINCT s.session_id) AS sessions
+FROM handheld_sessions s
+JOIN handheld_events e ON e.customer_code = s.customer_code AND e.session_id = s.session_id
+WHERE s.customer_code = :data_space
+GROUP BY e.source_name, s.server_url;
 ```
 
-A range that holds sessions of more than one server is also logged as `handheld.server_mixed`.
+  A row with no `server_url` counts sessions whose app start line is not stored, so their server is not known.
+  The log line `handheld.server_mixed` is raised when a source shows a second server, looking at all its earlier ranges.
+  Its absence proves nothing by itself: a file that holds only the wrong server's sessions raises no warning, which is why the query above is compared with the expected server.
 
 ## Not built yet
 

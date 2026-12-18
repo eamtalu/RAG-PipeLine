@@ -38,8 +38,21 @@ def upgrade() -> None:
             op.execute(f"GRANT SELECT ON {table} TO {database_lock.ROLE}")
 
 
+def access_removal_statements(*, has_reader_role: bool) -> list[str]:
+    """What takes the reader's access to the four tables away again, in the order that is safe.
+
+    The reader's select right goes FIRST. The row rule is what keeps the reader inside one
+    customer; taking the rule away while the right is still there would let it read every
+    customer's telemetry for as long as the tables exist.
+    """
+    revokes = [f"REVOKE ALL ON {table} FROM {database_lock.ROLE}" for table in _TABLES]
+    return (revokes if has_reader_role else []) + database_lock.removal_statements(_TABLES)
+
+
 def downgrade() -> None:
-    for statement in database_lock.removal_statements(_TABLES):
+    has_role = bool(op.get_bind().scalar(text("SELECT 1 FROM pg_roles WHERE rolname = :role"),
+                                         {"role": database_lock.ROLE}))
+    for statement in access_removal_statements(has_reader_role=has_role):
         op.execute(statement)
     op.drop_index("ix_source_rejected_lines_created_at", table_name="source_rejected_lines")
     op.drop_index("ix_handheld_events_ingested_at", table_name="handheld_events")
