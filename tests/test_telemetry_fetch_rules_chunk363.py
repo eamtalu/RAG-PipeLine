@@ -18,7 +18,7 @@ always took, and one test here pins that.
 import uuid
 
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, text
 
 from app.settings import settings
 from app.config.database import async_session
@@ -654,3 +654,110 @@ async def test_an_oversized_record_spanning_two_polls_never_leaves_a_fragment(
 
     assert [data for _, _, data in await _ranges(tmp_path)] == [A, C]
     assert await _offset(src, ACTIVE) == len(A + oversized + C)
+
+
+# =============================================================== review round 3 (Codex, 18 Dec)
+# The resume after a rename compared only the head fingerprint (the first ssh_fingerprint_bytes)
+# and then trusted a checkpoint that could lie far beyond it. Two files that begin alike but
+# differ afterwards were taken for one, and the bytes up to the old offset were skipped. Now the
+# checkpoint stores a content check over EVERY byte it has passed, and a resume needs that check
+# to match on the file being read.
+S = b'{"seq":0}\n'      # a first line two different files share
+
+
+async def test_two_files_that_begin_alike_but_differ_afterwards_are_not_taken_for_one(
+        telemetry_source, monkeypatch, tmp_path):
+    src = telemetry_source
+    monkeypatch.setattr(settings, "ssh_fingerprint_bytes", len(S))     # the head covers S only
+    files = {ACTIVE: (S + A + B, 1000.0)}
+    _patch_sftp(monkeypatch, files)
+    await _poll(src)                                                   # read to offset 30
+
+    other_file = S + X + Y + C                                         # same head, other events
+    files.clear()
+    files.update({ROTATED: (other_file, 1001.0), ACTIVE: (D, 1002.0)})
+    await _poll(src)
+
+    assert [data for _, _, data in await _ranges(tmp_path, ROTATED)] == [other_file], \
+        "X and Y lie before the old offset and must not be skipped"
+    assert await _offset(src, ROTATED) == len(other_file)
+
+
+async def test_a_checkpoint_without_a_content_check_is_never_resumed_from(
+        telemetry_source, monkeypatch, tmp_path):
+    """A checkpoint written before the check existed proves nothing beyond its head."""
+    src = telemetry_source
+    files = {ACTIVE: (A, 1000.0)}
+    _patch_sftp(monkeypatch, files)
+    await _poll(src)
+    async with async_session() as s:
+        await s.execute(text("UPDATE log_ssh_file_checkpoints SET consumed_checksum = NULL "
+                             "WHERE source_id = :id"), {"id": src.id})
+        await s.commit()
+
+    files.clear()
+    files.update({ROTATED: (A + B, 1001.0), ACTIVE: (C, 1002.0)})
+    await _poll(src)
+
+    assert [data for _, _, data in await _ranges(tmp_path, ROTATED)] == [A + B]
+
+
+async def test_the_content_check_covers_bytes_read_over_several_polls(
+        telemetry_source, monkeypatch, tmp_path):
+    src = telemetry_source
+    files = {ACTIVE: (A, 1000.0)}
+    _patch_sftp(monkeypatch, files)
+    await _poll(src)
+    files[ACTIVE] = (A + B + D_HALF, 1001.0)
+    await _poll(src)                                                   # B read, half of D held
+
+    files.clear()
+    files.update({ROTATED: (A + B + D + C, 1002.0), ACTIVE: (X, 1003.0)})
+    await _poll(src)
+
+    assert [data for _, _, data in await _ranges(tmp_path, ROTATED)] == [D + C]
+
+
+async def test_a_file_that_differs_only_in_the_middle_of_what_was_read_is_read_again(
+        telemetry_source, monkeypatch, tmp_path):
+    """Same head, same length, same last line before the old offset: only a check over every
+    byte can tell these two apart."""
+    src = telemetry_source
+    monkeypatch.setattr(settings, "ssh_fingerprint_bytes", len(S))
+    files = {ACTIVE: (S + A + B, 1000.0)}
+    _patch_sftp(monkeypatch, files)
+    await _poll(src)
+
+    files.clear()
+    files.update({ROTATED: (S + X + B + C, 1001.0), ACTIVE: (D, 1002.0)})   # A became X
+    await _poll(src)
+
+    assert [data for _, _, data in await _ranges(tmp_path, ROTATED)] == [S + X + B + C]
+
+
+async def test_the_content_check_still_holds_after_an_oversized_record_was_dropped(
+        telemetry_source, monkeypatch, tmp_path):
+    src = telemetry_source
+    monkeypatch.setattr(settings, "ssh_max_file_size", 16)
+    oversized = b'{"seq":2,"text":"' + b"x" * 40 + b'"}\n'
+    files = {ACTIVE: (A + oversized + C, 1000.0)}
+    _patch_sftp(monkeypatch, files)
+    await _poll(src)
+
+    files.clear()
+    files.update({ROTATED: (A + oversized + C + B, 1001.0), ACTIVE: (X, 1002.0)})
+    await _poll(src)
+
+    assert [data for _, _, data in await _ranges(tmp_path, ROTATED)] == [B]
+
+
+def test_the_content_check_of_a_whole_is_the_check_of_its_parts_in_order():
+    whole = remote_fetcher._extend_content_check(remote_fetcher._EMPTY_CONTENT_CHECK, A + B + C)
+    in_parts = remote_fetcher._EMPTY_CONTENT_CHECK
+    for part in (A, B, C):
+        in_parts = remote_fetcher._extend_content_check(in_parts, part)
+
+    assert in_parts == whole and len(whole) == 16
+    other_order = remote_fetcher._extend_content_check(
+        remote_fetcher._EMPTY_CONTENT_CHECK, A + C + B)
+    assert other_order != whole

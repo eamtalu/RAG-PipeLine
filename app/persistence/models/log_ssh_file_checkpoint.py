@@ -50,3 +50,10 @@ class LogSshFileCheckpoint(Base):
     # remote_path the file was rotated/replaced -> re-read from 0. NULL until first computed (lazy
     # backfill). This is what makes rotation and cold-resume lossless (see design doc §5.2).
     head_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+    # crc32 + adler32 (16 hex digits) of EVERY byte of the file before last_offset, kept only for
+    # a kind whose records must stay whole (chunk 363); NULL for the WMS log and for a position
+    # whose bytes were never read. head_fingerprint covers the first few KiB only, so it cannot
+    # say that a file found under a new name after rotation is this one up to last_offset; this
+    # can, and a resume across a rename is allowed only when it matches.
+    consumed_checksum: Mapped[str | None] = mapped_column(String(16), nullable=True)
