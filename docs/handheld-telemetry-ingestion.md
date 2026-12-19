@@ -288,4 +288,5 @@ GROUP BY 1, 2;
 ## Not built yet
 
 - Company on events, and a site access rule.
-- Metrics, rollups, Ask tools and pages over this data.
+- Metrics, rollups and Ask tools over this data.
+  The web app lists a day's events (chunk 369, see `web-company-and-site-choice.md`); nothing else reads these tables yet.

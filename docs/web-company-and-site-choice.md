@@ -49,6 +49,27 @@ Nothing is opened that was closed: a caller of the web API could already read ev
 
 Routes that already report their scope keep doing so: `X-Data-Company` and `X-Data-Scope-Note` on `GET /logs/transactions/view`, `company` and `scope_note` in the at-risk board.
 
+## Handheld telemetry in the web app
+
+Chunk 369 adds the first reader of the telemetry tables.
+
+| Route | What it returns |
+| --- | --- |
+| `GET /api/v1/logs/handheld/events` | One page of a day's events, newest first. |
+| `GET /api/v1/logs/handheld/events/{id}` | One event with everything its line carried (`attrs`). |
+
+- `date` is required and is the customer's local day; `hour` narrows it to one hour.
+- Filters: `user`, `device`, `failed_only` (a failed call or a crash).
+- Pages: `limit` (up to 500) and `offset`; `has_more` says whether another page exists.
+  `total` is counted only with `with_total=true`, because a count reads every matching row.
+- `X-Data-Site` limits the list to the warehouses that site stands for.
+  A line written before sign-in names no warehouse; it follows its session, so a crash on the sign-in screen stays in its site's list.
+- `X-Data-Company` does not limit the list, and the response says so in `scope_note`: the telemetry log carries no company.
+- The session is the request's plain one, not the company scope, for the same reason.
+- `GET /logs/data-scope/options` gains `has_handheld_logs`, so the web app offers the handheld list only where there is something behind it.
+
+The time in these routes is the handheld's own clock, which can run minutes ahead.
+
 ## Not covered
 
 - Handheld telemetry carries a site (`warehouse`) and no company, so a company choice cannot limit it.
