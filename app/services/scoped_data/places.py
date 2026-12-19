@@ -81,6 +81,7 @@ NO_COMPANY = ("no company is enabled for this data yet; an Admin enables it unde
               "Companies")
 SEVERAL_COMPANIES = "more than one company is enabled for this data and none has been chosen"
 NOT_ENABLED = "the company chosen is not enabled for this data; an Admin enables it under Admin, Companies"
+NOT_A_SITE = "the site chosen is not a site of this data"
 
 
 async def _within_company(db: AsyncSession, scope: DataScope) -> DataScope:
@@ -133,16 +134,33 @@ async def company_for(db: AsyncSession, customer_code: str) -> str | None:
     return enabled[0] if len(enabled) == 1 else None
 
 
-async def space_scope(db: AsyncSession, customer_code: str) -> DataScope | None:
+async def space_scope(db: AsyncSession, customer_code: str, *, company: str | None = None,
+                      site_id: str | None = None) -> DataScope | None:
     """The scope of a caller who names a data space and nobody in it, such as the standalone web
-    app, which has no sign-in: the one enabled company, every site. Sites cannot be limited for
-    such a caller, because the server does not know who is asking.
+    app, which has no sign-in: the one enabled company, every site, unless the caller chose a
+    company or a site. The choice only ever narrows: a company must be enabled for the space
+    and a site must be one of its active sites, otherwise nothing is read.
 
     (701 the one enabled company) -> company 701, every site ; (no company recorded for the
-    space) -> None, the caller reads the space as before ; (companies recorded, none enabled or
-    two) -> a closed scope, because the whole space would add companies together
+    space, nothing chosen) -> None, the caller reads the space as before ; (companies recorded,
+    none enabled or two, none chosen) -> a closed scope, because the whole space would add
+    companies together ; (701 and 702 enabled, 702 chosen) -> company 702 ; (site BBB chosen)
+    -> the pairs BBB stands for ; (site ZZZ, not a site of the space) -> closed
     """
-    enabled, recorded = await access.company_census(db, customer_code)
-    if not recorded:
+    _enabled, recorded = await access.company_census(db, customer_code)
+    if not recorded and not site_id:
         return None
-    return await _within_company(db, replace(DataScope.for_system(customer_code), is_unsigned=True))
+    # Step 1: Start from every site or from the one chosen, because a chosen site is the whole
+    # set of sites this caller reads, exactly as a person who selected it in the context bar.
+    scope = replace(DataScope.for_system(customer_code), is_unsigned=True)
+    if site_id:
+        if site_id not in {s.site_id for s in await SiteRepository(db).list_active(customer_code)}:
+            return replace(scope, all_sites=False, closed_reason=NOT_A_SITE)
+        scope = replace(scope, all_sites=False, site_ids=(site_id,), selected_site=site_id)
+    if company:
+        scope = replace(scope, company=company)
+    # Step 2: A space with no company recorded has no company to read within, so only the
+    # site applies; any other space is read inside one enabled company or not at all.
+    if recorded:
+        scope = await _within_company(db, scope)
+    return await _with_places(db, scope)

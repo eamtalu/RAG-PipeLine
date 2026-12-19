@@ -18,6 +18,7 @@ from app.agent.gateway import run_request, snapshot_settings
 from app.services.agent_usage.store import usage_days
 from app.agent.profiles import load_profile
 from app.agent.runtime.grounded import GroundedAgent
+from app.api.deps import DataChoice, get_data_choice, made_choice
 from app.api.deps import (
     admission,
     get_current_customer,
@@ -69,6 +70,7 @@ async def ask(
     body: AskRequest,
     customer: str = Depends(get_current_customer),
     db: AsyncSession = Depends(get_session),
+    choice: DataChoice = Depends(get_data_choice),
 ):
     """Answer one question for the tenant; the response is the agent's legacy result dict.
 
@@ -76,7 +78,9 @@ async def ask(
     """
     # Step 1: End the transaction the tenant lookup began on the request session, so that its
     # pooled connection is free for the whole model wait; the tools open their own short sessions.
-    data_scope = await scoped_data.space_scope(db, customer)
+    choice = made_choice(choice)
+    data_scope = await scoped_data.space_scope(db, customer, company=choice.company,
+                                               site_id=choice.site_id)
     await db.commit()
     # Step 2: Build the request with the bound request id, so the response's X-Request-ID and the
     # run's log lines name the same run; snapshot settings here so the 503 can name the model.
