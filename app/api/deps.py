@@ -14,6 +14,7 @@ Two levels:
 """
 
 import re
+from dataclasses import dataclass
 
 from fastapi import Depends, Header, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -133,14 +134,73 @@ async def get_active_customer(
     return code
 
 
+#: What a company number or a site id may look like in a header: the characters the WMS uses.
+_CHOICE_VALUE = re.compile(r"^[A-Za-z0-9_.-]{1,16}$")
+
+
+@dataclass(frozen=True, slots=True)
+class DataChoice:
+    """The company and the site the web app's user chose for this request; None is "not chosen"."""
+
+    company: str | None = None
+    site_id: str | None = None
+
+
+def _chosen(value: str | None, header: str) -> str | None:
+    """One header value as a choice: trimmed, None when blank, 400 when it cannot be a value.
+
+    >>> _chosen(" 702 ", "X-Data-Company"), _chosen("  ", "X-Data-Company")
+    ('702', None)
+    """
+    text = (value or "").strip() if isinstance(value, str) else ""
+    if not text:
+        return None
+    if not _CHOICE_VALUE.match(text):
+        raise HTTPException(400, detail=f"Invalid {header}.")
+    return text
+
+
+def get_data_choice(
+    x_data_company: str | None = Header(
+        default=None, alias="X-Data-Company",
+        description="The company the user chose; omit for the data space's one enabled company."),
+    x_data_site: str | None = Header(
+        default=None, alias="X-Data-Site",
+        description="The site the user chose; omit for every site."),
+) -> DataChoice:
+    """The choice the web app sends with a request (chunk 368): a company and a site.
+
+    ("702", "BBB") -> DataChoice("702", "BBB") ; (None, None) or blanks -> DataChoice()
+    The server does not trust it to widen anything: `space_scope` reads nothing for a company
+    that is not enabled or a site the data space does not have.
+    """
+    return DataChoice(company=_chosen(x_data_company, "X-Data-Company"),
+                      site_id=_chosen(x_data_site, "X-Data-Site"))
+
+
+def made_choice(choice: object) -> DataChoice:
+    """The choice a route was handed, or "nothing chosen" when it was called outside a request.
+
+    >>> made_choice(DataChoice("702")), made_choice(None)
+    (DataChoice(company='702', site_id=None), DataChoice(company=None, site_id=None))
+
+    A route function called directly, by a test or by another route, gets the `Depends`
+    marker in place of the value; that caller chose nothing.
+    """
+    return choice if isinstance(choice, DataChoice) else DataChoice()
+
+
 async def get_company_session(customer: str = Depends(get_current_customer),
-                              db: AsyncSession = Depends(get_session)):
-    """The request's session, limited to the enabled company of the data space the request
-    names, for a route that returns operational figures (chunk 291). The web app has no sign-in,
-    so the limit is the company and every site of it, never a person's sites.
+                              db: AsyncSession = Depends(get_session),
+                              choice: DataChoice = Depends(get_data_choice)):
+    """The request's session, limited to one company of the data space the request names and,
+    when the user chose one, to one site, for a route that returns operational figures
+    (chunks 291, 368). The web app has no sign-in, so the limit is what the request asks for,
+    cut down to what the data space allows, never a person's sites.
 
     (space with 701 enabled) -> the session, reading 701's rows only ; (space with no company
-    recorded) -> the session as it is ; (companies recorded, none enabled) -> reading no row
+    recorded) -> the session as it is ; (companies recorded, none enabled) -> reading no row ;
+    (701 and 702 enabled, the user chose 702 and site BBB) -> 702's rows at BBB
     """
     # Step 1: A test may stand a route up without a database; there is nothing to limit then
     if db is None:
@@ -148,5 +208,7 @@ async def get_company_session(customer: str = Depends(get_current_customer),
         return
     # Step 2: Limit the request's own session in place, so the route needs no second connection
     # and every select it runs afterwards carries the company, whichever service builds it
-    scope = await scoped_data.space_scope(db, customer)
+    choice = made_choice(choice)
+    scope = await scoped_data.space_scope(db, customer, company=choice.company,
+                                          site_id=choice.site_id)
     yield db if scope is None else scoped_data.limit_session(db, scope)

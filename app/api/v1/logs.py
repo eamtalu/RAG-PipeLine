@@ -20,7 +20,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config.database import async_session, get_session
 from app.services import scoped_data
 from app.settings import settings
-from app.api.deps import (admission, get_company_session, get_current_customer, get_active_customer, model_router,
+from app.api.deps import (DataChoice, admission, get_company_session, get_data_choice,
+                          made_choice, get_current_customer, get_active_customer, model_router,
                           tool_registry, trace_store, usage_store)
 from app.persistence.models.job import Job
 from app.persistence.models.log_entry import LogEntry, LogEntryType
@@ -1175,6 +1176,7 @@ async def debug_ask(
     customer: str = Depends(get_current_customer),
     db: AsyncSession = Depends(get_session),
     pending: dict = Depends(read_pending_state),
+    choice: DataChoice = Depends(get_data_choice),
 ):
     """Ask eSmart Eye about the logspace's log records.
 
@@ -1189,7 +1191,9 @@ async def debug_ask(
     today = local_today(tz_name)
     # read on a short session of its own, so the request's session is only ever asked to commit
     async with async_session() as own:
-        data_scope = await scoped_data.space_scope(own, customer)
+        chosen = made_choice(choice)
+        data_scope = await scoped_data.space_scope(own, customer, company=chosen.company,
+                                                   site_id=chosen.site_id)
     # Step 1: End the transaction the tenant lookup and the pending gate began on the request
     # session, so that its pooled connection is free for the whole model wait.
     await db.commit()
