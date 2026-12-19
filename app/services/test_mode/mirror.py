@@ -54,8 +54,10 @@ async def sweep_once(writer: MirrorWriter, *, tracker: ChangeTracker | None = No
     async with (session_factory or async_session)() as db:
         codes = sorted({b.customer_code for b in await TeamsBindingRepository(db).list_all() if b.enabled})
         for code in codes:
-            # the people through the access service's front door, as every outside module reads them
-            people = [user.object_id for user in await access.list_users(db, code)]
+            # the people through the access service's front door, as every outside module reads them;
+            # someone invited by email has no object id until their first sign-in, so they have no row
+            # yet, and sorting them in with the others would stop the sweep for the whole customer
+            people = [user.object_id for user in await access.list_users(db, code) if user.object_id]
             rows = {r.user_object_id: r for r in (await db.execute(select(TeamsTestMode).where(
                 TeamsTestMode.customer_code == code))).scalars()}
             for object_id in sorted(set(people) | set(rows)):
