@@ -11,8 +11,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_customer
 from app.config.database import get_session
+from app.persistence.models.handheld_telemetry import HandheldEvent
+from app.persistence.models.log_ssh_source import LogSshSource
 from app.persistence.models.tenant_company import ENABLED, TenantCompany
 from app.persistence.repositories.site_repository import SiteRepository
+from app.services.source_ingestion.log_formats import HANDHELD_TELEMETRY
 
 router = APIRouter(prefix="/logs", tags=["data scope"])
 
@@ -36,4 +39,22 @@ async def read_options(customer: str = Depends(get_current_customer),
         "sites": [{"site_id": site.site_id, "name": site.name} for site in sites],
         # with exactly one enabled company the server reads it without being told
         "needs_company": len(companies) > 1,
+        # whether the "Handheld" choice of the log switch has anything behind it
+        "has_handheld_logs": await _has_handheld_logs(db, customer),
     }
+
+
+async def _has_handheld_logs(db: AsyncSession, customer: str) -> bool:
+    """Whether this data space has a handheld telemetry source, or events stored from one.
+
+    (a telemetry source row, or one stored event) -> True ; (neither) -> False
+    Two lookups by index that stop at the first row, never a count.
+    """
+    has_source = await db.scalar(select(LogSshSource.id).where(
+        LogSshSource.customer_code == customer,
+        LogSshSource.log_format == HANDHELD_TELEMETRY).limit(1))
+    if has_source is not None:
+        return True
+    has_event = await db.scalar(select(HandheldEvent.id).where(
+        HandheldEvent.customer_code == customer).limit(1))
+    return has_event is not None
