@@ -1,8 +1,10 @@
 """Reading handheld telemetry for a screen: which events a request asks for.
 
-Pure builders, used by `app/api/v1/handheld.py`. The web app has no sign-in, so what limits a
-read is what the request names: the data space, the day, and the site chosen. The company
-cannot limit it, because the telemetry log carries none.
+Builders used by `app/api/v1/handheld.py` and the Teams Scanners page
+(`app/services/teams/scanners_page.py`, chunk 371). What limits a read is the data space, the
+time window and the site chosen. The company cannot limit it, because the telemetry log carries
+none. `warehouses_of_site` is the one database read here: both readers turn a site into its
+warehouses the same way.
 """
 
 from __future__ import annotations
@@ -11,11 +13,28 @@ from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import ColumnElement, and_, exists, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.persistence.models.handheld_telemetry import HandheldEvent, HandheldSession
+from app.persistence.repositories.site_repository import SiteRepository
 
 #: Said with every list, so nobody reads a company into it that is not there.
 NO_COMPANY_NOTE = "handheld logs carry no company, so the company chosen does not limit this list"
+
+
+async def warehouses_of_site(db: AsyncSession, customer: str,
+                              site_id: str | None) -> list[str] | None:
+    """The warehouses a chosen site stands for; None when no site was chosen (every site).
+
+    (no site) -> None ; ("BBB" with pairs 701/BBB and 702/BBB) -> ["BBB"] ; (a site with no
+    pairs) -> its own id ; (not a site of the data space) -> [], which lists nothing
+    """
+    if not site_id:
+        return None
+    if site_id not in {site.site_id for site in await SiteRepository(db).list_active(customer)}:
+        return []
+    pairs = (await SiteRepository(db).places_of(customer, [site_id])).get(site_id)
+    return sorted({warehouse for _company, warehouse in pairs}) if pairs else [site_id]
 
 
 def day_window(day: date, tz_name: str, hour: int | None) -> tuple[datetime, datetime]:

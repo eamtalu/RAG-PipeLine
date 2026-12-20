@@ -120,6 +120,16 @@ Row types so far:
   days: [{day, deliveries, lines_missing}], repeats: [{item, name, times, how}], mismatches: [a
   delivery as in site_deliveries]}], trimmed}. Written after every page row; the edge shows it only
   within fresh_for_seconds of written_at, as it does site_stock_extra.
+- site_scanners (step 173, 3.59, backend chunk 371): the Scanners page (handheld health) for one site
+  or "all", the last 72 hours of the handheld telemetry. {available, as_of, site_id, scope, timezone,
+  company_note, has_data, last_activity_at, incomplete, window: {start, end, hours}, summary:
+  {scanners_on, people_signed_in, nobody_signed_in, scanners_cut_off, most_cut_off_at_once,
+  is_site_wide_outage}, scanners: [{device, users, site, on: [{from, to}], signed_in: [{user, from,
+  to}], signed_in_minutes, calls, failed, cuts: [{from, to, failed, is_recovered}], last_at}],
+  trimmed}. A cut is a run of calls the WMS never answered; three or more scanners cut at once is
+  site-wide. The telemetry carries no company, so the row is every company at the site (said in
+  company_note), still written under the company's key. has_data false: the data space has no
+  telemetry at all, so the page says "nothing collected" rather than "nothing used".
 - routine_templates (step 85, 3.43): one company's live templates, {company, as_of, templates:
   [{id, title, kind, query_text, note, show_as, when, when_text, company, site_ids (null = every
   site), scope_label, published_by_name, published_at}]}. Rewritten after every template command
@@ -359,6 +369,13 @@ KEY_LAYOUT: dict[str, KeySpec] = {
     "site_delivery_customers": KeySpec(
         pk=f"{KEY_PREFIX}#{{customer_code}}",
         sk="SITE#{site_id}#DELIVERYCUSTOMERS",
+        ttl_seconds=3600,
+        is_company_keyed=True,
+    ),
+    #: step 173 (backend chunk 371): the Scanners page, handheld health of the last 72 hours
+    "site_scanners": KeySpec(
+        pk=f"{KEY_PREFIX}#{{customer_code}}",
+        sk="SITE#{site_id}#SCANNERS",
         ttl_seconds=3600,
         is_company_keyed=True,
     ),

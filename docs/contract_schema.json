@@ -138,6 +138,12 @@
       "sk": "SITE#{site_id}#REPORTS",
       "ttl_seconds": 3600
     },
+    "site_scanners": {
+      "is_company_keyed": true,
+      "pk": "EYE#{customer_code}",
+      "sk": "SITE#{site_id}#SCANNERS",
+      "ttl_seconds": 3600
+    },
     "site_stock": {
       "is_company_keyed": true,
       "pk": "EYE#{customer_code}",
@@ -1959,5 +1965,5 @@
       "type": "object"
     }
   },
-  "revision": "3.58"
+  "revision": "3.59"
 }
