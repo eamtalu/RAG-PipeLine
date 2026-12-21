@@ -41,6 +41,17 @@ class Principal:
 
 
 @dataclass(frozen=True, slots=True)
+class ToolPlan:
+    """Which tools a run may be shown, as the orchestrator planned it (chunk 383). `groups` are
+    tool namespaces; a run is bound to those the agent's profile also has, never to more.
+    `command_tool` is the one tool an allowed command names: the group that owns it is cut
+    down to that tool, so a command never shows the model every tool that writes."""
+
+    groups: frozenset[str]
+    command_tool: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class AgentRequest:
     """One question as a channel hands it over; it never carries history, the channel does.
 
@@ -82,6 +93,8 @@ class AgentRequest:
     #: the person's own message, before the channel added a scope note or a frame (chunk 381);
     #: only this may confirm that the person named something. None = `text` is the message
     asked_text: str | None = None
+    #: the tools the run plan allows (chunk 383); None = every tool of the profile, as before
+    tool_plan: ToolPlan | None = None
 
     def __post_init__(self) -> None:
         # An adapter bug must fail here, before any model is paid for, not as an empty question.

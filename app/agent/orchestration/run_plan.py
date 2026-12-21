@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from app.agent.contracts import ToolPlan
 from app.agent.gateway.routes import TIERS
 from app.agent.intent.decision import IN_SCOPE, META, OUT_OF_SCOPE, STANDALONE, IntentResult
 from app.agent.orchestration.tiers import tier_for_work, tier_rank
@@ -46,15 +47,21 @@ class RunSpec:
     focus: str | None = None
     #: the subjects to offer when the outcome is `ask`; empty = ask to rephrase
     clarify_options: tuple[str, ...] = ()
+    #: the one tool an allowed command names; its group is cut down to it
+    command_tool: str | None = None
 
 
-def plan_run(intent: IntentResult, *, is_presentation_on: bool) -> RunSpec:
+def plan_run(
+    intent: IntentResult, *, is_presentation_on: bool, command_tool: str | None = None
+) -> RunSpec:
     """The plan for a classified message.
 
     (lookup on analytics) -> answer by the Analyst on the fast tier with the analytics tools ;
     (out of scope) -> decline ; (a greeting) -> short reply, no tools ;
     (two subjects too close) -> ask, offering both ;
-    (work "action" with tasks) -> answer by the Actions agent, its write tools offered
+    (work "action" with tasks) -> answer by the Actions agent, its write tools offered ;
+    (an allowed /remind-me, command_tool "propose_reminder") -> the Actions agent with that
+    one tool of the write group
     """
     # Step 1: Stop first for what is not a warehouse question, because nothing after this
     # point should run for a message that is off topic or only a greeting.
@@ -79,7 +86,19 @@ def plan_run(intent: IntentResult, *, is_presentation_on: bool) -> RunSpec:
         tier=_tier(intent.work, agent),
         tool_groups=_tool_groups(intent, agent, is_presentation_on=is_presentation_on),
         focus=None if intent.focus == STANDALONE else intent.focus,
+        # Only the rule layer's override makes this run "the command". A tool name handed in
+        # for any other work is dropped: naming a tool must never grant it.
+        command_tool=command_tool if intent.work_override == "action" else None,
     )
+
+
+def tool_plan_of(spec: RunSpec) -> ToolPlan:
+    """The plan's tools as the registry reads them.
+
+    (answer with {analytics, actions}, command_tool "propose_reminder") -> ToolPlan of those ;
+    (decline, short reply, ask, cannot yet) -> ToolPlan(no group): nothing is bound
+    """
+    return ToolPlan(groups=spec.tool_groups, command_tool=spec.command_tool)
 
 
 def _tier(work: str, agent: str) -> str:
