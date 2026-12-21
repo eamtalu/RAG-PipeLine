@@ -52,6 +52,18 @@ def _no_arguments(settings: ModelSettings) -> dict[str, Any]:
     return {}
 
 
+def _anthropic_arguments(settings: ModelSettings) -> dict[str, Any]:
+    """What a direct Anthropic chat model is built with: its workspace header, when one is set.
+    The key itself is read from ANTHROPIC_API_KEY by the client, never passed here.
+
+    (workspace "wrkspc_x") -> {"default_headers": {"anthropic-workspace-id": "wrkspc_x"}} ;
+    (no workspace) -> {}
+    """
+    if not settings.anthropic_workspace_id:
+        return {}
+    return {"default_headers": {"anthropic-workspace-id": settings.anthropic_workspace_id}}
+
+
 def _local_region(settings: ModelSettings) -> str:
     return "local"
 
@@ -109,7 +121,7 @@ ADAPTERS: tuple[ProviderAdapter, ...] = (
         "bedrock", ("bedrock_converse", "bedrock"), True, _hosted_context, _bedrock_arguments,
         _bedrock_region,
     ),
-    ProviderAdapter("anthropic", ("anthropic",), True, _hosted_context, _no_arguments),
+    ProviderAdapter("anthropic", ("anthropic",), True, _hosted_context, _anthropic_arguments),
     ProviderAdapter("openai", ("openai",), True, _hosted_context, _no_arguments),
 )
 _BY_PREFIX = {prefix: adapter for adapter in ADAPTERS for prefix in adapter.prefixes}

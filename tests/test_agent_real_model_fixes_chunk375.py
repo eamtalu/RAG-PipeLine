@@ -74,3 +74,31 @@ async def test_an_unforced_model_that_answers_in_prose_is_a_schema_failure():
     with pytest.raises(ClassifierFailure) as failure:
         await _score(model)
     assert failure.value.reason == "schema"
+
+
+# ── chunk 377: the direct Anthropic route ───────────────────────────────────
+
+
+def test_a_direct_anthropic_model_names_its_workspace_when_one_is_set():
+    settings = ModelSettings(name="anthropic:claude-haiku-5-5", ollama_base_url="", think=False,
+                             context_tokens=4000, bedrock_region="eu-west-2", max_tokens=600,
+                             anthropic_workspace_id="wrkspc_example")
+    arguments = adapter_for(settings.name).arguments(settings)
+    assert arguments == {"default_headers": {"anthropic-workspace-id": "wrkspc_example"}}
+
+
+def test_a_direct_anthropic_model_without_a_workspace_sends_no_such_header():
+    assert _arguments("anthropic:claude-haiku-5-5") == {}
+
+
+def test_the_workspace_never_reaches_another_provider():
+    settings = ModelSettings(name="bedrock_converse:qwen.qwen3-32b-v1:0", ollama_base_url="",
+                             think=False, context_tokens=4000, bedrock_region="eu-west-2",
+                             max_tokens=600, anthropic_workspace_id="wrkspc_example")
+    assert "default_headers" not in adapter_for(settings.name).arguments(settings)
+
+
+def test_the_client_for_direct_anthropic_is_a_listed_requirement():
+    from pathlib import Path
+    listed = Path(__file__).resolve().parents[1].joinpath("requirements.txt").read_text()
+    assert "langchain-anthropic" in listed

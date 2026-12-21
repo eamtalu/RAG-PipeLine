@@ -470,6 +470,9 @@ class Settings(BaseSettings):
     # --- Anthropic: the key an "anthropic:…" ANALYTICS_AGENT_MODEL string needs (read from the
     # environment by the provider client). The Claude log agent that owned it went in step 12.
     anthropic_api_key: str = ""
+    # The Console workspace of that key, sent as the anthropic-workspace-id header. Needed only
+    # when the key is not tied to one workspace; empty sends no header.
+    anthropic_workspace_id: str = ""
     # Several Teams questions run concurrently and share one rate limit, so this is not optional.
 
     # --- Analytics agent on LangGraph (chunk 124): provider-neutral, one string picks the model ---
