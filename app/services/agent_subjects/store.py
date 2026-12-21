@@ -7,6 +7,10 @@ so this module imports nothing from the agent package.
 its trusted data scope, and reading back returns a subject only to a scope that still holds
 every one of them. A supervisor who asked on All sites while holding Brighton and London, and
 then lost Brighton, does not get that subject back: it may name a Brighton route.
+
+A site id alone does not say which warehouse it is. Under another enabled company the same id
+is another warehouse, and a person in Test reads another data space. So a subject is also bound
+to the data space and the company its run read in, and is recalled only inside the same ones.
 """
 
 from __future__ import annotations
@@ -46,7 +50,8 @@ class PostgresSubjectStore:
             customer_code=row["tenant"], conversation_id=row["conversation_id"],
             partition=row["partition"], sender_object_id=row["user_id"], site_id=row["site_id"],
             asked_at=row["asked_at"], fields=dict(row["fields"]), sources=dict(row["sources"]),
-            provenance=row["provenance"], covered_sites=sites,
+            provenance=row["provenance"], data_space=data_scope.customer_code,
+            company=data_scope.company, covered_sites=sites,
             covers_every_site=covers_every_site,
         )
         async with self._session_factory() as db:
@@ -82,7 +87,8 @@ class PostgresSubjectStore:
         # tool later refuses to fetch the figures.
         return [
             _as_row(s) for s in found
-            if may_recall(data_scope, s.covered_sites, covers_every_site=s.covers_every_site)
+            if (s.data_space, s.company) == (data_scope.customer_code, data_scope.company)
+            and may_recall(data_scope, s.covered_sites, covers_every_site=s.covers_every_site)
         ][:limit]
 
     async def purge_once(self, *, now: datetime, retention_days: int) -> int:
@@ -117,7 +123,8 @@ def _covered_by(scope: Any) -> tuple[list[str], bool] | None:
 
 
 def may_recall(scope: Any, covered_sites: list[str], *, covers_every_site: bool) -> bool:
-    """Whether today's scope holds every site a saved subject covers.
+    """Whether today's scope holds every site a saved subject covers. The caller has already
+    checked that the subject was read in the same data space and company.
 
     (London selected; a subject covering LON) -> True ; (the same; one covering BRI and LON)
     -> False, a selected site shows only its own ; (All sites holding LON; one covering BRI

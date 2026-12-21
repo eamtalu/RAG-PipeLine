@@ -69,6 +69,10 @@ The Postgres adapter is `app/services/agent_subjects/store.py`.
 - "All sites" is a view, not a list. Saving therefore notes the sites the run could really read, taken from its trusted data scope and never from a model's arguments: `["BRI"]` with Brighton selected, `["BRI", "LON"]` on All sites for someone holding both.
 - Reading back rechecks today's access before a subject can reach a model. A subject is returned only to a scope that holds every site it covers: with a site selected, only subjects covering exactly that site; on All sites, only subjects whose sites are all still held.
   Example: on Monday a supervisor holding Brighton and London asks "which routes were late?" on All sites; the subject covers both. On Tuesday Brighton is taken away. The subject is not read back, because it may name a Brighton route. A subject asked with London selected is still read back.
+- A site id alone does not say which warehouse it is. The subject is also bound to the data space and the one enabled company its run read in, and is read back only inside the same ones.
+  Example: the enabled company changes from 701 to 702 while the site id `BRI` stays. A subject saved under 701 is not read back under 702, although the person still holds `BRI`.
+  Example: a person in Test reads the test space; a subject saved there is not read back in Live, and the other way round.
+- Whether the person named something is checked against their own message (`AgentRequest.asked_text`), never against the text after the channel added its scope note.
 - The covered sites are the sites the run could read, which may be more than the sites its rows came from. That errs on the careful side: a subject is dropped rather than recalled when in doubt.
 - A run with no data scope, or a closed one, saves nothing.
 - Test mode writes to its own part of the memory (`AgentRequest.memory_partition`), so a test subject is never offered in Live.

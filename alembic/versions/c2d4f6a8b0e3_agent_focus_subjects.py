@@ -36,6 +36,8 @@ def upgrade() -> None:
         sa.Column("fields", postgresql.JSONB, nullable=False),
         sa.Column("sources", postgresql.JSONB, nullable=False),
         sa.Column("provenance", sa.String(32), nullable=False),
+        sa.Column("data_space", sa.String(64), nullable=False),
+        sa.Column("company", sa.String(64), nullable=True),
         sa.Column("covered_sites", postgresql.JSONB, nullable=False),
         sa.Column("covers_every_site", sa.Boolean, nullable=False, server_default=sa.false()),
         sa.UniqueConstraint("request_id", name="uq_agent_focus_subjects_request_id"),

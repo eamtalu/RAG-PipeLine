@@ -38,7 +38,7 @@ async def remember_subject(
         return
     subject = subject_from_run(
         request_id=context.request_id, site_id=request.site_id, asked_at=context.started_at,
-        question=request.text, tool_calls=trace.tool_calls,
+        question=_own_words(request), tool_calls=trace.tool_calls,
     )
     if subject is None:
         return
@@ -75,10 +75,18 @@ async def load_shortlist(
             partition=request.memory_partition, data_scope=request.data_scope,
             limit=RECENT_SUBJECTS,
         )
-        return shortlist([subject_from_row(row) for row in rows], question=request.text, now=now)
+        return shortlist(
+            [subject_from_row(row) for row in rows], question=_own_words(request), now=now
+        )
     except Exception:  # noqa: BLE001 - memory must never cost the person their answer
         logger.exception("agent.subject_load_failed request_id=%s", request.request_id)
         return EMPTY
+
+
+def _own_words(request: AgentRequest) -> str:
+    """The person's own message. The channel appends a scope note and may frame the text, and
+    words the backend wrote must never count as the person naming something."""
+    return request.asked_text if request.asked_text is not None else request.text
 
 
 def subject_row(

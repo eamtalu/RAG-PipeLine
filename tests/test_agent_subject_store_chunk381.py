@@ -138,6 +138,35 @@ async def test_a_subject_read_on_every_site_comes_back_only_to_someone_who_reads
     await _wipe()
 
 
+async def test_the_same_site_of_another_company_is_another_subject_space():
+    """The enabled company changes while the site id stays the same: the old company's
+    subject must not come back, although every site it covers is still held."""
+    await _wipe()
+    store = PostgresSubjectStore(async_session)
+    in_701 = DataScope(CC, site_ids=("BRI",), selected_site="BRI", company="701")
+    in_702 = DataScope(CC, site_ids=("BRI",), selected_site="BRI", company="702")
+    no_company = DataScope(CC, site_ids=("BRI",), selected_site="BRI")
+    await _save(store, _row(1, minutes_ago=2), in_701)
+    await _save(store, _row(2, minutes_ago=1), no_company)
+    assert await _recent(store, in_701) == ["s1"]
+    assert await _recent(store, in_702) == []
+    assert await _recent(store, no_company) == ["s2"]
+    # an All sites view of the other company does not recall it either
+    assert await _recent(store, DataScope(CC, all_sites=True, company="702")) == []
+    await _wipe()
+
+
+async def test_a_subject_read_in_another_data_space_is_never_recalled():
+    """A person in Test reads the test space; its subjects are not the live space's."""
+    await _wipe()
+    store = PostgresSubjectStore(async_session)
+    live = DataScope(CC, site_ids=("BRI",), selected_site="BRI")
+    test_space = DataScope(f"{CC}-test", site_ids=("BRI",), selected_site="BRI")
+    await _save(store, _row(1), test_space)
+    assert await _recent(store, live) == [] and await _recent(store, test_space) == ["s1"]
+    await _wipe()
+
+
 async def test_the_limit_counts_the_subjects_the_person_may_see():
     await _wipe()
     store = PostgresSubjectStore(async_session)

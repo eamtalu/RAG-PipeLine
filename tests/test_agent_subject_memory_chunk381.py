@@ -86,6 +86,21 @@ async def test_a_run_that_read_data_leaves_one_subject_row():
     assert "Why did" not in json.dumps(row, default=str)  # no question text is stored
 
 
+async def test_the_persons_own_message_is_checked_not_the_text_the_backend_added():
+    # the backend appends a scope note to the text; only the person's message may confirm a field
+    request = request_for(
+        CC, "what about it?\n\n(This question is about route 14, the site selected.)",
+        conversation_id="conv-1", site_id="LON", asked_text="what about it?")
+    store = MemoryStore()
+    await remember_subject(store, context_for(CC), request,
+                           _result([_call("at_risk_vans", {"route": "14"})]))
+    assert store.rows[0]["sources"] == {"route": "tool_args"}
+    listed = await load_shortlist(MemoryStore([subject_row(
+        _subject(1, route="14"), tenant=CC, conversation_id="conv-1", partition="",
+        user_id="test-user")]), request, now=NOW)
+    assert "the person named" not in listed.options[0].summary
+
+
 async def test_nothing_is_remembered_without_a_conversation_or_without_data():
     store = MemoryStore()
     calls = [_call("at_risk_vans", {"route": "14"})]

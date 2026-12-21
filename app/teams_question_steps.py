@@ -390,7 +390,8 @@ async def run_agent_traced(job: QuestionJob, history: list[dict],
         conversation_type=conversation_type(job.source), site_id=job.site_id,
         data_scope=data_scope, access=access_facts(record, data_scope, job),
         trigger=trigger_of(job),
-        memory_partition=f"test:{test[1]}" if test is not None else "")
+        memory_partition=f"test:{test[1]}" if test is not None else "",
+        asked_text=job.question)
     # Step 2: Name the profile; it lists its namespaces, and the registry binds their tools.
     runtime = GroundedAgent(job.customer_code, profile=load_profile("analytics"),
                             registry=REGISTRY, router=ROUTER)

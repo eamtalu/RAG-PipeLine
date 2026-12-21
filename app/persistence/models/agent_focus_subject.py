@@ -51,5 +51,10 @@ class AgentFocusSubject(Base):
     # ["BRI", "LON"] on All sites for someone holding both. site_id above is only the view that
     # was selected ("all" is a label, not a list). covers_every_site = the scope read every site
     # of the customer. A subject is read back only by a scope that holds all of these today.
+    # The data space and the one enabled company the run read in, from the same scope. A site
+    # id means a different warehouse under another company, and a person in Test reads another
+    # space, so a subject is read back only inside the same space and company.
+    data_space: Mapped[str] = mapped_column(String(64), nullable=False)
+    company: Mapped[str | None] = mapped_column(String(64), nullable=True)
     covered_sites: Mapped[list] = mapped_column(JSONB, nullable=False)
     covers_every_site: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)

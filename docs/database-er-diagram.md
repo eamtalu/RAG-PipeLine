@@ -1616,7 +1616,7 @@ Every admission for a tenant runs under one Postgres advisory lock, sweeps the t
 `agent_usage_events` is the usage log: one row per agent run, whatever way it ended, with the request id (one per message from a person), the run id, who asked and where, the task and tier, the outcome, and the model calls by provider, model and purpose.
 It holds no question text, no answer text and no tool result, which is what lets usage be shown by role and site; rows older than `AGENT_USAGE_RETENTION_DAYS` are deleted by the consumer's retention loop.
 `agent_focus_subjects` is the agent's conversation memory (chunk 381): one row per run that read data inside an Ask conversation, saying what the turn was about as fields (the selected site, the arguments of its data tool calls, and whether the person typed them or a model only chose them).
-It holds no question text, no answer text and no figure; it records the sites the run could read (`covered_sites`, `covers_every_site`), and reading back returns a subject only to a scope that holds every one of them today; rows go with the history retention (`TEAMS_HISTORY_RETENTION_DAYS`), a tenant purge and a person's deletion.
+It holds no question text, no answer text and no figure; it records the data space, the company and the sites the run could read (`data_space`, `company`, `covered_sites`, `covers_every_site`), and reading back returns a subject only to a scope of the same space and company that holds every one of those sites today; rows go with the history retention (`TEAMS_HISTORY_RETENTION_DAYS`), a tenant purge and a person's deletion.
 
 ```mermaid
 erDiagram
@@ -2265,6 +2265,8 @@ erDiagram
         jsonb fields "argument name to value of the run's data tool calls; no text, no figure"
         jsonb sources "per field: user_words | clarification_answer | tool_args"
         string provenance "the strongest source among the fields"
+        string data_space "the data space the run read in; the test space for a person in Test"
+        string company "nullable; the one enabled company the run read in"
         jsonb covered_sites "the sites the run could read, from its data scope"
         boolean covers_every_site "the run's scope read every site of the customer"
     }
