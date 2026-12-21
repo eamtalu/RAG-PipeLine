@@ -29,6 +29,7 @@ from app.agent.router.router import ModelRouter
 from app.agent.runtime.grounded import GroundedAgent
 from app.config.database import async_session
 from app.persistence.repositories.customer_repository import CustomerRepository
+from app.persistence.repositories.site_repository import SiteRepository
 from app.persistence.repositories.teams_repository import TeamsBindingRepository, TeamsConversationRepository
 from app.services import access, scoped_data
 from app.services.agent_quotas.admission import PostgresAdmission, QuotaLimits
@@ -512,6 +513,11 @@ async def before_the_model(job: QuestionJob, within=None) -> tuple[str, dict | N
 
     question = job.question or ""
     if not (slash.parse(question) or catalogue.is_capability_question(question)):
+        # With routing on, a question that names another site than the selected one is
+        # answered here, before any model runs: the site is never taken from the wording.
+        mismatch = await site_mismatch_answer(job)
+        if mismatch is not None:
+            return question, mismatch
         return framed_question(job), None
     async with async_session() as db:
         record = await access.access_record_for(db, job.customer_code, job.sender_object_id)
@@ -536,6 +542,36 @@ async def before_the_model(job: QuestionJob, within=None) -> tuple[str, dict | N
     if resolved is not None and resolved.answer is not None:
         return question, direct_answer(resolved.answer, [])
     return resolved.text if resolved is not None else framed_question(job), None
+
+
+async def site_mismatch_answer(job: QuestionJob) -> dict | None:
+    """The fixed reply for a question about another site than the selected one, or None.
+
+    (Brighton selected, "how many shorts in London?", the asker holds London) -> the direct
+    answer "You have Brighton selected. Switch to London or All sites ..." ;
+    (routing off, All sites selected, the same site, or a site the asker does not hold) -> None
+    """
+    from app.services.ask import site_mismatch
+
+    # Step 1: Only with routing on and one site selected, so that nothing changes for a server
+    # where routing is off, and "All sites" keeps meaning every site the person holds.
+    is_routing_on = settings.agent_classifier_mode.strip().lower() == "on"
+    selected = job.site_id
+    if not is_routing_on or not selected or selected == access.ALL_SITES:
+        return None
+    async with async_session() as db:
+        record = await access.access_record_for(db, job.customer_code, job.sender_object_id)
+        sites = await SiteRepository(db).list_active(job.customer_code)
+    # Step 2: Only sites the person holds can be switched to. A site they do not hold is left
+    # to the access rules, which answer that it is outside their sites.
+    names = {site.site_id: site.name for site in sites}
+    held = [(site_id, name) for site_id, name in names.items()
+            if site_id == selected or (record is not None and record.may_see(site_id))]
+    other = site_mismatch.other_site_named(job.question or "", selected=selected, sites=held)
+    if other is None:
+        return None
+    return direct_answer(
+        site_mismatch.mismatch_reply((selected, names.get(selected, selected)), other), [])
 
 
 async def load_history(job: QuestionJob, *, test_label: str | None = None) -> list[dict]:

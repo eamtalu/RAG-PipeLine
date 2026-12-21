@@ -118,3 +118,18 @@ Example: `/remind-me check Brighton at 3`, scored as a lookup with a low `tasks`
 
 Not built yet: the clarification as a card with buttons (the reply is text today), and the reply for a question that names another site than the selected one.
 The mode is never switched on by a deploy; it is a setting the owner changes on a server.
+
+## A question that names another site (chunk 389)
+
+The site a question reads is always the one selected in the context bar; it is never taken from the wording.
+With the mode `on`, a question that names a different site the person holds is answered before any model runs (`app/services/ask/site_mismatch.py`, applied in `before_the_model`): "You have Brighton selected. Switch to London or All sites in the site picker to ask about London."
+No figure is shown and no model is called.
+
+- A site is recognised by its name as whole words in any case, or by its code exactly as written. A code in lower case is not matched, because a short code can be an ordinary word.
+- With All sites selected, or when the question names only the selected site, nothing happens here.
+- A site the person does not hold is not offered as a switch; it is left to the access rules, which say that it is outside their sites.
+- A slash command is never treated as a mismatch.
+- With the mode `off` or `shadow` the question goes to the model as today.
+
+Example: Sam has Brighton selected and asks "how many releases were short at LON today?". He holds London, so he is told to switch.
+Example: a picker who holds only Brighton asks the same. London is not theirs to switch to, so the question goes on and the access rules answer.
