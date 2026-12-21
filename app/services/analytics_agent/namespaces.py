@@ -24,6 +24,7 @@ from app.services.analytics_agent import (
     action_tools, advisory_tools, at_risk_tools, forecast_tools, presentation_tools, usage_tools,
 )
 from app.services import scoped_data
+from app.services.ask import actions as action_registry
 from app.services.analytics_agent.tools import RECIPES, RELEASE_TOOLS, run_release_tool
 from app.services.log_agent import tools as log_tools
 
@@ -167,7 +168,16 @@ def actions_namespace(enabled: bool, session_factory: SessionFactory = async_ses
                 db, context.tenant, request.principal.object_id, request.site_id, name, args,
                 actor_name=getattr(request.principal, "display_name", None))
 
+    # each action tool names the permission its action needs, so that a person who lacks it is
+    # never shown the tool (chunk 384); the watch tools need none beyond asking
+    needs = {
+        (action.tool_name if action.mode == action_registry.REAL else action_registry.DEMO_TOOL):
+            action.capability
+        for action in action_registry.ACTIONS
+    }
     specs = (
-        tuple(ToolSpec.from_dict("actions", s) for s in action_tools.ACTION_TOOLS) if enabled else ()
+        tuple(replace(ToolSpec.from_dict("actions", s), needs=needs.get(s["name"]))
+              for s in action_tools.ACTION_TOOLS)
+        if enabled else ()
     )
     return Namespace(name="actions", specs=specs, runner=run)

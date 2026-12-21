@@ -343,6 +343,21 @@ def access_facts(record: access.AccessRecord | None, scope: scoped_data.DataScop
             "capability": "ask", "outcome": access.decide(record, "ask", job.site_id).outcome}
 
 
+def allowed_permissions(record: access.AccessRecord | None) -> frozenset[str] | None:
+    """What the asker may do right now, for the tools a model is shown (chunk 384): the
+    capabilities their record allows outright. None when there is no record to read them from,
+    which cuts nothing: each tool then decides for itself, as it always has.
+
+    (a supervisor who may ask and approve) -> frozenset({"ask", "approve", ...}) ; (no record) -> None
+    """
+    if record is None:
+        return None
+    return frozenset(
+        capability for capability in record.capabilities
+        if access.decide(record, capability).is_allowed
+    )
+
+
 def trigger_of(job: QuestionJob) -> str:
     """What started the run, for the trace: a routine's job id says so, anything else is a question.
 
@@ -391,7 +406,8 @@ async def run_agent_traced(job: QuestionJob, history: list[dict],
         data_scope=data_scope, access=access_facts(record, data_scope, job),
         trigger=trigger_of(job),
         memory_partition=f"test:{test[1]}" if test is not None else "",
-        asked_text=job.question)
+        asked_text=job.question,
+        allowed_permissions=allowed_permissions(record))
     # Step 2: Name the profile; it lists its namespaces, and the registry binds their tools.
     runtime = GroundedAgent(job.customer_code, profile=load_profile("analytics"),
                             registry=REGISTRY, router=ROUTER)

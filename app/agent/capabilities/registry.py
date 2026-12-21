@@ -164,7 +164,19 @@ class ToolRegistry:
         # The request's plan, when the orchestrator made one, narrows the profile's tools; the
         # model is shown nothing the plan left out.
         plan = request.tool_plan
-        specs = self.offered(selected, plan)
+        planned = self.offered(selected, plan)
+        # A tool the person may not use is left out before the model sees anything, and its
+        # name is kept: the run can then say "you may not do that" instead of pretending the
+        # tool does not exist. The check inside each tool stays the real boundary.
+        # Only a planned run is cut: with routing off there is no plan, and a run is bound
+        # exactly as it always was. A planned run whose caller's permissions are not known
+        # fails closed: it is shown no tool that needs a permission.
+        allowed = request.allowed_permissions or frozenset()
+        specs = tuple(
+            spec for spec in planned
+            if plan is None or spec.needs is None or spec.needs in allowed
+        )
+        withheld = tuple(spec.name for spec in planned if spec not in specs)
         # The first namespace that can describe its records does, before any model call, so a
         # refusal (a logspace request without a timezone) happens here and not mid-run.
         description = None
@@ -184,7 +196,7 @@ class ToolRegistry:
         )
         return ToolSet(
             tools=tools, tool_text=self.tool_text(selected, plan), scope_description=description,
-            call_counts=counts,
+            call_counts=counts, withheld=withheld,
         )
 
     @staticmethod
