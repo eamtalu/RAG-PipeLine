@@ -16,7 +16,9 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Any, Sequence
 
-from app.agent.context.shortlist import Shortlist
+import json
+
+from app.agent.context.shortlist import Shortlist, summary_of
 from app.agent.context.subjects import CLARIFICATION_ANSWER, FocusSubject, subject_note
 from app.agent.contracts import AgentRequest, AgentResult, ExecutionContext, RunSettings
 from app.agent.gateway import replies
@@ -44,6 +46,8 @@ from app.agent.orchestration.run_plan import (
 from app.agent.runtime.trace import RunTrace
 
 OFF_TOPIC, NO_PERMISSION = "off_topic", "no_permission"
+#: the trace events that say how a routed run was planned and what it carried
+PLAN, CONTEXT = "plan", "context"
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,18 +102,23 @@ async def route(
         command_tool=request.command_tool,
     )
     if spec.outcome == ASK:
+        _record_plan(trace, spec)
         return await _asked(intent, context, request, trace, listed, choice_store)
     if spec.outcome != ANSWER:
+        _record_plan(trace, spec)
         return _fixed_for(spec, runtime, context, request, trace)
     subject = listed.subject(spec.focus) if spec.focus else None
-    return _planned(spec, subject, runtime, context, request, run_settings, trace)
+    return _planned(spec, subject, runtime, context, request, run_settings, trace,
+                    chosen_by="classifier")
 
 
 def _planned(
     spec: RunSpec, subject: FocusSubject | None, runtime: AgentRuntime,
     context: ExecutionContext, request: AgentRequest, run_settings: RunSettings, trace: RunTrace,
+    *, chosen_by: str,
 ) -> Routed:
-    """The request as the runtime answers it, or the access refusal.
+    """The request as the runtime answers it, or the access refusal. The plan and the carried
+    subject are written on the trace, as fields, so a run can be read afterwards.
 
     (a lookup that refers to subject s7) -> the request with its tools, tier and the subject
     as a data note, and no earlier turn ; (/create-user without the permission) -> refusal
@@ -120,10 +129,39 @@ def _planned(
     planned = replace(request, tool_plan=tool_plan_of(spec), tier=spec.tier, text=text)
     # Step 2: Say "you may not do that" before any answer model runs, when what was asked
     # for is exactly what the person's permissions took away.
-    if _is_refused(spec, runtime, planned):
+    shown, withheld = runtime.shown_tools(planned)
+    is_refused = _is_refused(spec, shown, withheld)
+    _record_plan(trace, spec, shown=shown, withheld=withheld,
+                 outcome=NO_PERMISSION if is_refused else None)
+    if is_refused:
         return _fixed(context, request, trace, replies.NO_PERMISSION,
                       stop_reason="declined", declined=NO_PERMISSION)
+    if subject is not None:
+        trace.record_event(CONTEXT, json.dumps({
+            "subject": subject.id, "source": chosen_by,
+            "fields": summary_of(subject, context.started_at),
+        }))
     return Routed(with_tier(context, planned, run_settings), planned, ())
+
+
+def _record_plan(
+    trace: RunTrace, spec: RunSpec, *, shown: Sequence[Any] = (), withheld: Sequence[str] = (),
+    outcome: str | None = None,
+) -> None:
+    """Write the plan on the trace, so that a run says afterwards why it went the way it did.
+    Names and groups only: no question, no answer, no figure.
+
+    (a lookup for the Analyst) -> event "plan" {"outcome": "answer", "agent": "analyst",
+    "tier": "fast", "tool_groups": [...], "tools_shown": [...], "tools_withheld": [...]}
+    """
+    trace.record_event(PLAN, json.dumps({
+        "outcome": outcome or spec.outcome, "agent": spec.agent, "tier": spec.tier,
+        "tool_groups": sorted(spec.tool_groups), "focus": spec.focus,
+        "command_tool": spec.command_tool, "tools_shown": [tool.name for tool in shown],
+        "tools_withheld": list(withheld),
+        # a routed answer is sent the chosen subject only, never an earlier turn
+        "earlier_turns_sent": 0,
+    }, sort_keys=True))
 
 
 async def _resumed(
@@ -152,7 +190,8 @@ async def _resumed(
         is_presentation_on=DRAWING_GROUP in runtime.profile.namespaces,
         command_tool=decision.get("command_tool"),
     )
-    return _planned(spec, chosen, runtime, context, request, run_settings, trace)
+    return _planned(spec, chosen, runtime, context, request, run_settings, trace,
+                    chosen_by=CLARIFICATION_ANSWER)
 
 
 async def _asked(
@@ -176,14 +215,13 @@ async def _asked(
                   blocks=() if block is None else (block,))
 
 
-def _is_refused(spec: RunSpec, runtime: AgentRuntime, planned: AgentRequest) -> bool:
+def _is_refused(spec: RunSpec, shown: Sequence[Any], withheld: Sequence[str]) -> bool:
     """Whether the person's permissions took away the very thing this request is for. A hidden
     tool the request does not need never refuses it.
 
     (/create-user, its tool withheld) -> True ; (an action with no tool that writes left) ->
     True ; (a figure asked by someone who may not manage users) -> False
     """
-    shown, withheld = runtime.shown_tools(planned)
     if spec.command_tool is not None:
         return spec.command_tool in withheld
     if spec.agent != ACTIONS:

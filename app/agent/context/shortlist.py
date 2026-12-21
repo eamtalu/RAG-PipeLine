@@ -52,7 +52,7 @@ def shortlist(
         key=lambda s: (not _is_named(s, question), s.provenance not in STRONG, -s.asked_at.timestamp()),
     )[:limit]
     return Shortlist(
-        options=tuple(SubjectOption(id=s.id, summary=_summary(s, now)) for s in ranked),
+        options=tuple(SubjectOption(id=s.id, summary=summary_of(s, now)) for s in ranked),
         subjects=tuple(ranked),
     )
 
@@ -63,7 +63,7 @@ def _is_named(subject: FocusSubject, question: str) -> bool:
     return any(confirmed(question, key, value) for key, value in subject.fields.items())
 
 
-def _summary(subject: FocusSubject, now: datetime) -> str:
+def summary_of(subject: FocusSubject, now: datetime) -> str:
     """One line a classifier can choose: the site, what the person named, what a tool chose,
     and how old it is.
 

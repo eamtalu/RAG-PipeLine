@@ -33,15 +33,21 @@ USAGE_TOOLS: list[dict[str, Any]] = [
         "description": (
             "How eSmart Eye itself is used over the last days: how many people were active and by role, "
             "how many questions were asked each day and by how many people, and which actions were run "
-            "and how often. A person who manages users is also told who asked the most and who "
-            "acknowledged advisories; anyone else gets the counts without names, and then you say "
-            "that names are not shown to them. Call it for questions about the app's users, traffic "
-            "or activity (\"how many people used it in the last 7 days\"); it is not for the "
-            "warehouse's own figures. Answer only with the counts it returns."
+            "and how often. It returns counts and no names. Set names to true ONLY when the person "
+            "explicitly asks who, by name (\"who asked the most?\"); names are then given to a person "
+            "who manages users and to nobody else, and when the result says names are not shown, "
+            "say so. Call it for questions about the app's users, traffic or activity (\"how many "
+            "people used it in the last 7 days\"); it is not for the warehouse's own figures. "
+            "Answer only with the counts it returns."
         ),
         "input_schema": {
             "type": "object",
-            "properties": {"days": {"type": "integer", "description": "How many days back, 1 to 90; 7 when not said."}},
+            "properties": {
+                "days": {"type": "integer", "description": "How many days back, 1 to 90; 7 when not said."},
+                "names": {"type": "boolean", "description": (
+                    "True only when the person explicitly asks who, by name. Leave it out for "
+                    "any question about how many.")},
+            },
             "additionalProperties": False,
         },
     }
@@ -126,8 +132,9 @@ async def run_usage_tool(db: AsyncSession, customer_code: str, actor_object_id: 
     `audit_session` opens the session that write is committed in (the tool's own session may
     be a read-only one).
 
-    ("app_usage", {"days": 7}) by an admin -> the counts with names, one audit line first ;
-    (by an approver who does not manage users) -> the counts without names ;
+    ("app_usage", {"days": 7}) by anyone who may read usage -> the counts without names ;
+    ({"days": 7, "names": true}) by an admin -> the counts with names, one audit line first ;
+    (the same by an approver who does not manage users) -> the counts without names ;
     (a supervisor) -> problems ; (the audit line cannot be written) -> the counts without names
     """
     if name != APP_USAGE:
@@ -140,9 +147,10 @@ async def run_usage_tool(db: AsyncSession, customer_code: str, actor_object_id: 
     except (TypeError, ValueError):
         days = 7
     now = now or datetime.now(timezone.utc)
-    # The look at who asked how much is written down before the names are read; if it cannot
-    # be written, no name is shown.
-    with_names = may_see_names(record) and await _is_audited(
+    # Counts are the default, also for someone who manages users: a question about how many
+    # must not put names in front of a model. Names need all three: they were asked for, the
+    # asker may manage users, and the look was written to the audit log first.
+    with_names = args.get("names") is True and may_see_names(record) and await _is_audited(
         db, customer_code, record, days=days, now=now, audit_session=audit_session)
     return json.dumps(
         await usage_rows(db, customer_code, days=days, now=now, with_names=with_names), default=str)
