@@ -12,9 +12,12 @@ from __future__ import annotations
 import json
 from typing import Mapping
 
+# The tier names (weakest first; a run may move up the list when its tier has no model, never
+# down) live with the shared contracts, so the orchestrator can use them without importing the
+# gateway: the gateway imports the orchestrator, never the other way round.
+from app.agent.contracts import TIERS
+
 SETTING = "ANALYTICS_AGENT_ROUTES"
-#: weakest first; a run may move up this list when its tier has no model, never down
-TIERS = ("small", "fast", "standard", "strong")
 
 RouteTable = Mapping[str, Mapping[str, tuple[str, ...]]]
 
