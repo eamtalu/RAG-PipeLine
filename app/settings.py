@@ -505,6 +505,10 @@ class Settings(BaseSettings):
     # records; on (chunk 385) classifies first and lets the result plan the answer
     agent_classifier_mode: str = "off"
     agent_classifier_timeout_seconds: float = 3.0
+    # The developer's trace viewer (scripts/trace_review.py) reads questions and answers, so
+    # it refuses a live customer space. Set true ONLY in the environment file of a server
+    # whose live spaces are development copies; never on a customer's installation.
+    agent_trace_review_live_spaces: bool = False
     # classifier model string -> its tuned thresholds, JSON (chunk 378), as printed by
     # scripts/eval_classifier.py; a model not listed decides with the untuned defaults
     agent_classifier_thresholds: str = ""

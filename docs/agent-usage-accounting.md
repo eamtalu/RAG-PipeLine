@@ -98,12 +98,14 @@ The Ask tool `app_usage` (`app/services/analytics_agent/usage_tools.py`) answers
 It used to list the top askers by name to anyone who may manage users or approve requests.
 
 - Anyone who may read usage (manages users, or approves) gets the counts: people active by role, questions per day, how many people asked, actions run.
-- Names (the top askers, who acknowledged advisories) are added only for someone who may manage users.
-- Each look at names is written to the audit log first, as `usage.names_viewed`, in a session of its own that is committed; the tool's own session may be the read-only database user's.
+- Counts are the default for everyone, also for someone who manages users (chunk 393): a question about how many must not put names in front of a model.
+- Names (the top askers, who acknowledged advisories) need all three: the tool was called with `names: true`, which the model is told to do only when the person explicitly asks who by name; the asker may manage users; and the look was written to the audit log first.
+- The audit line is `usage.names_viewed`, written in a session of its own that is committed; the tool's own session may be the read-only database user's.
 - If the audit line cannot be written, no name is shown.
 
-Example: an approver who does not manage users asks "who uses the app most?"; the tool returns the counts and "Names are shown only to people who may manage users."
-Example: an Admin asks the same; the audit log gets "Ada Admin viewed usage by name for the last 7 days", and the answer names the top askers.
+Example: an Admin asks "how many people used the app this week?"; the tool returns counts, no name is read and nothing is audited.
+Example: an Admin asks "who asked the most this week?"; the audit log gets "Ada Admin viewed usage by name for the last 7 days", and the answer names the top askers.
+Example: an approver who does not manage users asks "who asked the most?"; the tool returns the counts and "Names are shown only to people who may manage users."
 
 The report of usage by role and site, with small groups hidden, is deferred (owner, 21 December 2026).
 The no-text usage events stay as the record of requests, cost and failures.

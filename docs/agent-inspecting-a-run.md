@@ -4,8 +4,17 @@ Every agent run leaves one row in `agent_traces`.
 Since chunk 392 that row also says how a routed question was classified, planned and given its context.
 This document shows how to read one run on a development or test server.
 
-Use it on development and test data.
-Looking into a real customer's question is not part of normal work: if it is ever needed, it is a separate, explicitly authorized and audited look-up.
+## Development and test data only
+
+The viewer reads questions and answers, so it refuses a live customer space (`app/services/agent_traces/guard.py`).
+`list`, `findings` and `show` all check the space the run belongs to; a trace id alone is not enough, so a known id cannot be used to read a live customer's question.
+It exits with code 2 and prints why, and nothing of the run.
+
+- A test space and a disposable space can be read.
+- A live space is refused, unless the server's own environment file sets `AGENT_TRACE_REVIEW_LIVE_SPACES=true`. That is for a server whose live spaces are development copies. A customer's installation never sets it.
+- There is no flag on the command line that lifts the refusal.
+
+Looking into a real customer's question is not part of normal work: if it is ever needed, it is a separate, explicitly authorized and audited look-up, not this viewer.
 
 ## The commands
 
