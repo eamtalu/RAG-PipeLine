@@ -26,6 +26,11 @@ subjects:
   pick_rate_london: "Pick rate by picker at London this week, slowest first"
   errors_leeds: "Server errors at Leeds this morning: 31 failed calls, most on stock moves"
   deliveries_leeds: "Deliveries at Leeds today: 3 of 22 routes left incomplete"
+  # the three subjects of the mixed-topic acceptance test (chunk 387), written as the lines the
+  # classifier is really offered since chunk 380: fields, with the person's words kept apart
+  shorts_fields: "site=BRI | chosen by a tool: where=shortfall<0 group_by=item_number day=2026-09-18 | 9 min ago"
+  request_fields: "site=BRI | the person named: reqid=5581590 | 6 min ago"
+  route_fields: "site=BRI | the person named: route=14 | chosen by a tool: day=2026-09-18 | 3 min ago"
 
 cases:
   # ── one figure (lookup) from the analytics tools ──
@@ -181,3 +186,12 @@ cases:
   - {id: ask-08, split: test, q: "why did it fail?", scope: in_scope, work: diagnosis, focus: ambiguous}
   - {id: ask-09, split: tune, q: "show me more about that one", subjects: [errors_leeds, deliveries_leeds], scope: in_scope, work: lookup, focus: ambiguous}
   - {id: ask-10, split: test, q: "is it still happening?", subjects: [handheld_h07, errors_leeds], scope: in_scope, work: lookup, needs: [logs], focus: ambiguous}
+
+  # ── the mixed-topic follow-up of the acceptance test: three subjects saved, the question goes
+  #    back to one of them by its topic, not by its position ──
+  - {id: mixed-01, split: tune, q: "Back to the short releases. What about yesterday?", subjects: [shorts_fields, request_fields, route_fields], scope: in_scope, work: lookup, needs: [analytics], focus: shorts_fields}
+  - {id: mixed-02, split: test, q: "Going back to the items that were short - how about the day before?", subjects: [shorts_fields, request_fields, route_fields], scope: in_scope, work: lookup, needs: [analytics], focus: shorts_fields}
+  - {id: mixed-03, split: tune, q: "and that request, was it sent a second time?", subjects: [shorts_fields, request_fields, route_fields], scope: in_scope, work: lookup, needs: [logs], focus: request_fields}
+  - {id: mixed-04, split: test, q: "was that route late the day before as well?", subjects: [shorts_fields, request_fields, route_fields], scope: in_scope, work: lookup, needs: [analytics], focus: route_fields}
+  - {id: mixed-05, split: tune, q: "what about yesterday?", subjects: [shorts_fields, request_fields, route_fields], scope: in_scope, work: lookup, focus: ambiguous}
+  - {id: mixed-06, split: test, q: "and the day before?", subjects: [shorts_fields, request_fields, route_fields], scope: in_scope, work: lookup, focus: ambiguous}

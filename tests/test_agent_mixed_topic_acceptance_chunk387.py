@@ -46,8 +46,10 @@ def _classifier(**scores) -> CapturingModel:
                           messages=[], bound=[])
 
 
-async def _turn(monkeypatch, n: int, question: str, answer_script: list, **scores):
-    """One turn through the gateway with the mode on; returns the result and both models."""
+async def _turn(monkeypatch, n: int, question: str, answer_script: list, *, prior_turns=(),
+                **scores):
+    """One turn through the gateway with the mode on; returns the result and both models.
+    `prior_turns` are the conversation's earlier messages, as the Teams channel hands them in."""
     classifier = _classifier(**scores)
     answer = CapturingModel(script=answer_script, seen=[], messages=[], bound=[])
     _factory(monkeypatch, {SMALL: classifier})
@@ -56,7 +58,8 @@ async def _turn(monkeypatch, n: int, question: str, answer_script: list, **score
     result = await run_request(
         request_for(CC, question, request_id=f"turn{n}aaa-request", conversation_id=CONVERSATION,
                     site_id="BRI", asked_text=question),
-        runtime=runtime, run_settings=_settings(mode="on", routes=ROUTES),
+        runtime=runtime, prior_turns=prior_turns,
+        run_settings=_settings(mode="on", routes=ROUTES),
         classifier=ShadowClassifier(ModelRouter()),
         subject_store=PostgresSubjectStore(async_session))
     return result, classifier, answer
@@ -72,9 +75,6 @@ def _sent(model: CapturingModel) -> str:
     return "\n".join(str(message.content) for message in model.messages)
 
 
-ALONE = {"focus": None, "has_reference": 0.05}
-
-
 def _standalone(shortlist: tuple[str, ...], **over) -> dict:
     focus = {**dict.fromkeys(shortlist, 0.02), "standalone": 1 - 0.02 * len(shortlist)}
     return {"focus": focus, "has_reference": 0.05, **over}
@@ -84,30 +84,42 @@ async def test_back_to_the_short_releases_what_about_yesterday(monkeypatch):
     await plant.plant_analytics(CC, week=True)
     await _wipe_subjects()
     try:
+        # the conversation as the channel keeps it: every question and every answer, in words
+        history: list[dict] = []
+
+        async def turn(n, question, script, **scores):
+            result, classifier, answer = await _turn(
+                monkeypatch, n, question, script, prior_turns=tuple(history), **scores)
+            history.extend([{"role": "user", "content": question},
+                            {"role": "assistant", "content": result.answer}])
+            return result, classifier, answer
+
         # ── turn 1: short releases today ────────────────────────────────────
-        first, _, _ = await _turn(
-            monkeypatch, 1, "which items were short today?",
-            [_tool("aggregate_releases", SHORTS), AIMessage(content="Two items were short.")],
+        first, _, _ = await turn(
+            1, "which items were short today?",
+            [_tool("aggregate_releases", SHORTS),
+             AIMessage(content="Two items were short: 100230 and 104568.")],
             **_standalone(()))
         assert first.answer.startswith("Two items were short")
         # ── turn 2: a handheld request, an unrelated topic ──────────────────
-        await _turn(
-            monkeypatch, 2, "did request 5581590 go through?",
+        await turn(
+            2, "did request 5581590 go through?",
             [_tool("search_transactions", {"reqid": "5581590"}),
              AIMessage(content="Request 5581590 was not found.")],
             **_standalone(("sturn1aaa",),
                           capabilities={"analytics": 0.05, "logs": 0.95, "tasks": 0.02}))
         # ── turn 3: a route, another unrelated topic ────────────────────────
-        await _turn(
-            monkeypatch, 3, "was route 14 late?",
+        await turn(
+            3, "was route 14 late?",
             [_tool("at_risk_vans", {"route": "14", "day": "2026-09-18"}),
              AIMessage(content="No late van was recorded for route 14.")],
             **_standalone(("sturn1aaa", "sturn2aaa")))
+        assert len(history) == 6  # three questions and three answers are handed in on turn 4
 
         # ── turn 4: back to the first subject ───────────────────────────────
         yesterday = {**SHORTS, "day": "2026-09-17"}
-        fourth, classifier, answer = await _turn(
-            monkeypatch, 4, "Back to the short releases. What about yesterday?",
+        fourth, classifier, answer = await turn(
+            4, "Back to the short releases. What about yesterday?",
             [_tool("aggregate_releases", yesterday),
              AIMessage(content="No item was short on 17 September.")],
             focus={"sturn1aaa": 0.9, "sturn2aaa": 0.03, "sturn3aaa": 0.03, "standalone": 0.04},
@@ -116,15 +128,22 @@ async def test_back_to_the_short_releases_what_about_yesterday(monkeypatch):
         # the classifier was offered the three earlier subjects, as fields
         offered = _sent(classifier)
         assert all(subject in offered for subject in ("sturn1aaa", "sturn2aaa", "sturn3aaa"))
-        assert "Two items were short" not in offered  # no earlier answer text reaches it
+
+        # Neither model was sent a raw earlier turn, although all six were handed to the gateway:
+        # not an earlier question in the person's words, and not an earlier answer.
+        raw_earlier = ("which items were short today?", "did request 5581590 go through?",
+                       "was route 14 late?", "Two items were short", "100230 and 104568",
+                       "was not found", "No late van")
+        for model_name, text in (("classifier", offered), ("answer model", _sent(answer))):
+            for raw in raw_earlier:
+                assert raw not in text, f"the {model_name} was sent {raw!r}"
 
         # the answer model was sent the question and the one chosen subject, with its site
         sent = _sent(answer)
         assert "What about yesterday?" in sent
         assert "where=shortfall<0" in sent and "site=BRI" in sent
-        # ... and nothing of the two unrelated turns, and no earlier answer
-        for unrelated in ("5581590", "route=14", "route 14", "Two items were short",
-                          "was not found", "No late van"):
+        # ... and nothing of the two unrelated subjects either
+        for unrelated in ("5581590", "route=14", "route 14"):
             assert unrelated not in sent, unrelated
 
         # yesterday's figures were fetched again by a real tool call
@@ -136,3 +155,22 @@ async def test_back_to_the_short_releases_what_about_yesterday(monkeypatch):
     finally:
         await _wipe_subjects()
         await plant.wipe_analytics(CC)
+
+
+async def test_the_same_turns_with_routing_off_do_send_the_earlier_messages(monkeypatch):
+    """The control: the check above means something only if the earlier turns would be sent
+    without routing. With the mode off they are, exactly as today."""
+    await plant.plant_analytics(CC, week=True)
+    try:
+        answer = CapturingModel(script=[AIMessage(content="No item was short.")], seen=[],
+                                messages=[], bound=[])
+        runtime = GroundedAgent(CC, profile=load_profile("analytics"), registry=tool_registry(),
+                                model=answer)
+        earlier = ({"role": "user", "content": "was route 14 late?"},
+                   {"role": "assistant", "content": "No late van was recorded for route 14."})
+        await run_request(request_for(CC, "and yesterday?"), runtime=runtime, prior_turns=earlier,
+                          run_settings=_settings(mode="off"))
+        assert "was route 14 late?" in _sent(answer)
+    finally:
+        await plant.wipe_analytics(CC)
+

@@ -188,5 +188,8 @@ Spend for the golden runs: at most about 8.1 USD, counted with upper-bound price
 
 ## Not measured yet
 
+- The mixed-topic follow-up with a real classifier. The acceptance test (`tests/test_agent_mixed_topic_acceptance_chunk387.py`) scripts the classifier, so it proves that the gateway carries the chosen subject, not that a real model chooses it. Cases `mixed-01` to `mixed-06` put the same scenario into the labelled set, with the subjects written as the field lines the classifier is really offered since chunk 380. They are not in the results above: the next paid run of `scripts/eval_classifier.py` measures them.
+- Most subjects in the labelled set are still written as sentences, the way they looked before chunk 380. They should be rewritten as field lines before the thresholds are tuned again.
+
 - The golden questions on every candidate in full, and on a whole route table: the budget covered one full run and two partial ones.
 - The classifier on real conversations: shadow mode on the development server, after focus subjects exist.

@@ -118,4 +118,8 @@ Then he writes "Back to the short releases. What about yesterday?".
 - Nothing of the two unrelated turns is sent: not the request number, not the route, not either answer.
 - Yesterday's figures come from a new tool call for 17 September, never from the earlier answer.
 
+All six earlier messages (three questions, three answers) are handed to the gateway on turn 4, as the Teams channel does, and the test checks that neither model is sent any of them.
+A second test is the control: with the mode `off` the same earlier messages are sent to the answer model, as today.
+What the test does not prove is that a real classifier picks the right subject, because its classifier is scripted; that is measured by the release evals (`mixed-01` to `mixed-06` in `tests/evals/classifier.yaml`).
+
 The carried subject says which site was selected at that turn, so the model knows what the subject was about; what may be read is still decided by the site selected now.
