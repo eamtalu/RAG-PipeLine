@@ -84,3 +84,36 @@ def test_only_channels_import_the_agent_package():
         and not f.startswith(TRANSITIONAL_IMPORTER_DIRS)
     }
     assert not_channels == set()
+
+
+def test_the_orchestrator_and_the_classifier_never_import_the_gateway():
+    """The gateway calls the orchestrator and the classifier, never the other way round. A
+    lower layer that imports the gateway makes an import cycle that only shows up when that
+    module happens to be imported first (chunk 387)."""
+    lower = [AGENT / "orchestration", AGENT / "intent", AGENT / "context"]
+    offenders = {
+        (_rel(p), m)
+        for folder in lower
+        for p in folder.rglob("*.py")
+        for m in _imports(p)
+        if m.startswith("app.agent.gateway")
+    }
+    assert not offenders, f"these modules import the gateway: {sorted(offenders)}"
+
+
+def test_every_agent_module_can_be_imported_first():
+    """Each module in a fresh interpreter, so an import cycle cannot hide behind the order in
+    which the test suite happens to import things."""
+    import subprocess
+    import sys
+
+    modules = sorted(
+        ".".join(p.relative_to(ROOT).with_suffix("").parts)
+        for p in AGENT.rglob("*.py") if p.name != "__init__.py"
+    )
+    script = "import importlib, sys\nfor name in sys.argv[1:]:\n    importlib.import_module(name)\n"
+    for name in modules:
+        done = subprocess.run([sys.executable, "-c", script, name], cwd=ROOT,
+                              capture_output=True, text=True)
+        assert done.returncode == 0, f"{name} cannot be imported first:\n{done.stderr[-400:]}"
+

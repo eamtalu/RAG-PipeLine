@@ -6,7 +6,7 @@ the classifier could not name is answered by the strongest tier, never by a chea
 
 from __future__ import annotations
 
-from app.agent.gateway.routes import TIERS
+from app.agent.contracts import TIERS
 from app.agent.intent.decision import UNKNOWN
 
 TIER_OF_WORK = {

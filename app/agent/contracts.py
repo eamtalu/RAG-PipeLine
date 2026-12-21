@@ -14,6 +14,8 @@ from datetime import date, datetime, timezone
 from typing import Any, Literal, Mapping
 
 ConversationType = Literal["personal", "group", "channel"]
+#: the model tiers, weakest first; a route table and a run plan both speak in these
+TIERS = ("small", "fast", "standard", "strong")
 StopReason = Literal["end_turn", "max_iterations", "withheld", "declined", "timeout"]
 Status = Literal["ok", "declined", "timeout"]
 PrincipalKind = Literal["user", "service"]

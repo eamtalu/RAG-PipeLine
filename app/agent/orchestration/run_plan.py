@@ -15,8 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from app.agent.contracts import ToolPlan
-from app.agent.gateway.routes import TIERS
+from app.agent.contracts import TIERS, ToolPlan
 from app.agent.intent.decision import IN_SCOPE, META, OUT_OF_SCOPE, STANDALONE, IntentResult
 from app.agent.orchestration.tiers import tier_for_work, tier_rank
 
