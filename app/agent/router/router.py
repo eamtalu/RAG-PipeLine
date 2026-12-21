@@ -45,14 +45,18 @@ class ModelRouter:
         policy: ModelPolicy,
         settings: ModelSettings,
         resilience: ResilienceSettings | None = None,
+        *,
+        candidates: tuple[str, ...] | None = None,
     ) -> ModelChoice:
         """The choice for one run, or a ValueError naming the needs no candidate can serve.
 
         (needs tools+16000, primary ollama with num_ctx 16384, fallback bedrock)
         -> ModelChoice("ollama:...", ("bedrock_converse:...",), gate "ollama:...") ;
-        (primary "nope:x") -> the fallback pinned, one skipped line
+        (primary "nope:x") -> the fallback pinned, one skipped line ;
+        (candidates ("a", "b") from the run's route) -> "a" pinned, "b" its fallback
         """
-        candidates = (settings.name, *settings.fallback_models)
+        if candidates is None:
+            candidates = (settings.name, *settings.fallback_models)
         resilience = resilience or ResilienceSettings()
         # Step 1: Keep only the candidates that can serve the profile and are healthy, because
         # a model that cannot call tools, is behind an open breaker or has no slot free would

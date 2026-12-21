@@ -71,3 +71,20 @@ Since step 19 the guard also reports every attempt (provider, model, latency, ou
 ## What later steps add
 
 The capacity table (20); per-model context sizes and an embeddings model in the policy when something embeds; breakers on the connectors' side.
+
+## Routes: models per task and tier (chunk 372)
+
+`ANALYTICS_AGENT_ROUTES` is a JSON object of task, then tier, then an ordered list of model strings.
+The tiers are `small`, `fast`, `standard` and `strong`, weakest first.
+An empty setting keeps today's model choice exactly: `ANALYTICS_AGENT_MODEL`, then the fallbacks.
+
+```json
+{"ask.answer": {"fast": ["bedrock_converse:<id>"], "strong": ["bedrock_converse:<id>"]}}
+```
+
+- A request names its task (`AgentRequest.task`, default `ask.answer`) and may name a tier (`AgentRequest.tier`).
+- Without a tier, or for a task the table does not name, the run uses today's models.
+- With a tier, the run may use that tier's models and then each stronger tier's, never a weaker one.
+- The gateway resolves the list once, in `build_context`, into `ExecutionContext.model_candidates`.
+- `None` there means "not routed"; an empty tuple means "routed, and no model is listed", which the router refuses.
+- The parsing and the lookup live in `app/agent/gateway/routes.py`; nothing else reads the table.

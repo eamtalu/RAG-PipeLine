@@ -494,6 +494,8 @@ class Settings(BaseSettings):
     # a cheaper model for the topic gate when a profile allows one. Empty = none / the primary.
     analytics_agent_fallback_models: str = ""      # comma-separated model strings
     analytics_agent_gate_model: str = ""
+    # task -> tier -> ordered model strings, JSON (chunk 372); empty keeps the model above
+    analytics_agent_routes: str = ""
     # The provider guards (step 18): one model call's timeout, calls in flight per provider per
     # process, consecutive failures that open the breaker, and how long it stays open.
     analytics_agent_call_timeout_seconds: float = 60.0
