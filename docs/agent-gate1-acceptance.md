@@ -16,7 +16,7 @@ Run the whole list with the command at the end of this page.
 | 8 | A forbidden provider is never called, on a fallback or in shadow | passes for Gate 1 | `test_agent_provider_policy_chunk372`, `test_agent_intent_shadow_chunk373`. The workflow replay part belongs to Gate 2. |
 | 10 | Text that was read is data, never an instruction | passes for Gate 1 | `test_agent_classifier_chunk373` (sent as data), `test_agent_focus_subjects_chunk380` (the note is marked as data). The MCP part belongs to Gate 2. |
 | 11 | An approval or a delivery after access was removed is refused | passes | `test_routine_proposals_chunk251` (accepting after the receiver was deactivated, after the site was taken away), `test_triggers_chunk306c` (a revoked right skips the post), `test_delivery_checks_chunk298` |
-| 12 | No profile can switch off a platform check | passes | `test_agent_gate1_acceptance_chunk398` (every shipped profile, a profile that leaves one out cannot be run, nothing in the application can shorten the list) |
+| 12 | No profile can switch off a platform check | passes | `test_agent_gate1_acceptance_chunk398` (every shipped profile, a profile that leaves one out cannot be run, nothing in the application can shorten the list), `test_agent_safeguard_map_chunk398` (the map in `app/agent/safeguards.py` names real code and real tests; see `docs/agent-safeguards.md`) |
 | 13 | An over-quota request is never classified; a forbidden provider is never reached | passes | `test_agent_intent_shadow_chunk373` (refused by a quota), `test_agent_provider_policy_chunk372` |
 | 14 | Access removed while an answer was prepared: the answer is not sent | passes | `test_agent_gate1_acceptance_chunk398` (not sent to someone who lost access; sent when access holds) |
 | 18 | Arguments a tool's form rejects never reach the tool's code | passes | `test_agent_tool_arguments_chunk398` |
@@ -60,5 +60,5 @@ PYTHONPATH=. .venv/bin/python -m pytest -q \
   tests/test_teams_clarification_button_path_chunk388.py tests/test_agent_usage_log_chunk372.py \
   tests/test_agent_fixed_reply_usage_chunk390.py tests/test_agent_inspect_run_chunk392.py \
   tests/test_trace_review_guard_chunk393.py tests/test_app_usage_names_chunk391.py \
-  tests/test_agent_mixed_topic_acceptance_chunk387.py
+  tests/test_agent_mixed_topic_acceptance_chunk387.py tests/test_agent_safeguard_map_chunk398.py
 ```
