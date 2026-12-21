@@ -11,13 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Callable, Sequence
 
-from app.agent.context.subjects import (
-    ENTITY_ARGS,
-    STRONG,
-    FocusSubject,
-    fields_line,
-    is_named_in,
-)
+from app.agent.context.subjects import STRONG, TOOL_ARGS, FocusSubject, confirmed
 from app.agent.intent.classifier import SubjectOption
 
 MAX_SUBJECTS = 4
@@ -39,15 +33,16 @@ def shortlist(
     subjects: Sequence[FocusSubject],
     *,
     question: str,
-    can_see: Callable[[str | None], bool],
     now: datetime,
+    can_see: Callable[[str | None], bool] = lambda site: True,
     limit: int = MAX_SUBJECTS,
 ) -> Shortlist:
     """The subjects to offer for this question, likeliest first.
 
     (7 subjects, "and yesterday?") -> the 4 most recent ;
     (a subject with route=14 from half an hour ago, "back to route 14") -> that one first ;
-    (a subject of a site the person lost) -> never offered
+    (a subject of a site the person lost) -> never offered. A store that already rechecked
+    today's access when it read the rows needs no `can_see`.
     """
     # Step 1: Check today's access before anything is ranked, because a subject of a site
     # the person lost must not reach a model even as one line of a list.
@@ -63,20 +58,24 @@ def shortlist(
 
 
 def _is_named(subject: FocusSubject, question: str) -> bool:
-    """Whether the question itself names one of the subject's things."""
-    return any(
-        is_named_in(question, subject.fields[key]) for key in ENTITY_ARGS if key in subject.fields
-    )
+    """Whether the question itself names one of the subject's things, by the same strict
+    rule that decides a field's source: "the last 14 days" does not name route 14."""
+    return any(confirmed(question, key, value) for key, value in subject.fields.items())
 
 
 def _summary(subject: FocusSubject, now: datetime) -> str:
-    """One line a classifier can choose: the site, the fields, how they are known, how old.
+    """One line a classifier can choose: the site, what the person named, what a tool chose,
+    and how old it is.
 
-    (route=14 day=2026-12-17 at BRI, typed, 12 minutes old) ->
-    "site=BRI route=14 day=2026-12-17 (user_words, 12 min ago)"
+    (route=14 typed, day chosen by a tool, at BRI, 12 minutes old) -> "site=BRI | the person
+    named: route=14 | chosen by a tool: day=2026-12-17 | 12 min ago"
     """
-    site = subject.site_id or ALL_SITES
-    return f"site={site} {fields_line(subject)} ({subject.provenance}, {_age(subject.asked_at, now)})"
+    parts = [f"site={subject.site_id or ALL_SITES}"]
+    for title, fields in (("the person named", subject.fields_from(*STRONG)),
+                          ("chosen by a tool", subject.fields_from(TOOL_ARGS))):
+        if fields:
+            parts.append(f"{title}: " + " ".join(f"{k}={v}" for k, v in fields.items()))
+    return " | ".join([*parts, _age(subject.asked_at, now)])
 
 
 def _age(then: datetime, now: datetime) -> str:
