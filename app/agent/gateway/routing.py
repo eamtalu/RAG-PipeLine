@@ -201,12 +201,14 @@ async def _asked(
     """The reply to an unclear subject: a card when one can be saved, else the question in
     words, and never a second card for the same unclear point.
 
-    (two subjects, a first ask) -> "Which of these do you mean?" with a card ;
+    (two subjects, a first ask) -> "Which of these do you mean?" with a card, each subject
+    as a phrase ("Route 14 on 17 Dec, BRI, 5 min ago") ;
     (the typed reply to a card, still unclear) -> a plain request to say it in full ;
     (points back, nothing saved) -> the same plain request
     """
-    offered = {option.id: option.summary for option in listed.options}
-    lines = [offered[subject_id] for subject_id in intent.clarify_options if subject_id in offered]
+    # The person reads each subject as a phrase; the lines of fields are the classifier's.
+    lines = [line for line in (listed.label(subject_id, context.started_at)
+                               for subject_id in intent.clarify_options) if line]
     # The person is asked which subject they mean at most once per question.
     if not lines or request.is_clarification_reply:
         return _fixed(context, request, trace, replies.REPHRASE, outcome=CLARIFIED)

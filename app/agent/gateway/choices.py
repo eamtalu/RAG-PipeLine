@@ -85,7 +85,7 @@ async def open_choice(
     return {
         "type": "choice", "question": replies.WHICH_ONE, "allow_typed": True,
         "options": [
-            {"id": option.id, "label": option.summary[:MAX_LABEL], "detail": "",
+            {"id": option.id, "label": listed.label(option.id, context.started_at)[:MAX_LABEL], "detail": "",
              "suggested": False,
              "command": {"kind": RESUME_COMMAND,
                          "payload": {"choice_id": choice_id, "subject_id": option.id}}}

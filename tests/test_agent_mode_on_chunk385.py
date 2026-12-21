@@ -159,7 +159,7 @@ async def test_two_subjects_too_close_are_asked_about_and_no_answer_model_is_cal
                                     store=store, conversation_id="conv-1")
     assert asked == [SMALL] and row["outcome"] == "clarified"
     assert result.answer.startswith(replies.WHICH_ONE)
-    assert "route=14" in result.answer and "item_number=100230" in result.answer
+    assert "Route 14" in result.answer and "Item 100230" in result.answer  # readable (chunk 395)
 
 
 async def test_a_follow_up_with_nothing_saved_asks_to_rephrase(monkeypatch):
