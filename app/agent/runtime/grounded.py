@@ -313,7 +313,8 @@ class GroundedAgent:
             model, name = self._model_override, context.model.name
         else:
             choice = self.router.pick(self.profile.model, context.model, context.resilience,
-                                  candidates=context.model_candidates)
+                                  candidates=context.model_candidates,
+                                  rules=context.provider_rules)
             model, name = make_model(replace(context.model, name=choice.model)), choice.model
         gate = self._gate_override if self._gate_override is not None else (
             None if injected else TopicGate(model, self.profile.domain))
@@ -372,7 +373,8 @@ class GroundedAgent:
         # Step 2: Pin the first candidate that serves the profile; the gate's model is built once
         # and shared by every attempt, so a fallback does not change who screens the question.
         choice = self.router.pick(self.profile.model, context.model, context.resilience,
-                                  candidates=context.model_candidates)
+                                  candidates=context.model_candidates,
+                                  rules=context.provider_rules)
         candidates = (choice.model, *choice.fallbacks)
         gate_model = (None if choice.gate_model == choice.model
                       else self._guarded(make_model(replace(context.model, name=choice.gate_model)),

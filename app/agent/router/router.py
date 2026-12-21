@@ -15,7 +15,7 @@ from dataclasses import dataclass
 
 from langchain_core.language_models import BaseChatModel
 
-from app.agent.contracts import ModelSettings, ResilienceSettings
+from app.agent.contracts import ModelSettings, ProviderRules, ResilienceSettings
 from app.agent.router.guarded import GuardedChatModel
 from app.agent.router.health import ProviderHealth
 from app.agent.router.policy import ModelNeeds, ModelPolicy
@@ -47,21 +47,26 @@ class ModelRouter:
         resilience: ResilienceSettings | None = None,
         *,
         candidates: tuple[str, ...] | None = None,
+        rules: ProviderRules | None = None,
     ) -> ModelChoice:
         """The choice for one run, or a ValueError naming the needs no candidate can serve.
 
         (needs tools+16000, primary ollama with num_ctx 16384, fallback bedrock)
         -> ModelChoice("ollama:...", ("bedrock_converse:...",), gate "ollama:...") ;
         (primary "nope:x") -> the fallback pinned, one skipped line ;
-        (candidates ("a", "b") from the run's route) -> "a" pinned, "b" its fallback
+        (candidates ("a", "b") from the run's route) -> "a" pinned, "b" its fallback ;
+        (rules allowing only bedrock, primary ollama, fallback bedrock) -> the fallback pinned
         """
+        rules = rules or ProviderRules()
         if candidates is None:
             candidates = (settings.name, *settings.fallback_models)
         resilience = resilience or ResilienceSettings()
         # Step 1: Keep only the candidates that can serve the profile and are healthy, because
         # a model that cannot call tools, is behind an open breaker or has no slot free would
         # fail or wait at the first question, not at pick time.
-        usable = [c for c in candidates if self._serves(c, policy.needs, settings, resilience)]
+        usable = [
+            c for c in candidates if self._serves(c, policy.needs, settings, resilience, rules)
+        ]
         if not usable:
             raise ValueError(
                 f"no model can serve the profile's needs {policy.needs}; "
@@ -69,9 +74,12 @@ class ModelRouter:
             )
         # Step 2: The gate runs on the cheap model only when the profile allows it and one is
         # configured, so a profile cannot be screened by a model its author did not accept.
+        # The gate's model obeys the tenant's rules like any other, because the gate reads the
+        # question too.
+        wants_cheap_gate = policy.gate == "cheap" and bool(settings.gate_model)
         gate_model = (
             settings.gate_model
-            if policy.gate == "cheap" and settings.gate_model
+            if wants_cheap_gate and self._is_allowed(settings.gate_model, settings, rules)
             else usable[0]
         )
         return ModelChoice(model=usable[0], fallbacks=tuple(usable[1:]), gate_model=gate_model)
@@ -109,9 +117,12 @@ class ModelRouter:
         needs: ModelNeeds,
         settings: ModelSettings,
         resilience: ResilienceSettings,
+        rules: ProviderRules,
     ) -> bool:
         """Whether a candidate can serve this run; a skipped one is logged with the reason.
 
+        (a model of a provider the tenant's rules do not list) -> False, "not allowed for
+        this tenant" ;
         ("ollama:qwen3:8b", needs tools and 16000 tokens, its context 16384) -> True ;
         ("nope:x") -> False, "no adapter for its prefix" ; (context 8192) -> False ;
         (its provider's breaker is open) -> False, "breaker open"
@@ -120,6 +131,8 @@ class ModelRouter:
         why = None
         if adapter is None:
             why = "no adapter for its prefix"
+        elif not rules.allows(adapter.name, adapter.region(settings)):
+            why = "not allowed for this tenant"
         elif needs.tools and not adapter.calls_tools:
             why = "it cannot call tools"
         elif adapter.context_tokens(settings) < needs.context_tokens:
@@ -133,3 +146,12 @@ class ModelRouter:
             logger.warning("agent.router.skipped model=%s why=%s", candidate, why)
             return False
         return True
+
+    @staticmethod
+    def _is_allowed(candidate: str, settings: ModelSettings, rules: ProviderRules) -> bool:
+        """Whether the tenant's rules allow this model's provider and region.
+
+        ("ollama:cheap", rules allowing only bedrock) -> False ; ("nope:x") -> False
+        """
+        adapter = adapter_for(candidate)
+        return adapter is not None and rules.allows(adapter.name, adapter.region(settings))

@@ -14,6 +14,7 @@ from app.agent.contracts import (
     RunSettings,
 )
 from app.agent.gateway.accounting import parse_prices
+from app.agent.gateway.provider_policy import parse_provider_policy, rules_for
 from app.agent.gateway.routes import candidates_for, parse_routes
 from app.settings import settings
 
@@ -49,6 +50,7 @@ def snapshot_settings() -> RunSettings:
         ),
         prices=parse_prices(settings.analytics_agent_prices),
         routes=parse_routes(settings.analytics_agent_routes),
+        provider_policy=parse_provider_policy(settings.agent_provider_policy),
     )
 
 
@@ -96,4 +98,5 @@ def build_context(
         task=request.task,
         tier=request.tier,
         model_candidates=routed if is_routed else None,
+        provider_rules=rules_for(run_settings.provider_policy, request.tenant),
     )

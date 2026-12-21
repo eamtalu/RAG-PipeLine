@@ -88,3 +88,19 @@ An empty setting keeps today's model choice exactly: `ANALYTICS_AGENT_MODEL`, th
 - The gateway resolves the list once, in `build_context`, into `ExecutionContext.model_candidates`.
 - `None` there means "not routed"; an empty tuple means "routed, and no model is listed", which the router refuses.
 - The parsing and the lookup live in `app/agent/gateway/routes.py`; nothing else reads the table.
+
+## Provider and region rules per tenant (chunk 372)
+
+`AGENT_PROVIDER_POLICY` is a JSON object of tenant, then rules; the key `"*"` is the default for every tenant.
+A rule lists the allowed `providers` (`ollama`, `bedrock`, `anthropic`, `openai`) and, optionally, the allowed `regions`.
+An empty setting allows everything.
+
+```json
+{"*": {"providers": ["bedrock"], "regions": ["<aws-region>"]}}
+```
+
+- The gateway picks the tenant's rules once, in `build_context`, into `ExecutionContext.provider_rules`.
+- `ModelRouter.pick(rules=...)` skips any model outside them with one `agent.router.skipped ... why=not allowed for this tenant` line.
+- A skipped model is never built, so it is never called: not as the primary, not as a fallback, not as the gate's model.
+- A provider's region is its adapter's: Bedrock uses `BEDROCK_REGION`, Ollama is `local`, the direct APIs are `global`.
+- The parsing lives in `app/agent/gateway/provider_policy.py`; the rule itself is `ProviderRules.allows` in `app/agent/contracts.py`.

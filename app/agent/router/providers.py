@@ -39,6 +39,19 @@ def _no_arguments(settings: ModelSettings) -> dict[str, Any]:
     return {}
 
 
+def _local_region(settings: ModelSettings) -> str:
+    return "local"
+
+
+def _bedrock_region(settings: ModelSettings) -> str:
+    return settings.bedrock_region
+
+
+def _global_region(settings: ModelSettings) -> str:
+    # the provider's own API decides where a call is served; no region is ours to choose
+    return "global"
+
+
 def _ollama_context(settings: ModelSettings) -> int:
     return settings.context_tokens
 
@@ -56,6 +69,15 @@ class ProviderAdapter:
     calls_tools: bool
     _context: Callable[[ModelSettings], int]
     _arguments: Callable[[ModelSettings], dict[str, Any]]
+    _region: Callable[[ModelSettings], str] = _global_region
+
+    def region(self, settings: ModelSettings) -> str:
+        """Where this provider serves a call from, for the tenant's region rule.
+
+        (bedrock adapter, bedrock_region "eu-west-2") -> "eu-west-2" ; (ollama) -> "local" ;
+        (anthropic) -> "global"
+        """
+        return self._region(settings)
 
     def context_tokens(self, settings: ModelSettings) -> int:
         return self._context(settings)
@@ -69,9 +91,10 @@ class ProviderAdapter:
 
 
 ADAPTERS: tuple[ProviderAdapter, ...] = (
-    ProviderAdapter("ollama", ("ollama",), True, _ollama_context, _ollama_arguments),
+    ProviderAdapter("ollama", ("ollama",), True, _ollama_context, _ollama_arguments, _local_region),
     ProviderAdapter(
-        "bedrock", ("bedrock_converse", "bedrock"), True, _hosted_context, _bedrock_arguments
+        "bedrock", ("bedrock_converse", "bedrock"), True, _hosted_context, _bedrock_arguments,
+        _bedrock_region,
     ),
     ProviderAdapter("anthropic", ("anthropic",), True, _hosted_context, _no_arguments),
     ProviderAdapter("openai", ("openai",), True, _hosted_context, _no_arguments),

@@ -496,6 +496,8 @@ class Settings(BaseSettings):
     analytics_agent_gate_model: str = ""
     # task -> tier -> ordered model strings, JSON (chunk 372); empty keeps the model above
     analytics_agent_routes: str = ""
+    # tenant ("*" = default) -> {"providers": [...], "regions": [...]}, JSON; empty allows all
+    agent_provider_policy: str = ""
     # The provider guards (step 18): one model call's timeout, calls in flight per provider per
     # process, consecutive failures that open the breaker, and how long it stays open.
     analytics_agent_call_timeout_seconds: float = 60.0
