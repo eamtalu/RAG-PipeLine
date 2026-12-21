@@ -13,6 +13,7 @@ from app import log_context
 from app.agent.contracts import AgentRequest, AgentResult, ExecutionContext, RunSettings
 from app.agent.gateway.accounting import usage_rows
 from app.agent.gateway.context import build_context, snapshot_settings
+from app.agent.gateway.input_checks import input_refusal
 from app.agent.gateway.memory import load_shortlist, remember_subject
 from app.agent.gateway.ports import (
     Admission,
@@ -90,6 +91,16 @@ async def run_request(
                 await _record_usage(usage_log, context, request, RunTrace(), run_settings,
                                     result=result, started=started)
                 return result
+        # Step 4b: Run the input checks before any model, in every classifier mode, because a
+        # message they reject must not reach the classifier either; the slot is given back.
+        refused = input_refusal(context, request, runtime)
+        if refused is not None:
+            if admitted:
+                await _release(admission, context)
+            await _store(trace_store, context, refused.trace.as_row())
+            await _record_usage(usage_log, context, request, RunTrace(), run_settings,
+                                result=refused, started=started)
+            return refused
         # Step 5: The gateway owns the collector, so a run that raised still has every tool
         # call and model call it made for the error row and the accounting; a channel that shows
         # progress listens to it (step 6).

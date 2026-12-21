@@ -67,3 +67,20 @@ def test_the_developer_map_names_every_safeguard_and_its_test():
     for entry in ENTRIES:
         assert f"`{entry.name}`" in text, entry.name
         assert entry.proven_by.partition("::")[2] in text, entry.name
+
+
+def test_every_entry_says_when_it_runs_and_the_stages_follow_the_request():
+    assert all(entry.runs_when.strip() for entry in ENTRIES)
+    assert safeguards.STAGES == ("admission", "input", "model_call", "tool_call", "draft",
+                                 "delivery")
+
+
+def test_a_profiles_order_applies_inside_a_stage_only(tmp_path):
+    """A profile that lists the draft checks first still runs every input check first."""
+    from app.agent.profiles import load_profile
+    from app.agent.runtime.pipeline import build_pipeline
+
+    pipeline = build_pipeline(["fabrication", "ungrounded", "topic_gate", "manipulation"],
+                              profile=load_profile("analytics"), gate=None)
+    assert [g.name for g in pipeline.pre] == ["topic_gate", "manipulation"]
+    assert [g.name for g in pipeline.post] == ["fabrication", "ungrounded"]
