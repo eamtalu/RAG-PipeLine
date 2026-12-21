@@ -14,6 +14,9 @@ database. Exit code 1 when any case misses an expectation; one line per case eit
 A release eval measures candidates without editing the environment (docs/agent-release-evals.md):
 `--model bedrock_converse:<id>` asks that model alone (no fallback, no separate gate model), and
 `--routes '<JSON>'` uses that route table in place of ANALYTICS_AGENT_ROUTES.
+`--max-usd` with `--price-in` and `--price-out` (USD per million tokens) stops the run once the
+answers have cost that much; a stopped run exits with code 2 and reports the cases it asked.
+`--cases a,b` asks only the named cases, for example the ones a cheaper model missed.
 """
 
 from __future__ import annotations
@@ -25,7 +28,8 @@ import time
 import uuid
 
 from app.agent.capabilities.registry import ToolRegistry
-from app.agent.contracts import AgentRequest, Principal
+from app.agent.contracts import AgentRequest, ModelPrice, Principal
+from app.agent.evals.collecting import SpendMeter
 from app.agent.evals.overrides import run_settings_with
 from app.agent.gateway import run_request, snapshot_settings
 from app.agent.profiles import load_profile
@@ -59,7 +63,8 @@ def _request(case: Case, tenant: str) -> AgentRequest:
     )
 
 
-async def main(profile: str, tenant: str, do_plant: bool, model: str = "", routes: str = "") -> int:
+async def main(profile: str, tenant: str, do_plant: bool, model: str = "", routes: str = "",
+               meter: SpendMeter | None = None, only: frozenset[str] = frozenset()) -> int:
     # Step 1: Plant the dataset when asked, so that an empty database (the nightly job) has the
     # same rows the scripted cases run on.
     if do_plant:
@@ -86,7 +91,14 @@ async def main(profile: str, tenant: str, do_plant: bool, model: str = "", route
         print(f"{profile}: candidate model={model or '(configured)'} routes={routes or '(configured)'}")
     failed = 0
     costs: list[dict] = []
-    for case in load_cases(profile):
+    # `--cases` narrows the run to the named cases, e.g. the ones a cheaper model missed
+    cases = [case for case in load_cases(profile) if not only or case.name in only]
+    for case in cases:
+        # a spend limit is a promise about money, so it is looked at before each question
+        if meter is not None and meter.is_spent:
+            print(f"{profile}: stopped at the spend limit after {len(costs)} cases, "
+                  f"at most {meter.spent_usd:.2f} USD")
+            return 2
         started = time.monotonic()
         try:
             result = await run_request(
@@ -97,6 +109,8 @@ async def main(profile: str, tenant: str, do_plant: bool, model: str = "", route
             failed += 1
             print(f"FAIL {profile}:{case.name} crashed: {type(exc).__name__}: {str(exc)[:200]}")
             continue
+        if meter is not None:
+            meter.record(ms=int((time.monotonic() - started) * 1000), ok=True, usage=result.usage)
         costs.append({"stop_reason": result.stop_reason, "retries": result.retries,
                       "seconds": time.monotonic() - started, "usage": result.usage})
         missed = mismatches(case, result, scripted=False)
@@ -109,12 +123,14 @@ async def main(profile: str, tenant: str, do_plant: bool, model: str = "", route
         if missed:
             failed += 1
             print(f"       answer: {result.answer[:300]!r}")
-    total = len(load_cases(profile))
+    total = len(cases)
     print(f"{profile}: {failed} of {total} cases missed an expectation")
     print(f"{profile}: {total - failed} of {total} cases pass")
     # Step 3: What the answers cost, so the same run can be compared before and after a change
     # to the agent (phase A, 29 Nov 2026)
     print(f"{profile}: cost " + " ".join(f"{k}={v}" for k, v in cost_summary(costs).items()))
+    if meter is not None:
+        print(f"{profile}: at most {meter.spent_usd:.2f} USD at the prices given")
     return 1 if failed else 0
 
 
@@ -125,5 +141,13 @@ if __name__ == "__main__":
     parser.add_argument("--plant", action="store_true", help="plant the test dataset first")
     parser.add_argument("--model", default="", help="measure this model alone")
     parser.add_argument("--routes", default="", help="measure this route table (JSON)")
+    parser.add_argument("--cases", default="", help="ask only these cases, comma separated")
+    parser.add_argument("--max-usd", type=float, default=0.0, help="stop at this spend; 0 = no limit")
+    parser.add_argument("--price-in", type=float, default=15.0, help="USD per million input tokens")
+    parser.add_argument("--price-out", type=float, default=75.0, help="USD per million output tokens")
     args = parser.parse_args()
-    sys.exit(asyncio.run(main(args.profile, args.tenant, args.plant, args.model, args.routes)))
+    spend = SpendMeter(ModelPrice(args.price_in, args.price_out), args.max_usd) if args.max_usd else None
+    sys.exit(asyncio.run(
+        main(args.profile, args.tenant, args.plant, args.model, args.routes, spend,
+             frozenset(name.strip() for name in args.cases.split(",") if name.strip()))
+    ))
