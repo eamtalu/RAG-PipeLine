@@ -82,3 +82,12 @@ The usage log adds what it cannot say: who asked, how the run ended and what one
 - `PostgresUsageLog` (`app/services/agent_usage/events.py`) writes the row to `agent_usage_events`; a repeated run id changes nothing.
 - A log that fails is logged as `agent.usage_log_failed` and never fails the answer.
 - Rows older than `AGENT_USAGE_RETENTION_DAYS` (365 by default) are deleted by the consumer's retention loop, and a tenant purge deletes the tenant's rows.
+
+## Requests answered without a model (chunk 390)
+
+"What can I ask you?", a report command such as `/brief`, an unknown command and the site-mismatch reply are answered by a rule before any model runs, outside a gateway run.
+They are counted all the same: the channel calls `count_fixed_reply` (`app/agent/gateway/run.py`), which writes one usage record with the outcome `fixed_reply`, who asked, their role and the site in view, and no model call.
+Example: Sam asks "what can I ask you about?"; the usage log gets one record for Sam, supervisor, Brighton, `fixed_reply`, zero tokens.
+Example: the same for `/nonsense now`, which is answered with the commands Sam may use.
+The record holds no text, like every usage record, and a usage log that fails never costs the reply.
+

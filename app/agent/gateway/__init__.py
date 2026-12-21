@@ -15,9 +15,10 @@ from app.agent.gateway.ports import (
     UsageLog,
     UsageStore,
 )
-from app.agent.gateway.run import run_request
+from app.agent.gateway.run import count_fixed_reply, run_request
 
 __all__ = [
+    "count_fixed_reply",
     "Admission",
     "AgentRuntime",
     "TraceStore",

@@ -21,7 +21,7 @@ from decimal import Decimal
 
 from app.agent.capabilities.registry import ToolRegistry
 from app.agent.contracts import AgentRequest, ConversationType, Principal
-from app.agent.gateway import replies, run_request
+from app.agent.gateway import count_fixed_reply, replies, run_request
 from app.agent.gateway.choices import RESUME_COMMAND
 from app.agent.gateway.shadow import ShadowClassifier
 from app.agent.profiles import load_profile
@@ -451,6 +451,9 @@ async def run_agent_traced(job: QuestionJob, history: list[dict],
     # reads, or answered with the commands the asker may use
     text, direct = await before_the_model(job, within)
     if direct is not None:
+        # A request answered by a rule is still one request: it is counted once in the usage
+        # log, with no model call behind it (chunk 390).
+        await count_direct_answer(job)
         return direct, None
     # Step 1: Build the request from the job, so that who asked and where is fixed before any
     # model runs; the gateway builds the context and the runtime never reads settings.
@@ -542,6 +545,26 @@ async def before_the_model(job: QuestionJob, within=None) -> tuple[str, dict | N
     if resolved is not None and resolved.answer is not None:
         return question, direct_answer(resolved.answer, [])
     return resolved.text if resolved is not None else framed_question(job), None
+
+
+async def count_direct_answer(job: QuestionJob) -> None:
+    """One usage record for a question answered before any model: who asked, their role, the
+    site in view, the outcome "fixed_reply". No text is recorded.
+
+    (Sam's "what can I ask you about?") -> one record for Sam, supervisor, BRI, fixed_reply
+    """
+    async with async_session() as db:
+        record = await access.access_record_for(db, job.customer_code, job.sender_object_id)
+    role = record.role_code if record is not None else None
+    request = AgentRequest(
+        request_id=job.job_id, tenant=job.customer_code,
+        principal=Principal(tenant=job.customer_code, object_id=job.sender_object_id,
+                            display_name=job.sender_name, roles=(role,) if role else ()),
+        # the usage record keeps no text; the request only needs some, so the job's own is used
+        profile="analytics", text=job.question or "-", conversation_id=job.conversation_id,
+        site_id=job.site_id,
+        access={"role": role} if role else None, trigger=trigger_of(job))
+    await count_fixed_reply(request, usage_log=USAGE_LOG)
 
 
 async def site_mismatch_answer(job: QuestionJob) -> dict | None:
