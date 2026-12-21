@@ -31,6 +31,7 @@ from app.persistence.repositories.teams_repository import TeamsBindingRepository
 from app.services import access, scoped_data
 from app.services.agent_quotas.admission import PostgresAdmission, QuotaLimits
 from app.services.agent_traces.store import PostgresTraceStore
+from app.services.agent_subjects.store import PostgresSubjectStore
 from app.services.agent_usage.events import PostgresUsageLog
 from app.services.agent_usage.store import PostgresUsageStore
 from app.services.analytics_agent.namespaces import (actions_namespace, analytics_namespace, logs_namespace,
@@ -70,6 +71,8 @@ USAGE = PostgresUsageStore(async_session)
 USAGE_LOG = PostgresUsageLog(async_session)
 # In shadow mode it scores each question beside the answer and only records (chunk 373).
 CLASSIFIER = ShadowClassifier(ROUTER)
+# What each turn of a conversation was about, as fields (agent_focus_subjects, chunk 381).
+SUBJECTS = PostgresSubjectStore(async_session)
 
 
 class TeamsQuestionHandler:
@@ -374,6 +377,9 @@ async def run_agent_traced(job: QuestionJob, history: list[dict],
     # The asker's sites become the limit every data tool reads within (step 45), and the model is
     # told of a limit so that it names it instead of answering "no data" for another site.
     record, data_scope = await asker(job, within)
+    # A person in Test reads and writes a separate part of the conversation memory, for the
+    # same reason their history holds only test turns: a test subject is never offered in Live.
+    test = await view_of_test_data(job)
     request = AgentRequest(
         request_id=job.job_id, tenant=job.customer_code,
         principal=Principal(tenant=job.customer_code, object_id=job.sender_object_id,
@@ -383,13 +389,16 @@ async def run_agent_traced(job: QuestionJob, history: list[dict],
         conversation_id=job.conversation_id,
         conversation_type=conversation_type(job.source), site_id=job.site_id,
         data_scope=data_scope, access=access_facts(record, data_scope, job),
-        trigger=trigger_of(job))
+        trigger=trigger_of(job),
+        memory_partition=f"test:{test[1]}" if test is not None else "",
+        asked_text=job.question)
     # Step 2: Name the profile; it lists its namespaces, and the registry binds their tools.
     runtime = GroundedAgent(job.customer_code, profile=load_profile("analytics"),
                             registry=REGISTRY, router=ROUTER)
     result = await run_request(request, runtime=runtime, prior_turns=tuple(history),
                                trace_store=TRACES, admission=ADMISSION, usage_store=USAGE,
                                usage_log=USAGE_LOG, classifier=CLASSIFIER,
+                               subject_store=SUBJECTS,
                                on_event=progress.on_event if progress is not None else None)
     # Step 3: Mark the answer's entities as watched or not and add the one suggestion the
     # watchlist's rules allow (step 14c); a failure here never costs the answer

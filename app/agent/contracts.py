@@ -76,6 +76,12 @@ class AgentRequest:
     tier: str | None = None
     #: The workflow run this run is a step of (chunk 372); None for a person's own question.
     parent_run_id: str | None = None
+    #: which separate part of the conversation memory this request reads and writes (chunk
+    #: 381); the Teams channel uses it to keep Test mode apart from Live. "" = the normal one
+    memory_partition: str = ""
+    #: the person's own message, before the channel added a scope note or a frame (chunk 381);
+    #: only this may confirm that the person named something. None = `text` is the message
+    asked_text: str | None = None
 
     def __post_init__(self) -> None:
         # An adapter bug must fail here, before any model is paid for, not as an empty question.

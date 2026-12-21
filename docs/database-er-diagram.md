@@ -102,6 +102,7 @@ erDiagram
     customers ||..o{ agent_in_flight : "soft"
     customers ||..o{ usage_daily : "soft"
     customers ||..o{ agent_usage_events : "soft"
+    customers ||..o{ agent_focus_subjects : "soft"
     customers ||..o{ tenant_secrets : "soft"
 
     customers ||..o{ jobs : "tenant key (soft)"
@@ -1614,6 +1615,8 @@ Every admission for a tenant runs under one Postgres advisory lock, sweeps the t
 `usage_daily` is the agent's model usage summed per tenant, UTC day, provider and model: the gateway adds every run's calls after the run, whatever way it ended (calls, failed calls, tokens in, out and read from cache, latency, and the cost priced from the operator's list, NULL once any call ran on an unpriced model), one upsert per row with atomic increments.
 `agent_usage_events` is the usage log: one row per agent run, whatever way it ended, with the request id (one per message from a person), the run id, who asked and where, the task and tier, the outcome, and the model calls by provider, model and purpose.
 It holds no question text, no answer text and no tool result, which is what lets usage be shown by role and site; rows older than `AGENT_USAGE_RETENTION_DAYS` are deleted by the consumer's retention loop.
+`agent_focus_subjects` is the agent's conversation memory (chunk 381): one row per run that read data inside an Ask conversation, saying what the turn was about as fields (the selected site, the arguments of its data tool calls, and whether the person typed them or a model only chose them).
+It holds no question text, no answer text and no figure; it records the data space, the company and the sites the run could read (`data_space`, `company`, `covered_sites`, `covers_every_site`), and reading back returns a subject only to a scope of the same space and company that holds every one of those sites today; rows go with the history retention (`TEAMS_HISTORY_RETENTION_DAYS`), a tenant purge and a person's deletion.
 
 ```mermaid
 erDiagram
@@ -2249,6 +2252,25 @@ erDiagram
         numeric cost_usd "the run's cost; NULL when any call ran on an unpriced model"
     }
 
+    agent_focus_subjects {
+        uuid id PK
+        string request_id UK "the run that read the data; one subject per run"
+        string subject_id "the short id the classifier is offered, e.g. s3fa1c2d4"
+        string customer_code "soft tenant key; indexed with conversation_id and asked_at"
+        string conversation_id "soft link to teams_conversations.conversation_id"
+        string partition "empty for Live; test:<label> keeps Test mode apart"
+        string sender_object_id "who asked; indexed with customer_code for a person's deletion"
+        string site_id "nullable; the view selected at that turn, all or NULL = All sites; a label, not a list"
+        datetime asked_at
+        jsonb fields "argument name to value of the run's data tool calls; no text, no figure"
+        jsonb sources "per field: user_words | clarification_answer | tool_args"
+        string provenance "the strongest source among the fields"
+        string data_space "the data space the run read in; the test space for a person in Test"
+        string company "nullable; the one enabled company the run read in"
+        jsonb covered_sites "the sites the run could read, from its data scope"
+        boolean covers_every_site "the run's scope read every site of the customer"
+    }
+
     customers ||--o{ teams_tenant_bindings : "is answered from"
     customers ||--o{ tenant_sites : "runs the sites"
     customers ||--o{ tenant_companies : "carries the companies"
@@ -2312,6 +2334,7 @@ erDiagram
     customers ||..o{ agent_in_flight : "tenant of"
     customers ||..o{ usage_daily : "tenant of"
     customers ||..o{ agent_usage_events : "tenant of"
+    customers ||..o{ agent_focus_subjects : "tenant of"
 ```
 
 ## Subsystem 10: Tenant secrets
@@ -2455,7 +2478,7 @@ The nine `analytics_*` tables add **no rows to this table**. They have no enforc
 
 | Logical parent | Referencing column | Meaning |
 | --- | --- | --- |
-| `customers.customer_code` | `customer_code` on jobs, log_entries, log_transactions, log_regroup_pending, log_regroup_runs, log_ssh_sources, log_ssh_file_checkpoints, log_ssh_fetch_runs, log_source_objects, handheld_events, handheld_sessions, handheld_devices, source_rejected_lines, saved_views, idempotency_keys, teams_conversation_turns, agent_runs, agent_traces, quota_windows, agent_in_flight, usage_daily, agent_usage_events, tenant_secrets, the notification tables, and every `analytics_*` table including the ML and forecast ones | tenant partition key |
+| `customers.customer_code` | `customer_code` on jobs, log_entries, log_transactions, log_regroup_pending, log_regroup_runs, log_ssh_sources, log_ssh_file_checkpoints, log_ssh_fetch_runs, log_source_objects, handheld_events, handheld_sessions, handheld_devices, source_rejected_lines, saved_views, idempotency_keys, teams_conversation_turns, agent_runs, agent_traces, quota_windows, agent_in_flight, usage_daily, agent_usage_events, agent_focus_subjects, tenant_secrets, the notification tables, and every `analytics_*` table including the ML and forecast ones | tenant partition key |
 | `log_source_objects.id` | `source_object_id` on handheld_events, source_rejected_lines | the queued byte range a row came from; no FK, the row must outlive the queue row |
 | `handheld_sessions (customer_code, session_id)` | `handheld_events (customer_code, session_id)` | the session an event belongs to; no FK, the session row is recomputed from the events |
 | `handheld_devices (customer_code, device_name)` | `handheld_sessions (customer_code, device_name)` | the handheld a session ran on; no FK, the device row is recomputed from the sessions |

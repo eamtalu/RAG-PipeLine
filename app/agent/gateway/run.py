@@ -13,7 +13,15 @@ from app import log_context
 from app.agent.contracts import AgentRequest, AgentResult, ExecutionContext, RunSettings
 from app.agent.gateway.accounting import usage_rows
 from app.agent.gateway.context import build_context, snapshot_settings
-from app.agent.gateway.ports import Admission, AgentRuntime, TraceStore, UsageLog, UsageStore
+from app.agent.gateway.memory import load_shortlist, remember_subject
+from app.agent.gateway.ports import (
+    Admission,
+    AgentRuntime,
+    SubjectStore,
+    TraceStore,
+    UsageLog,
+    UsageStore,
+)
 from app.agent.gateway.shadow import SHADOW, ShadowClassifier
 from app.agent.gateway.usage_log import usage_event_row
 from app.agent.profiles.version import code_version
@@ -46,6 +54,7 @@ async def run_request(
     usage_store: UsageStore | None = None,
     usage_log: UsageLog | None = None,
     classifier: ShadowClassifier | None = None,
+    subject_store: SubjectStore | None = None,
     on_event: Callable[[str, dict], None] | None = None,
 ) -> AgentResult:
     """Run one request through the runtime under a context built here and nowhere else.
@@ -85,7 +94,9 @@ async def run_request(
         # Step 5a: In shadow mode the classifier scores the question while the answer is
         # being made, so that it is measured on real questions without delaying or changing
         # any of them; its event joins the trace once both have finished.
-        observing = _start_shadow(classifier, context, request, run_settings, trace)
+        observing = await _start_shadow(
+            classifier, context, request, run_settings, trace, subject_store
+        )
         try:
             try:
                 result = await runtime.run(context, request, prior_turns, trace=trace)
@@ -136,6 +147,9 @@ async def run_request(
         await _account(usage_store, context, trace, run_settings)
         await _record_usage(usage_log, context, request, trace, run_settings,
                             result=result, started=started)
+        # Step 9: Remember what the run was about, after everything the person waits for,
+        # so that the next question of the conversation can refer back to it.
+        await remember_subject(subject_store, context, request, result)
     return result
 
 
@@ -271,20 +285,27 @@ async def _record_usage(
         )
 
 
-def _start_shadow(
+async def _start_shadow(
     classifier: ShadowClassifier | None,
     context: ExecutionContext,
     request: AgentRequest,
     run_settings: RunSettings,
     trace: RunTrace,
+    subject_store: SubjectStore | None,
 ) -> asyncio.Task | None:
     """The classifier's observation as a task beside the run, or None when shadow mode is off.
 
-    (mode "off", or no classifier given) -> None ; (mode "shadow") -> a running task
+    (mode "off", or no classifier given) -> None, the memory is not read ;
+    (mode "shadow") -> a running task that was offered the conversation's earlier subjects
     """
     if classifier is None or run_settings.classifier_mode != SHADOW:
         return None
-    return asyncio.create_task(classifier.observe(context, request, run_settings, trace))
+    # The earlier subjects are read before the task starts and before the answer's own model
+    # call: one short indexed read, and only while the classifier is switched on.
+    listed = await load_shortlist(subject_store, request, now=context.started_at)
+    return asyncio.create_task(
+        classifier.observe(context, request, run_settings, trace, subjects=listed.options)
+    )
 
 
 async def _with_shadow_event(

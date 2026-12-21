@@ -180,6 +180,10 @@ async def _sync_access_rows_loop(stop: asyncio.Event) -> None:
             while await steps.USAGE_LOG.purge_once(
                     now=history.utc_now(), retention_days=settings.agent_usage_retention_days):
                 pass
+            # focus subjects describe conversation turns, so they go with the turns' retention
+            while await steps.SUBJECTS.purge_once(
+                    now=history.utc_now(), retention_days=settings.teams_history_retention_days):
+                pass
             written = await access.sweep_edge_rows(mirror, tracker=tracker)
             logger.debug("access rows written %s", written)
             # the Ask catalogue rides with the access sweep, for the same bound customers (step 18)
