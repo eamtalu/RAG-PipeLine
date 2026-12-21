@@ -40,6 +40,9 @@ def snapshot_settings() -> RunSettings:
             ),
             gate_model=settings.analytics_agent_gate_model.strip(),
             anthropic_workspace_id=settings.anthropic_workspace_id.strip(),
+            prompt_cache_models=tuple(
+                m.strip() for m in settings.agent_prompt_cache_models.split(",") if m.strip()
+            ),
         ),
         budgets=RunBudgets(
             max_iterations=settings.analytics_agent_max_iterations,

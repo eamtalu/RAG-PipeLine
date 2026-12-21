@@ -418,7 +418,8 @@ class GroundedAgent:
         """
         return self.router.guarded(model, name, resilience=context.resilience,
                                    timeout_seconds=context.budgets.call_timeout_seconds,
-                                   on_call=trace.record_model_call)
+                                   on_call=trace.record_model_call,
+                                   caches_prompt=name in context.model.prompt_cache_models)
 
     async def _run(self, context: ExecutionContext, request: AgentRequest,
                    prior_turns: Sequence[dict], *, model: BaseChatModel, gate: TopicGate | None,

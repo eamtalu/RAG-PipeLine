@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from app.agent.contracts import ModelSettings
+from app.agent.router.cache_point import ANTHROPIC, CONVERSE
 
 #: what the hosted providers accept today, wide enough for every profile; refined per model later
 HOSTED_CONTEXT_TOKENS = 128_000
@@ -95,6 +96,9 @@ class ProviderAdapter:
     _context: Callable[[ModelSettings], int]
     _arguments: Callable[[ModelSettings], dict[str, Any]]
     _region: Callable[[ModelSettings], str] = _global_region
+    #: how this provider is told where the cached front of a prompt ends (cache_point.py);
+    #: None = it has no prompt cache we use
+    cache_style: str | None = None
 
     def region(self, settings: ModelSettings) -> str:
         """Where this provider serves a call from, for the tenant's region rule.
@@ -119,9 +123,10 @@ ADAPTERS: tuple[ProviderAdapter, ...] = (
     ProviderAdapter("ollama", ("ollama",), True, _ollama_context, _ollama_arguments, _local_region),
     ProviderAdapter(
         "bedrock", ("bedrock_converse", "bedrock"), True, _hosted_context, _bedrock_arguments,
-        _bedrock_region,
+        _bedrock_region, cache_style=CONVERSE,
     ),
-    ProviderAdapter("anthropic", ("anthropic",), True, _hosted_context, _anthropic_arguments),
+    ProviderAdapter("anthropic", ("anthropic",), True, _hosted_context, _anthropic_arguments,
+                    cache_style=ANTHROPIC),
     ProviderAdapter("openai", ("openai",), True, _hosted_context, _no_arguments),
 )
 _BY_PREFIX = {prefix: adapter for adapter in ADAPTERS for prefix in adapter.prefixes}
