@@ -95,6 +95,10 @@ class AgentRequest:
     asked_text: str | None = None
     #: the tools the run plan allows (chunk 383); None = every tool of the profile, as before
     tool_plan: ToolPlan | None = None
+    #: what the person may do right now, in the host's permission names, read by the channel
+    #: for this request (chunk 384). In a planned run a tool that needs one the person lacks is
+    #: not shown to the model. None = not known: nothing is cut, each tool decides for itself
+    allowed_permissions: frozenset[str] | None = None
 
     def __post_init__(self) -> None:
         # An adapter bug must fail here, before any model is paid for, not as an empty question.

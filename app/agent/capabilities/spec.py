@@ -39,6 +39,9 @@ class ToolSpec:
     #: drawn (ALREADY_DRAWN_MARKER in the result): a table or chart of a grid the page draws as a
     #: heat map by itself (chunk 259).
     refused_when_already_drawn: bool = False
+    #: The permission a person needs to be shown this tool (chunk 384), in the host's own
+    #: words, e.g. "manage_users". None = shown to everyone; the tool still checks for itself.
+    needs: str | None = None
 
     @classmethod
     def from_dict(cls, namespace: str, raw: Mapping[str, Any]) -> ToolSpec:
@@ -99,6 +102,9 @@ class ToolSet:
     #: How often each limited tool was called since the last unlimited one; the executor counts
     #: here (chunk 256). The dict is this run's own.
     call_counts: dict[str, int] = field(default_factory=dict, hash=False, compare=False)
+    #: The planned tools left out because the person lacks their permission (chunk 384), so
+    #: that "you may not do that" can be told apart from "nothing can do that".
+    withheld: tuple[str, ...] = ()
 
     def start_draft(self) -> None:
         """Forget the counts, because a new draft of the answer may draw again."""
