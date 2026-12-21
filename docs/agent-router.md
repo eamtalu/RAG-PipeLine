@@ -104,3 +104,14 @@ An empty setting allows everything.
 - A skipped model is never built, so it is never called: not as the primary, not as a fallback, not as the gate's model.
 - A provider's region is its adapter's: Bedrock uses `BEDROCK_REGION`, Ollama is `local`, the direct APIs are `global`.
 - The parsing lives in `app/agent/gateway/provider_policy.py`; the rule itself is `ProviderRules.allows` in `app/agent/contracts.py`.
+
+## Secrets never leave for a provider (chunk 374)
+
+`scrub_outbound` (`app/agent/router/outbound.py`) replaces every secret value in a payload before it is sent to a model provider.
+`GuardedChatModel` and `GuardedRunnable` call it on every call, and every model of a run is built behind them, so there is no provider call it does not cover.
+It covers the system prompt, the question, the history, the model's own earlier tool requests and every tool result, as text or as text blocks.
+Example: a tool result holds a failed M3 request line with `M3Credentials=...`; the next model turn is sent `M3Credentials=<redacted>` and the rest of the line unchanged.
+Example: the model repeats that value in the arguments of its next tool request; when that request is replayed in a later turn, the argument is sent redacted.
+Image and file blocks are passed on untouched, because a text rule could only damage binary data.
+The caller's messages are never changed, and a message with nothing to replace is passed on as the same object.
+The rule is not a setting and not a guard a profile can list, for the same reason as the redaction of tool results in `docs/agent-guards-and-traces.md`.

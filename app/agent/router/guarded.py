@@ -3,8 +3,9 @@
 LangChain's `create_agent` requires a `BaseChatModel` and calls `bind_tools` on it, then
 `ainvoke` on what comes back, once per loop step; the topic gate calls `ainvoke` on the model
 itself. `GuardedChatModel` wraps the real model for both paths and `GuardedRunnable` wraps the
-bound runnable, so no call reaches a provider without the provider's guard. The sync path
-delegates unguarded: the agent only runs async.
+bound runnable, so no call reaches a provider without the provider's guard. Both paths send
+`scrub_outbound(messages)`, so a secret in a question, a subject or a tool result never leaves.
+The sync path delegates unguarded: the agent only runs async.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import Runnable, RunnableConfig
 
 from app.agent.router.health import ProviderGuard
+from app.agent.router.outbound import scrub_outbound
 
 
 class GuardedRunnable(Runnable[LanguageModelInput, AIMessage]):
@@ -39,8 +41,9 @@ class GuardedRunnable(Runnable[LanguageModelInput, AIMessage]):
         (the messages so far) -> AIMessage with the next tool call or the answer ;
         (the provider hangs past the timeout) -> ModelCallTimeout
         """
+        outbound = scrub_outbound(input)
         return await self.guard.call(
-            lambda: self.inner.ainvoke(input, config, **kwargs),
+            lambda: self.inner.ainvoke(outbound, config, **kwargs),
             timeout_seconds=self.timeout_seconds,
             on_call=self.on_call,
         )
@@ -69,8 +72,9 @@ class GuardedChatModel(BaseChatModel):
         ([system prompt, "Message: thanks"]) -> ChatResult holding the reply "meta", and one
         on_call report (provider, model, ms, ok, usage)
         """
+        outbound = scrub_outbound(messages)
         message = await self.guard.call(
-            lambda: self.inner.ainvoke(messages, stop=stop, **kwargs),
+            lambda: self.inner.ainvoke(outbound, stop=stop, **kwargs),
             timeout_seconds=self.timeout_seconds,
             on_call=self._report,
         )
