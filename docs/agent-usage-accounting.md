@@ -28,6 +28,18 @@ A store that fails is logged as `agent.usage_store_failed` and never changes the
 ```
 
 `cached_input_per_million` is optional and defaults to the input price.
+`cache_write_per_million` (chunk 379) is optional too and defaults to the input price.
+
+## Three kinds of input token (chunk 379)
+
+A provider's prompt cache gives an input token one of three prices: normal, read from the cache (cheaper), written to the cache (dearer).
+`input_tokens` is always the total. `cached_tokens` is the part read from the cache and `cache_write_tokens` the part written to it; what is left is charged as normal input (`cost_of` in `app/agent/gateway/accounting.py`).
+`cache_tokens_of` (`app/agent/runtime/trace.py`) reads both counts from a call's usage. A write is taken from `cache_creation`, or from the per-lifetime counts (`ephemeral_5m_input_tokens`, `ephemeral_1h_input_tokens`) when the provider gives only those, never from both.
+Until this chunk a write was dropped and charged as normal input, so any saving from caching would have looked larger than it is.
+Example, a price of 1.00 input, 0.10 read and 1.25 write per million: a first call of 12,000 tokens that writes 10,000 costs 10,000 x 1.25 + 2,000 x 1.00; the next call of 12,500 that reads those 10,000 costs 10,000 x 0.10 + 2,500 x 1.00.
+Example: a single cold call costs more with caching than without (14,500 against 12,000 token-prices), and six calls cost less; `tests/test_agent_cache_token_accounting_chunk379.py` pins both.
+The write count is in the run's usage, in each line of the usage log's `model_calls`, and in the cost of the daily totals. The daily table itself has no new column.
+Nothing writes to a cache yet: no call carries a cache point, so both counts are 0 until prompt caching is built.
 Prices are the operator's data, never guessed by the code: a model not listed is recorded with no cost and one `agent.cost.unpriced model=` line per run at info level.
 Malformed JSON is a `ValueError` naming the setting at the first request.
 `snapshot_settings` parses the list into `RunSettings.prices`, so nothing reads settings inside a run.

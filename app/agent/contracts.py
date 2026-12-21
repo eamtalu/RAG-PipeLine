@@ -145,6 +145,8 @@ class ModelPrice:
     input_per_million: float
     output_per_million: float
     cached_input_per_million: float | None = None
+    #: what writing input to the provider's prompt cache costs (chunk 379); None = the input price
+    cache_write_per_million: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

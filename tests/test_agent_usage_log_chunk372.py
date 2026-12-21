@@ -103,6 +103,7 @@ async def test_an_answered_run_records_who_what_and_its_model_calls(monkeypatch)
     assert row["model_calls"] == [{
         "provider": "ollama", "model": PRIMARY, "purpose": "ask.answer", "calls": 2,
         "failed_calls": 0, "input_tokens": 1000, "output_tokens": 102, "cached_tokens": 0,
+        "cache_write_tokens": 0,
         "cost_usd": pytest.approx(0.001408)}]
     assert (row["input_tokens"], row["output_tokens"]) == (1000, 102)
     assert row["cost_usd"] == pytest.approx(0.001408)

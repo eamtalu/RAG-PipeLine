@@ -131,7 +131,8 @@ async def test_the_trace_records_every_call_with_its_tokens(monkeypatch):
     )
     usage = dict(result.usage)
     by_model = usage.pop("by_model")
-    assert usage == {"model_calls": 2, "input_tokens": 20, "output_tokens": 6, "cached_tokens": 4}
+    assert usage == {"model_calls": 2, "input_tokens": 20, "output_tokens": 6, "cached_tokens": 4,
+                     "cache_write_tokens": 0}
     [row] = by_model
     assert (row["provider"], row["model"], row["calls"], row["failed_calls"]) == (
         "ollama",

@@ -97,6 +97,7 @@ def _model_calls(
                 input_tokens=row["input_tokens"],
                 output_tokens=row["output_tokens"],
                 cached_tokens=row["cached_tokens"],
+                cache_write_tokens=row["cache_write_tokens"],
             ),
         }
         for row in trace.calls_by_purpose(default=purpose)

@@ -49,7 +49,7 @@ class AgentUsageEvent(Base):
     escalations: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     tool_rounds: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     # [{"provider", "model", "purpose", "calls", "failed_calls", "input_tokens",
-    #   "output_tokens", "cached_tokens", "cost_usd"}]
+    #   "output_tokens", "cached_tokens", "cache_write_tokens", "cost_usd"}]
     model_calls: Mapped[list] = mapped_column(JSONB, nullable=False)
     input_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     output_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)

@@ -55,6 +55,32 @@ def note_call(**facts: Any) -> None:
         notes.update(facts)
 
 
+#: the token counts kept per call; `input_tokens` is the total and includes both cache counts
+TOKEN_KEYS = ("input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens")
+#: where a provider reports a cache write per lifetime instead of as one number
+_WRITES_BY_LIFETIME = ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens")
+
+
+def cache_tokens_of(usage: Mapping[str, Any] | None) -> tuple[int, int]:
+    """The input tokens a call read from the provider's prompt cache and wrote to it.
+
+    >>> cache_tokens_of({"input_token_details": {"cache_read": 100, "cache_creation": 0}})
+    (100, 0)
+    >>> cache_tokens_of({"input_token_details": {"ephemeral_5m_input_tokens": 60,
+    ...                                          "ephemeral_1h_input_tokens": 20}})
+    (0, 80)
+    >>> cache_tokens_of(None)
+    (0, 0)
+    """
+    details = (usage or {}).get("input_token_details") or {}
+    # one total when the provider gives it, else the per-lifetime counts: never both, because
+    # a provider that reports both reports the same tokens twice
+    written = int(details.get("cache_creation") or 0) or sum(
+        int(details.get(key) or 0) for key in _WRITES_BY_LIFETIME
+    )
+    return int(details.get("cache_read") or 0), written
+
+
 @dataclass
 class RunTrace:
     """The collector for one run; the runtime, the executor and the pipeline write into it."""
@@ -154,7 +180,7 @@ class RunTrace:
         "output_tokens": 3, "input_token_details": {"cache_read": 4}}) -> one record
         """
         usage = usage or {}
-        details = usage.get("input_token_details") or {}
+        cache_read, cache_write = cache_tokens_of(usage)
         self.model_calls_made.append(
             {
                 "round": len(self.model_calls_made) + 1,
@@ -164,7 +190,8 @@ class RunTrace:
                 "ok": bool(ok),
                 "input_tokens": int(usage.get("input_tokens") or 0),
                 "output_tokens": int(usage.get("output_tokens") or 0),
-                "cached_tokens": int(details.get("cache_read") or 0),
+                "cached_tokens": cache_read,
+                "cache_write_tokens": cache_write,
                 "at_ms": self._at_ms(ms),
                 **({"purpose": purpose} if purpose else {}),
             }
@@ -192,12 +219,13 @@ class RunTrace:
                     "input_tokens": 0,
                     "output_tokens": 0,
                     "cached_tokens": 0,
+                    "cache_write_tokens": 0,
                     "latency_ms": 0,
                 },
             )
             row["calls"] += 1
             row["failed_calls"] += 0 if call["ok"] else 1
-            for key in ("input_tokens", "output_tokens", "cached_tokens"):
+            for key in TOKEN_KEYS:
                 row[key] += call[key]
             row["latency_ms"] += call["ms"]
         rows = list(by_model.values())
@@ -206,6 +234,7 @@ class RunTrace:
             "input_tokens": sum(r["input_tokens"] for r in rows),
             "output_tokens": sum(r["output_tokens"] for r in rows),
             "cached_tokens": sum(r["cached_tokens"] for r in rows),
+            "cache_write_tokens": sum(r["cache_write_tokens"] for r in rows),
             "by_model": rows,
         }
 
@@ -223,11 +252,11 @@ class RunTrace:
                 (call["provider"], call["model"], purpose),
                 {"provider": call["provider"], "model": call["model"], "purpose": purpose,
                  "calls": 0, "failed_calls": 0, "input_tokens": 0, "output_tokens": 0,
-                 "cached_tokens": 0},
+                 "cached_tokens": 0, "cache_write_tokens": 0},
             )
             row["calls"] += 1
             row["failed_calls"] += 0 if call["ok"] else 1
-            for key in ("input_tokens", "output_tokens", "cached_tokens"):
+            for key in TOKEN_KEYS:
                 row[key] += call[key]
         return list(rows.values())
 
