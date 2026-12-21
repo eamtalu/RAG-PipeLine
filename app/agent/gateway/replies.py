@@ -28,6 +28,11 @@ REPHRASE = (
 )
 
 
+CHOICE_GONE = (
+    "That choice is no longer available. Please ask your question again."
+)
+
+
 def which_one(lines: Sequence[str]) -> str:
     """The question for an unclear subject, with the subjects to choose from, one per line.
 

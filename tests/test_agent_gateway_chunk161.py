@@ -327,7 +327,7 @@ async def test_the_consumer_adapter_builds_the_request_from_the_job(monkeypatch)
 
     async def spy(request, *, runtime, prior_turns=(), run_settings=None, trace_store=None,
               admission=None, usage_store=None, usage_log=None, classifier=None,
-              subject_store=None, on_event=None):
+              subject_store=None, choice_store=None, on_event=None):
         seen.update(request=request, runtime=runtime, prior_turns=prior_turns)
         assert trace_store is not None  # the consumer passes its trace store (step 14)
         assert admission is not None  # and its admission (step 16)
@@ -379,7 +379,7 @@ async def test_the_web_adapters_build_a_service_principal_with_the_bound_request
 
     async def spy(request, *, runtime, prior_turns=(), run_settings=None, trace_store=None,
               admission=None, usage_store=None, usage_log=None, classifier=None,
-              subject_store=None):
+              subject_store=None, choice_store=None):
         seen.append(request)
         assert trace_store is not None  # both endpoints pass the trace store (step 14)
         assert admission is not None  # and the admission (step 16)

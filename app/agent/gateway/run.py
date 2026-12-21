@@ -17,6 +17,7 @@ from app.agent.gateway.memory import load_shortlist, remember_subject
 from app.agent.gateway.ports import (
     Admission,
     AgentRuntime,
+    ChoiceStore,
     SubjectStore,
     TraceStore,
     UsageLog,
@@ -56,6 +57,7 @@ async def run_request(
     usage_log: UsageLog | None = None,
     classifier: ShadowClassifier | None = None,
     subject_store: SubjectStore | None = None,
+    choice_store: ChoiceStore | None = None,
     on_event: Callable[[str, dict], None] | None = None,
 ) -> AgentResult:
     """Run one request through the runtime under a context built here and nowhere else.
@@ -104,7 +106,7 @@ async def run_request(
                 # whether a fixed reply ends the request or how the runtime answers it; with
                 # the mode off or shadow this changes nothing.
                 routed = await route(classifier, runtime, context, request, prior_turns,
-                                     run_settings, trace, subject_store)
+                                     run_settings, trace, subject_store, choice_store)
                 context = routed.context
                 result = routed.fixed or await runtime.run(
                     context, routed.request, routed.prior_turns, trace=trace

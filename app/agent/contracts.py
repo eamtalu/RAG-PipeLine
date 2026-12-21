@@ -102,6 +102,12 @@ class AgentRequest:
     #: the tool of the action command the rule layer allowed for this person (chunk 385);
     #: it makes the work an action whatever the classifier scores, and only that tool is shown
     command_tool: str | None = None
+    #: the claimed clarification card this request continues (chunk 386): {"subject_id",
+    #: "decision"}. The channel claims the card once and checks who pressed; None = a new message
+    resumed_choice: Mapping[str, Any] | None = None
+    #: the message answers a clarification in typed words; if it is still unclear, no second
+    #: card is shown
+    is_clarification_reply: bool = False
 
     def __post_init__(self) -> None:
         # An adapter bug must fail here, before any model is paid for, not as an empty question.

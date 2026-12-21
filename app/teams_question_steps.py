@@ -15,12 +15,14 @@ only a channel may (tests/test_agent_layout_chunk153.py).
 import asyncio
 import logging
 import re
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from decimal import Decimal
 
 from app.agent.capabilities.registry import ToolRegistry
 from app.agent.contracts import AgentRequest, ConversationType, Principal
-from app.agent.gateway import run_request
+from app.agent.gateway import replies, run_request
+from app.agent.gateway.choices import RESUME_COMMAND
 from app.agent.gateway.shadow import ShadowClassifier
 from app.agent.profiles import load_profile
 from app.agent.router.router import ModelRouter
@@ -31,6 +33,7 @@ from app.persistence.repositories.teams_repository import TeamsBindingRepository
 from app.services import access, scoped_data
 from app.services.agent_quotas.admission import PostgresAdmission, QuotaLimits
 from app.services.agent_traces.store import PostgresTraceStore
+from app.services.agent_choices.store import PostgresChoiceStore
 from app.services.agent_subjects.store import PostgresSubjectStore
 from app.services.agent_usage.events import PostgresUsageLog
 from app.services.agent_usage.store import PostgresUsageStore
@@ -73,6 +76,25 @@ USAGE_LOG = PostgresUsageLog(async_session)
 CLASSIFIER = ShadowClassifier(ROUTER)
 # What each turn of a conversation was about, as fields (agent_focus_subjects, chunk 381).
 SUBJECTS = PostgresSubjectStore(async_session)
+# The open clarification cards (agent_pending_choices, chunk 386); a press claims one once.
+CHOICES = PostgresChoiceStore(async_session)
+# The claimed card the current answer continues. It is set only by `_resume_choice`, after
+# the store accepted the claim, so a job can never declare itself resumed.
+_RESUMED: ContextVar[dict | None] = ContextVar("resumed_choice", default=None)
+
+
+def resumed_choice() -> dict | None:
+    """The claimed clarification card this answer continues, or None for a new message."""
+    return _RESUMED.get()
+
+
+def is_clarification_reply(job: QuestionJob) -> bool:
+    """Whether the message is the typed answer to a question the assistant asked, so that a
+    reply that is still unclear is not answered with a second card.
+
+    (context {"choice": {...}}) -> True ; (no context, or an advisory's) -> False
+    """
+    return "choice" in (job.context or {})
 
 
 class TeamsQuestionHandler:
@@ -106,6 +128,11 @@ class TeamsQuestionHandler:
                 return JobAnswer(AnswerPayload(**base, status="error", answer=problem))
             # Step 2: Run a command at once, because it is an action, not a question: the agent
             # never runs for it and nothing is recorded as a turn.
+            # A button of a clarification card is the one command that is a question: it
+            # continues the card's own question, so it goes through the access check and the
+            # agent like any question.
+            if job.command is not None and job.command.kind == RESUME_COMMAND:
+                return await self._resume_choice(job, base)
             if job.command is not None:
                 return await self._answer_command(job, base)
             # Step 3: Refuse before any model runs when the person may not ask here, so that a
@@ -138,6 +165,43 @@ class TeamsQuestionHandler:
                            job.job_id, job.tenant_id, bound, job.customer_code)
             return CUSTOMER_MISMATCH
         return None
+
+    async def _resume_choice(self, job: QuestionJob, base: dict) -> JobAnswer:
+        """The answer to the question of a clarification card, continued with the subject the
+        person pressed; a card that may not be used does nothing.
+
+        (Sam presses "route 14" on his own open card) -> the answer for route 14 ;
+        (a second press, another person's card, another site, an expired card) -> "That choice
+        is no longer available" and nothing runs ; (Sam may no longer ask here) -> the refusal
+        """
+        # Step 1: Check access before the card is touched, so that a person who may no longer
+        # ask here cannot continue an old question, and their card is not used up either.
+        refusal = await self._access_refusal(job)
+        if refusal is not None:
+            return JobAnswer(AnswerPayload(**base, status="error", answer=refusal))
+        payload = job.command.payload
+        choice_id, subject_id = payload.get("choice_id"), payload.get("subject_id")
+        claimed = None
+        if isinstance(choice_id, str) and isinstance(subject_id, str):
+            # Step 2: Claim the card once, in the view the person has now: the store matches
+            # the card's person, conversation, site, company and data space, and its expiry.
+            _, scope = await asker(job)
+            claimed = await CHOICES.claim(
+                choice_id, subject_id, tenant=job.customer_code,
+                conversation_id=job.conversation_id, user_id=job.sender_object_id,
+                site_id=job.site_id, data_scope=scope, now=datetime.now(timezone.utc))
+        if claimed is None:
+            return JobAnswer(AnswerPayload(**base, status="ok", answer=replies.CHOICE_GONE,
+                                           answered_at=datetime.now(timezone.utc)))
+        # Step 3: Answer the card's own question as a question. Only this claimed card marks
+        # the run as resumed; nothing a job says about itself can.
+        question = job.model_copy(update={"question": claimed["question"], "command": None,
+                                          "context": None})
+        mark = _RESUMED.set({"subject_id": claimed["subject_id"], "decision": claimed["decision"]})
+        try:
+            return JobAnswer(await self._answer_question(question, base))
+        finally:
+            _RESUMED.reset(mark)
 
     async def _answer_command(self, job: QuestionJob, base: dict) -> JobAnswer:
         """The confirmation of a command, with the follow-up work to start once it is posted.
@@ -411,14 +475,15 @@ async def run_agent_traced(job: QuestionJob, history: list[dict],
         allowed_permissions=allowed_permissions(record),
         # The rule layer names the tool of an action command this person may use; with
         # routing on, the run is then an action and is shown that tool only.
-        command_tool=slash.command_tool(record, job.question))
+        command_tool=slash.command_tool(record, job.question),
+        resumed_choice=resumed_choice(), is_clarification_reply=is_clarification_reply(job))
     # Step 2: Name the profile; it lists its namespaces, and the registry binds their tools.
     runtime = GroundedAgent(job.customer_code, profile=load_profile("analytics"),
                             registry=REGISTRY, router=ROUTER)
     result = await run_request(request, runtime=runtime, prior_turns=tuple(history),
                                trace_store=TRACES, admission=ADMISSION, usage_store=USAGE,
                                usage_log=USAGE_LOG, classifier=CLASSIFIER,
-                               subject_store=SUBJECTS,
+                               subject_store=SUBJECTS, choice_store=CHOICES,
                                on_event=progress.on_event if progress is not None else None)
     # Step 3: Mark the answer's entities as watched or not and add the one suggestion the
     # watchlist's rules allow (step 14c); a failure here never costs the answer

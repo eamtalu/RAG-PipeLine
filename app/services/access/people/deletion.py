@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.persistence.models.access import AccessApproval, TeamsUser
 from app.persistence.models.advisory import Advisory
 from app.persistence.models.agent_focus_subject import AgentFocusSubject
+from app.persistence.models.agent_pending_choice import AgentPendingChoice
 from app.persistence.models.notification_group import NotificationGroupMember
 from app.persistence.models.preference import Preference
 from app.persistence.models.quota_window import QuotaWindow
@@ -109,6 +110,9 @@ async def delete_person(db: AsyncSession, user: TeamsUser, *, actor: users.Actor
             ("ask_subjects", delete(AgentFocusSubject).where(
                 AgentFocusSubject.customer_code == customer_code,
                 AgentFocusSubject.sender_object_id == oid)),
+            ("ask_choices", delete(AgentPendingChoice).where(
+                AgentPendingChoice.customer_code == customer_code,
+                AgentPendingChoice.sender_object_id == oid)),
             ("quota", delete(QuotaWindow).where(QuotaWindow.customer_code == customer_code,
                                                 QuotaWindow.user_id == oid)),
             ("bells", delete(TeamsNotification).where(

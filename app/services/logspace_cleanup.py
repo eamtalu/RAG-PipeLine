@@ -77,6 +77,7 @@ from app.persistence.models.quota_window import QuotaWindow
 from app.persistence.models.usage_daily import UsageDaily
 from app.persistence.models.agent_usage_event import AgentUsageEvent
 from app.persistence.models.agent_focus_subject import AgentFocusSubject
+from app.persistence.models.agent_pending_choice import AgentPendingChoice
 from app.persistence.models.tenant_secret import TenantSecret
 
 logger = logging.getLogger(__name__)
@@ -218,6 +219,8 @@ async def purge_logspace(db: AsyncSession, customer_code: str) -> bool:
         delete(AgentUsageEvent).where(AgentUsageEvent.customer_code == customer_code))
     await db.execute(
         delete(AgentFocusSubject).where(AgentFocusSubject.customer_code == customer_code))
+    await db.execute(
+        delete(AgentPendingChoice).where(AgentPendingChoice.customer_code == customer_code))
 
     # 4) The tenant row → cascades customer_display_names + logspace_presence.
     await db.execute(delete(Customer).where(Customer.customer_code == customer_code))

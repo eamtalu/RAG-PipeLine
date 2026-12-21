@@ -67,6 +67,17 @@ class SubjectStore(Protocol):
         ...
 
 
+class ChoiceStore(Protocol):
+    async def open(self, row: Mapping[str, Any], *, data_scope: Any) -> None:
+        """Keep one open clarification card (`open_choice`) with the view it was asked in,
+        taken from the data scope."""
+        ...
+
+    async def close_open(self, *, tenant: str, conversation_id: str, partition: str) -> None:
+        """Close every card still open in the conversation, so its buttons stop working."""
+        ...
+
+
 class UsageStore(Protocol):
     async def add(self, rows: Sequence[Mapping[str, Any]]) -> None:
         """Add each row's counters into its (tenant, day, provider, model) row, creating it."""

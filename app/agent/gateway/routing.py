@@ -17,14 +17,16 @@ from dataclasses import dataclass, replace
 from typing import Any, Sequence
 
 from app.agent.context.shortlist import Shortlist
-from app.agent.context.subjects import subject_note
+from app.agent.context.subjects import CLARIFICATION_ANSWER, FocusSubject, subject_note
 from app.agent.contracts import AgentRequest, AgentResult, ExecutionContext, RunSettings
 from app.agent.gateway import replies
 from app.agent.gateway.context import with_tier
-from app.agent.gateway.memory import load_shortlist
-from app.agent.gateway.ports import AgentRuntime, SubjectStore
+from app.agent.gateway.choices import close_open, intent_from, open_choice
+from app.agent.gateway.memory import load_shortlist, load_subjects, own_words
+from app.agent.gateway.ports import AgentRuntime, ChoiceStore, SubjectStore
 from app.agent.gateway.shadow import ON, ShadowClassifier
 from app.agent.gateway.usage_log import CLARIFIED, FIXED_REPLY
+from app.agent.intent.decision import IntentResult
 from app.agent.profiles.version import code_version
 from app.agent.orchestration.run_plan import (
     ACTIONS,
@@ -64,6 +66,7 @@ async def route(
     run_settings: RunSettings,
     trace: RunTrace,
     subject_store: SubjectStore | None,
+    choice_store: ChoiceStore | None = None,
 ) -> Routed:
     """The request as it should run, or the fixed reply that ends it.
 
@@ -73,6 +76,12 @@ async def route(
     """
     if classifier is None or run_settings.classifier_mode != ON:
         return Routed(context, request, prior_turns)
+    # A pressed button of a clarification card continues its own question: nothing is
+    # classified again, and today's access decides whether the subject may still be used.
+    if request.resumed_choice is not None:
+        return await _resumed(runtime, context, request, run_settings, trace, subject_store)
+    # A new message closes whatever card was open, so an old button can no longer act.
+    await close_open(choice_store, request)
     # Step 1: Read the earlier subjects and score the message, before anything is answered.
     listed = await load_shortlist(subject_store, request, now=context.started_at)
     intent, kind, detail = await classifier.classify(
@@ -88,14 +97,28 @@ async def route(
         is_presentation_on=DRAWING_GROUP in runtime.profile.namespaces,
         command_tool=request.command_tool,
     )
+    if spec.outcome == ASK:
+        return await _asked(intent, context, request, trace, listed, choice_store)
     if spec.outcome != ANSWER:
-        return _fixed_for(spec, runtime, context, request, trace, listed)
-    # Step 3: Hand the plan to the run: the tools it may be shown, the tier, and the one
+        return _fixed_for(spec, runtime, context, request, trace)
+    subject = listed.subject(spec.focus) if spec.focus else None
+    return _planned(spec, subject, runtime, context, request, run_settings, trace)
+
+
+def _planned(
+    spec: RunSpec, subject: FocusSubject | None, runtime: AgentRuntime,
+    context: ExecutionContext, request: AgentRequest, run_settings: RunSettings, trace: RunTrace,
+) -> Routed:
+    """The request as the runtime answers it, or the access refusal.
+
+    (a lookup that refers to subject s7) -> the request with its tools, tier and the subject
+    as a data note, and no earlier turn ; (/create-user without the permission) -> refusal
+    """
+    # Step 1: Hand the plan to the run: the tools it may be shown, the tier, and the one
     # subject it refers to. Earlier turns are left out on purpose.
-    planned = replace(
-        request, tool_plan=tool_plan_of(spec), tier=spec.tier, text=_text(request, spec, listed)
-    )
-    # Step 4: Say "you may not do that" before any answer model runs, when what was asked
+    text = request.text if subject is None else f"{request.text}\n\n{subject_note(subject)}"
+    planned = replace(request, tool_plan=tool_plan_of(spec), tier=spec.tier, text=text)
+    # Step 2: Say "you may not do that" before any answer model runs, when what was asked
     # for is exactly what the person's permissions took away.
     if _is_refused(spec, runtime, planned):
         return _fixed(context, request, trace, replies.NO_PERMISSION,
@@ -103,14 +126,54 @@ async def route(
     return Routed(with_tier(context, planned, run_settings), planned, ())
 
 
-def _text(request: AgentRequest, spec: RunSpec, listed: Shortlist) -> str:
-    """The question for the answer model, with the chosen subject under it when there is one.
+async def _resumed(
+    runtime: AgentRuntime, context: ExecutionContext, request: AgentRequest,
+    run_settings: RunSettings, trace: RunTrace, subject_store: SubjectStore | None,
+) -> Routed:
+    """The question of a claimed card, continued with the subject the person chose.
 
-    (focus "s7", a shortlist holding s7) -> the text, a blank line, the subject as data ;
-    (a question that stands alone) -> the text unchanged
+    (subject s1 chosen, still recallable) -> the planned request carrying s1, no classifier
+    call ; (s1 covers a site the person lost since) -> "that choice is no longer available"
     """
-    subject = listed.subject(spec.focus) if spec.focus else None
-    return request.text if subject is None else f"{request.text}\n\n{subject_note(subject)}"
+    chosen_id = request.resumed_choice["subject_id"]
+    # Step 1: Read the subject again under today's access, because the card was shown
+    # earlier and the person's sites or company may have changed since.
+    subject = next(
+        (s for s in await load_subjects(subject_store, request) if s.id == chosen_id), None
+    )
+    if subject is None:
+        return _fixed(context, request, trace, replies.CHOICE_GONE, outcome=CLARIFIED)
+    # Step 2: The person picked this subject themselves, so every field of it is now known
+    # by their own answer, which is as strong as their own words.
+    chosen = replace(subject, sources=dict.fromkeys(subject.sources, CLARIFICATION_ANSWER))
+    decision = request.resumed_choice["decision"]
+    spec = plan_run(
+        intent_from(decision, chosen_id),
+        is_presentation_on=DRAWING_GROUP in runtime.profile.namespaces,
+        command_tool=decision.get("command_tool"),
+    )
+    return _planned(spec, chosen, runtime, context, request, run_settings, trace)
+
+
+async def _asked(
+    intent: IntentResult, context: ExecutionContext, request: AgentRequest, trace: RunTrace,
+    listed: Shortlist, choice_store: ChoiceStore | None,
+) -> Routed:
+    """The reply to an unclear subject: a card when one can be saved, else the question in
+    words, and never a second card for the same unclear point.
+
+    (two subjects, a first ask) -> "Which of these do you mean?" with a card ;
+    (the typed reply to a card, still unclear) -> a plain request to say it in full ;
+    (points back, nothing saved) -> the same plain request
+    """
+    offered = {option.id: option.summary for option in listed.options}
+    lines = [offered[subject_id] for subject_id in intent.clarify_options if subject_id in offered]
+    # The person is asked which subject they mean at most once per question.
+    if not lines or request.is_clarification_reply:
+        return _fixed(context, request, trace, replies.REPHRASE, outcome=CLARIFIED)
+    block = await open_choice(choice_store, context, request, intent, listed, own_words(request))
+    return _fixed(context, request, trace, replies.which_one(lines), outcome=CLARIFIED,
+                  blocks=() if block is None else (block,))
 
 
 def _is_refused(spec: RunSpec, runtime: AgentRuntime, planned: AgentRequest) -> bool:
@@ -130,31 +193,26 @@ def _is_refused(spec: RunSpec, runtime: AgentRuntime, planned: AgentRequest) -> 
 
 def _fixed_for(
     spec: RunSpec, runtime: AgentRuntime, context: ExecutionContext, request: AgentRequest,
-    trace: RunTrace, listed: Shortlist,
+    trace: RunTrace,
 ) -> Routed:
-    """The fixed reply of a plan that is not an answer.
+    """The fixed reply of a plan that neither answers nor asks.
 
     (decline) -> the profile's own decline text ; (short reply) -> the greeting ;
-    (cannot yet) -> the cannot-yet text ; (ask, two subjects) -> "which of these?" with both ;
-    (ask, nothing to offer) -> a request to rephrase
+    (cannot yet) -> the cannot-yet text
     """
     if spec.outcome == DECLINE:
         return _fixed(context, request, trace, runtime.profile.decline,
                       stop_reason="declined", declined=OFF_TOPIC)
     if spec.outcome == SHORT_REPLY:
         return _fixed(context, request, trace, replies.GREETING, outcome=FIXED_REPLY)
-    if spec.outcome == CANNOT_YET:
-        return _fixed(context, request, trace, replies.CANNOT_YET, outcome=FIXED_REPLY)
-    assert spec.outcome == ASK, spec.outcome
-    offered = {option.id: option.summary for option in listed.options}
-    lines = [offered[subject_id] for subject_id in spec.clarify_options if subject_id in offered]
-    text = replies.which_one(lines) if lines else replies.REPHRASE
-    return _fixed(context, request, trace, text, outcome=CLARIFIED)
+    assert spec.outcome == CANNOT_YET, spec.outcome
+    return _fixed(context, request, trace, replies.CANNOT_YET, outcome=FIXED_REPLY)
 
 
 def _fixed(
     context: ExecutionContext, request: AgentRequest, trace: RunTrace, text: str, *,
     stop_reason: Any = "end_turn", declined: str | None = None, outcome: str | None = None,
+    blocks: tuple = (),
 ) -> Routed:
     """A reply written by code: no answer model, no tool, and a trace that still holds the
     classifier's call and its event.
@@ -164,6 +222,6 @@ def _fixed(
     result = AgentResult(
         answer=text, stop_reason=stop_reason, model=context.model.name, declined=declined,
         request_id=context.request_id, trace_id=context.trace_id, code_version=code_version(),
-        usage=trace.usage, outcome=outcome,
+        usage=trace.usage, outcome=outcome, blocks=blocks,
     )
     return Routed(context, request, (), fixed=replace(result, trace=trace.finish(context, request, result)))
