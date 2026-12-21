@@ -100,3 +100,74 @@ async def test_a_draft_that_fails_its_checks_after_a_proposed_write_is_not_draft
                                run_settings=_run_settings())
     assert proposed == ["watch_now"] and result.retries == 0
     assert "2,417" not in result.answer  # the unbacked figure is still withheld
+
+
+# ── design test 14: access removed while the answer was being prepared ───────
+
+
+def _teams(monkeypatch, verdicts: list):
+    """The real `_answer_question` with its neighbours stood in; `verdicts` are what the access
+    check says each time it is asked (None = may ask)."""
+    from types import SimpleNamespace
+
+    from app import teams_question_steps as steps
+
+    seen = SimpleNamespace(recorded=[], checks=0, ran=0)
+
+    async def check_access(job):
+        seen.checks += 1
+        return verdicts[min(seen.checks, len(verdicts)) - 1]
+
+    async def run_agent(job, history, progress):
+        seen.ran += 1
+        return {"answer": "14 releases were short at Brighton.", "tool_calls": [], "blocks": []}
+
+    async def record_exchange(job, payload):
+        seen.recorded.append(payload.answer)
+
+    async def nothing(*args, **kwargs):
+        return None
+
+    async def no_history(*args, **kwargs):
+        return []
+
+    async def fresh(space):
+        return {}
+
+    async def resolve_customer(tenant_id):
+        return "test_c398"
+
+    monkeypatch.setattr(steps, "check_access", check_access)
+    monkeypatch.setattr(steps, "run_agent", run_agent)
+    monkeypatch.setattr(steps, "record_exchange", record_exchange)
+    monkeypatch.setattr(steps, "view_of_test_data", nothing)
+    monkeypatch.setattr(steps, "load_history", no_history)
+    monkeypatch.setattr(steps, "progress_factory", lambda job: None)
+    monkeypatch.setattr(steps, "read_freshness", fresh)
+    monkeypatch.setattr(steps, "resolve_customer", resolve_customer)
+    return steps, seen
+
+
+def _teams_job():
+    from app.services.teams.contracts import QuestionJob
+
+    return QuestionJob(job_id="j-398", tenant_id="t", customer_code="test_c398",
+                       conversation_id="conv", sender_object_id="u-1", sender_name="Priya",
+                       question="how many shorts today?", source="tab", site_id="BRI")
+
+
+async def test_an_answer_is_not_sent_to_someone_who_lost_access_while_it_was_prepared(monkeypatch):
+    refusal = "You no longer have access to eSmart Eye."
+    steps, seen = _teams(monkeypatch, [None, refusal])
+    answered = await steps.TeamsQuestionHandler().answer(_teams_job())
+    assert seen.ran == 1 and seen.checks == 2
+    assert answered.payload.status == "error" and answered.payload.answer == refusal
+    assert "14 releases" not in answered.payload.model_dump_json()
+    assert seen.recorded == []  # the answer never enters the history either
+
+
+async def test_an_answer_is_sent_when_access_still_holds(monkeypatch):
+    steps, seen = _teams(monkeypatch, [None, None])
+    answered = await steps.TeamsQuestionHandler().answer(_teams_job())
+    assert answered.payload.status == "ok" and "14 releases" in answered.payload.answer
+    assert seen.checks == 2 and seen.recorded == ["14 releases were short at Brighton."]

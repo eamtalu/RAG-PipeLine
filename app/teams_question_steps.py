@@ -266,8 +266,15 @@ class TeamsQuestionHandler:
         finally:
             if progress is not None:
                 await progress.finished()
+        # Step 3: Look at the person's access once more, because preparing an answer takes
+        # seconds and their access may have been removed meanwhile; otherwise an answer is
+        # sent to someone who may no longer read it. Nothing of it is sent or kept.
+        refusal = await self._access_refusal(job)
+        if refusal is not None:
+            logger.info("Teams job %s: access was removed while the answer was prepared", job.job_id)
+            return AnswerPayload(**base, status="error", answer=refusal)
         answer = (result.get("answer") or "").strip() or "I could not find anything to say about that."
-        # Step 3: Stamp the answer with its times and the figures' freshness, so that the page
+        # Step 4: Stamp the answer with its times and the figures' freshness, so that the page
         # can say when it was asked, answered, and how settled the numbers are.
         space = test[0] if test is not None else job.customer_code
         fresh = await read_freshness(space)
@@ -280,7 +287,7 @@ class TeamsQuestionHandler:
                                 data_as_of=fresh.get("data_as_of"),
                                 provisional=bool(fresh.get("provisional", False)),
                                 test_label=test[1] if test is not None else None)
-        # Step 4: Record the exchange as posted, so that the agent's memory and the history
+        # Step 5: Record the exchange as posted, so that the agent's memory and the history
         # hold the same answer the person saw.
         await record_exchange(job, payload)
         return payload
