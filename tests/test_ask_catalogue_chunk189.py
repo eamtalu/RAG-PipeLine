@@ -305,7 +305,8 @@ async def test_the_usage_tool_counts_people_questions_and_acknowledgements_for_t
     async with async_session() as db:
         # the names are asked for explicitly (chunk 393); counts alone are the default
         out = json.loads(await usage_tools.run_usage_tool(db, CC, "u-adm", "app_usage",
-                                                          {"days": 7, "names": True}, now=NOW))
+                                                          {"days": 7, "names": True}, now=NOW,
+                                                          asked_text="who asked the most?"))
         assert out["people"]["with_access"] == 5 and out["people"]["active_in_window"] == 1
         assert out["people"]["by_role"] == [{"role": "supervisor", "active": 1}]
         assert sum(d["questions"] for d in out["questions_per_day"]) == 3

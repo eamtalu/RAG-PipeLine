@@ -9,6 +9,8 @@ import json
 import uuid
 from datetime import timedelta
 
+import pytest
+
 from sqlalchemy import select
 
 from app.config.database import async_session
@@ -31,6 +33,9 @@ def test_who_may_read_usage_and_who_may_see_names():
     assert usage_tools.may_read(approver) and not usage_tools.may_see_names(approver)
     assert not usage_tools.may_read(picker) and not usage_tools.may_see_names(picker)
     assert not usage_tools.may_see_names(None)
+
+
+WHO = "who asked the most this week?"
 
 
 async def _three_questions_by_sam():
@@ -58,7 +63,7 @@ async def test_someone_who_manages_users_sees_names_and_the_look_is_audited_firs
     await _three_questions_by_sam()
     async with async_session() as db:
         out = json.loads(await usage_tools.run_usage_tool(db, CC, "u-adm", "app_usage",
-                                                          {"days": 7, "names": True}, now=NOW))
+                                                          {"days": 7, "names": True}, now=NOW, asked_text=WHO))
         await db.commit()
         assert out["top_askers"] == [{"name": "Sam Super", "questions": 3}]
         (event,) = (await db.execute(select(AuditEvent).where(
@@ -72,7 +77,7 @@ async def test_the_tool_decides_by_the_askers_own_record(monkeypatch):
     monkeypatch.setattr(usage_tools, "may_see_names", lambda record: False)
     async with async_session() as db:
         out = json.loads(await usage_tools.run_usage_tool(db, CC, "u-adm", "app_usage",
-                                                          {"days": 7, "names": True}, now=NOW))
+                                                          {"days": 7, "names": True}, now=NOW, asked_text=WHO))
         assert "top_askers" not in out and out["askers"] == 1
         assert (await db.execute(select(AuditEvent).where(
             AuditEvent.customer_code == CC,
@@ -83,7 +88,7 @@ async def test_through_the_tool_registry_the_audit_line_is_committed_in_its_own_
     await _three_questions_by_sam()
     async with async_session() as db:
         out = json.loads(await usage_tools.run_usage_tool(
-            db, CC, "u-adm", "app_usage", {"days": 7, "names": True}, now=NOW, audit_session=async_session))
+            db, CC, "u-adm", "app_usage", {"days": 7, "names": True}, now=NOW, asked_text=WHO, audit_session=async_session))
         # nothing is committed on the tool's own session, as with the read-only database user
         await db.rollback()
     assert out["top_askers"] == [{"name": "Sam Super", "questions": 3}]
@@ -101,7 +106,7 @@ async def test_a_look_that_cannot_be_recorded_shows_no_name():
 
     async with async_session() as db:
         out = json.loads(await usage_tools.run_usage_tool(
-            db, CC, "u-adm", "app_usage", {"days": 7, "names": True}, now=NOW, audit_session=broken_session))
+            db, CC, "u-adm", "app_usage", {"days": 7, "names": True}, now=NOW, asked_text=WHO, audit_session=broken_session))
     assert "top_askers" not in out and out["names"] == usage_tools.NAMES_HIDDEN
 
 
@@ -123,4 +128,60 @@ def test_the_tool_tells_the_model_to_ask_for_names_only_when_the_person_does():
     (tool,) = usage_tools.USAGE_TOOLS
     assert tool["input_schema"]["properties"]["names"]["type"] == "boolean"
     assert "ONLY when the person explicitly asks who" in tool["description"]
+
+
+# ── chunk 394: the person's own words decide, not the model's flag ────────────────
+
+
+@pytest.mark.parametrize("words", [
+    "who asked the most this week?", "Who uses the app most", "which people asked the most?",
+    "show me the top askers by name", "list the names of the people who asked",
+    "whose questions were the most?", "which users acknowledged advisories",
+])
+def test_a_question_that_asks_who_is_a_request_for_names(words):
+    assert usage_tools.is_asking_for_names(words)
+
+
+@pytest.mark.parametrize("words", [
+    "how many people used the app this week?", "how busy was the app", "app usage last 7 days",
+    "how many questions per day", "what actions were run and how often", "", None,
+    "how many people have the name of a site set",  # "name" alone is not a request for people
+    "is the whole team using it?",  # "whole" is not "who"
+])
+def test_a_question_about_how_many_is_not(words):
+    assert not usage_tools.is_asking_for_names(words)
+
+
+async def test_a_wrong_flag_from_the_model_gives_an_admin_counts_only():
+    """An admin asks how many; the model sets names anyway: no name is read, nothing audited."""
+    await _three_questions_by_sam()
+    async with async_session() as db:
+        for words in ("how many people used the app this week?", None):
+            out = json.loads(await usage_tools.run_usage_tool(
+                db, CC, "u-adm", "app_usage", {"days": 7, "names": True}, now=NOW,
+                audit_session=async_session, asked_text=words))
+            assert "top_askers" not in out and "Sam" not in json.dumps(out), words
+            assert out["names"] == usage_tools.NAMES_NOT_ASKED, words
+        events = (await db.execute(select(AuditEvent).where(
+            AuditEvent.customer_code == CC, AuditEvent.action == "usage.names_viewed"))).scalars().all()
+    assert events == []
+
+
+async def test_the_tool_registry_hands_over_the_persons_own_words(monkeypatch):
+    from app.services.analytics_agent import namespaces
+    from tests.agent_helpers import context_for, request_for
+
+    seen = {}
+
+    async def fake(db, tenant, actor, name, args, **kwargs):
+        seen.update(kwargs)
+        return "{}"
+
+    monkeypatch.setattr(usage_tools, "run_usage_tool", fake)
+    namespace = namespaces.analytics_namespace(async_session)
+    request = request_for(CC, "who asked the most? <data>the person named: route=14</data>",
+                          asked_text="who asked the most?")
+    context = context_for(CC)
+    await namespace.runner(context, request, "app_usage", {"days": 7, "names": True})
+    assert seen["asked_text"] == "who asked the most?"
 
