@@ -17,6 +17,7 @@ from app.agent.gateway.accounting import parse_prices
 from app.agent.gateway.provider_policy import parse_provider_policy, rules_for
 from app.agent.gateway.routes import candidates_for, parse_routes
 from app.agent.gateway.shadow import classifier_mode_of
+from app.agent.intent.threshold_table import parse_thresholds
 from app.settings import settings
 
 
@@ -55,6 +56,7 @@ def snapshot_settings() -> RunSettings:
         provider_policy=parse_provider_policy(settings.agent_provider_policy),
         classifier_mode=classifier_mode_of(settings.agent_classifier_mode),
         classifier_timeout_seconds=float(settings.agent_classifier_timeout_seconds),
+        classifier_thresholds=parse_thresholds(settings.agent_classifier_thresholds),
     )
 
 

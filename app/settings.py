@@ -504,6 +504,9 @@ class Settings(BaseSettings):
     # off | shadow (chunk 373): shadow scores every question beside the answer and only records
     agent_classifier_mode: str = "off"
     agent_classifier_timeout_seconds: float = 3.0
+    # classifier model string -> its tuned thresholds, JSON (chunk 378), as printed by
+    # scripts/eval_classifier.py; a model not listed decides with the untuned defaults
+    agent_classifier_thresholds: str = ""
     # The provider guards (step 18): one model call's timeout, calls in flight per provider per
     # process, consecutive failures that open the breaker, and how long it stays open.
     analytics_agent_call_timeout_seconds: float = 60.0

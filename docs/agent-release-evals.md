@@ -143,6 +143,12 @@ Four models on Bedrock, the `test` split (66 cases), thresholds tuned per model 
 Claude Haiku 5.5 is the only model that meets the limits.
 Its tuned thresholds: out_of_scope 0.9, meta 0.8, work lookup 0.9, analysis 0.5, diagnosis 0.5, action 0.7, capability_exclude 0.3, focus_margin 0.3, focus_min 0.7, has_reference 0.4, unsupported 0.9.
 
+As a setting (chunk 378), with the model string of the server's own route:
+
+```
+AGENT_CLASSIFIER_THRESHOLDS={"bedrock_converse:eu.anthropic.claude-haiku-5-5": {"version": "eu.anthropic.claude-haiku-5-5/instructions-3/1", "out_of_scope": 0.9, "meta": 0.8, "work": {"lookup": 0.9, "analysis": 0.5, "diagnosis": 0.5, "action": 0.7}, "capability_exclude": 0.3, "focus_margin": 0.3, "focus_min": 0.7, "has_reference": 0.4, "unsupported": 0.9}}
+```
+
 What the numbers mean.
 
 - Tuning is what makes Haiku safe.
@@ -184,4 +190,3 @@ Spend for the golden runs: at most about 8.1 USD, counted with upper-bound price
 
 - The golden questions on every candidate in full, and on a whole route table: the budget covered one full run and two partial ones.
 - The classifier on real conversations: shadow mode on the development server, after focus subjects exist.
-- Thresholds are not yet a setting; the classifier in shadow mode still uses the untuned defaults.
