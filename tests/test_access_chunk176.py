@@ -275,7 +275,8 @@ async def test_the_consumer_refuses_before_the_agent_when_access_says_so():
     await h.drain()
     answers = {p.job_id: (p.status, p.answer) for p in h.poster.posted}
     assert answers["job-1"] == ("error", "You have no access yet.")
-    assert answers["job-2"] == ("ok", "ran") and calls == ["q2"] and seen == ["q1", "q2"]
+    # an allowed question is checked twice: on arrival, and again before its answer is sent
+    assert answers["job-2"] == ("ok", "ran") and calls == ["q2"] and seen == ["q1", "q2", "q2"]
 
 
 async def test_the_real_check_reads_the_record_and_audits_a_refusal():

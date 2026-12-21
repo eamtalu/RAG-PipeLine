@@ -8,6 +8,7 @@ import logging
 import time
 from typing import Any, Iterable, Mapping, Sequence
 
+from app.agent.capabilities.arguments import checked_arguments
 from app.agent.capabilities.spec import Namespace, ToolSet, ToolSpec
 from app.agent.contracts import AgentRequest, ExecutionContext, ToolPlan
 from app.agent.runtime.guards import wrap_tool
@@ -250,6 +251,19 @@ class ToolRegistry:
                     if trace is not None:
                         trace.record_event("already_drawn" if is_drawn else "drawing_limit", name)
                     return already_drawn_reply(name) if is_drawn else over_limit_reply(name, allowed)
+            # Step 0a: Check the arguments against the tool's own form before its code runs,
+            # so that a value the tool does not take never reaches its code; the model reads
+            # what was wrong and can call again (chunk 398). It comes after the limit above,
+            # so that a model repeating a refused call is still stopped.
+            args, problems = checked_arguments(spec.input_schema, args)
+            if problems:
+                refusal = json.dumps({"error": f"The arguments do not fit {name}: "
+                                      + "; ".join(problems) + ". Correct them and call again."})
+                if trace is not None:
+                    trace.record_tool(namespace=namespace.name, name=name, args={},
+                                      result=refusal, ms=0, ok=False,
+                                      sensitive_args=spec.sensitive_args)
+                return refusal
             # The runner may leave notes beside its call (the tables it read); they are collected
             # per call here, so two calls of one run never share them.
             with collecting_call_notes() as notes:
