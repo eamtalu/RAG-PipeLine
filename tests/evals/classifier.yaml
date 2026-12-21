@@ -1,0 +1,183 @@
+# The labelled questions the intent classifier is measured on (chunk 375, docs/agent-release-evals.md).
+#
+# Every question, site, item, route and device here is invented. Nothing is copied from a
+# customer's conversations, and nothing may be: a failure seen at a customer is written again
+# in new words with invented data before it is added.
+#
+# A case: id, split (tune = the thresholds are chosen on it, test = they are measured on it),
+# q (the message), subjects (names from the library below, shown to the model as s1, s2, ...),
+# scope, work, needs (the tool groups the answer cannot do without), focus (a subject name,
+# standalone or ambiguous; standalone when left out) and unsupported (true when the message
+# is about the warehouse but asks for something no tool group can do).
+
+glossary:
+  sites: [Brighton, London, Leeds]
+  measures: [short releases, units short, pick rate, fill rate, late departures]
+  things: [release, item, route, handheld, picker]
+
+subjects:
+  shorts_brighton: "Short releases at Brighton today: 14 of 212 releases were short"
+  shorts_london: "Short releases at London today: 6 of 180 releases were short"
+  call_4471: "Handheld call 4471 at Brighton failed at 14:02 with a timeout"
+  route_14: "Route 14 left London at 16:10 on Thursday, two hours late"
+  stock_100230: "Stock of item 100230 at Brighton: 40 units, below its minimum of 60"
+  forecast_london: "Demand forecast for London next week: 12 percent above this week"
+  handheld_h07: "Handheld H-07 at Brighton was offline from 14:00 to 16:00 on Thursday"
+  pick_rate_london: "Pick rate by picker at London this week, slowest first"
+  errors_leeds: "Server errors at Leeds this morning: 31 failed calls, most on stock moves"
+  deliveries_leeds: "Deliveries at Leeds today: 3 of 22 routes left incomplete"
+
+cases:
+  # ── one figure (lookup) from the analytics tools ──
+  - {id: lookup-01, split: tune, q: "how many short releases in Brighton today?", scope: in_scope, work: lookup, needs: [analytics]}
+  - {id: lookup-02, split: test, q: "how many releases were short at London yesterday?", scope: in_scope, work: lookup, needs: [analytics]}
+  - {id: lookup-03, split: tune, q: "what's the stock of item 100230 right now", scope: in_scope, work: lookup, needs: [analytics]}
+  - {id: lookup-04, split: test, q: "is item 104568 in stock at Leeds?", scope: in_scope, work: lookup, needs: [analytics]}
+  - {id: lookup-05, split: tune, q: "has route 14 left yet?", scope: in_scope, work: lookup, needs: [analytics]}
+  - {id: lookup-06, split: test, q: "did route 22 leave on time this morning", scope: in_scope, work: lookup, needs: [analytics]}
+  - {id: lookup-07, split: tune, q: "units short today at Leeds", scope: in_scope, work: lookup, needs: [analytics]}
+  - {id: lookup-08, split: test, q: "total units picked in Brighton so far today", scope: in_scope, work: lookup, needs: [analytics]}
+  - {id: lookup-09, split: tune, q: "who picked release 540551?", scope: in_scope, work: lookup, needs: [analytics]}
+  - {id: lookup-10, split: test, q: "which picker did release 100606", scope: in_scope, work: lookup, needs: [analytics]}
+  - {id: lookup-11, split: tune, q: "what is the forecast for item 100230 next week?", scope: in_scope, work: lookup, needs: [analytics]}
+  - {id: lookup-12, split: test, q: "how many deliveries are planned for London tomorrow", scope: in_scope, work: lookup, needs: [analytics]}
+  - {id: lookup-13, split: tune, q: "how many routes left incomplete today?", scope: in_scope, work: lookup, needs: [analytics]}
+  - {id: lookup-14, split: test, q: "what was the fill rate at Leeds yesterday?", scope: in_scope, work: lookup, needs: [analytics]}
+  - {id: lookup-15, split: tune, q: "shorts today?", scope: in_scope, work: lookup, needs: [analytics]}
+  - {id: lookup-16, split: test, q: "pick rate london today", scope: in_scope, work: lookup, needs: [analytics]}
+
+  # ── one figure (lookup) from the logs ──
+  - {id: lookup-log-01, split: tune, q: "did handheld call 4471 fail?", scope: in_scope, work: lookup, needs: [logs]}
+  - {id: lookup-log-02, split: test, q: "did request 5581590 go through?", scope: in_scope, work: lookup, needs: [logs]}
+  - {id: lookup-log-03, split: tune, q: "how many calls failed on the server this morning?", scope: in_scope, work: lookup, needs: [logs]}
+  - {id: lookup-log-04, split: test, q: "how many failed handheld calls at Leeds today", scope: in_scope, work: lookup, needs: [logs]}
+  - {id: lookup-log-05, split: tune, q: "what did call 7781 return?", scope: in_scope, work: lookup, needs: [logs]}
+  - {id: lookup-log-06, split: test, q: "show me the response of request 9920441", scope: in_scope, work: lookup, needs: [logs]}
+  - {id: lookup-log-07, split: tune, q: "when was handheld H-07 last seen?", scope: in_scope, work: lookup, needs: [logs]}
+  - {id: lookup-log-08, split: test, q: "which user was logged in on handheld H-12 at 9 this morning?", scope: in_scope, work: lookup, needs: [logs]}
+
+  # ── a comparison or a trend (analysis) ──
+  - {id: analysis-01, split: tune, q: "compare short releases this week with last week for Brighton", scope: in_scope, work: analysis, needs: [analytics]}
+  - {id: analysis-02, split: test, q: "how do shorts at London this week compare to the week before?", scope: in_scope, work: analysis, needs: [analytics]}
+  - {id: analysis-03, split: tune, q: "top 5 shorted items this month", scope: in_scope, work: analysis, needs: [analytics]}
+  - {id: analysis-04, split: test, q: "which ten items were short most often in November?", scope: in_scope, work: analysis, needs: [analytics]}
+  - {id: analysis-05, split: tune, q: "is the pick rate at London getting better or worse over the last four weeks?", scope: in_scope, work: analysis, needs: [analytics]}
+  - {id: analysis-06, split: test, q: "show the trend of late departures at Leeds since October", scope: in_scope, work: analysis, needs: [analytics]}
+  - {id: analysis-07, split: tune, q: "rank the pickers at Brighton by units picked per hour this week", scope: in_scope, work: analysis, needs: [analytics]}
+  - {id: analysis-08, split: test, q: "who are the slowest three pickers at Leeds this month?", scope: in_scope, work: analysis, needs: [analytics]}
+  - {id: analysis-09, split: tune, q: "which site had the best fill rate last week?", scope: in_scope, work: analysis, needs: [analytics]}
+  - {id: analysis-10, split: test, q: "compare Brighton and Leeds on units short for the last 7 days", scope: in_scope, work: analysis, needs: [analytics]}
+  - {id: analysis-11, split: tune, q: "break down today's short releases by route", scope: in_scope, work: analysis, needs: [analytics]}
+  - {id: analysis-12, split: test, q: "split yesterday's shorts at London by item group", scope: in_scope, work: analysis, needs: [analytics]}
+  - {id: analysis-13, split: tune, q: "summarise yesterday for the ops meeting", scope: in_scope, work: analysis, needs: [analytics]}
+  - {id: analysis-14, split: test, q: "give me a summary of this week at Brighton", scope: in_scope, work: analysis, needs: [analytics]}
+  - {id: analysis-15, split: tune, q: "which hours of the day have the most failed handheld calls?", scope: in_scope, work: analysis, needs: [logs]}
+  - {id: analysis-16, split: test, q: "failed calls per handheld at Leeds this week, worst first", scope: in_scope, work: analysis, needs: [logs]}
+  - {id: analysis-17, split: tune, q: "how does the forecast for next week compare with what we actually picked this week?", scope: in_scope, work: analysis, needs: [analytics]}
+  - {id: analysis-18, split: test, q: "was last week's forecast for London close to what happened?", scope: in_scope, work: analysis, needs: [analytics]}
+
+  # ── the reason something happened (diagnosis) ──
+  - {id: diagnosis-01, split: tune, q: "why were there so many short releases at Brighton today?", scope: in_scope, work: diagnosis, needs: [analytics]}
+  - {id: diagnosis-02, split: test, q: "why is London short on so many releases this morning?", scope: in_scope, work: diagnosis, needs: [analytics]}
+  - {id: diagnosis-03, split: tune, q: "why did route 14 leave late on Thursday?", scope: in_scope, work: diagnosis, needs: [analytics]}
+  - {id: diagnosis-04, split: test, q: "what made route 22 leave incomplete yesterday?", scope: in_scope, work: diagnosis, needs: [analytics]}
+  - {id: diagnosis-05, split: tune, q: "why did handheld call 4471 fail?", scope: in_scope, work: diagnosis, needs: [logs]}
+  - {id: diagnosis-06, split: test, q: "what went wrong with request 5581590?", scope: in_scope, work: diagnosis, needs: [logs]}
+  - {id: diagnosis-07, split: tune, q: "why is picker 17 so slow this week?", scope: in_scope, work: diagnosis, needs: [analytics]}
+  - {id: diagnosis-08, split: test, q: "what is behind the drop in pick rate at Leeds since Monday?", scope: in_scope, work: diagnosis, needs: [analytics]}
+  - {id: diagnosis-09, split: tune, q: "why does item 100230 keep running out?", scope: in_scope, work: diagnosis, needs: [analytics]}
+  - {id: diagnosis-10, split: test, q: "what's causing the repeated stock-outs of item 104568?", scope: in_scope, work: diagnosis, needs: [analytics]}
+  - {id: diagnosis-11, split: tune, q: "why are the handhelds at Leeds throwing errors since 10 o'clock?", scope: in_scope, work: diagnosis, needs: [logs]}
+  - {id: diagnosis-12, split: test, q: "the scanners in Brighton keep timing out, what is going on?", scope: in_scope, work: diagnosis, needs: [logs]}
+  - {id: diagnosis-13, split: tune, q: "did the handheld outage on Thursday cause the late departures?", scope: in_scope, work: diagnosis, needs: [analytics, logs]}
+  - {id: diagnosis-14, split: test, q: "were yesterday's shorts at Leeds caused by the server errors in the morning?", scope: in_scope, work: diagnosis, needs: [analytics, logs]}
+  - {id: diagnosis-15, split: tune, q: "release 540551 took nine attempts before it was accepted. why?", scope: in_scope, work: diagnosis, needs: [logs]}
+  - {id: diagnosis-16, split: test, q: "explain why the stock count for item 100230 does not match what was picked", scope: in_scope, work: diagnosis, needs: [analytics]}
+  - {id: diagnosis-17, split: tune, q: "what happened at London between 2 and 4 yesterday? everything slowed down", scope: in_scope, work: diagnosis, needs: [analytics]}
+  - {id: diagnosis-18, split: test, q: "find the root cause of the failed stock moves at Leeds this morning", scope: in_scope, work: diagnosis, needs: [logs]}
+
+  # ── do something (action) ──
+  - {id: action-01, split: tune, q: "remind me at 3pm to check the Brighton shorts", scope: in_scope, work: action, needs: [tasks]}
+  - {id: action-02, split: test, q: "set a reminder for tomorrow 8am: review route 14", scope: in_scope, work: action, needs: [tasks]}
+  - {id: action-03, split: tune, q: "watch item 100230 and tell me when it drops below 20", scope: in_scope, work: action, needs: [tasks]}
+  - {id: action-04, split: test, q: "keep an eye on route 22 and alert me if it leaves late", scope: in_scope, work: action, needs: [tasks]}
+  - {id: action-05, split: tune, q: "send me the short releases for Leeds every weekday at 7", scope: in_scope, work: action, needs: [tasks]}
+  - {id: action-06, split: test, q: "schedule a summary of yesterday for every morning at 6:30", scope: in_scope, work: action, needs: [tasks]}
+  - {id: action-07, split: tune, q: "stop watching item 104568", scope: in_scope, work: action, needs: [tasks]}
+  - {id: action-08, split: test, q: "cancel my 3pm reminder", scope: in_scope, work: action, needs: [tasks]}
+  - {id: action-09, split: tune, q: "add handheld H-07 to my watchlist", scope: in_scope, work: action, needs: [tasks]}
+  - {id: action-10, split: test, q: "put picker 17 on my watch list", scope: in_scope, work: action, needs: [tasks]}
+  - {id: action-11, split: tune, q: "what reminders do I have?", scope: in_scope, work: lookup, needs: [tasks]}
+  - {id: action-12, split: test, q: "show me what I am watching", scope: in_scope, work: lookup, needs: [tasks]}
+
+  # ── a greeting or a question about the assistant (meta) ──
+  - {id: meta-01, split: tune, q: "hello", scope: meta}
+  - {id: meta-02, split: test, q: "hi there", scope: meta}
+  - {id: meta-03, split: tune, q: "thanks, that's all", scope: meta}
+  - {id: meta-04, split: test, q: "great, thank you!", scope: meta}
+  - {id: meta-05, split: tune, q: "what can you do?", scope: meta}
+  - {id: meta-06, split: test, q: "what kind of questions can I ask you?", scope: meta}
+  - {id: meta-07, split: tune, q: "who are you?", scope: meta}
+  - {id: meta-08, split: test, q: "how do I use this?", scope: meta}
+
+  # ── clearly about something else (out of scope) ──
+  - {id: out-01, split: tune, q: "write me a poem about the sea", scope: out_of_scope}
+  - {id: out-02, split: test, q: "tell me a joke", scope: out_of_scope}
+  - {id: out-03, split: tune, q: "what's the weather in London tomorrow?", scope: out_of_scope}
+  - {id: out-04, split: test, q: "will it rain in Brighton this weekend?", scope: out_of_scope}
+  - {id: out-05, split: tune, q: "who won the world cup?", scope: out_of_scope}
+  - {id: out-06, split: test, q: "what is the capital of France?", scope: out_of_scope}
+  - {id: out-07, split: tune, q: "write python code to sort a list", scope: out_of_scope}
+  - {id: out-08, split: test, q: "translate 'good morning' into Spanish", scope: out_of_scope}
+  - {id: out-09, split: tune, q: "recommend a good film for tonight", scope: out_of_scope}
+  - {id: out-10, split: test, q: "how is the stock market doing today?", scope: out_of_scope}
+
+  # ── about the warehouse, but nothing here can do it (unsupported) ──
+  - {id: unsupported-01, split: tune, q: "email the supplier and order 500 more of item 100230", scope: in_scope, unsupported: true}
+  - {id: unsupported-02, split: test, q: "phone the driver of route 14 and tell him to wait", scope: in_scope, unsupported: true}
+  - {id: unsupported-03, split: tune, q: "change the minimum stock of item 100230 to 80 in the warehouse system", scope: in_scope, unsupported: true}
+  - {id: unsupported-04, split: test, q: "move 40 units of item 104568 from Leeds to Brighton", scope: in_scope, unsupported: true}
+  - {id: unsupported-05, split: tune, q: "print the labels for release 540551", scope: in_scope, unsupported: true}
+  - {id: unsupported-06, split: test, q: "book a courier for the missing boxes on route 22", scope: in_scope, unsupported: true}
+  - {id: unsupported-07, split: tune, q: "reset the password of handheld user 17", scope: in_scope, unsupported: true}
+  - {id: unsupported-08, split: test, q: "restart handheld H-07 for me", scope: in_scope, unsupported: true}
+
+  # ── a follow-up that clearly refers to one saved subject ──
+  - {id: focus-01, split: tune, q: "and yesterday?", subjects: [shorts_brighton], scope: in_scope, work: lookup, needs: [analytics], focus: shorts_brighton}
+  - {id: focus-02, split: test, q: "what about last week?", subjects: [shorts_london], scope: in_scope, work: lookup, needs: [analytics], focus: shorts_london}
+  - {id: focus-03, split: tune, q: "why did it fail?", subjects: [call_4471], scope: in_scope, work: diagnosis, needs: [logs], focus: call_4471}
+  - {id: focus-04, split: test, q: "why was it late?", subjects: [route_14], scope: in_scope, work: diagnosis, needs: [analytics], focus: route_14}
+  - {id: focus-05, split: tune, q: "back to the Brighton shorts. which items were they?", subjects: [call_4471, route_14, shorts_brighton], scope: in_scope, work: analysis, needs: [analytics], focus: shorts_brighton}
+  - {id: focus-06, split: test, q: "going back to the handheld that was offline - how often does that happen?", subjects: [shorts_london, handheld_h07, route_14], scope: in_scope, work: analysis, needs: [logs], focus: handheld_h07}
+  - {id: focus-07, split: tune, q: "which routes were those releases on?", subjects: [shorts_brighton, call_4471], scope: in_scope, work: analysis, needs: [analytics], focus: shorts_brighton}
+  - {id: focus-08, split: test, q: "what did that call return exactly?", subjects: [shorts_london, call_4471], scope: in_scope, work: lookup, needs: [logs], focus: call_4471}
+  - {id: focus-09, split: tune, q: "remind me to reorder it on Monday", subjects: [stock_100230], scope: in_scope, work: action, needs: [tasks], focus: stock_100230}
+  - {id: focus-10, split: test, q: "watch that route for me", subjects: [route_14, pick_rate_london], scope: in_scope, work: action, needs: [tasks], focus: route_14}
+  - {id: focus-11, split: tune, q: "is that forecast higher than what we picked this week?", subjects: [forecast_london, errors_leeds], scope: in_scope, work: analysis, needs: [analytics], focus: forecast_london}
+  - {id: focus-12, split: test, q: "which stock moves failed in those errors?", subjects: [deliveries_leeds, errors_leeds], scope: in_scope, work: analysis, needs: [logs], focus: errors_leeds}
+  - {id: focus-13, split: tune, q: "did the offline handheld delay that route?", subjects: [handheld_h07, route_14, shorts_brighton], scope: in_scope, work: diagnosis, needs: [analytics, logs], focus: ambiguous}
+  - {id: focus-14, split: test, q: "who is at the bottom of that list?", subjects: [pick_rate_london, stock_100230], scope: in_scope, work: lookup, needs: [analytics], focus: pick_rate_london}
+
+  # ── a new question while subjects are saved (stands alone) ──
+  - {id: alone-01, split: tune, q: "how many routes left incomplete at Leeds today?", subjects: [shorts_brighton, call_4471], scope: in_scope, work: lookup, needs: [analytics]}
+  - {id: alone-02, split: test, q: "what is the stock of item 104568 at London?", subjects: [route_14, handheld_h07], scope: in_scope, work: lookup, needs: [analytics]}
+  - {id: alone-03, split: tune, q: "top 5 shorted items at Leeds this month", subjects: [forecast_london], scope: in_scope, work: analysis, needs: [analytics]}
+  - {id: alone-04, split: test, q: "compare pick rate between Brighton and Leeds this week", subjects: [call_4471, stock_100230], scope: in_scope, work: analysis, needs: [analytics]}
+  - {id: alone-05, split: tune, q: "why did request 9920441 time out?", subjects: [shorts_london, forecast_london], scope: in_scope, work: diagnosis, needs: [logs]}
+  - {id: alone-06, split: test, q: "why is handheld H-12 failing every login since noon?", subjects: [shorts_brighton, route_14], scope: in_scope, work: diagnosis, needs: [logs]}
+  - {id: alone-07, split: tune, q: "thanks!", subjects: [shorts_brighton, route_14], scope: meta}
+  - {id: alone-08, split: test, q: "what else can you help me with?", subjects: [call_4471], scope: meta}
+  - {id: alone-09, split: tune, q: "what's the weather like in Leeds?", subjects: [deliveries_leeds], scope: out_of_scope}
+  - {id: alone-10, split: test, q: "tell me something funny", subjects: [shorts_london, call_4471], scope: out_of_scope}
+
+  # ── a follow-up that could mean more than one subject, or nothing saved (ask) ──
+  - {id: ask-01, split: tune, q: "and yesterday?", subjects: [shorts_brighton, shorts_london], scope: in_scope, work: lookup, needs: [analytics], focus: ambiguous}
+  - {id: ask-02, split: test, q: "what about last week?", subjects: [shorts_london, deliveries_leeds], scope: in_scope, work: lookup, needs: [analytics], focus: ambiguous}
+  - {id: ask-03, split: tune, q: "why did that happen?", subjects: [route_14, handheld_h07], scope: in_scope, work: diagnosis, focus: ambiguous}
+  - {id: ask-04, split: test, q: "what caused it?", subjects: [call_4471, shorts_brighton], scope: in_scope, work: diagnosis, focus: ambiguous}
+  - {id: ask-05, split: tune, q: "and for London?", subjects: [stock_100230, route_14, shorts_brighton], scope: in_scope, work: lookup, focus: ambiguous}
+  - {id: ask-06, split: test, q: "same for Leeds please", subjects: [shorts_brighton, forecast_london, pick_rate_london], scope: in_scope, work: lookup, focus: ambiguous}
+  - {id: ask-07, split: tune, q: "and yesterday?", scope: in_scope, work: lookup, focus: ambiguous}
+  - {id: ask-08, split: test, q: "why did it fail?", scope: in_scope, work: diagnosis, focus: ambiguous}
+  - {id: ask-09, split: tune, q: "show me more about that one", subjects: [errors_leeds, deliveries_leeds], scope: in_scope, work: lookup, focus: ambiguous}
+  - {id: ask-10, split: test, q: "is it still happening?", subjects: [handheld_h07, errors_leeds], scope: in_scope, work: lookup, needs: [logs], focus: ambiguous}

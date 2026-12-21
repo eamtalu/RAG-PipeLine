@@ -27,12 +27,25 @@ def _ollama_arguments(settings: ModelSettings) -> dict[str, Any]:
     }
 
 
+#: Model ids that refuse a request which sets `temperature` ("`temperature` is deprecated for
+#: this model"), checked against Bedrock on 21 December 2026. A new model that refuses it fails
+#: its first call with that message: add its id fragment here.
+FIXED_SAMPLING_MODELS = (
+    "claude-opus-4-7", "claude-opus-4-8", "claude-opus-5", "claude-sonnet-5", "claude-haiku-5",
+    "claude-fable",
+)
+
+
 def _bedrock_arguments(settings: ModelSettings) -> dict[str, Any]:
-    return {
-        "region_name": settings.bedrock_region,
-        "temperature": 0,
-        "max_tokens": settings.max_tokens,
-    }
+    """What a Bedrock chat model is built with: zero temperature wherever the model takes it.
+
+    ("bedrock_converse:qwen.qwen3-32b-v1:0") -> region, max_tokens, temperature 0 ;
+    ("bedrock_converse:eu.anthropic.claude-haiku-5-5") -> region and max_tokens only
+    """
+    arguments = {"region_name": settings.bedrock_region, "max_tokens": settings.max_tokens}
+    if not any(fragment in settings.name for fragment in FIXED_SAMPLING_MODELS):
+        arguments["temperature"] = 0  # a run can be repeated, and a model invents less
+    return arguments
 
 
 def _no_arguments(settings: ModelSettings) -> dict[str, Any]:

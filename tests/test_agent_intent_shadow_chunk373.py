@@ -77,7 +77,7 @@ async def test_in_shadow_the_answer_is_unchanged_and_the_decision_is_traced(monk
     assert (decided["scope"], decided["work"], decided["focus"]) == ("in_scope", "lookup", "standalone")
     assert decided["capabilities"] == ["analytics"]
     assert decided["classifier_model"] == SMALL and decided["mode"] == "shadow"
-    assert decided["thresholds_version"] == "untuned" and decided["instructions_version"] == "1"
+    assert decided["thresholds_version"] == "untuned" and decided["instructions_version"] == "3"
     assert round(decided["scores"]["work"]["lookup"], 6) == 0.82
 
 

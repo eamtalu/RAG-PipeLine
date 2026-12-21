@@ -13,25 +13,35 @@ It lives in `app/agent/intent` and names no agent, no model and no tool.
 
 The model fills in one form, `record_scores`, and nothing else.
 
-| field | meaning | kind |
+| group | options | kind |
 | --- | --- | --- |
-| `scope` | in_scope, meta, out_of_scope | one choice, adds up to 1 |
-| `work` | lookup, analysis, diagnosis, action | one choice, adds up to 1 |
+| `scope` | in_scope, meta, out_of_scope | one choice, adds up to 1 at most |
+| `work` | lookup, analysis, diagnosis, action | one choice, adds up to 1 at most |
 | `capabilities` | analytics, logs, tasks | independent, each 0 to 1 |
-| `focus` | the shortlisted subject ids and `standalone` | one choice, adds up to 1 |
-| `has_reference` | the message points back at something | 0 to 1 |
-| `unsupported` | the message needs something no capability can do | 0 to 1 |
+| `focus` | the shortlisted subject ids and `standalone` | one choice, adds up to 1 at most |
+| `signals` | has_reference, unsupported | independent, each 0 to 1 |
+
+Every group is an object of numbers and never a bare number.
+With the two signals as bare numbers, Claude Haiku 5.5 wrote them as broken text in 9 of 16 replies; as one group, in 0 of 16 (21 December 2026).
 
 `parse_scores` is the only way to get a `ClassifierScores`.
-It refuses a reply with a named reason: `schema` (a field missing or extra), `bad_score` (not a number from 0 to 1, or a choice that does not add up to 1 within 0.05), `unknown_focus` (a subject id that was not offered).
-A choice that is only slightly off 1 is corrected; the independent scores never are.
+It refuses a reply with a named reason: `schema` (a group or an option missing or extra), `bad_score` (not a number from 0 to 1, or a choice with every option at 0), `unknown_focus` (a subject id that was not offered).
+
+A choice may add up to less than 1.
+What is missing is the model's doubt, and doubt is never scaled up into confidence.
+Example: work scored lookup 0.30, analysis 0.20 stays as given, so no kind reaches its threshold and the work is `unknown`.
+Example: "hello" scores every kind of work at 0, which is an honest reply; the scope `meta` decides what happens.
+A choice that adds up to more than 1 is scaled down to 1.
+`scope` must say something, and so must `focus` when subjects were offered; with no subject on offer a focus of 0 is accepted, because there was nothing to choose.
 
 ## The model call (`classifier.py`)
 
-`QuestionClassifier(model).score(question, subjects=..., glossary=..., timeout_seconds=...)` sends the question, the subjects and the glossary inside a `<data>` block and forces the model to call `record_scores`.
+`QuestionClassifier(model).score(question, subjects=..., glossary=..., timeout_seconds=...)` sends the question, the subjects and the glossary inside a `<data>` block and asks the model to call `record_scores`.
+The call is forced where the model allows it.
+A model that cannot be forced (Qwen on Bedrock) is offered the form as its only tool and asked to use it; a reply in prose is then refused as `schema`.
 A reply that is not the form is `schema`, a provider error is `provider_error`, no reply in time is `timeout`.
 The caller hands in the chat model, already behind the gateway's guard, so this module knows nothing about providers or settings.
-`INSTRUCTIONS_VERSION` changes whenever the instructions' meaning changes.
+`INSTRUCTIONS_VERSION` changes whenever the instructions' meaning changes; it is `3` since chunk 375 (the choices may add up to less than 1, the signals are a group, and the instructions say what the assistant cannot do).
 
 ## The decision (`decision.py`)
 
