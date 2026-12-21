@@ -227,6 +227,7 @@ Spend: at most 0.85 USD at 2 and 10 USD per million tokens.
 ## Before routing is switched on: the telemetry coverage check
 
 `scripts/check_telemetry_coverage.py <customer> --days N` is read-only and reads ids, outcomes, model-call purposes and event kinds, never a question or an answer.
+It is run over the window of the development smoke test (`docs/agent-dev-smoke-test.md`), which replaced the shadow observation period (owner, 22 December 2026).
 It passes when every request of the window has a usage event with a known outcome, and every run that called the classifier has its scores, or a recorded classifier failure, on its trace (`app/services/agent_usage/coverage.py`).
 
 - A request is an answered Teams job or anything a trace knows of.
