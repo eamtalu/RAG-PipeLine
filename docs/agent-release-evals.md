@@ -193,3 +193,43 @@ Spend for the golden runs: at most about 8.1 USD, counted with upper-bound price
 
 - The golden questions on every candidate in full, and on a whole route table: the budget covered one full run and two partial ones.
 - The classifier on real conversations: shadow mode on the development server, after focus subjects exist.
+
+## The classifier on the production subject format, 21 December 2026
+
+Since chunk 380 the classifier is offered each earlier subject as a line of fields, not as a sentence.
+The labelled cases now keep both forms of every subject (`subject_fields` in `tests/evals/classifier.yaml`), and `--subject-format fields` measures with the lines production sends.
+
+Claude Haiku 5.5 on Bedrock, 138 cases, `test` split of 69, tuned on the `tune` split:
+
+| | sentences (earlier run, 132 cases) | fields (this run) |
+| --- | --- | --- |
+| classifier failures | 0 | 1 of 69 |
+| under-routed | 0 of 51 | 0 of 54 |
+| over-routed | 19 of 51 | 13 of 54 |
+| missed capability | 0 of 48 | 0 of 50 |
+| focus right | 55 of 55 | 55 of 57 |
+| wrong carryover | 0 of 55 | 0 of 57 |
+| unneeded question | 0 of 55 | 2 of 57 |
+| missed question | 0 of 5 | 0 of 6 |
+| release limits | met | met |
+
+- No follow-up was answered about the wrong subject in either format.
+- With fields the classifier asks "which one?" twice where it need not: "going back to the handheld that was offline" against `search=H-07`, and "what did that call return exactly?" against `reqid=4471`. An extra question, never a wrong answer.
+- The one failure is a reply that did not fit the form; with routing on that is the fixed request to rephrase.
+- The thresholds tuned on this format differ from the earlier ones (`meta` 0.9 instead of 0.8, `lookup` 0.7 instead of 0.9), which is why fewer questions are over-routed. These are the ones to deploy:
+
+```
+AGENT_CLASSIFIER_THRESHOLDS={"bedrock_converse:eu.anthropic.claude-haiku-5-5": {"capability_exclude": 0.3, "focus_margin": 0.3, "focus_min": 0.7, "has_reference": 0.4, "meta": 0.9, "out_of_scope": 0.9, "unsupported": 0.9, "version": "eu.anthropic.claude-haiku-5-5/instructions-3/1", "work": {"action": 0.7, "analysis": 0.5, "diagnosis": 0.5, "lookup": 0.7}}}
+```
+
+Spend: at most 0.85 USD at 2 and 10 USD per million tokens.
+
+## Before routing is switched on: the telemetry coverage check
+
+`scripts/check_telemetry_coverage.py <customer> --days N` is read-only and reads ids, outcomes, model-call purposes and event kinds, never a question or an answer.
+It passes when every request of the window has a usage event with a known outcome, and every run that called the classifier has its scores, or a recorded classifier failure, on its trace (`app/services/agent_usage/coverage.py`).
+
+- A request is an answered Teams job or anything a trace knows of.
+- Two attempts of one request are one request and two runs.
+- An empty window is not called complete: nothing was proven.
+- It names up to 20 ids of each kind that is missing.

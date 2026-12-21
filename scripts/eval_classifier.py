@@ -86,7 +86,7 @@ def report(title: str, summary: dict) -> None:
 
 
 def main(args: argparse.Namespace) -> int:
-    case_set = load_cases(args.cases)
+    case_set = load_cases(args.cases, subject_format=args.subject_format)
     replies_file = Path(args.replies)
     # Step 1: Ask the model, or read what it said last time, so that tuning can be repeated
     # without paying for the same answers again.
@@ -152,6 +152,8 @@ if __name__ == "__main__":
     parser.add_argument("--max-usd", type=float, default=1.0, help="stop asking at this spend")
     parser.add_argument("--price-in", type=float, default=15.0, help="USD per million input tokens")
     parser.add_argument("--price-out", type=float, default=75.0, help="USD per million output tokens")
+    parser.add_argument("--subject-format", choices=("sentences", "fields"), default="sentences",
+                        help="how earlier subjects are shown: 'fields' is what production sends")
     parser.add_argument("--reuse", action="store_true", help="report from the kept replies")
     parser.add_argument("--probe", action="store_true", help="ask one case only")
     parser.add_argument("--show-errors", action="store_true", help="list each wrong test case")
