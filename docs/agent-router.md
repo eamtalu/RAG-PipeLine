@@ -146,3 +146,14 @@ Example: `AGENT_PROMPT_CACHE_MODELS=bedrock_converse:<model>`. The first step of
 Example: the setting is empty. No call carries a mark, and requests are exactly what they were before.
 
 Cache reads and writes are counted and priced apart from fresh input (chunk 379), in the trace, the daily cost table and the usage event.
+
+### Measured on 21 December 2026
+
+`scripts/probe_prompt_cache.py` asks one question of the planted test dataset with the mark off, on (cold) and on again (warm), and prints each call's fresh, cache-read and cache-write input tokens.
+It calls a paid model, so `--max-usd` is required; `--passes` and `--max-steps` bound a run further.
+
+- The fixed front with every tool is 18,328 tokens as the provider counts it (the character count divided by four had said about 13,000).
+- Claude Haiku 5.5 on Bedrock: the first tool-bound step wrote 18,328 tokens, every later step read 18,328, and the next question read them from its first step. The topic gate's call (648 tokens) was never marked.
+- Claude Sonnet 5.5 on Bedrock: one short cold pass, the same write of 18,328 and then a read of 18,328.
+- Input cost of the same four calls on Haiku, at one price for all three passes: off 100%, cold about 54%, warm about 20%. A write costs 1.25 times and a read 0.1 times the input price.
+- Not measured: the direct Anthropic route, and the smaller fronts of a routed run.
