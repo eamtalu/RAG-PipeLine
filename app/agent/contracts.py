@@ -74,6 +74,8 @@ class AgentRequest:
     task: str = "ask.answer"
     #: The model tier the run needs: small | fast | standard | strong. None keeps today's models.
     tier: str | None = None
+    #: The workflow run this run is a step of (chunk 372); None for a person's own question.
+    parent_run_id: str | None = None
 
     def __post_init__(self) -> None:
         # An adapter bug must fail here, before any model is paid for, not as an empty question.
@@ -183,6 +185,7 @@ class ExecutionContext:
     model_candidates: tuple[str, ...] | None = None
     #: The providers and regions this tenant allows; the router skips any other model.
     provider_rules: ProviderRules = ProviderRules()
+    parent_run_id: str | None = None
 
     def seconds_left(self, now: datetime | None = None) -> float:
         """How long the run may still take, never negative.

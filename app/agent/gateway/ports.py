@@ -1,4 +1,4 @@
-"""What the gateway needs from the outside, as roles: the runtime and the three stores."""
+"""What the gateway needs from the outside, as roles: the runtime, the stores and the usage log."""
 
 from __future__ import annotations
 
@@ -36,6 +36,12 @@ class Admission(Protocol):
 
     async def release(self, *, tenant: str, trace_id: str) -> None:
         """Free the run's in-flight slot; a run never admitted is a no-op."""
+        ...
+
+
+class UsageLog(Protocol):
+    async def record(self, row: Mapping[str, Any]) -> None:
+        """Keep one run's usage record (`usage_event_row`); a repeated run id is a no-op."""
         ...
 
 

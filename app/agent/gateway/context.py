@@ -99,4 +99,5 @@ def build_context(
         tier=request.tier,
         model_candidates=routed if is_routed else None,
         provider_rules=rules_for(run_settings.provider_policy, request.tenant),
+        parent_run_id=request.parent_run_id,
     )

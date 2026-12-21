@@ -326,11 +326,12 @@ async def test_the_consumer_adapter_builds_the_request_from_the_job(monkeypatch)
     seen = {}
 
     async def spy(request, *, runtime, prior_turns=(), run_settings=None, trace_store=None,
-              admission=None, usage_store=None, on_event=None):
+              admission=None, usage_store=None, usage_log=None, on_event=None):
         seen.update(request=request, runtime=runtime, prior_turns=prior_turns)
         assert trace_store is not None  # the consumer passes its trace store (step 14)
         assert admission is not None  # and its admission (step 16)
         assert usage_store is not None  # and its usage store (step 19)
+        assert usage_log is not None  # and its usage log (chunk 372)
         return AgentResult(answer="ok", stop_reason="end_turn", model="m")
 
     monkeypatch.setattr(teams_question_steps, "run_request", spy)
@@ -376,11 +377,12 @@ async def test_the_web_adapters_build_a_service_principal_with_the_bound_request
     seen = []
 
     async def spy(request, *, runtime, prior_turns=(), run_settings=None, trace_store=None,
-              admission=None, usage_store=None):
+              admission=None, usage_store=None, usage_log=None):
         seen.append(request)
         assert trace_store is not None  # both endpoints pass the trace store (step 14)
         assert admission is not None  # and the admission (step 16)
         assert usage_store is not None  # and the usage store (step 19)
+        assert usage_log is not None  # and the usage log (chunk 372)
         return AgentResult(answer="ok", stop_reason="end_turn", model="m")
 
     monkeypatch.setattr(agent_api, "run_request", spy)

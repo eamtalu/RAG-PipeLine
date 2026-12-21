@@ -549,6 +549,8 @@ class Settings(BaseSettings):
     teams_audit_retention_days: int = 90
     #: How long a run's trace is kept (chunk 221); it holds the question and the answer.
     agent_trace_retention_days: int = 90
+    # usage records hold no question or answer text; kept for the usage views (chunk 372)
+    agent_usage_retention_days: int = 365
     teams_access_sweep_seconds: float = 60.0
     teams_approval_hours: int = 24
     # The executive Home (step 7d): rewritten every few minutes (it reads four periods for every

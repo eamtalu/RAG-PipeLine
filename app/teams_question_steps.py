@@ -30,6 +30,7 @@ from app.persistence.repositories.teams_repository import TeamsBindingRepository
 from app.services import access, scoped_data
 from app.services.agent_quotas.admission import PostgresAdmission, QuotaLimits
 from app.services.agent_traces.store import PostgresTraceStore
+from app.services.agent_usage.events import PostgresUsageLog
 from app.services.agent_usage.store import PostgresUsageStore
 from app.services.analytics_agent.namespaces import (actions_namespace, analytics_namespace, logs_namespace,
                                                      presentation_namespace)
@@ -64,6 +65,8 @@ ADMISSION = PostgresAdmission(async_session, QuotaLimits.from_settings())
 ROUTER = ModelRouter()
 # Where every run's model calls are summed per tenant and day (usage_daily).
 USAGE = PostgresUsageStore(async_session)
+# Where every run leaves its usage record (agent_usage_events): who, what, outcome, cost.
+USAGE_LOG = PostgresUsageLog(async_session)
 
 
 class TeamsQuestionHandler:
@@ -383,6 +386,7 @@ async def run_agent_traced(job: QuestionJob, history: list[dict],
                             registry=REGISTRY, router=ROUTER)
     result = await run_request(request, runtime=runtime, prior_turns=tuple(history),
                                trace_store=TRACES, admission=ADMISSION, usage_store=USAGE,
+                               usage_log=USAGE_LOG,
                                on_event=progress.on_event if progress is not None else None)
     # Step 3: Mark the answer's entities as watched or not and add the one suggestion the
     # watchlist's rules allow (step 14c); a failure here never costs the answer
