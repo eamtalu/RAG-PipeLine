@@ -32,6 +32,21 @@ subjects:
   request_fields: "site=BRI | the person named: reqid=5581590 | 6 min ago"
   route_fields: "site=BRI | the person named: route=14 | chosen by a tool: day=2026-09-18 | 3 min ago"
 
+# The same subjects as the lines the classifier is really offered since chunk 380 (chunk 397):
+# the site, what the person named, what a tool chose, how long ago. `--subject-format fields`
+# measures with these. Sites are ids here, as in production: BRI, LON, LDS.
+subject_fields:
+  shorts_brighton: "site=BRI | chosen by a tool: day=2026-12-21 where=shortfall<0 | 4 min ago"
+  shorts_london: "site=LON | chosen by a tool: day=2026-12-21 where=shortfall<0 | 7 min ago"
+  call_4471: "site=BRI | the person named: reqid=4471 | 5 min ago"
+  route_14: "site=LON | the person named: route=14 | chosen by a tool: day=2026-12-17 | 6 min ago"
+  stock_100230: "site=BRI | the person named: item_number=100230 | 3 min ago"
+  forecast_london: "site=LON | chosen by a tool: days=7 metric=forecast_lines | 8 min ago"
+  handheld_h07: "site=BRI | the person named: search=H-07 | chosen by a tool: day=2026-12-17 | 10 min ago"
+  pick_rate_london: "site=LON | chosen by a tool: metric=pick_rate group_by=user days=7 | 2 min ago"
+  errors_leeds: "site=LDS | chosen by a tool: status=error day=2026-12-21 | 9 min ago"
+  deliveries_leeds: "site=LDS | chosen by a tool: status=incomplete group_by=route day=2026-12-21 | 5 min ago"
+
 cases:
   # ── one figure (lookup) from the analytics tools ──
   - {id: lookup-01, split: tune, q: "how many short releases in Brighton today?", scope: in_scope, work: lookup, needs: [analytics]}

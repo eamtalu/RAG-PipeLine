@@ -51,22 +51,27 @@ class CaseSet:
         return tuple(case for case in self.cases if case.split == split)
 
 
-def load_cases(path: Path) -> CaseSet:
+SENTENCES, FIELDS = "sentences", "fields"
+
+
+def load_cases(path: Path, *, subject_format: str = SENTENCES) -> CaseSet:
     """The cases of a YAML file, refused with a named reason when malformed.
 
     (tests/evals/classifier.yaml) -> CaseSet(glossary={"sites": (...)}, cases=(EvalCase, ...))
     """
-    return parse_cases(yaml.safe_load(Path(path).read_text()))
+    return parse_cases(yaml.safe_load(Path(path).read_text()), subject_format=subject_format)
 
 
-def parse_cases(raw: Mapping[str, Any]) -> CaseSet:
+def parse_cases(raw: Mapping[str, Any], *, subject_format: str = SENTENCES) -> CaseSet:
     """The cases of a loaded file.
 
     ({"subjects": {"shorts": "..."}, "cases": [{"id": "c1", "subjects": ["shorts"],
     "focus": "shorts", ...}]}) -> the case shows the model subject "s1" and expects focus "s1" ;
-    (a case with split "holdout") -> ValueError naming the case and "split"
+    (a case with split "holdout") -> ValueError naming the case and "split" ;
+    (subject_format "fields") -> each subject is shown as its line of `subject_fields`, the
+    form production sends; a subject with no such line is refused by name
     """
-    library = dict(raw.get("subjects") or {})
+    library = _library(raw, subject_format)
     cases: list[EvalCase] = []
     seen: set[str] = set()
     for entry in raw.get("cases") or ():
@@ -77,6 +82,27 @@ def parse_cases(raw: Mapping[str, Any]) -> CaseSet:
         cases.append(case)
     glossary = {kind: tuple(names) for kind, names in (raw.get("glossary") or {}).items()}
     return CaseSet(glossary=glossary, cases=tuple(cases))
+
+
+def _library(raw: Mapping[str, Any], subject_format: str) -> dict[str, str]:
+    """Subject name to the text the classifier is shown, in the format asked for.
+
+    ("sentences") -> the `subjects` map ; ("fields") -> the `subject_fields` line of every
+    subject, or the subject's own text when that is already a line of fields
+    """
+    sentences = dict(raw.get("subjects") or {})
+    if subject_format == SENTENCES:
+        return sentences
+    if subject_format != FIELDS:
+        raise ValueError(f"subject_format must be {SENTENCES!r} or {FIELDS!r}")
+    fields = dict(raw.get("subject_fields") or {})
+    library = {}
+    for name, sentence in sentences.items():
+        line = fields.get(name) or (sentence if sentence.startswith("site=") else None)
+        if line is None:
+            raise ValueError(f"subject {name!r} has no line in subject_fields")
+        library[name] = line
+    return library
 
 
 def _parse_case(entry: Mapping[str, Any], library: Mapping[str, str]) -> EvalCase:
