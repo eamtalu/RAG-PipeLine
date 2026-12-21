@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 
 from app.agent.contracts import (
@@ -57,6 +58,22 @@ def snapshot_settings() -> RunSettings:
         classifier_mode=classifier_mode_of(settings.agent_classifier_mode),
         classifier_timeout_seconds=float(settings.agent_classifier_timeout_seconds),
         classifier_thresholds=parse_thresholds(settings.agent_classifier_thresholds),
+    )
+
+
+def with_tier(
+    context: ExecutionContext, request: AgentRequest, run_settings: RunSettings
+) -> ExecutionContext:
+    """The same run's context on the tier its plan chose: the tier and the models it may use
+    are set from the planned request, and nothing else of the context changes.
+
+    (a context built before planning, a request planned for "strong") -> the same ids, tenant
+    and deadline, tier "strong", the strong route's models
+    """
+    is_routed = request.tier is not None and request.task in run_settings.routes
+    routed = candidates_for(run_settings.routes, request.task, request.tier, default=())
+    return replace(
+        context, tier=request.tier, model_candidates=routed if is_routed else None
     )
 
 

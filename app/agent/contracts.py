@@ -99,6 +99,9 @@ class AgentRequest:
     #: for this request (chunk 384). In a planned run a tool that needs one the person lacks is
     #: not shown to the model. None = not known: a planned run then shows no tool that needs one
     allowed_permissions: frozenset[str] | None = None
+    #: the tool of the action command the rule layer allowed for this person (chunk 385);
+    #: it makes the work an action whatever the classifier scores, and only that tool is shown
+    command_tool: str | None = None
 
     def __post_init__(self) -> None:
         # An adapter bug must fail here, before any model is paid for, not as an empty question.
@@ -314,6 +317,9 @@ class AgentResult:
     profile_version: str = ""  # hash of the profile file the run used
     code_version: str = ""  # short git hash of the running code
     trace: TraceRecord | None = None  # what the run did, redacted; the gateway stores it
+    #: how the request ended for the usage log when the stop reason alone does not say it
+    #: (chunk 385): "clarified" or "fixed_reply". None = read it from the stop reason
+    outcome: str | None = None
 
     @property
     def status(self) -> Status:

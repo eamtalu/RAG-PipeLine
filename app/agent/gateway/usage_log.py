@@ -31,6 +31,9 @@ def outcome_of(result: AgentResult | None) -> str:
     """
     if result is None:
         return FAILED
+    # a fixed reply says how it ended itself: its stop reason is an ordinary end of turn
+    if result.outcome in OUTCOMES:
+        return result.outcome
     return _OUTCOME_OF_STOP_REASON.get(result.stop_reason, ANSWERED)
 
 

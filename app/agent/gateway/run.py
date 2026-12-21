@@ -22,6 +22,7 @@ from app.agent.gateway.ports import (
     UsageLog,
     UsageStore,
 )
+from app.agent.gateway.routing import route
 from app.agent.gateway.shadow import SHADOW, ShadowClassifier
 from app.agent.gateway.usage_log import usage_event_row
 from app.agent.profiles.version import code_version
@@ -99,7 +100,15 @@ async def run_request(
         )
         try:
             try:
-                result = await runtime.run(context, request, prior_turns, trace=trace)
+                # Step 5b: With the mode on, the classifier and the run plan decide here
+                # whether a fixed reply ends the request or how the runtime answers it; with
+                # the mode off or shadow this changes nothing.
+                routed = await route(classifier, runtime, context, request, prior_turns,
+                                     run_settings, trace, subject_store)
+                context = routed.context
+                result = routed.fixed or await runtime.run(
+                    context, routed.request, routed.prior_turns, trace=trace
+                )
                 result = await _with_shadow_event(observing, trace, result)
             except Exception as exc:
                 await _with_shadow_event(observing, trace, None)

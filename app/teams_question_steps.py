@@ -395,6 +395,7 @@ async def run_agent_traced(job: QuestionJob, history: list[dict],
     # A person in Test reads and writes a separate part of the conversation memory, for the
     # same reason their history holds only test turns: a test subject is never offered in Live.
     test = await view_of_test_data(job)
+    from app.services.ask import slash  # imported here as in before_the_model
     request = AgentRequest(
         request_id=job.job_id, tenant=job.customer_code,
         principal=Principal(tenant=job.customer_code, object_id=job.sender_object_id,
@@ -407,7 +408,10 @@ async def run_agent_traced(job: QuestionJob, history: list[dict],
         trigger=trigger_of(job),
         memory_partition=f"test:{test[1]}" if test is not None else "",
         asked_text=job.question,
-        allowed_permissions=allowed_permissions(record))
+        allowed_permissions=allowed_permissions(record),
+        # The rule layer names the tool of an action command this person may use; with
+        # routing on, the run is then an action and is shown that tool only.
+        command_tool=slash.command_tool(record, job.question))
     # Step 2: Name the profile; it lists its namespaces, and the registry binds their tools.
     runtime = GroundedAgent(job.customer_code, profile=load_profile("analytics"),
                             registry=REGISTRY, router=ROUTER)

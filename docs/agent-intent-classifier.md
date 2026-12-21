@@ -77,3 +77,44 @@ Example: Haiku scores a lookup at 0.7; its tuned lookup threshold is 0.9, so the
 Example: the route falls back to a model with no set of its own; the same 0.7 passes the untuned 0.6 and the work is `lookup`, recorded as `untuned` so the measurement can leave it out.
 `scripts/eval_classifier.py` prints a model's tuned set as the line to put in the environment.
 
+
+## Mode `on`: the classifier's result is used (chunk 385)
+
+`AGENT_CLASSIFIER_MODE` has three values: `off` (the default), `shadow` and `on`.
+With `on` the gateway asks the classifier before anything is answered, and `route` (`app/agent/gateway/routing.py`) turns the result into a run plan (`app/agent/orchestration/run_plan.py`).
+
+| the plan says | what happens | answer model called | usage outcome |
+| --- | --- | --- | --- |
+| decline | the profile's own decline text | no | `declined` |
+| short reply | the fixed greeting | no | `fixed_reply` |
+| cannot yet | the fixed "I can't do that yet" reply | no | `fixed_reply` |
+| ask | "Which of these do you mean?" with the subjects, or a request to rephrase when there is nothing to offer | no | `clarified` |
+| answer, but the permissions took away what was asked for | "You do not have permission to do that." | no | `declined` |
+| answer | the runtime runs with the plan | yes | as before |
+
+The fixed texts are in `app/agent/gateway/replies.py`.
+Every one of these is one usage record, with the classifier's call in it and no answer call.
+
+A classifier that fails (a reply that is not the form, a timeout, no allowed model) is never guessed around: the person is asked to say it again, and no answer model and no tool runs.
+The trace holds a `classifier_failed` event with the reason.
+
+A routed answer differs from today's in four ways.
+
+- Its tools are the planned ones, cut again by the person's permissions (`docs/agent-tool-registry.md`).
+- Its tier is the plan's, so the route table picks the model (`docs/agent-router.md`).
+- It is sent no earlier turn. When the question refers back, it gets the one chosen subject as a data note (`subject_note`), with the person's own words kept apart from a tool's choices, and it fetches every figure again.
+  Example: after three unrelated questions the person writes "and the day before?"; the answer model is sent that question and `The person named: route=14`, and none of the three earlier answers.
+- The topic gate's own model call is not made a second time; the trace lists the gate as skipped.
+
+"You may not do that" is kept apart from "I can't do that yet".
+A request is refused for access only when the permissions took away the very thing it is for: the tool of its command, or every tool that writes when the work is an action.
+A hidden tool the request does not need never refuses it.
+Example: `/create-user Sam` by someone without that permission gets the access refusal, with no answer model called.
+Example: the same person asks "how many short releases today?" and is answered; the user management tools they may not use are simply not shown.
+
+An action command the person may use is named by the rule layer (`slash.command_tool`, `AgentRequest.command_tool`).
+It makes the work an action whatever the model scored, and the run is shown that one tool of the write group.
+Example: `/remind-me check Brighton at 3`, scored as a lookup with a low `tasks` score, still gets `propose_reminder`, and not the schedule or user tools.
+
+Not built yet: the clarification as a card with buttons (the reply is text today), and the reply for a question that names another site than the selected one.
+The mode is never switched on by a deploy; it is a setting the owner changes on a server.
