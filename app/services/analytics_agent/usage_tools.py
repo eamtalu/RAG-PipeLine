@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timedelta, timezone
 import logging
+import re
 from typing import Any, Callable, Mapping
 
 from sqlalchemy import func, select
@@ -25,7 +26,13 @@ MAX_DAYS = 90
 TOP = 10
 #: what stands in for the names when the asker may not see them (chunk 391)
 NAMES_HIDDEN = "Names are shown only to people who may manage users."
+NAMES_NOT_ASKED = "Names are shown only when the person asks who, by name."
 NAMES_VIEWED = "usage.names_viewed"
+#: the words that make a question a request for people's names (chunk 394): "who", "whom",
+#: "whose"; "which people / users / person"; "by name"; "names of"; "top askers"
+_ASKS_WHO = re.compile(
+    r"\b(who|whom|whose)\b|\bwhich\s+(people|person|persons|users?|colleagues?|staff)\b"
+    r"|\bby\s+name\b|\bnames\s+of\b|\btop\s+askers?\b", re.IGNORECASE)
 
 USAGE_TOOLS: list[dict[str, Any]] = [
     {
@@ -62,6 +69,20 @@ def may_read(record: access.AccessRecord | None) -> bool:
     if record is None or not record.is_active:
         return False
     return access.decide(record, "manage_users").is_allowed or access.decide(record, "approve").is_allowed
+
+
+def is_asking_for_names(asked_text: str | None) -> bool:
+    """Whether the person's own message asks who, by name. Code decides this from their words,
+    so that a model that sets the tool's `names` flag wrongly cannot put names in an answer.
+
+    >>> is_asking_for_names("who asked the most this week?")
+    True
+    >>> is_asking_for_names("how many people used the app this week?")
+    False
+    >>> is_asking_for_names(None)
+    False
+    """
+    return bool(asked_text) and _ASKS_WHO.search(asked_text) is not None
 
 
 def may_see_names(record: access.AccessRecord | None) -> bool:
@@ -126,14 +147,17 @@ async def usage_rows(db: AsyncSession, customer_code: str, *, days: int, now: da
 
 async def run_usage_tool(db: AsyncSession, customer_code: str, actor_object_id: str, name: str,
                          args: Mapping[str, Any], *, now: datetime | None = None,
-                         audit_session: Callable[[], Any] | None = None) -> str:
+                         audit_session: Callable[[], Any] | None = None,
+                         asked_text: str | None = None) -> str:
     """Run the usage tool for the asker: the counts as JSON, or the problem. Names are added
     only for someone who manages users, and only after the look was written to the audit log;
     `audit_session` opens the session that write is committed in (the tool's own session may
     be a read-only one).
 
     ("app_usage", {"days": 7}) by anyone who may read usage -> the counts without names ;
-    ({"days": 7, "names": true}) by an admin -> the counts with names, one audit line first ;
+    ({"days": 7, "names": true}, asked_text "who asked the most?") by an admin -> the counts
+    with names, one audit line first ; (the same flag, asked_text "how many ...?" or unknown)
+    -> the counts without names ;
     (the same by an approver who does not manage users) -> the counts without names ;
     (a supervisor) -> problems ; (the audit line cannot be written) -> the counts without names
     """
@@ -148,12 +172,16 @@ async def run_usage_tool(db: AsyncSession, customer_code: str, actor_object_id: 
         days = 7
     now = now or datetime.now(timezone.utc)
     # Counts are the default, also for someone who manages users: a question about how many
-    # must not put names in front of a model. Names need all three: they were asked for, the
-    # asker may manage users, and the look was written to the audit log first.
-    with_names = args.get("names") is True and may_see_names(record) and await _is_audited(
+    # must not put names in front of a model. Names need all four: the model asked for them,
+    # the person's own message asks who (`asked_text`; unknown means no), the asker may manage
+    # users, and the look was written to the audit log first.
+    is_asked = args.get("names") is True and is_asking_for_names(asked_text)
+    with_names = is_asked and may_see_names(record) and await _is_audited(
         db, customer_code, record, days=days, now=now, audit_session=audit_session)
-    return json.dumps(
-        await usage_rows(db, customer_code, days=days, now=now, with_names=with_names), default=str)
+    rows = await usage_rows(db, customer_code, days=days, now=now, with_names=with_names)
+    if args.get("names") is True and not is_asked:
+        rows["names"] = NAMES_NOT_ASKED
+    return json.dumps(rows, default=str)
 
 
 async def _is_audited(db: AsyncSession, customer_code: str, record: access.AccessRecord, *,

@@ -114,7 +114,9 @@ def analytics_namespace(session_factory: SessionFactory = async_session) -> Name
                 # may belong to the read-only database user and is never committed
                 return await usage_tools.run_usage_tool(
                     db, context.tenant, request.principal.object_id, name, args,
-                    audit_session=session_factory)
+                    audit_session=session_factory,
+                    # the person's own words, never the text with the backend's notes added
+                    asked_text=request.asked_text)
             if name in activity_tools.ACTIVITY_TOOL_NAMES:
                 return await activity_tools.run_activity_tool(db, context.tenant, name, args)
             if name in story_tools.STORY_TOOL_NAMES:

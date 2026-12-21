@@ -99,7 +99,8 @@ It used to list the top askers by name to anyone who may manage users or approve
 
 - Anyone who may read usage (manages users, or approves) gets the counts: people active by role, questions per day, how many people asked, actions run.
 - Counts are the default for everyone, also for someone who manages users (chunk 393): a question about how many must not put names in front of a model.
-- Names (the top askers, who acknowledged advisories) need all three: the tool was called with `names: true`, which the model is told to do only when the person explicitly asks who by name; the asker may manage users; and the look was written to the audit log first.
+- Names (the top askers, who acknowledged advisories) need all four: the tool was called with `names: true`; the person's own message asks who, which code checks from their words (`is_asking_for_names`, chunk 394), so a wrong flag from the model returns counts; the asker may manage users; and the look was written to the audit log first.
+- The person's own words are the message as they typed it. Where they are not known to the tool, no name is returned.
 - The audit line is `usage.names_viewed`, written in a session of its own that is committed; the tool's own session may be the read-only database user's.
 - If the audit line cannot be written, no name is shown.
 
