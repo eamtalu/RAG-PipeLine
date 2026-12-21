@@ -42,6 +42,7 @@ from app.agent.evals.grading import gate_misses, grades_for, summarise
 from app.agent.evals.tuning import tune
 from app.agent.intent.classifier import INSTRUCTIONS_VERSION, QuestionClassifier
 from app.agent.intent.decision import Thresholds
+from app.agent.intent.threshold_table import format_thresholds
 from app.agent.router.router import ModelRouter
 from app.agent.runtime.grounded import make_model
 
@@ -126,6 +127,7 @@ def main(args: argparse.Namespace) -> int:
             if wrong:
                 print(f"  {grade.case_id}: {', '.join(wrong)}")
     print("thresholds:", asdict(tuned))
+    print("as a setting:", format_thresholds(args.model, tuned))
     misses = gate_misses(tuned_summary)
     for miss in misses:
         print("LIMIT MISSED", miss)

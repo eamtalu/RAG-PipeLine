@@ -163,6 +163,8 @@ class RunSettings:
     #: off | shadow (chunk 373): in shadow the classifier runs beside the answer and only records
     classifier_mode: str = "off"
     classifier_timeout_seconds: float = 3.0
+    #: classifier model string -> its tuned thresholds (chunk 378); a model not listed is untuned
+    classifier_thresholds: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)

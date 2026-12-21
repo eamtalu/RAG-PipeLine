@@ -66,3 +66,14 @@ In shadow mode every admitted question is scored while today's recipe answers it
 - The tenant's provider rules apply; a classifier model they forbid is never built (`classifier_failed`, `no_model`).
 - Its model call is recorded under the purpose `ask.classify`, so the usage log shows its cost apart from the answer's.
 - Until focus subjects exist (a later chunk) the classifier is given no subjects, so shadow mode measures scope, work and capabilities.
+
+## Thresholds per classifier model (chunk 378)
+
+`AGENT_CLASSIFIER_THRESHOLDS` holds the tuned thresholds as JSON, one set per classifier model string (`app/agent/intent/threshold_table.py`).
+A 0.8 from one model does not mean a 0.8 from another, so the decision uses the set of the model that scored.
+A set is all or nothing: a version, the seven numbers and the four work kinds; anything missing, extra or outside 0 to 1 is refused when the settings are read, with the setting's name.
+A model that is not in the table decides with the untuned defaults, and the event's `thresholds_version` is then `untuned`.
+Example: Haiku scores a lookup at 0.7; its tuned lookup threshold is 0.9, so the work is `unknown` and the strong tier would answer.
+Example: the route falls back to a model with no set of its own; the same 0.7 passes the untuned 0.6 and the work is `lookup`, recorded as `untuned` so the measurement can leave it out.
+`scripts/eval_classifier.py` prints a model's tuned set as the line to put in the environment.
+

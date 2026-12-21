@@ -108,15 +108,20 @@ class ShadowClassifier:
         except Exception:  # noqa: BLE001 - shadow mode must never cost the person their answer
             logger.exception("agent.shadow_classifier_failed trace_id=%s", context.trace_id)
             return CLASSIFIER_FAILED, "error"
-        return INTENT, json.dumps(self._decision(scores, name), sort_keys=True)
+        # Step 3: Decide with the numbers tuned for the model that scored, because a 0.8 from
+        # one model does not mean a 0.8 from another. A model without its own set is untuned.
+        thresholds = run_settings.classifier_thresholds.get(name) or self._thresholds
+        return INTENT, json.dumps(self._decision(scores, name, thresholds), sort_keys=True)
 
-    def _decision(self, scores: ClassifierScores, model_name: str) -> dict[str, Any]:
+    def _decision(
+        self, scores: ClassifierScores, model_name: str, thresholds: Thresholds
+    ) -> dict[str, Any]:
         """What the classifier would have decided, with the versions needed to judge it later.
 
         (lookup 0.82 on analytics) -> {"scope": "in_scope", "work": "lookup", "capabilities":
         ["analytics"], "focus": "standalone", "mode": "shadow", "scores": {...}, ...}
         """
-        intent = decide(scores, self._thresholds)
+        intent = decide(scores, thresholds)
         return {
             "mode": SHADOW,
             "scope": intent.scope,

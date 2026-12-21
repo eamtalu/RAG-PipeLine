@@ -15,6 +15,7 @@ from app.agent.gateway import run_request, snapshot_settings
 from app.agent.gateway.provider_policy import parse_provider_policy
 from app.agent.gateway.routes import parse_routes
 from app.agent.gateway.shadow import ShadowClassifier, classifier_candidates
+from app.agent.intent.threshold_table import parse_thresholds
 from app.agent.router.router import ModelRouter
 from tests.agent_helpers import analytics_runtime, request_for
 from tests.test_agent_intent_chunk373 import _raw
@@ -31,12 +32,14 @@ SMALL = "ollama:small"
 ROUTES = '{"ask.classify": {"small": ["%s"]}}' % SMALL
 
 
-def _settings(mode: str = "shadow", *, routes: str = ROUTES, policy: str = "", timeout: float = 3.0):
+def _settings(mode: str = "shadow", *, routes: str = ROUTES, policy: str = "", timeout: float = 3.0,
+              thresholds: str = ""):
     rs = snapshot_settings()
     return dataclasses.replace(
         rs, model=dataclasses.replace(rs.model, name=PRIMARY, fallback_models=(), gate_model=""),
         routes=parse_routes(routes), provider_policy=parse_provider_policy(policy),
-        classifier_mode=mode, classifier_timeout_seconds=timeout)
+        classifier_mode=mode, classifier_timeout_seconds=timeout,
+        classifier_thresholds=parse_thresholds(thresholds))
 
 
 def _answering() -> ScriptedModel:
