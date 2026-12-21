@@ -26,6 +26,7 @@ from app.api.deps import (
     require_admin,
     tool_registry,
     trace_store,
+    shadow_classifier,
     usage_log,
     usage_store,
 )
@@ -109,6 +110,7 @@ async def ask(
             admission=admission(),
             usage_store=usage_store(),
             usage_log=usage_log(),
+            classifier=shadow_classifier(),
         )
     except Exception as exc:  # noqa: BLE001 - the provider is down or misconfigured
         raise HTTPException(

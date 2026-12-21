@@ -1,0 +1,136 @@
+"""Shadow mode: the classifier scores a question beside the answer and only records.
+
+With the mode `shadow` every admitted question is scored while today's recipe answers it. The
+result is one trace event: what the classifier would have decided, or why it failed. Nothing
+here can change or delay an answer beyond the classifier's own time limit, and nothing raises:
+shadow mode exists to measure the classifier before it is trusted.
+
+The classifier's model comes through the router like any other: its route is the task
+`ask.classify` at tier `small`, the tenant's provider rules apply, and each call is recorded on
+the run's trace under its own purpose.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import replace
+from typing import Any
+
+from app.agent.contracts import AgentRequest, ExecutionContext, RunSettings
+from app.agent.gateway.routes import candidates_for
+from app.agent.intent.classifier import INSTRUCTIONS_VERSION, QuestionClassifier
+from app.agent.intent.decision import Thresholds, decide
+from app.agent.intent.scores import ClassifierFailure, ClassifierScores
+from app.agent.router.policy import ModelNeeds, ModelPolicy
+from app.agent.router.router import ModelRouter
+from app.agent.runtime.grounded import make_model
+from app.agent.runtime.trace import RunTrace
+
+logger = logging.getLogger(__name__)
+
+SETTING = "AGENT_CLASSIFIER_MODE"
+OFF, SHADOW = "off", "shadow"
+MODES = (OFF, SHADOW)
+TASK, TIER = "ask.classify", "small"
+INTENT, CLASSIFIER_FAILED, NO_MODEL = "intent", "classifier_failed", "no_model"
+#: the classifier fills in a form, so its model must call tools; its prompt is small
+NEEDS = ModelPolicy(needs=ModelNeeds(tools=True, context_tokens=4000), gate="primary")
+
+
+def classifier_mode_of(raw: str) -> str:
+    """The mode the setting names, refused with the setting's name when unknown.
+
+    >>> classifier_mode_of(" Shadow "), classifier_mode_of("")
+    ('shadow', 'off')
+    """
+    mode = (raw or OFF).strip().lower()
+    if mode not in MODES:
+        raise ValueError(f"{SETTING} must be one of {list(MODES)}, not {raw!r}")
+    return mode
+
+
+def classifier_candidates(run_settings: RunSettings) -> tuple[str, ...]:
+    """The models the classifier may use, in order: its route, else the gate's or the run's own.
+
+    (a route for ask.classify at small) -> that tier's models, then each stronger tier's ;
+    (no route, a gate model) -> (gate model, primary, fallbacks) ; (neither) -> (primary, ...)
+    """
+    model = run_settings.model
+    own = tuple(dict.fromkeys(m for m in (model.gate_model, model.name, *model.fallback_models) if m))
+    return candidates_for(run_settings.routes, TASK, TIER, default=own)
+
+
+class ShadowClassifier:
+    """Scores one question and returns the trace event; one per process, like the router."""
+
+    def __init__(self, router: ModelRouter, thresholds: Thresholds | None = None):
+        self._router = router
+        self._thresholds = thresholds or Thresholds()
+
+    async def observe(
+        self,
+        context: ExecutionContext,
+        request: AgentRequest,
+        run_settings: RunSettings,
+        trace: RunTrace,
+    ) -> tuple[str, str]:
+        """The event to record for this question: ("intent", the decision as JSON) or
+        ("classifier_failed", the reason). Never raises.
+
+        (a filled-in form) -> ("intent", '{"scope": "in_scope", "work": "lookup", ...}') ;
+        (prose instead of the form) -> ("classifier_failed", "schema") ;
+        (no model the tenant allows) -> ("classifier_failed", "no_model")
+        """
+        try:
+            # Step 1: Pick the classifier's model under the tenant's rules, so that shadow
+            # mode can never send a question to a provider the customer did not allow.
+            name = self._router.pick(
+                NEEDS, context.model, context.resilience,
+                candidates=classifier_candidates(run_settings), rules=context.provider_rules,
+            ).model
+        except ValueError:
+            return CLASSIFIER_FAILED, NO_MODEL
+        model = self._router.guarded(
+            make_model(replace(context.model, name=name)), name,
+            timeout_seconds=context.budgets.call_timeout_seconds, resilience=context.resilience,
+            on_call=lambda **call: trace.record_model_call(**call, purpose=TASK),
+        )
+        try:
+            # Step 2: No subjects and no glossary yet: until focus subjects exist the
+            # classifier is measured on scope, work and capabilities only.
+            scores = await QuestionClassifier(model).score(
+                request.text, subjects=(), glossary={},
+                timeout_seconds=run_settings.classifier_timeout_seconds,
+            )
+        except ClassifierFailure as failure:
+            return CLASSIFIER_FAILED, failure.reason
+        except Exception:  # noqa: BLE001 - shadow mode must never cost the person their answer
+            logger.exception("agent.shadow_classifier_failed trace_id=%s", context.trace_id)
+            return CLASSIFIER_FAILED, "error"
+        return INTENT, json.dumps(self._decision(scores, name), sort_keys=True)
+
+    def _decision(self, scores: ClassifierScores, model_name: str) -> dict[str, Any]:
+        """What the classifier would have decided, with the versions needed to judge it later.
+
+        (lookup 0.82 on analytics) -> {"scope": "in_scope", "work": "lookup", "capabilities":
+        ["analytics"], "focus": "standalone", "mode": "shadow", "scores": {...}, ...}
+        """
+        intent = decide(scores, self._thresholds)
+        return {
+            "mode": SHADOW,
+            "scope": intent.scope,
+            "work": intent.work,
+            "capabilities": sorted(intent.capabilities),
+            "focus": intent.focus,
+            "needs_clarification": intent.needs_clarification,
+            "is_unsupported_candidate": intent.is_unsupported_candidate,
+            "classifier_model": model_name,
+            "thresholds_version": intent.thresholds_version,
+            "instructions_version": INSTRUCTIONS_VERSION,
+            "scores": {
+                "scope": dict(scores.scope), "work": dict(scores.work),
+                "capabilities": dict(scores.capabilities), "focus": dict(scores.focus),
+                "has_reference": scores.has_reference, "unsupported": scores.unsupported,
+            },
+        }

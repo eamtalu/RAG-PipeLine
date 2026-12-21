@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from functools import cache
 
 from app.agent.capabilities.registry import ToolRegistry
+from app.agent.gateway.shadow import ShadowClassifier
 from app.agent.router.router import ModelRouter
 from app.api.service_auth import require_admin_caller
 
@@ -57,6 +58,13 @@ def tool_registry() -> ToolRegistry:
 def model_router() -> ModelRouter:
     """The API process's router: the providers' breakers and bulkheads, shared by every run."""
     return ModelRouter()
+
+
+@cache
+def shadow_classifier() -> ShadowClassifier:
+    """The classifier that, in shadow mode, scores each question beside the answer and only
+    records; it shares the process's router, so it sees the same provider health."""
+    return ShadowClassifier(model_router())
 
 
 @cache

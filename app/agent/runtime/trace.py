@@ -145,8 +145,10 @@ class RunTrace:
         ms: int,
         ok: bool,
         usage: Mapping[str, Any] | None,
+        purpose: str | None = None,
     ) -> None:
         """One provider call as the guard ran it, with the tokens the provider reported.
+        `purpose` says what the call was for when it is not the run's own task (chunk 373).
 
         (provider="ollama", model="ollama:x", ms=120, ok=True, usage={"input_tokens": 10,
         "output_tokens": 3, "input_token_details": {"cache_read": 4}}) -> one record
@@ -164,6 +166,7 @@ class RunTrace:
                 "output_tokens": int(usage.get("output_tokens") or 0),
                 "cached_tokens": int(details.get("cache_read") or 0),
                 "at_ms": self._at_ms(ms),
+                **({"purpose": purpose} if purpose else {}),
             }
         )
         self._emit("model_call", {"provider": provider, "model": model, "ok": bool(ok)})
@@ -205,6 +208,28 @@ class RunTrace:
             "cached_tokens": sum(r["cached_tokens"] for r in rows),
             "by_model": rows,
         }
+
+    def calls_by_purpose(self, default: str) -> list[dict[str, Any]]:
+        """The run's calls summed per provider, model and purpose; a call that names no
+        purpose counts under the run's own (`default`).
+
+        (2 calls on "ollama:x", 1 of them marked "ask.classify", default "ask.answer") ->
+        two rows, one per purpose ; (no calls) -> []
+        """
+        rows: dict[tuple[str, str, str], dict[str, Any]] = {}
+        for call in self.model_calls_made:
+            purpose = call.get("purpose") or default
+            row = rows.setdefault(
+                (call["provider"], call["model"], purpose),
+                {"provider": call["provider"], "model": call["model"], "purpose": purpose,
+                 "calls": 0, "failed_calls": 0, "input_tokens": 0, "output_tokens": 0,
+                 "cached_tokens": 0},
+            )
+            row["calls"] += 1
+            row["failed_calls"] += 0 if call["ok"] else 1
+            for key in ("input_tokens", "output_tokens", "cached_tokens"):
+                row[key] += call[key]
+        return list(rows.values())
 
     def finish(
         self,
