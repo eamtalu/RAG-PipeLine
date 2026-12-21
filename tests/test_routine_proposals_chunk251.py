@@ -533,3 +533,38 @@ async def test_run_now_from_a_site_the_owner_may_not_see_is_refused():
     with pytest.raises(Refused):
         await _run_now("u-sam", task, {"site_id": "LON"}, seen)
     assert seen == []
+
+
+# ==================================================== 7. access removed after the proposal (chunk 398)
+
+async def _propose_to(receiver: str) -> str:
+    await _run("u-adm", "task_propose", {**ROUTINE, "to": [receiver]}, site=None)
+    return str((await _proposals(receiver_object_id=receiver))[0].id)
+
+
+async def test_accepting_after_the_receiver_was_deactivated_is_refused_and_saves_nothing():
+    """Design test 11: proposed while Sam had access, access removed, then Sam presses Accept."""
+    proposal_id = await _propose_to("u-sam")
+    async with async_session() as db:
+        await users.update_user(db, CC, "u-sam", actor=SUPER, now=NOW,
+                                change=users.UserChange(status="deactivated"))
+        await db.commit()
+    with pytest.raises(Refused, match="no active access"):
+        await _run("u-sam", "task_proposal_answer", {"proposal_id": proposal_id, "accept": True},
+                   site=None)
+    assert await _tasks("u-sam") == []
+    assert (await _proposals(receiver_object_id="u-sam"))[0].status == "waiting"
+
+
+async def test_accepting_after_the_receivers_site_was_taken_away_is_refused_and_saves_nothing():
+    """Proposed while Sam held Brighton; Sam is moved to London; Accept on Brighton is refused."""
+    proposal_id = await _propose_to("u-sam")
+    async with async_session() as db:
+        await users.update_user(db, CC, "u-sam", actor=SUPER, now=NOW,
+                                change=users.UserChange(site_ids=("LON",)))
+        await db.commit()
+    with pytest.raises(Refused):
+        await _run("u-sam", "task_proposal_answer",
+                   {"proposal_id": proposal_id, "accept": True, "site_id": "BRI"}, site=None)
+    assert await _tasks("u-sam") == []
+    assert (await _proposals(receiver_object_id="u-sam"))[0].status == "waiting"

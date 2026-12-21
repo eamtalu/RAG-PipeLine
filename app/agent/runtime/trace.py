@@ -88,6 +88,9 @@ class RunTrace:
     tool_calls: list[dict] = field(default_factory=list)
     guards: list[dict] = field(default_factory=list)
     model_calls_made: list[dict] = field(default_factory=list)  # one per call, by the guard
+    #: a tool that proposes or makes a change was called in this run (chunk 398): a provider
+    #: failure or a failed check after that must not run the tool loop a second time
+    has_proposed_write: bool = False
     steps: list[dict] = field(default_factory=list)  # the model's own text between tool calls
     events: list[dict] = field(default_factory=list)  # loop rescue, retry: what the log file had
     finished_at: datetime | None = None  # fixed by the first finish, so a repeat is equal
@@ -123,7 +126,11 @@ class RunTrace:
         ok: bool,
         sensitive_args: bool = False,
         notes: Mapping[str, Any] | None = None,
+        is_write: bool = False,
     ) -> None:
+        # A write tool that ran, whatever it returned, may have proposed or changed something;
+        # the run is then never started again (see `has_proposed_write`).
+        self.has_proposed_write = self.has_proposed_write or is_write
         self.tool_calls.append(
             {
                 "namespace": namespace,

@@ -39,7 +39,13 @@ from app.persistence.models.customer import Customer
 from app.services.agent_traces.store import PostgresTraceStore
 from app.services.logspace_cleanup import purge_logspace
 from app.services.notifications.redact import redact_value
-from tests.agent_helpers import analytics_runtime, context_for, request_for, tool_registry
+from tests.agent_helpers import (
+    AgentWithChosenChecks,
+    analytics_runtime,
+    context_for,
+    request_for,
+    tool_registry,
+)
 from tests.test_agent_profiles_chunk162 import _write
 from tests.test_agent_run_deadline_chunk155 import _hanging
 from tests.test_agent_tool_registry_chunk163 import SpyRunner, _spy_namespace
@@ -75,7 +81,8 @@ def _namespace(runner, **spec_fields) -> Namespace:
 def _custom_runtime(tmp_path, *, model, gate=None, registry=None, **changes) -> GroundedAgent:
     """The analytics profile with some keys changed, on the given registry."""
     profile = read_profile(_write(tmp_path, "custom", **changes))
-    return GroundedAgent(
+    # the tests' own agent: it may leave a platform check out, which production cannot
+    return AgentWithChosenChecks(
         CC, profile=profile, registry=registry or tool_registry(), model=model, gate=gate
     )
 

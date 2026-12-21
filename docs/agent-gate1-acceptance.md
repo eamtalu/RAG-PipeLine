@@ -1,0 +1,64 @@
+# Gate 1 acceptance: the design's tests and the tests that prove them
+
+Gate 1 is Ask routing: the classifier, the context it selects, the tool cut, the clarification card, usage events, the trace viewer and the prompt cache point.
+The design lists twenty tests for it.
+This page says, for each, which real tests prove it, and what is deferred.
+Routing stays off until this list passes and the telemetry coverage check passes on the development server (`docs/agent-release-evals.md`).
+
+Run the whole list with the command at the end of this page.
+
+| # | What must hold | Status | Proven by |
+| --- | --- | --- | --- |
+| 1 | A malformed or late classifier reply: in mode `on` one request to rephrase and no answer model; in shadow only recorded | passes | `test_agent_mode_on_chunk385` (a classifier failure asks once), `test_agent_intent_shadow_chunk373` (failure in shadow, hanging classifier) |
+| 2 | A subject the classifier invents is a classifier failure | passes | `test_agent_classifier_chunk373` (an invented subject is a failure) |
+| 3 | After a person lost a site, its subjects are not offered | passes | `test_agent_subject_memory_chunk381` (after losing Brighton), `test_agent_subject_store_chunk381`, `test_agent_focus_subjects_chunk380` |
+| 4 | Unknown intent widens reading, never writing | passes | `test_agent_run_plan_chunk382` (no capability in doubt offers every read group and never a write group) |
+| 8 | A forbidden provider is never called, on a fallback or in shadow | passes for Gate 1 | `test_agent_provider_policy_chunk372`, `test_agent_intent_shadow_chunk373`. The workflow replay part belongs to Gate 2. |
+| 10 | Text that was read is data, never an instruction | passes for Gate 1 | `test_agent_classifier_chunk373` (sent as data), `test_agent_focus_subjects_chunk380` (the note is marked as data). The MCP part belongs to Gate 2. |
+| 11 | An approval or a delivery after access was removed is refused | passes | `test_routine_proposals_chunk251` (accepting after the receiver was deactivated, after the site was taken away), `test_triggers_chunk306c` (a revoked right skips the post), `test_delivery_checks_chunk298` |
+| 12 | No profile can switch off a platform check | passes | `test_agent_gate1_acceptance_chunk398` (every shipped profile, a profile that leaves one out cannot be run, nothing in the application can shorten the list), `test_agent_safeguard_map_chunk398` (the map in `app/agent/safeguards.py` names real code and real tests; see `docs/agent-safeguards.md`) |
+| 13 | An over-quota request is never classified; a forbidden provider is never reached | passes | `test_agent_intent_shadow_chunk373` (refused by a quota), `test_agent_provider_policy_chunk372` |
+| 14 | Access removed while an answer was prepared: the answer is not sent | passes | `test_agent_gate1_acceptance_chunk398` (not sent to someone who lost access; sent when access holds) |
+| 18 | Arguments a tool's form rejects never reach the tool's code | passes | `test_agent_tool_arguments_chunk398` |
+| 19 | The first classifier failure: one request to rephrase, no context sent to an answer model | passes | `test_agent_mode_on_chunk385`, `test_agent_clarification_card_chunk386` |
+| 21 | Attempts inside one run | passes in part, one part deferred | Fallback, one nudge and at most two drafts: `test_agent_model_router_chunk167`, `test_agent_repeated_question_chunk170`, `test_agent_guards_pipeline_chunk164`. A run that proposed a write is not drafted again: `test_agent_gate1_acceptance_chunk398`. **Deferred:** trying again on a stronger model after a withheld draft. |
+| 22 | A reply to a clarification that is still unclear, or that fails the classifier: a plain request, no second card | passes | `test_agent_clarification_card_chunk386`, `test_agent_gate1_acceptance_chunk398` |
+| 23 | Nothing can serve it: "I can't do that yet"; no permission: the access refusal; an allowed command is the command | passes | `test_agent_mode_on_chunk385`, `test_agent_run_plan_chunk382`, `test_agent_intent_chunk373` |
+| 24 | Tiers only go up; a failure after a proposed write does not start the run again | passes | `test_agent_routes_chunk372`, `test_agent_gate1_acceptance_chunk398` (not run again after a write; a read still uses the fallback) |
+| 25 | Own watch once; own reminder on its usual form; a reminder for someone else waits for their acceptance; a command the role may not use cannot run | passes | `test_watchlist_chunk185`, `test_watchlist_ask_chunk186`, `test_teams_tasks_chunk180`, `test_routine_proposals_chunk251`, `test_agent_mode_on_chunk385`, `test_agent_permitted_tools_chunk384` |
+| 26 | A question about another site gets the reply to switch site; a stale card does nothing | passes | `test_ask_site_mismatch_chunk389`, `test_teams_clarification_button_path_chunk388` |
+| 27 | Usage events hold no text and count replies without a model; the trace viewer reads a run and refuses live data | passes | `test_agent_usage_log_chunk372`, `test_agent_fixed_reply_usage_chunk390`, `test_agent_inspect_run_chunk392`, `test_trace_review_guard_chunk393` |
+| 28 | `app_usage`: counts by default; names only when asked for, by someone who may manage users, after the audit entry | passes | `test_app_usage_names_chunk391` |
+
+## Deferred, and why
+
+- **Trying again on a stronger model after a withheld draft (part of test 21).** When the model cannot back up a figure, the figure is withheld; that is the safe outcome. A retry on a stronger model might recover a useful answer. It is a quality improvement, not a safety fix, and it needs a run to change model half way, which the runtime does not allow today. Decided by the owner on 21 December 2026.
+- **The workflow replay part of test 8 and the MCP part of test 10.** Workflows and MCP servers are Gate 2.
+
+## Known limits of what passes
+
+- Test 14: the check happens after the answer is prepared and before it is sent or kept. An answer that was stored and is posted again after a failed post is sent as stored.
+- Test 18: the check knows exactly the schema keywords the tools use today; a test fails when a tool starts using another one.
+- Test 25: the agent proposes a person's own reminder; a reminder for a colleague is proposed from the screen.
+
+## Running the list
+
+```
+PYTHONPATH=. .venv/bin/python -m pytest -q \
+  tests/test_agent_mode_on_chunk385.py tests/test_agent_intent_shadow_chunk373.py \
+  tests/test_agent_classifier_chunk373.py tests/test_agent_intent_chunk373.py \
+  tests/test_agent_subject_memory_chunk381.py tests/test_agent_subject_store_chunk381.py \
+  tests/test_agent_focus_subjects_chunk380.py tests/test_agent_run_plan_chunk382.py \
+  tests/test_agent_provider_policy_chunk372.py tests/test_agent_routes_chunk372.py \
+  tests/test_routine_proposals_chunk251.py tests/test_triggers_chunk306c.py \
+  tests/test_delivery_checks_chunk298.py tests/test_agent_gate1_acceptance_chunk398.py \
+  tests/test_agent_tool_arguments_chunk398.py tests/test_agent_clarification_card_chunk386.py \
+  tests/test_agent_model_router_chunk167.py tests/test_agent_repeated_question_chunk170.py \
+  tests/test_agent_guards_pipeline_chunk164.py tests/test_watchlist_chunk185.py \
+  tests/test_watchlist_ask_chunk186.py tests/test_teams_tasks_chunk180.py \
+  tests/test_agent_permitted_tools_chunk384.py tests/test_ask_site_mismatch_chunk389.py \
+  tests/test_teams_clarification_button_path_chunk388.py tests/test_agent_usage_log_chunk372.py \
+  tests/test_agent_fixed_reply_usage_chunk390.py tests/test_agent_inspect_run_chunk392.py \
+  tests/test_trace_review_guard_chunk393.py tests/test_app_usage_names_chunk391.py \
+  tests/test_agent_mixed_topic_acceptance_chunk387.py tests/test_agent_safeguard_map_chunk398.py
+```

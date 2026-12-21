@@ -242,6 +242,16 @@ class TeamsQuestionHandler:
             logger.info("Teams job %s refused by access control for %s", job.job_id, job.sender_object_id)
         return refusal
 
+    async def _delivery_refusal(self, job: QuestionJob) -> str | None:
+        """Why a prepared answer may not be sent to this person now, or None when it may.
+
+        The draft checks said the answer is backed by tool results; this says whether it may
+        reach the person at all (safeguard `answer_access`, app/agent/safeguards.py).
+        (Priya still holds Brighton) -> None ; (her access was removed while the answer was
+        prepared) -> the refusal sentence
+        """
+        return await self._access_refusal(job)
+
     async def _answer_question(self, job: QuestionJob, base: dict) -> AnswerPayload:
         """The agent's answer to a question, stamped and recorded as the person will see it.
 
@@ -266,8 +276,15 @@ class TeamsQuestionHandler:
         finally:
             if progress is not None:
                 await progress.finished()
+        # Step 3: Ask the delivery question, apart from whether the draft is right: preparing
+        # an answer takes seconds and the person's access may have been removed meanwhile.
+        # Nothing of a refused answer is sent or kept.
+        refusal = await self._delivery_refusal(job)
+        if refusal is not None:
+            logger.info("Teams job %s: access was removed while the answer was prepared", job.job_id)
+            return AnswerPayload(**base, status="error", answer=refusal)
         answer = (result.get("answer") or "").strip() or "I could not find anything to say about that."
-        # Step 3: Stamp the answer with its times and the figures' freshness, so that the page
+        # Step 4: Stamp the answer with its times and the figures' freshness, so that the page
         # can say when it was asked, answered, and how settled the numbers are.
         space = test[0] if test is not None else job.customer_code
         fresh = await read_freshness(space)
@@ -280,7 +297,7 @@ class TeamsQuestionHandler:
                                 data_as_of=fresh.get("data_as_of"),
                                 provisional=bool(fresh.get("provisional", False)),
                                 test_label=test[1] if test is not None else None)
-        # Step 4: Record the exchange as posted, so that the agent's memory and the history
+        # Step 5: Record the exchange as posted, so that the agent's memory and the history
         # hold the same answer the person saw.
         await record_exchange(job, payload)
         return payload

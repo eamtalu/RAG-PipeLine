@@ -45,6 +45,8 @@ from app.agent.runtime.pipeline import (  # noqa: F401 - looks_fabricated kept i
     Draft,
     build_pipeline,
     looks_fabricated,
+    PLATFORM_GUARDS,
+    missing_guards,
     unknown_guards,
 )
 from app.agent.runtime.trace import RunTrace
@@ -260,7 +262,12 @@ class GroundedAgent:
     returned, after one retry), "timeout" (the deadline passed), "max_iterations".
 
     Read the methods in this order: `run` -> `_attempts` -> `_run` -> `_draft`.
+
+    `required_guards` are the platform checks no profile may leave out. No setting and no
+    profile changes them; only the tests' own subclass runs with fewer, to test one check alone.
     """
+
+    required_guards: tuple[str, ...] = PLATFORM_GUARDS
 
     MANIPULATION_PREFIX = MANIPULATION_PREFIX
     #: the answer when the run reaches its deadline; the slot is freed and the person can retry
@@ -290,6 +297,12 @@ class GroundedAgent:
         bad = unknown_guards(profile.guards)
         if bad:
             raise ValueError(f"profile {profile.name!r} names guards that do not exist: {bad}")
+        # Step 3: Refuse a profile that leaves a platform check out, so that no agent can be
+        # run without one; a profile orders the checks and may add to them, nothing more.
+        left_out = missing_guards(profile.guards, self.required_guards)
+        if left_out:
+            raise ValueError(f"profile {profile.name!r} leaves out platform check(s) {left_out}; "
+                             "a profile cannot switch one off")
         self.customer_code = customer_code  # every tool is hard-scoped to this tenant
         self.profile = profile
         self.registry = registry
@@ -405,6 +418,11 @@ class GroundedAgent:
                 # switching providers inside a run would mix tool-call ids; only with time left.
                 if i == len(candidates) - 1 or context.seconds_left() <= 0:
                     raise
+                # Step 4: Never start again once a write was proposed, otherwise the person
+                # is shown the same form twice, or a watch is added twice.
+                if trace.has_proposed_write:
+                    trace.record_event("no_restart_after_write", type(exc).__name__)
+                    raise
                 logger.warning("agent.fallback from=%s to=%s error=%s: %s", name,
                                candidates[i + 1], type(exc).__name__, str(exc)[:200])
         raise AssertionError("unreachable: every candidate returned or raised")
@@ -464,7 +482,10 @@ class GroundedAgent:
         draft = await self._draft(graph, prior + [HumanMessage(content=asked)], question,
                                   max_iterations=max_iterations, tools=tools, trace=trace,
                                   pipeline=pipeline)
-        if draft["problem"]:
+        # A draft that already proposed a write is not drafted again: the second pass would
+        # run the tool loop, and so the proposal, a second time. Its unbacked figures are
+        # still withheld below.
+        if draft["problem"] and not trace.has_proposed_write:
             retries = 1
             trace.record_event("retry", draft["problem"])
             nudge = (self.profile.ungrounded_nudge.format(figures=", ".join(draft["ungrounded"]))

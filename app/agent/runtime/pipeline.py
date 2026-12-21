@@ -1,8 +1,10 @@
 """The guards as a pipeline the profile picks from, by name and in order (step 14).
 
-Two stages. A pre-guard looks at the question and the earlier turns before any model call and may
-decline the run; a post-guard looks at a draft and may report a problem the runtime answers with
-one nudged retry, then a withheld answer. The first decline or problem of a stage wins and the
+Two of the platform's stages run here (the map is app/agent/safeguards.py). An input check, a
+"pre" guard, looks at the question and the earlier turns before any model call and may decline
+the run; a draft check, a "post" guard, looks at a draft and may report a problem the runtime
+answers with one nudged retry, then a withheld answer. A draft check says whether an answer is
+backed; whether it may be sent is the delivery stage's question, at the channel. The first decline or problem of a stage wins and the
 later guards of that stage do not run, which is what the runtime did when the guards were
 hard-wired. Every verdict is recorded on the run's trace with its stage and timing.
 
@@ -22,6 +24,7 @@ from app.agent.presentation import evidence
 from app.agent.profiles import Profile
 from app.agent.runtime.guards import OUT_OF_SCOPE, TopicGate, looks_like_manipulation
 from app.agent.runtime.trace import RunTrace
+from app.agent.safeguards import SAFEGUARDS
 
 GUARD_NAMES = ("manipulation", "topic_gate", "fabrication", "ungrounded")
 PRE_GUARDS = frozenset({"manipulation", "topic_gate"})
@@ -239,6 +242,22 @@ def unknown_guards(names: Sequence[str]) -> list[str]:
     ['nope']
     """
     return [n for n in names if n not in GUARD_NAMES]
+
+
+#: the input and draft checks the platform owns, from the map in app/agent/safeguards.py: a
+#: profile lists them to order them and cannot leave one out (chunk 398)
+PLATFORM_GUARDS = tuple(s.name for s in SAFEGUARDS if s.is_listed_by_profile)
+
+
+def missing_guards(names: Sequence[str], required: Sequence[str] = PLATFORM_GUARDS) -> list[str]:
+    """The platform checks a list of guard names leaves out.
+
+    >>> missing_guards(["manipulation", "fabrication"])
+    ['topic_gate', 'ungrounded']
+    >>> missing_guards(GUARD_NAMES)
+    []
+    """
+    return [n for n in required if n not in names]
 
 
 @dataclass(frozen=True, slots=True)
