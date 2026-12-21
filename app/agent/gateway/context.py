@@ -37,6 +37,7 @@ def snapshot_settings() -> RunSettings:
                 m.strip() for m in settings.analytics_agent_fallback_models.split(",") if m.strip()
             ),
             gate_model=settings.analytics_agent_gate_model.strip(),
+            anthropic_workspace_id=settings.anthropic_workspace_id.strip(),
         ),
         budgets=RunBudgets(
             max_iterations=settings.analytics_agent_max_iterations,

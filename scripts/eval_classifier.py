@@ -13,6 +13,8 @@ model accepts the forced form before a whole run is paid for.
 
 The spend limit uses the prices given on the command line; give the model's real prices, or
 leave the defaults, which are set high on purpose so an unknown price cannot overspend.
+A direct Anthropic model ("anthropic:<id>") reads ANTHROPIC_API_KEY and, when the key is not
+tied to one workspace, ANTHROPIC_WORKSPACE_ID from the environment.
 Exit code 1 when a release limit is missed.
 """
 
@@ -20,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import statistics
 import sys
 from dataclasses import asdict
@@ -58,6 +61,7 @@ async def collect(args: argparse.Namespace, case_set: CaseSet, meter: SpendMeter
     settings = ModelSettings(
         name=args.model, ollama_base_url=args.ollama_base_url, think=False,
         context_tokens=4000, bedrock_region=args.region, max_tokens=600,
+        anthropic_workspace_id=os.environ.get("ANTHROPIC_WORKSPACE_ID", ""),
     )
     model = ModelRouter().guarded(
         make_model(settings), args.model, timeout_seconds=args.timeout,

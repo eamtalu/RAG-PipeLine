@@ -96,6 +96,9 @@ class ModelSettings:
     max_tokens: int
     fallback_models: tuple[str, ...] = ()  # tried in order when the pinned provider fails
     gate_model: str = ""  # a cheaper model for the topic gate; empty = the pinned model
+    #: the Console workspace a direct Anthropic call is billed to; a key that is not tied to
+    #: one workspace is refused without it (chunk 377)
+    anthropic_workspace_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)

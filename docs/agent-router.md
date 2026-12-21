@@ -115,3 +115,16 @@ Example: the model repeats that value in the arguments of its next tool request;
 Image and file blocks are passed on untouched, because a text rule could only damage binary data.
 The caller's messages are never changed, and a message with nothing to replace is passed on as the same object.
 The rule is not a setting and not a guard a profile can list, for the same reason as the redaction of tool results in `docs/agent-guards-and-traces.md`.
+
+## The direct Anthropic route (chunk 377)
+
+A model string `anthropic:<model id>` calls Anthropic's own API instead of Bedrock.
+It needs the package `langchain-anthropic` (in `requirements.txt`) and the key in `ANTHROPIC_API_KEY`, which the client reads from the environment.
+A key that is not tied to one Console workspace is refused unless the call names the workspace; set `ANTHROPIC_WORKSPACE_ID` and the adapter sends it as the `anthropic-workspace-id` header.
+The route's region is `global`, so a tenant whose provider rule lists only `bedrock`, or only an AWS region, never reaches it.
+Example: with `AGENT_PROVIDER_POLICY={"*": {"providers": ["bedrock"]}}` a route that lists `anthropic:claude-haiku-5-5` first and a Bedrock model second answers from the Bedrock model.
+Example: with the policy empty, as on a development machine, the direct model answers.
+
+Checked on 21 December 2026 with one invented classifier question: `anthropic:claude-haiku-5-5` filled in the form (1,744 input and 256 output tokens, 1.4 seconds).
+`anthropic:claude-opus-5-5` refuses a forced tool choice ("tool_choice: type tool and any are not supported for this model"), at the call and not when the tools are bound, so it cannot be the classifier; this does not affect answering, where no tool is forced.
+Only invented data may be sent on this route until a customer has agreed to the provider.
