@@ -59,10 +59,12 @@ def test_a_tool_that_names_no_permission_is_always_shown():
     assert "aggregate_releases" in _names(_bound(frozenset()))
 
 
-def test_when_the_permissions_are_not_known_nothing_is_cut_and_the_tool_itself_decides():
-    # a service caller, or a channel that has not been taught yet: as before
+def test_a_planned_run_without_known_permissions_shows_no_tool_that_needs_one():
+    # the caller's permissions are missing: a planned run fails closed, so a restricted tool
+    # never reaches the model on the strength of "we could not tell"
     bound = _bound(None)
-    assert len(bound.tools) == 4 and bound.withheld == ()
+    assert _names(bound) == ["aggregate_releases", "watch_now"]
+    assert bound.withheld == ("propose_reminder", "propose_create_user")
 
 
 def test_a_run_without_a_plan_is_bound_as_it_always_was_whatever_the_permissions():

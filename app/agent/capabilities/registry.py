@@ -169,11 +169,12 @@ class ToolRegistry:
         # name is kept: the run can then say "you may not do that" instead of pretending the
         # tool does not exist. The check inside each tool stays the real boundary.
         # Only a planned run is cut: with routing off there is no plan, and a run is bound
-        # exactly as it always was.
-        allowed = request.allowed_permissions if plan is not None else None
+        # exactly as it always was. A planned run whose caller's permissions are not known
+        # fails closed: it is shown no tool that needs a permission.
+        allowed = request.allowed_permissions or frozenset()
         specs = tuple(
             spec for spec in planned
-            if allowed is None or spec.needs is None or spec.needs in allowed
+            if plan is None or spec.needs is None or spec.needs in allowed
         )
         withheld = tuple(spec.name for spec in planned if spec not in specs)
         # The first namespace that can describe its records does, before any model call, so a

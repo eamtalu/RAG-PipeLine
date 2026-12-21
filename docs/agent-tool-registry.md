@@ -49,3 +49,21 @@ Tests compose one over a spy session factory with `tests/agent_helpers.py` `tool
 ## What later steps add
 
 Per-tenant enabled sources and health filtering of the offered set, confirmation before a side-effecting tool, the query connectors as new namespaces, and the dotted split of `analytics`.
+
+## The planned tools of a run (chunks 383 and 384)
+
+The orchestrator proposes groups of tools; the registry decides the exact tools a model is shown.
+A request may carry a `ToolPlan(groups, command_tool)` (`AgentRequest.tool_plan`); without one, a run is bound to every tool of its profile, exactly as before.
+
+`ToolRegistry.bind` applies three cuts, in this order, and each can only take tools away.
+
+1. The profile. A plan can never add a group the agent's profile does not list.
+2. The plan. Only the planned groups are bound, and the group that owns an allowed command's tool is cut down to that one tool.
+   Example: `/remind-me` is shown `propose_reminder` and no other tool that writes, even when the classifier scored the message as a lookup.
+3. The person's permissions. A tool may name the permission it needs (`ToolSpec.needs`, for the action tools taken from the action registry), and the channel puts the person's current permissions on the request (`AgentRequest.allowed_permissions`).
+   A planned tool whose permission the person lacks is not bound, and its name is kept in `ToolSet.withheld`, so the gateway can answer "you may not do that" and not "nothing can do that".
+   Example: a picker who may only ask is shown the reminder tool; `propose_create_user` is withheld.
+
+A planned run whose caller's permissions are not known fails closed: it is shown no tool that needs a permission.
+The permission cut applies to planned runs only; with routing off there is no plan and nothing is hidden.
+The check inside each tool is unchanged and stays the real boundary: hiding a tool is the first line, not the only one.
