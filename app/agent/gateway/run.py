@@ -25,7 +25,7 @@ from app.agent.gateway.ports import (
 )
 from app.agent.gateway.routing import route
 from app.agent.gateway.shadow import SHADOW, ShadowClassifier
-from app.agent.gateway.usage_log import usage_event_row
+from app.agent.gateway.usage_log import FIXED_REPLY, usage_event_row
 from app.agent.profiles.version import code_version
 from app.agent.router.failures import classify
 from app.agent.runtime.trace import RunTrace, error_record
@@ -162,6 +162,30 @@ async def run_request(
         # so that the next question of the conversation can refer back to it.
         await remember_subject(subject_store, context, request, result)
     return result
+
+
+async def count_fixed_reply(
+    request: AgentRequest,
+    *,
+    usage_log: UsageLog | None,
+    run_settings: RunSettings | None = None,
+) -> None:
+    """Count a request a channel answered by a rule, before any model and outside a run:
+    one usage record with the outcome "fixed_reply" and no model call. Never raises.
+
+    (the request behind "what can I ask you?") -> one record: who, where, fixed_reply, no call ;
+    (no log, or a log that fails) -> nothing, the reply is not affected
+    """
+    if usage_log is None:
+        return
+    run_settings = run_settings or snapshot_settings()
+    context = build_context(request, run_settings)
+    result = AgentResult(
+        answer="", stop_reason="end_turn", model="", request_id=context.request_id,
+        trace_id=context.trace_id, outcome=FIXED_REPLY,
+    )
+    await _record_usage(usage_log, context, request, RunTrace(), run_settings,
+                        result=result, started=time.monotonic())
 
 
 async def _admit(admission: Admission, context: ExecutionContext) -> tuple[str | None, bool]:
