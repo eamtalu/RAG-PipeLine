@@ -183,7 +183,10 @@ def actions_namespace(enabled: bool, session_factory: SessionFactory = async_ses
     }
     specs = (
         # the watch tools belong to no listed action; like every Ask action they need "ask"
-        tuple(replace(ToolSpec.from_dict("actions", s), needs=needs.get(s["name"], "ask"))
+        # every action tool proposes or makes a change, so a run that called one is never
+        # started again (chunk 398)
+        tuple(replace(ToolSpec.from_dict("actions", s), needs=needs.get(s["name"], "ask"),
+                      cost_class="write")
               for s in action_tools.ACTION_TOOLS)
         if enabled else ()
     )

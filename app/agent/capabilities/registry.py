@@ -302,6 +302,7 @@ class ToolRegistry:
                             ok=ok,
                             sensitive_args=spec.sensitive_args,
                             notes=notes,
+                            is_write=spec.cost_class == "write",
                         )
 
         return run
