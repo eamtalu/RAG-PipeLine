@@ -64,7 +64,7 @@ Priya may ask about stock in Brighton; she may not create users (`manage_users`)
 | `approval_at_change` | tool_call | the change itself | when a confirmed form or an Approve arrives | `app/services/access/admin_commands.py` `run` | `test_a_form_changes_nothing_and_the_confirmation_checks_the_permission_again` |
 | `fabrication` | draft | facts | every draft | `app/agent/runtime/pipeline.py` `FabricationGuard` | `test_figures_with_no_successful_data_call_are_withheld` |
 | `ungrounded` | draft | facts | every draft | `app/agent/runtime/pipeline.py` `UngroundedGuard` | `test_a_figure_no_tool_returned_is_withheld_by_name` |
-| `answer_access` | delivery | access when the answer is sent | fresh Teams answers, after preparing, before sending or keeping | `app/teams_question_steps.py` `TeamsQuestionHandler._delivery_refusal` | `test_an_answer_is_not_sent_to_someone_who_lost_access_while_it_was_prepared` |
+| `answer_access` | delivery | access when the answer is sent: Ask, company and every site it was built within | fresh Teams answers, after preparing, before sending or keeping | `app/teams_question_steps.py` `TeamsQuestionHandler._delivery_refusal` | `test_losing_one_contributing_site_blocks_the_send_while_ask_still_works` |
 | `scheduled_result_scope` | delivery | access when a routine's result is sent | every scheduled result | `app/services/tasks/delivery.py` `check_scope` | `test_a_result_is_not_delivered_once_its_owner_lost_part_of_the_scope` |
 
 ## Draft is not delivery
@@ -73,11 +73,18 @@ The draft checks ask: are the figures in this answer backed by evidence?
 The delivery checks ask: is the recipient still allowed to see this answer?
 An answer can pass the first and fail the second.
 
-What `answer_access` verifies, exactly: the person has an active record and Ask permission at the selected site, at the moment the answer is ready.
-What it does not verify:
+What `answer_access` verifies, exactly, when a fresh answer is ready and before it is sent or kept:
 
-- **The answer's data scope.** It does not compare the sites and company the answer actually read with the person's access now. Example: Priya asks with a view of more than one site while she holds Brighton and London, and the answer reads both; London is taken from her while it is prepared; the check looks at her Ask permission for the selected view, not at the sites the answer read, so the London figures can still be sent. The same holds for a change of the company in use. This is an open gap, tracked separately. Scheduled results do compare their scope (`scheduled_result_scope`).
-- **A replayed answer (accepted for Gate 1).** An answer that passed the fresh check, was stored, and failed its first send is sent as stored when the message is retried, even if access changed in between. Owner's decision, 21 December 2026; the retry check is tracked separately. It does not let a new request through after access was removed: a new request meets `ask_access` again.
+- the person still has an active record and Ask permission at the selected view;
+- the company the answer was built within is still the company in use;
+- every site the answer was built within is still one of the person's sites (`built_for` and `scope_lost` in `app/teams_question_steps.py`).
+
+Example: Priya asks with no single site selected while she holds Brighton and London, so the answer is built within both. London is taken from her while it is prepared. Ask still works for her, but the answer is not sent and not kept, and she is told her access changed (`test_losing_one_contributing_site_blocks_the_send_while_ask_still_works`).
+Example: the same with London still hers: the answer is sent.
+
+"Built within" is the scope the run could read: an answer that only read Brighton, in a view of Brighton and London, is also stopped when London is lost. That errs on the side of not sending.
+
+What it does not cover, accepted for Gate 1: an answer that passed this check, was stored, and failed its first send is sent as stored when the message is retried, even if access changed in between (owner's decision, 21 December 2026; the retry check is tracked separately). It does not let a new request through after access was removed: a new request meets `ask_access` again.
 
 ## What a profile may and may not do
 

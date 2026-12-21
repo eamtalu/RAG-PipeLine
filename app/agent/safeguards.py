@@ -169,12 +169,12 @@ SAFEGUARDS: tuple[Safeguard, ...] = (
         "answer_access", DELIVERY,
         "access: a fresh answer is not sent to someone who lost access while it was prepared",
         "a fresh Teams answer, after it is prepared and before it is sent or kept. Verifies an "
-        "active record and Ask permission at the selected site. Does not verify that every "
-        "site and company the answer read is still held. Not run for an answer replayed from "
-        "the run ledger after a failed post (accepted for Gate 1)",
+        "active record, Ask permission at the selected view, and that the company and every "
+        "site the answer was built within are still the person's. Not run for an answer "
+        "replayed from the run ledger after a failed first send (accepted for Gate 1)",
         "app.teams_question_steps:TeamsQuestionHandler._delivery_refusal",
-        "tests/test_agent_gate1_acceptance_chunk398.py::"
-        "test_an_answer_is_not_sent_to_someone_who_lost_access_while_it_was_prepared"),
+        "tests/test_answer_delivery_scope_chunk400.py::"
+        "test_losing_one_contributing_site_blocks_the_send_while_ask_still_works"),
     Safeguard(
         "scheduled_result_scope", DELIVERY,
         "access: a routine's result is not delivered once its owner lost part of its scope",
