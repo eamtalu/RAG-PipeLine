@@ -1,0 +1,111 @@
+"""The run plan: what happens to a message once the classifier has said what it is.
+
+`plan_run` reads an `IntentResult` and writes a `RunSpec`: the outcome, and for an answer the
+agent, the tier and the tool groups. It is plain code with no model, no setting and no clock,
+so the same result always gives the same plan and every rule can be tested alone.
+
+The rules that keep it safe:
+- Doubt may widen what can be read. It never offers a tool that writes.
+- Write tools are offered only to the Actions agent, for work that is an action.
+- The plan names groups of tools. Which tools a person may really use is still decided by
+  their access when the tools are bound; a plan never grants anything.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from app.agent.gateway.routes import TIERS
+from app.agent.intent.decision import IN_SCOPE, META, OUT_OF_SCOPE, STANDALONE, IntentResult
+from app.agent.orchestration.tiers import tier_for_work, tier_rank
+
+#: what is done with the message
+ANSWER, DECLINE, SHORT_REPLY, ASK, CANNOT_YET = "answer", "decline", "short_reply", "ask", "cannot_yet"
+#: the two agents of the Ask path
+ANALYST, ACTIONS = "analyst", "actions"
+
+#: capability -> the tool group (registry namespace) that serves it
+READ_GROUPS = {"analytics": "analytics", "logs": "logs"}
+WRITE_GROUP = "actions"  # reminders, schedules, watches: the capability "tasks"
+DRAWING_GROUP = "presentation"
+#: the least tier each agent runs on; a plan is raised to it, never lowered
+MINIMUM_TIER = {ANALYST: "fast", ACTIONS: "standard"}
+SHORT_REPLY_TIER = "small"
+
+
+@dataclass(frozen=True, slots=True)
+class RunSpec:
+    """The plan for one message. For any outcome but `answer` there is no agent, no tier worth
+    a tool and no tool group: nothing can be read or written."""
+
+    outcome: str  # answer | decline | short_reply | ask | cannot_yet
+    agent: str | None = None
+    tier: str | None = None
+    tool_groups: frozenset[str] = frozenset()
+    #: the earlier subject the answer carries, or None when the question stands alone
+    focus: str | None = None
+    #: the subjects to offer when the outcome is `ask`; empty = ask to rephrase
+    clarify_options: tuple[str, ...] = ()
+
+
+def plan_run(intent: IntentResult, *, is_presentation_on: bool) -> RunSpec:
+    """The plan for a classified message.
+
+    (lookup on analytics) -> answer by the Analyst on the fast tier with the analytics tools ;
+    (out of scope) -> decline ; (a greeting) -> short reply, no tools ;
+    (two subjects too close) -> ask, offering both ;
+    (work "action" with tasks) -> answer by the Actions agent, its write tools offered
+    """
+    # Step 1: Stop first for what is not a warehouse question, because nothing after this
+    # point should run for a message that is off topic or only a greeting.
+    if intent.scope == OUT_OF_SCOPE:
+        return RunSpec(outcome=DECLINE)
+    if intent.scope == META:
+        return RunSpec(outcome=SHORT_REPLY, tier=SHORT_REPLY_TIER)
+    assert intent.scope == IN_SCOPE, intent.scope
+    # Step 2: Say "cannot do that yet" before asking anything, otherwise a person would be
+    # asked which subject they mean for a request that no tool can serve either way.
+    # A command the person is allowed to use names its own tool, so it is never refused here.
+    if intent.is_unsupported_candidate and intent.work_override is None:
+        return RunSpec(outcome=CANNOT_YET)
+    if intent.needs_clarification:
+        return RunSpec(outcome=ASK, clarify_options=intent.clarify_options)
+    # Step 3: Pick the agent from the work alone. Only work that is an action gets the agent
+    # that may write; unknown work goes to the Analyst, which can only read.
+    agent = ACTIONS if intent.work == "action" else ANALYST
+    return RunSpec(
+        outcome=ANSWER,
+        agent=agent,
+        tier=_tier(intent.work, agent),
+        tool_groups=_tool_groups(intent, agent, is_presentation_on=is_presentation_on),
+        focus=None if intent.focus == STANDALONE else intent.focus,
+    )
+
+
+def _tier(work: str, agent: str) -> str:
+    """The tier the work needs, raised to the agent's minimum.
+
+    ("lookup", "analyst") -> "fast" ; ("unknown", "analyst") -> "strong" ;
+    ("action", "actions") -> "standard"
+    """
+    return TIERS[max(tier_rank(tier_for_work(work)), tier_rank(MINIMUM_TIER[agent]))]
+
+
+def _tool_groups(intent: IntentResult, agent: str, *, is_presentation_on: bool) -> frozenset[str]:
+    """The groups of tools the agent is offered.
+
+    (analyst, {analytics, logs}) -> both ; (analyst, nothing clearly wanted) -> every read
+    group ; (analyst, {tasks}) -> every read group, no write group ;
+    (actions, {analytics, tasks}) -> analytics and actions ; drawing on -> plus presentation
+    """
+    wanted = {group for capability, group in READ_GROUPS.items() if capability in intent.capabilities}
+    if agent == ACTIONS:
+        # an action keeps its own tools whatever the model scored; it reads only what it asked for
+        groups = wanted | {WRITE_GROUP}
+    else:
+        # Doubt widens reading: when no read group is clearly wanted, all of them stay offered.
+        groups = wanted or set(READ_GROUPS.values())
+    # Drawing needs data to draw, so it rides only with at least one group that reads.
+    if is_presentation_on and groups & set(READ_GROUPS.values()):
+        groups.add(DRAWING_GROUP)
+    return frozenset(groups)
