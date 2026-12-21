@@ -357,7 +357,10 @@ async def test_the_consumer_adapter_builds_the_request_from_the_job(monkeypatch)
         "evidence_data": None,
         "withheld_figures": [],
         "blocks": [],
+        # the company and sites the answer was built within, for the delivery check (chunk 400)
+        "built_for": out["built_for"],
     }
+    assert set(out["built_for"]) == {"company", "all_sites", "site_ids"}
 
 
 async def test_the_consumer_adapter_reads_no_settings_inside_the_run(monkeypatch):

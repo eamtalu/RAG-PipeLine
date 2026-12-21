@@ -43,7 +43,7 @@ from app.services.analytics_agent.namespaces import (actions_namespace, analytic
 from app.services.groups import store as groups_store
 from app.services.logspace_agent.namespaces import logspace_namespace
 from app.services.tasks import scope as routine_scope
-from app.services.teams import history, titles
+from app.services.teams import history, scope_label, titles
 from app.services.teams.commands import run_command
 from app.services.teams.consumer import (CUSTOMER_MISMATCH, CUSTOMER_NOT_READY, MODEL_UNAVAILABLE,
                                          JobAnswer, cited_transaction_ids, failure_message)
@@ -242,15 +242,34 @@ class TeamsQuestionHandler:
             logger.info("Teams job %s refused by access control for %s", job.job_id, job.sender_object_id)
         return refusal
 
-    async def _delivery_refusal(self, job: QuestionJob) -> str | None:
+    async def _delivery_refusal(self, job: QuestionJob, built: dict | None) -> str | None:
         """Why a prepared answer may not be sent to this person now, or None when it may.
 
         The draft checks said the answer is backed by tool results; this says whether it may
-        reach the person at all (safeguard `answer_access`, app/agent/safeguards.py).
-        (Priya still holds Brighton) -> None ; (her access was removed while the answer was
-        prepared) -> the refusal sentence
+        reach the person at all (safeguard `answer_access`, app/agent/safeguards.py): their Ask
+        permission at the view, then the company and every site the answer was built within
+        (`built`, from `built_for`), compared with what they may read now.
+        (Priya still holds Brighton and London) -> None ; (London was taken from her while the
+        answer was prepared) -> "Your access to London changed ..." ; (no data behind the
+        answer, built None) -> the Ask check alone
         """
-        return await self._access_refusal(job)
+        # Step 1: Ask permission at the view, as on arrival, because a person switched off or
+        # moved away from the selected site may not receive anything here.
+        refusal = await self._access_refusal(job)
+        if refusal is not None or built is None:
+            return refusal
+        # Step 2: Compare the answer's data scope with the scope the person has now, because
+        # Ask may still work while one site the answer read was taken away.
+        _, now = await asker(job)
+        async with async_session() as db:
+            names = await scope_label.site_names(db, job.customer_code)
+        lost = scope_lost(built, now, names)
+        if lost is None:
+            return None
+        logger.info("Teams job %s: the answer's data scope is no longer the asker's: %s",
+                    job.job_id, lost)
+        return (f"Your access changed while this answer was prepared ({lost}), so it was not "
+                "sent. Ask again to get an answer for what you may see now.")
 
     async def _answer_question(self, job: QuestionJob, base: dict) -> AnswerPayload:
         """The agent's answer to a question, stamped and recorded as the person will see it.
@@ -279,7 +298,7 @@ class TeamsQuestionHandler:
         # Step 3: Ask the delivery question, apart from whether the draft is right: preparing
         # an answer takes seconds and the person's access may have been removed meanwhile.
         # Nothing of a refused answer is sent or kept.
-        refusal = await self._delivery_refusal(job)
+        refusal = await self._delivery_refusal(job, result.get("built_for"))
         if refusal is not None:
             logger.info("Teams job %s: access was removed while the answer was prepared", job.job_id)
             return AnswerPayload(**base, status="error", answer=refusal)
@@ -382,6 +401,38 @@ async def asker(job: QuestionJob, within=None) -> tuple[access.AccessRecord | No
         # limit is one more rule in `narrowings` instead of another branch here
         scope = await scoped_data.apply_narrowings(db, base, narrowings(job, within, is_test=test is not None))
     return record, scope
+
+
+def built_for(scope: scoped_data.DataScope) -> dict:
+    """The company and sites an answer was built within, kept with it for the delivery check.
+
+    (DataScope(company "701", sites BRI and LON)) -> {"company": "701", "all_sites": False,
+    "site_ids": ["BRI", "LON"]}
+    """
+    return {"company": scope.company, "all_sites": scope.all_sites, "site_ids": list(scope.site_ids)}
+
+
+def scope_lost(built: dict, now: scoped_data.DataScope,
+               names: dict[str, str] | None = None) -> str | None:
+    """What of an answer's data scope the person no longer holds, in words, or None.
+
+    >>> now = scoped_data.DataScope(customer_code="c", company="701", site_ids=("BRI",))
+    >>> scope_lost({"company": "701", "all_sites": False, "site_ids": ["BRI", "LON"]}, now)
+    'access to site LON'
+    >>> scope_lost({"company": "701", "all_sites": False, "site_ids": ["BRI"]}, now) is None
+    True
+    """
+    if now.closed_reason:
+        return now.closed_reason
+    if built.get("company") is not None and built["company"] != now.company:
+        return f"company {built['company']} is not the company in use now"
+    if now.all_sites:
+        return None
+    if built.get("all_sites"):
+        return "access to every site"
+    lost = [site for site in built.get("site_ids") or () if site not in now.site_ids]
+    shown = ", ".join((names or {}).get(site, site) for site in lost)
+    return f"access to site {shown}" if lost else None
 
 
 def narrowings(job: QuestionJob, within, *, is_test: bool) -> tuple[scoped_data.ScopeNarrowing, ...]:
@@ -508,7 +559,10 @@ async def run_agent_traced(job: QuestionJob, history: list[dict],
                                on_event=progress.on_event if progress is not None else None)
     # Step 3: Mark the answer's entities as watched or not and add the one suggestion the
     # watchlist's rules allow (step 14c); a failure here never costs the answer
-    return await ask_hooks.decorate_safely(result.to_legacy_dict(), job), result.trace_id or None
+    # Step 4: Keep the company and sites the answer was built within, so that the delivery
+    # check compares them with the person's access when the answer is about to be sent.
+    answered = await ask_hooks.decorate_safely(result.to_legacy_dict(), job)
+    return {**answered, "built_for": built_for(data_scope)}, result.trace_id or None
 
 
 def direct_answer(text: str, blocks: list[dict]) -> dict:
