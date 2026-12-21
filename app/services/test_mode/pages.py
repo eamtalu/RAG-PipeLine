@@ -26,7 +26,8 @@ import time
 from datetime import datetime, timezone
 
 from app.services.checks import site_checks
-from app.services.teams import all_sites, deliveries_page, home_snapshot, releases_detail, stock_extra, stock_page
+from app.services.teams import (all_sites, deliveries_page, home_snapshot, releases_detail, scanners_page,
+                                stock_extra, stock_page)
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, envelope, write_company_row, write_if_changed
 from app.services.teams.sites import ALL_SITES_ID, company_reader, list_sites
 from app.services.test_mode.store import TestView, active_views, is_watched
@@ -327,6 +328,9 @@ async def _build(db, view: TestView, mirror: MirrorWriter, tracker: ChangeTracke
                 **await deliveries_page.compute_customers(reader, view.space, site),
                 "fresh_for_seconds": int((tracker.max_age_seconds if tracker else 0) + deliveries_page.FRESH_GRACE_SECONDS),
             }, site_id)
+            # chunk 371: the Scanners page; the telemetry carries no company, so it is read by data space and
+            # site on the plain session and is the same for every company of the test space
+            await write("site_scanners", await scanners_page.compute(db, view.space, site), site_id)
     if len(sites) >= 2:
         async with company_reader(db, view.space, session_factory=factory, company=view.company) as reader:
             await write("all_sites", await all_sites.compute(reader, view.space, target=target, max_sites=max_sites),

@@ -16,7 +16,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import DataChoice, get_current_customer, get_data_choice, made_choice
 from app.config.database import get_session
 from app.persistence.models.handheld_telemetry import HandheldEvent
-from app.persistence.repositories.site_repository import SiteRepository
 from app.services.mnp_log_ingestion.timefmt import active_timezone_name
 from app.services.source_ingestion.handheld_telemetry import reading
 
@@ -49,21 +48,6 @@ def _row_out(row) -> dict:
     }
 
 
-async def _warehouses_of_site(db: AsyncSession, customer: str,
-                              site_id: str | None) -> list[str] | None:
-    """The warehouses a chosen site stands for; None when no site was chosen (every site).
-
-    (no site) -> None ; ("BBB" with pairs 701/BBB and 702/BBB) -> ["BBB"] ; (a site with no
-    pairs) -> its own id ; (not a site of the data space) -> [], which lists nothing
-    """
-    if not site_id:
-        return None
-    if site_id not in {site.site_id for site in await SiteRepository(db).list_active(customer)}:
-        return []
-    pairs = (await SiteRepository(db).places_of(customer, [site_id])).get(site_id)
-    return sorted({warehouse for _company, warehouse in pairs}) if pairs else [site_id]
-
-
 @router.get("/events")
 async def list_events(
     customer: str = Depends(get_current_customer),
@@ -87,7 +71,7 @@ async def list_events(
     choice = made_choice(choice)
     # Step 1: Turn the chosen site into warehouses, because an event names a warehouse, and
     # stop early for a site the data space does not have rather than list every site.
-    warehouses = await _warehouses_of_site(db, customer, choice.site_id)
+    warehouses = await reading.warehouses_of_site(db, customer, choice.site_id)
     conds = reading.conditions(
         customer, window=reading.day_window(date, active_timezone_name(), hour),
         warehouses=warehouses, user=(user or "").strip() or None,

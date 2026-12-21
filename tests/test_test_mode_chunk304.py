@@ -330,7 +330,9 @@ async def test_pages_are_built_only_for_the_test_company_under_the_test_spaces_c
     # Overview needs the analytics of the space, which this fixture does not plant; the server's
     # test space has them, so its Overview row is written there like every other
     for wanted in ("CO#802#SITE#all#CHECKS", "CO#802#SITE#AAA#CHECKS", "CO#802#SITE#BBB#CHECKS",
-                   "CO#802#SITE#all#RELEASES", "CO#802#SITE#AAA#RELEASES", "CO#802#SITE#all#SITES", "SITES"):
+                   "CO#802#SITE#all#RELEASES", "CO#802#SITE#AAA#RELEASES", "CO#802#SITE#all#SITES", "SITES",
+                   # chunk 371: the Scanners page, under the test company's key like every other page
+                   "CO#802#SITE#all#SCANNERS", "CO#802#SITE#AAA#SCANNERS", "CO#802#SITE#BBB#SCANNERS"):
         assert wanted in keys, wanted
     assert not [k for k in keys if "#803#" in k]
     # never the key without a company: two test companies would overwrite each other there
