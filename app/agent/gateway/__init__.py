@@ -7,13 +7,14 @@ store join here in later steps of docs/esmart-agent-execution-plan.md.
 """
 
 from app.agent.gateway.context import build_context, snapshot_settings
-from app.agent.gateway.ports import Admission, AgentRuntime, TraceStore, UsageStore
+from app.agent.gateway.ports import Admission, AgentRuntime, TraceStore, UsageLog, UsageStore
 from app.agent.gateway.run import run_request
 
 __all__ = [
     "Admission",
     "AgentRuntime",
     "TraceStore",
+    "UsageLog",
     "UsageStore",
     "build_context",
     "run_request",

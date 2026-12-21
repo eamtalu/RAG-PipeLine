@@ -1,4 +1,5 @@
-"""The entry every channel calls: snapshot, build the context once, admit, run, store, account."""
+"""The entry every channel calls: snapshot, build the context once, admit, run, store, account,
+and record the run in the usage log."""
 
 from __future__ import annotations
 
@@ -11,7 +12,8 @@ from app import log_context
 from app.agent.contracts import AgentRequest, AgentResult, ExecutionContext, RunSettings
 from app.agent.gateway.accounting import usage_rows
 from app.agent.gateway.context import build_context, snapshot_settings
-from app.agent.gateway.ports import Admission, AgentRuntime, TraceStore, UsageStore
+from app.agent.gateway.ports import Admission, AgentRuntime, TraceStore, UsageLog, UsageStore
+from app.agent.gateway.usage_log import usage_event_row
 from app.agent.profiles.version import code_version
 from app.agent.router.failures import classify
 from app.agent.runtime.trace import RunTrace, error_record
@@ -40,6 +42,7 @@ async def run_request(
     trace_store: TraceStore | None = None,
     admission: Admission | None = None,
     usage_store: UsageStore | None = None,
+    usage_log: UsageLog | None = None,
     on_event: Callable[[str, dict], None] | None = None,
 ) -> AgentResult:
     """Run one request through the runtime under a context built here and nowhere else.
@@ -67,6 +70,10 @@ async def run_request(
             if reason is not None:
                 result = _refused(context, request, reason)
                 await _store(trace_store, context, result.trace.as_row())
+                # A refused request is still a request someone made, so it is counted, with
+                # no model call behind it.
+                await _record_usage(usage_log, context, request, RunTrace(), run_settings,
+                                    result=result, started=started)
                 return result
         # Step 5: The gateway owns the collector, so a run that raised still has every tool
         # call and model call it made for the error row and the accounting; a channel that shows
@@ -90,6 +97,8 @@ async def run_request(
                     trace_store, context, error_record(context, request, exc, trace).as_row()
                 )
                 await _account(usage_store, context, trace, run_settings)
+                await _record_usage(usage_log, context, request, trace, run_settings,
+                                    result=None, started=started)
                 raise
         finally:
             # Step 7: Free the slot however the run ended, so a timeout or an exception can
@@ -116,6 +125,8 @@ async def run_request(
         if result.trace is not None:
             await _store(trace_store, context, result.trace.as_row())
         await _account(usage_store, context, trace, run_settings)
+        await _record_usage(usage_log, context, request, trace, run_settings,
+                            result=result, started=started)
     return result
 
 
@@ -219,4 +230,33 @@ async def _account(
     except Exception:  # noqa: BLE001 - accounting must never cost the person their answer
         logger.exception(
             "agent.usage_store_failed trace_id=%s tenant=%s", context.trace_id, context.tenant
+        )
+
+
+async def _record_usage(
+    usage_log: UsageLog | None,
+    context: ExecutionContext,
+    request: AgentRequest,
+    trace: RunTrace,
+    run_settings: RunSettings,
+    *,
+    result: AgentResult | None,
+    started: float,
+) -> None:
+    """Hand the run's usage record to the log; a log that fails is logged, never fatal.
+
+    (None, ...) -> nothing ; (a log, an answered run) -> one record with outcome "answered" ;
+    (a raising log) -> one agent.usage_log_failed line, the answer is still returned
+    """
+    if usage_log is None:
+        return
+    row = usage_event_row(
+        context, request, trace, run_settings.prices,
+        result=result, latency_ms=int((time.monotonic() - started) * 1000),
+    )
+    try:
+        await usage_log.record(row)
+    except Exception:  # noqa: BLE001 - the usage log must never cost the person their answer
+        logger.exception(
+            "agent.usage_log_failed trace_id=%s tenant=%s", context.trace_id, context.tenant
         )

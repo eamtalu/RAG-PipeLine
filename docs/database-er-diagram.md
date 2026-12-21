@@ -101,6 +101,7 @@ erDiagram
     customers ||..o{ quota_windows : "soft"
     customers ||..o{ agent_in_flight : "soft"
     customers ||..o{ usage_daily : "soft"
+    customers ||..o{ agent_usage_events : "soft"
     customers ||..o{ tenant_secrets : "soft"
 
     customers ||..o{ jobs : "tenant key (soft)"
@@ -1611,6 +1612,8 @@ A run retried after a stale claim gets its own `trace_id`; `request_id` ties the
 `quota_windows` and `agent_in_flight` are the gateway's admission counters, shared by every consumer and web process: one `quota_windows` row per tenant and hour (`user_id` empty) and one per person and hour, and one `agent_in_flight` row per admitted run until it is released.
 Every admission for a tenant runs under one Postgres advisory lock, sweeps the tenant's expired in-flight rows (by `deadline_at`) and day-old hourly rows, then decides; a refusal writes nothing.
 `usage_daily` is the agent's model usage summed per tenant, UTC day, provider and model: the gateway adds every run's calls after the run, whatever way it ended (calls, failed calls, tokens in, out and read from cache, latency, and the cost priced from the operator's list, NULL once any call ran on an unpriced model), one upsert per row with atomic increments.
+`agent_usage_events` is the usage log: one row per agent run, whatever way it ended, with the request id (one per message from a person), the run id, who asked and where, the task and tier, the outcome, and the model calls by provider, model and purpose.
+It holds no question text, no answer text and no tool result, which is what lets usage be shown by role and site; rows older than `AGENT_USAGE_RETENTION_DAYS` are deleted by the consumer's retention loop.
 
 ```mermaid
 erDiagram
@@ -2222,6 +2225,30 @@ erDiagram
         bigint latency_ms
     }
 
+    agent_usage_events {
+        uuid id PK
+        string run_id UK "one per attempt; the run's trace id (soft link to agent_traces.trace_id)"
+        string request_id "one per message from a person; repeats when an attempt is repeated"
+        string parent_run_id "nullable; the workflow run this run is a step of"
+        string customer_code "soft tenant key; indexed with started_at and with request_id"
+        string user_id "the person's Entra object id, or service:<name>"
+        string role_code "nullable; the person's role at that moment"
+        string site_id "nullable; the site selected when asking"
+        string task "what the model calls were for, e.g. ask.answer"
+        string agent "the profile that ran"
+        string tier "nullable; small | fast | standard | strong"
+        datetime started_at
+        int latency_ms
+        string outcome "answered | clarified | declined | fixed_reply | withheld | failed"
+        int nudges
+        int escalations
+        int tool_rounds
+        jsonb model_calls "per provider, model and purpose: calls, tokens, cost"
+        bigint input_tokens
+        bigint output_tokens
+        numeric cost_usd "the run's cost; NULL when any call ran on an unpriced model"
+    }
+
     customers ||--o{ teams_tenant_bindings : "is answered from"
     customers ||--o{ tenant_sites : "runs the sites"
     customers ||--o{ tenant_companies : "carries the companies"
@@ -2284,6 +2311,7 @@ erDiagram
     customers ||..o{ quota_windows : "tenant of"
     customers ||..o{ agent_in_flight : "tenant of"
     customers ||..o{ usage_daily : "tenant of"
+    customers ||..o{ agent_usage_events : "tenant of"
 ```
 
 ## Subsystem 10: Tenant secrets
@@ -2427,7 +2455,7 @@ The nine `analytics_*` tables add **no rows to this table**. They have no enforc
 
 | Logical parent | Referencing column | Meaning |
 | --- | --- | --- |
-| `customers.customer_code` | `customer_code` on jobs, log_entries, log_transactions, log_regroup_pending, log_regroup_runs, log_ssh_sources, log_ssh_file_checkpoints, log_ssh_fetch_runs, log_source_objects, handheld_events, handheld_sessions, handheld_devices, source_rejected_lines, saved_views, idempotency_keys, teams_conversation_turns, agent_runs, agent_traces, quota_windows, agent_in_flight, usage_daily, tenant_secrets, the notification tables, and every `analytics_*` table including the ML and forecast ones | tenant partition key |
+| `customers.customer_code` | `customer_code` on jobs, log_entries, log_transactions, log_regroup_pending, log_regroup_runs, log_ssh_sources, log_ssh_file_checkpoints, log_ssh_fetch_runs, log_source_objects, handheld_events, handheld_sessions, handheld_devices, source_rejected_lines, saved_views, idempotency_keys, teams_conversation_turns, agent_runs, agent_traces, quota_windows, agent_in_flight, usage_daily, agent_usage_events, tenant_secrets, the notification tables, and every `analytics_*` table including the ML and forecast ones | tenant partition key |
 | `log_source_objects.id` | `source_object_id` on handheld_events, source_rejected_lines | the queued byte range a row came from; no FK, the row must outlive the queue row |
 | `handheld_sessions (customer_code, session_id)` | `handheld_events (customer_code, session_id)` | the session an event belongs to; no FK, the session row is recomputed from the events |
 | `handheld_devices (customer_code, device_name)` | `handheld_sessions (customer_code, device_name)` | the handheld a session ran on; no FK, the device row is recomputed from the sessions |

@@ -26,6 +26,7 @@ from app.api.deps import (
     require_admin,
     tool_registry,
     trace_store,
+    usage_log,
     usage_store,
 )
 from app.api.service_auth import ANONYMOUS, current_caller
@@ -107,6 +108,7 @@ async def ask(
             trace_store=trace_store(),
             admission=admission(),
             usage_store=usage_store(),
+            usage_log=usage_log(),
         )
     except Exception as exc:  # noqa: BLE001 - the provider is down or misconfigured
         raise HTTPException(

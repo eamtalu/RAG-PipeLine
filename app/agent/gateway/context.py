@@ -14,6 +14,8 @@ from app.agent.contracts import (
     RunSettings,
 )
 from app.agent.gateway.accounting import parse_prices
+from app.agent.gateway.provider_policy import parse_provider_policy, rules_for
+from app.agent.gateway.routes import candidates_for, parse_routes
 from app.settings import settings
 
 
@@ -47,6 +49,8 @@ def snapshot_settings() -> RunSettings:
             breaker_cooldown_seconds=float(settings.analytics_agent_breaker_cooldown_seconds),
         ),
         prices=parse_prices(settings.analytics_agent_prices),
+        routes=parse_routes(settings.analytics_agent_routes),
+        provider_policy=parse_provider_policy(settings.agent_provider_policy),
     )
 
 
@@ -66,7 +70,12 @@ def build_context(
     # Step 1: The deadline is absolute and fixed here, because the runtime measures its wait
     # from the context and must never reach for a setting mid-run.
     seconds = request.deadline_seconds or run_settings.budgets.run_timeout_seconds
-    # Step 2: The trace id is fresh per run, because a stale-claim takeover reruns the same
+    # Step 2: Resolve the run's models here, once, so that the runtime never reads the route
+    # table and a run cannot change tier half way; no tier or no route leaves the list empty
+    # and the model settings' own list applies, exactly as before routes existed.
+    is_routed = request.tier is not None and request.task in run_settings.routes
+    routed = candidates_for(run_settings.routes, request.task, request.tier, default=())
+    # Step 3: The trace id is fresh per run, because a stale-claim takeover reruns the same
     # request id and both runs must be kept; the stored row carries the request id beside it.
     return ExecutionContext(
         request_id=request.request_id,
@@ -86,4 +95,9 @@ def build_context(
         tz_name=request.tz_name,
         today=request.today or date.today(),
         resilience=run_settings.resilience,
+        task=request.task,
+        tier=request.tier,
+        model_candidates=routed if is_routed else None,
+        provider_rules=rules_for(run_settings.provider_policy, request.tenant),
+        parent_run_id=request.parent_run_id,
     )

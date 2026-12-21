@@ -494,6 +494,10 @@ class Settings(BaseSettings):
     # a cheaper model for the topic gate when a profile allows one. Empty = none / the primary.
     analytics_agent_fallback_models: str = ""      # comma-separated model strings
     analytics_agent_gate_model: str = ""
+    # task -> tier -> ordered model strings, JSON (chunk 372); empty keeps the model above
+    analytics_agent_routes: str = ""
+    # tenant ("*" = default) -> {"providers": [...], "regions": [...]}, JSON; empty allows all
+    agent_provider_policy: str = ""
     # The provider guards (step 18): one model call's timeout, calls in flight per provider per
     # process, consecutive failures that open the breaker, and how long it stays open.
     analytics_agent_call_timeout_seconds: float = 60.0
@@ -545,6 +549,8 @@ class Settings(BaseSettings):
     teams_audit_retention_days: int = 90
     #: How long a run's trace is kept (chunk 221); it holds the question and the answer.
     agent_trace_retention_days: int = 90
+    # usage records hold no question or answer text; kept for the usage views (chunk 372)
+    agent_usage_retention_days: int = 365
     teams_access_sweep_seconds: float = 60.0
     teams_approval_hours: int = 24
     # The executive Home (step 7d): rewritten every few minutes (it reads four periods for every

@@ -70,6 +70,12 @@ class AgentRequest:
     access: Mapping[str, Any] | None = None
     #: What started the run: ask | routine | watch | brief.
     trigger: str = "ask"
+    #: What the model calls of this run are for (chunk 372); the gateway's routes are keyed by it.
+    task: str = "ask.answer"
+    #: The model tier the run needs: small | fast | standard | strong. None keeps today's models.
+    tier: str | None = None
+    #: The workflow run this run is a step of (chunk 372); None for a person's own question.
+    parent_run_id: str | None = None
 
     def __post_init__(self) -> None:
         # An adapter bug must fail here, before any model is paid for, not as an empty question.
@@ -109,6 +115,27 @@ class ResilienceSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class ProviderRules:
+    """Which model providers and regions may see one tenant's data; None means any (chunk 372)."""
+
+    providers: frozenset[str] | None = None
+    regions: frozenset[str] | None = None
+
+    def allows(self, provider: str, region: str) -> bool:
+        """Whether a model of this provider, served from this region, may be used.
+
+        >>> rules = ProviderRules(providers=frozenset({"bedrock"}), regions=frozenset({"eu-west-2"}))
+        >>> rules.allows("bedrock", "eu-west-2"), rules.allows("bedrock", "us-east-1")
+        (True, False)
+        >>> ProviderRules().allows("ollama", "local")
+        True
+        """
+        is_provider_allowed = self.providers is None or provider in self.providers
+        is_region_allowed = self.regions is None or region in self.regions
+        return is_provider_allowed and is_region_allowed
+
+
+@dataclass(frozen=True, slots=True)
 class ModelPrice:
     """USD per million tokens; the cached input price defaults to the input price."""
 
@@ -126,6 +153,10 @@ class RunSettings:
     public_base_url: str
     resilience: ResilienceSettings = ResilienceSettings()
     prices: Mapping[str, ModelPrice] = field(default_factory=dict)  # by model string
+    #: task -> tier -> ordered model strings (chunk 372); empty keeps today's model choice
+    routes: Mapping[str, Mapping[str, tuple[str, ...]]] = field(default_factory=dict)
+    #: tenant ("*" = default) -> the providers and regions allowed for it; empty allows all
+    provider_policy: Mapping[str, ProviderRules] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,6 +178,14 @@ class ExecutionContext:
     tz_name: str | None = None
     today: date = date.today()  # the builder always sets it; the default keeps the field optional
     resilience: ResilienceSettings = ResilienceSettings()
+    task: str = "ask.answer"
+    tier: str | None = None
+    #: The models this run may use, in order (chunk 372). None = not routed, the model settings'
+    #: own list applies; an empty tuple = routed and no model is listed for its tier or above.
+    model_candidates: tuple[str, ...] | None = None
+    #: The providers and regions this tenant allows; the router skips any other model.
+    provider_rules: ProviderRules = ProviderRules()
+    parent_run_id: str | None = None
 
     def seconds_left(self, now: datetime | None = None) -> float:
         """How long the run may still take, never negative.

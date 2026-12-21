@@ -56,3 +56,17 @@ The gateway logs `agent.run_failed trace_id= kind= error=` so the provider's own
 ## What later steps add
 
 The capacity table (20); a daily cost budget as an admission rule, now that the data exists; tenant-local days; per-model prices shipped as a reviewed file rather than one setting.
+
+## The usage log: one record per run (chunk 372)
+
+`usage_daily` sums cost per tenant, day, provider and model.
+The usage log adds what it cannot say: who asked, how the run ended and what one request cost.
+
+- The gateway builds one record per run in `app/agent/gateway/usage_log.py` (`usage_event_row`) and hands it to the `UsageLog` port, whatever way the run ended.
+- `request_id` is one per message from a person and repeats when an attempt is repeated; `run_id` is one per attempt and equals the run's trace id; `parent_run_id` names the workflow run a step belongs to.
+- `outcome` is one of `answered`, `clarified`, `declined`, `fixed_reply`, `withheld`, `failed`.
+- `model_calls` lists the calls per provider, model and purpose (the request's `task`), each with its tokens and cost.
+- The record holds no question text, no answer text and no tool result; a test asserts it.
+- `PostgresUsageLog` (`app/services/agent_usage/events.py`) writes the row to `agent_usage_events`; a repeated run id changes nothing.
+- A log that fails is logged as `agent.usage_log_failed` and never fails the answer.
+- Rows older than `AGENT_USAGE_RETENTION_DAYS` (365 by default) are deleted by the consumer's retention loop, and a tenant purge deletes the tenant's rows.

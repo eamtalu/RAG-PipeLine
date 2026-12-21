@@ -30,6 +30,7 @@ from app.config.database import async_session, get_session
 from app.services import scoped_data
 from app.services.agent_quotas.admission import PostgresAdmission, QuotaLimits
 from app.services.agent_traces.store import PostgresTraceStore
+from app.services.agent_usage.events import PostgresUsageLog
 from app.services.agent_usage.store import PostgresUsageStore
 from app.services.analytics_agent.namespaces import (actions_namespace, analytics_namespace, logs_namespace,
                                                      presentation_namespace)
@@ -68,6 +69,12 @@ def trace_store() -> PostgresTraceStore:
 def usage_store() -> PostgresUsageStore:
     """Where every run's model calls are summed per tenant and day (usage_daily)."""
     return PostgresUsageStore(async_session)
+
+
+@cache
+def usage_log() -> PostgresUsageLog:
+    """Where every run leaves its usage record: who, what, outcome, cost; never any text."""
+    return PostgresUsageLog(async_session)
 
 
 @cache
