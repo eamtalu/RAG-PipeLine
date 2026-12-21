@@ -88,7 +88,9 @@ def test_the_form_offers_exactly_the_shortlisted_subjects_and_standalone():
     assert sorted(focus["properties"]) == ["s1", "s3a", "standalone"]
     assert focus["additionalProperties"] is False
     assert sorted(form["input_schema"]["required"]) == [
-        "capabilities", "focus", "has_reference", "scope", "unsupported", "work"]
+        "capabilities", "focus", "scope", "signals", "work"]
+    signals = form["input_schema"]["properties"]["signals"]
+    assert sorted(signals["properties"]) == ["has_reference", "unsupported"]
 
 
 # ============================================================ 2. what comes back
@@ -139,4 +141,10 @@ async def test_a_reply_after_the_time_limit_is_a_failure_and_the_call_is_cancell
 
 
 def test_the_instructions_carry_a_version():
-    assert INSTRUCTIONS_VERSION == "1"
+    assert INSTRUCTIONS_VERSION == "3"
+
+
+def test_the_instructions_say_what_the_assistant_cannot_do():
+    from app.agent.intent.classifier import INSTRUCTIONS
+    for limit in ("cannot change", "contact", "print", "control a device"):
+        assert limit in INSTRUCTIONS

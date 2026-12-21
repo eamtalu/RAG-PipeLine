@@ -23,9 +23,12 @@ def _raw(**over) -> dict:
         "work": {"lookup": 0.82, "analysis": 0.14, "diagnosis": 0.03, "action": 0.01},
         "capabilities": {"analytics": 0.95, "logs": 0.06, "tasks": 0.02},
         "focus": {"s1": 0.91, "s3a": 0.02, "s3b": 0.03, "standalone": 0.04},
-        "has_reference": 0.88,
-        "unsupported": 0.01,
+        "signals": {"has_reference": 0.88, "unsupported": 0.01},
     }
+    # the two signals are one group in the form; a test names them as it always did
+    for name in ("has_reference", "unsupported"):
+        if name in over:
+            raw["signals"] = {**raw["signals"], name: over.pop(name)}
     raw.update(over)
     return raw
 
@@ -45,10 +48,33 @@ def test_a_well_formed_reply_becomes_scores():
     assert scores.focus["s1"] == pytest.approx(0.91) and scores.has_reference == 0.88
 
 
-def test_a_distribution_slightly_off_one_is_corrected():
-    scores = _scores(work={"lookup": 0.80, "analysis": 0.14, "diagnosis": 0.03, "action": 0.01})
+def test_a_choice_may_add_up_to_less_than_one_and_the_rest_is_doubt():
+    # the model is not sure of any kind of work: nothing is scaled up to look confident
+    scores = _scores(work={"lookup": 0.30, "analysis": 0.20, "diagnosis": 0.05, "action": 0.05})
+    assert scores.work["lookup"] == pytest.approx(0.30)
+    assert decide(scores, Thresholds()).work == "unknown"
+
+
+def test_a_choice_that_adds_up_to_more_than_one_is_scaled_down():
+    scores = _scores(work={"lookup": 1.0, "analysis": 1.0, "diagnosis": 0.0, "action": 0.0})
     assert sum(scores.work.values()) == pytest.approx(1.0)
-    assert scores.work["lookup"] == pytest.approx(0.80 / 0.98)
+    assert scores.work["lookup"] == pytest.approx(0.5)
+
+
+def test_a_greeting_has_no_kind_of_work_at_all():
+    scores = _scores(work=dict.fromkeys(("lookup", "analysis", "diagnosis", "action"), 0))
+    assert sum(scores.work.values()) == 0
+    assert decide(scores, Thresholds()).work == "unknown"
+
+
+def test_one_subject_scored_on_its_own_is_kept_as_the_model_gave_it():
+    scores = _scores(focus={"standalone": 0.8}, shortlist=())
+    assert scores.focus == {"standalone": 0.8}
+
+
+def test_with_no_subject_on_offer_a_focus_of_zero_means_there_was_nothing_to_choose():
+    scores = _scores(focus={"standalone": 0}, has_reference=0.1, shortlist=())
+    assert decide(scores, Thresholds()).focus == STANDALONE
 
 
 def test_independent_capability_scores_are_never_corrected():
@@ -66,16 +92,19 @@ def test_independent_capability_scores_are_never_corrected():
     ({"has_reference": True}, "bad_score"),
     ({"capabilities": {"analytics": -0.1, "logs": 0.1, "tasks": 0.0}}, "bad_score"),
     ({"scope": {"in_scope": math.nan, "meta": 0.5, "out_of_scope": 0.5}}, "bad_score"),
-    ({"work": {"lookup": 0.5, "analysis": 0.1, "diagnosis": 0.1, "action": 0.1}}, "bad_score"),
+    ({"scope": {"in_scope": 0, "meta": 0, "out_of_scope": 0}}, "bad_score"),
+    ({"focus": {"s1": 0, "s3a": 0, "s3b": 0, "standalone": 0}}, "bad_score"),
+    ({"signals": {"has_reference": 0.5}}, "schema"),
+    ({"signals": 0.5}, "schema"),
     ({"focus": {"s1": 0.5, "s9": 0.3, "s3b": 0.1, "standalone": 0.1}}, "unknown_focus"),
     ({"focus": {"s1": 0.9, "standalone": 0.1}}, "schema"),
 ])
 def test_a_malformed_reply_is_a_classifier_failure_with_its_reason(change, reason):
-    raw = _raw()
     if "scope" in change and change["scope"] is None:
+        raw = _raw()
         del raw["scope"]
     else:
-        raw.update(change)
+        raw = _raw(**change)
     with pytest.raises(ClassifierFailure) as failure:
         parse_scores(raw, SHORTLIST)
     assert failure.value.reason == reason

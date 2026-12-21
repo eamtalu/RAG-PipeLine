@@ -10,6 +10,10 @@ tools it must have called, and what the answer must not contain. The last line s
 answers cost (tokens, seconds, model calls, how many were redrafted, withheld or hit a limit). `--plant` first plants the test
 dataset for the tenant (tests/golden/plant.py), which is what the nightly CI job does on its empty
 database. Exit code 1 when any case misses an expectation; one line per case either way.
+
+A release eval measures candidates without editing the environment (docs/agent-release-evals.md):
+`--model bedrock_converse:<id>` asks that model alone (no fallback, no separate gate model), and
+`--routes '<JSON>'` uses that route table in place of ANALYTICS_AGENT_ROUTES.
 """
 
 from __future__ import annotations
@@ -22,7 +26,8 @@ import uuid
 
 from app.agent.capabilities.registry import ToolRegistry
 from app.agent.contracts import AgentRequest, Principal
-from app.agent.gateway import run_request
+from app.agent.evals.overrides import run_settings_with
+from app.agent.gateway import run_request, snapshot_settings
 from app.agent.profiles import load_profile
 from app.agent.runtime.grounded import GroundedAgent
 from app.services.analytics_agent.namespaces import (
@@ -54,7 +59,7 @@ def _request(case: Case, tenant: str) -> AgentRequest:
     )
 
 
-async def main(profile: str, tenant: str, do_plant: bool) -> int:
+async def main(profile: str, tenant: str, do_plant: bool, model: str = "", routes: str = "") -> int:
     # Step 1: Plant the dataset when asked, so that an empty database (the nightly job) has the
     # same rows the scripted cases run on.
     if do_plant:
@@ -75,13 +80,18 @@ async def main(profile: str, tenant: str, do_plant: bool) -> int:
         ]
     )
     runtime = GroundedAgent(tenant, profile=load_profile(profile), registry=registry)
+    # the candidate model or route table of this run, when one was named
+    run_settings = run_settings_with(snapshot_settings(), model=model, routes=routes)
+    if model or routes:
+        print(f"{profile}: candidate model={model or '(configured)'} routes={routes or '(configured)'}")
     failed = 0
     costs: list[dict] = []
     for case in load_cases(profile):
         started = time.monotonic()
         try:
             result = await run_request(
-                _request(case, tenant), runtime=runtime, prior_turns=case.history
+                _request(case, tenant), runtime=runtime, prior_turns=case.history,
+                run_settings=run_settings,
             )
         except Exception as exc:  # noqa: BLE001 - one broken case is a miss, never the end of the run
             failed += 1
@@ -113,5 +123,7 @@ if __name__ == "__main__":
     parser.add_argument("--profile", choices=("analytics", "logspace"), required=True)
     parser.add_argument("--tenant", required=True, help="the customer code to ask about")
     parser.add_argument("--plant", action="store_true", help="plant the test dataset first")
+    parser.add_argument("--model", default="", help="measure this model alone")
+    parser.add_argument("--routes", default="", help="measure this route table (JSON)")
     args = parser.parse_args()
-    sys.exit(asyncio.run(main(args.profile, args.tenant, args.plant)))
+    sys.exit(asyncio.run(main(args.profile, args.tenant, args.plant, args.model, args.routes)))

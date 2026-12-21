@@ -2,7 +2,7 @@
 
 The model fills in a fixed form and nothing else. `parse_scores` is the only way to get a
 `ClassifierScores`, so every score the decision reads has already been checked: the expected
-keys, numbers from 0 to 1, distributions that add up, and focus options that were really offered.
+keys, numbers from 0 to 1, choices that say something, and focus options that were really offered.
 Anything else is a `ClassifierFailure` with a named reason; nothing is repaired by guessing.
 """
 
@@ -16,9 +16,10 @@ SCOPES = ("in_scope", "meta", "out_of_scope")
 WORK_KINDS = ("lookup", "analysis", "diagnosis", "action")
 CAPABILITIES = ("analytics", "logs", "tasks")
 STANDALONE = "standalone"
-FIELDS = frozenset({"scope", "work", "capabilities", "focus", "has_reference", "unsupported"})
-#: how far a distribution's sum may be from 1 and still be corrected
-SUM_TOLERANCE = 0.05
+SIGNALS = ("has_reference", "unsupported")
+#: the form's five groups; every group is an object of numbers, never a bare number, because
+#: a model (Claude Haiku 5.5, 21 Dec 2026) wrote bare numbers after objects as broken text
+FIELDS = frozenset({"scope", "work", "capabilities", "focus", "signals"})
 
 #: why a reply was refused
 SCHEMA, BAD_SCORE, UNKNOWN_FOCUS = "schema", "bad_score", "unknown_focus"
@@ -34,8 +35,9 @@ class ClassifierFailure(Exception):
 
 @dataclass(frozen=True, slots=True)
 class ClassifierScores:
-    """One message scored. Scope, work and focus are one choice each (they add up to 1);
-    capabilities, has_reference and unsupported are independent yes-or-no scores."""
+    """One message scored. Scope, work and focus are one choice each: they add up to 1 at
+    most, and what is missing is the model's doubt. Capabilities, has_reference and unsupported
+    are independent yes-or-no scores."""
 
     scope: Mapping[str, float]
     work: Mapping[str, float]
@@ -58,13 +60,17 @@ def parse_scores(raw: Any, shortlist: Sequence[str]) -> ClassifierScores:
     # a subject nobody offered would attach the question to the wrong conversation topic.
     focus_options = (*shortlist, STANDALONE)
     _refuse_unknown_focus(raw["focus"], focus_options)
+    signals = _independent("signals", raw["signals"], SIGNALS)
     return ClassifierScores(
-        scope=_distribution("scope", raw["scope"], SCOPES),
-        work=_distribution("work", raw["work"], WORK_KINDS),
+        scope=_choice("scope", raw["scope"], SCOPES, may_be_empty=False),
+        # a greeting asks for no work at all, so every kind at zero is an honest reply
+        work=_choice("work", raw["work"], WORK_KINDS, may_be_empty=True),
         capabilities=_independent("capabilities", raw["capabilities"], CAPABILITIES),
-        focus=_distribution("focus", raw["focus"], focus_options),
-        has_reference=_score("has_reference", raw["has_reference"]),
-        unsupported=_score("unsupported", raw["unsupported"]),
+        # with no subject on offer there is nothing to choose, and some models then score
+        # the one option at 0; with subjects on offer a reply of all zeros says nothing
+        focus=_choice("focus", raw["focus"], focus_options, may_be_empty=not shortlist),
+        has_reference=signals["has_reference"],
+        unsupported=signals["unsupported"],
     )
 
 
@@ -102,14 +108,22 @@ def _independent(name: str, raw: Any, keys: Sequence[str]) -> dict[str, float]:
     return {key: _score(f"{name}.{key}", raw[key]) for key in keys}
 
 
-def _distribution(name: str, raw: Any, keys: Sequence[str]) -> dict[str, float]:
-    """One choice among the keys: scores that add up to 1, corrected when only slightly off.
+def _choice(
+    name: str, raw: Any, keys: Sequence[str], *, may_be_empty: bool
+) -> dict[str, float]:
+    """One choice among the keys. Scores that add up to less than 1 are kept as given: the
+    rest is doubt, and doubt must never be scaled up into confidence. More than 1 is scaled down.
 
-    >>> _distribution("scope", {"in_scope": 0.5, "meta": 0.25, "out_of_scope": 0.25}, SCOPES)
-    {'in_scope': 0.5, 'meta': 0.25, 'out_of_scope': 0.25}
+    >>> _choice("work", {"lookup": 0.3, "analysis": 0.2, "diagnosis": 0, "action": 0},
+    ...         WORK_KINDS, may_be_empty=True)
+    {'lookup': 0.3, 'analysis': 0.2, 'diagnosis': 0.0, 'action': 0.0}
+    >>> _choice("scope", {"in_scope": 1, "meta": 1, "out_of_scope": 0}, SCOPES, may_be_empty=False)
+    {'in_scope': 0.5, 'meta': 0.5, 'out_of_scope': 0.0}
     """
     scores = _independent(name, raw, keys)
     total = sum(scores.values())
-    if abs(total - 1.0) > SUM_TOLERANCE:
-        raise ClassifierFailure(BAD_SCORE, f"{name} adds up to {total:.2f}, not 1")
+    if total == 0 and not may_be_empty:
+        raise ClassifierFailure(BAD_SCORE, f"{name} scores every option at 0")
+    if total <= 1.0:
+        return scores
     return {key: value / total for key, value in scores.items()}

@@ -1,0 +1,163 @@
+# Release evals for the intent classifier
+
+A model is not trusted with routing until it has been measured.
+This document says how a classifier model is measured, what it must reach, and what the first measurement on 21 December 2026 found.
+The code is in `app/agent/evals/`, the labelled questions in `tests/evals/classifier.yaml`, the script is `scripts/eval_classifier.py`.
+
+## The labelled questions
+
+`tests/evals/classifier.yaml` holds 132 messages, each with the label a person gave it.
+Every question, site, item, route and device in the file is invented.
+Nothing is copied from a customer's conversations: a failure seen at a customer is written again in new words with invented data before it is added.
+
+A case has these fields.
+
+| field | meaning |
+| --- | --- |
+| `id`, `split` | the case's name, and `tune` or `test` |
+| `q` | the message |
+| `subjects` | the saved subjects on offer, by their name in the file's library |
+| `scope` | in_scope, meta or out_of_scope |
+| `work` | lookup, analysis, diagnosis or action |
+| `needs` | the tool groups the answer cannot do without |
+| `focus` | a subject's name, `standalone` (the default) or `ambiguous` |
+| `unsupported` | true when the message is about the warehouse but asks for something no tool group can do |
+
+The model is shown neutral subject ids (`s1`, `s2`, ...) in the order the case lists them, so a subject's name in the file cannot give the answer away.
+A malformed case is refused with its id when the file is loaded (`app/agent/evals/cases.py`).
+
+The two splits hold 66 cases each and cover the same kinds of message.
+The thresholds are chosen on `tune` and judged on `test`, so they are never marked on the cases they were fitted to.
+
+## The errors that are counted
+
+`grade` (`app/agent/evals/grading.py`) compares one decision with its label.
+`summarise` adds the errors up, each with the number of cases it was measured on.
+
+| error | meaning | example |
+| --- | --- | --- |
+| `failures` | the reply could not be used | the model answers in prose instead of the form |
+| `wrongly_stopped` | a warehouse question was declined or taken for a greeting | "cancel my 3pm reminder" declined as off topic |
+| `under_routed` | the work was sent to a weaker tier than it needs | "why did route 14 leave late?" taken for a lookup and sent to the fast tier |
+| `over_routed` | the work was sent to a stronger tier than it needs | "has route 14 left yet?" sent to the strong tier |
+| `missed_capability` | a tool group the answer needs was left out | a question about a failed call offered no log tools |
+| `wrong_carryover` | the wrong earlier subject was carried into the question | "and yesterday?" attached to the London figures when the person meant Brighton |
+| `unneeded_question` | the person was asked which subject they meant when it was clear | |
+| `missed_question` | the person was not asked when two subjects fitted equally | |
+| `false_unsupported`, `missed_unsupported` | the "I cannot do that yet" flag raised wrongly, or not raised | "print the labels for release 540551" not flagged |
+
+Work, tools and focus are judged only when both the label and the decision say the message is to be answered.
+A declined message never reaches a model, a tool or a subject, so it is counted once, as `wrongly_stopped`.
+
+The tier each kind of work needs is one table, `app/agent/orchestration/tiers.py`: lookup fast, analysis standard, diagnosis strong, action standard, unknown strong.
+
+## The release limits
+
+`gate_misses` names every limit a summary fails.
+Routing may be switched on only when it returns nothing for the `test` split.
+
+| error | limit |
+| --- | --- |
+| `failures` | under 2% |
+| `wrongly_stopped` | under 2% |
+| `under_routed` | under 2% |
+| `missed_capability` | under 2% |
+| `wrong_carryover` | under 2% |
+
+A limit measured on no case is a miss, so nothing unmeasured can pass.
+With about 50 cases per error in the `test` split, "under 2%" means no error at all.
+That is a small sample: it can show that a model is unfit, and it cannot prove that a model is safe.
+The larger sample comes from shadow mode on the development server before switch-on.
+
+`over_routed`, the two question errors and the unsupported flag have no limit.
+They cost money or one extra message, never a wrong answer, and they are reported so the cost is known.
+
+## Tuning the thresholds
+
+A 0.8 from one model does not mean a 0.8 from another, so every model gets its own thresholds (`app/agent/evals/tuning.py`).
+`tune` chooses them in five groups: scope, work, tool groups, the unsupported flag, focus.
+Each group tries a short list of values, most careful first, and keeps the one with the fewest harmful errors on the `tune` split.
+Among equals the careful value wins, so a threshold is relaxed only when the tuning cases show that it costs nothing.
+
+Example: a model says "lookup" at 0.65 for what is really a diagnosis, and at 0.85 when it is right.
+The lookup threshold becomes 0.8: the weak guess goes to the strong tier as `unknown`, the sure one stays on the fast tier.
+
+Example: with no cases to learn from, every threshold takes its most careful value, and every question goes to the strong tier.
+
+## Running it
+
+```
+PYTHONPATH=. .venv/bin/python scripts/eval_classifier.py \
+    --model bedrock_converse:<model id> --replies <file> \
+    --max-usd 1 --price-in <USD per million> --price-out <USD per million>
+```
+
+- `--probe` asks one case only, to see that a model accepts the form before a whole run is paid for.
+- `--reuse` tunes and reports from the kept replies without calling the model.
+- `--show-errors` lists each wrong case of the `test` split.
+- The run stops asking when the spend reaches `--max-usd`; the default prices are set high on purpose.
+- The exit code is 1 when a release limit is missed.
+
+The golden questions can be asked of one candidate, without editing the environment:
+
+```
+PYTHONPATH=. .venv/bin/python scripts/golden_questions.py --profile analytics --tenant golden \
+    --plant --model bedrock_converse:<model id>
+PYTHONPATH=. .venv/bin/python scripts/golden_questions.py --profile analytics --tenant golden \
+    --plant --routes '{"ask.answer": {"fast": ["..."], "strong": ["..."]}}'
+```
+
+`--model` asks that model alone, with no fallback and no separate gate model, so a failing candidate is not answered for by another model.
+
+## What the first requests to real models found
+
+Three things were wrong before any model could be judged.
+Each is fixed and pinned by a test (`tests/test_agent_real_model_fixes_chunk375.py`, `tests/test_agent_intent_chunk373.py`).
+
+- The newest Claude models on Bedrock refuse a request that sets `temperature`.
+  The Bedrock adapter always sent `temperature: 0`, so none of them could answer at all.
+  The adapter now leaves it out for the model ids in `FIXED_SAMPLING_MODELS` (`app/agent/router/providers.py`).
+- Qwen on Bedrock cannot be forced to call one tool.
+  The classifier now offers the form as the only tool and asks for it when forcing is refused.
+- The form was refused for honest replies.
+  For "hello" a model scores every kind of work at 0, and the check demanded that the kinds add up to 1.
+  With the first form, between 15% and 85% of the replies were refused, depending on the model.
+  The check now accepts a choice that adds up to less than 1, and the form holds five groups of numbers.
+
+## Results, 21 December 2026
+
+Four models on Bedrock, the `test` split (66 cases), thresholds tuned per model on the `tune` split, instructions version 3.
+
+| | Claude Haiku 5.5 | Qwen3 32B | Qwen3 235B | Nova 2 Lite |
+| --- | --- | --- | --- | --- |
+| failures | 0 of 66 | 1 of 66 | 0 of 66 | 3 of 66 |
+| wrongly stopped | 0 of 55 | 0 of 55 | 4 of 55 | 8 of 52 |
+| under-routed | 0 of 51 | 2 of 51 | 4 of 50 | 4 of 44 |
+| missed capability | 0 of 48 | 2 of 48 | 2 of 47 | 3 of 42 |
+| wrong carryover | 0 of 55 | 1 of 55 | 3 of 51 | 1 of 44 |
+| release limits | met | missed | missed | missed |
+| over-routed | 19 of 51 | 10 of 51 | 4 of 50 | 8 of 44 |
+| missed question | 0 of 5 | 1 of 5 | 3 of 5 | 1 of 4 |
+| median time per call | 1.2 s | 0.5 s | 1.0 s | 1.0 s |
+
+Claude Haiku 5.5 is the only model that meets the limits.
+Its tuned thresholds: out_of_scope 0.9, meta 0.8, work lookup 0.9, analysis 0.5, diagnosis 0.5, action 0.7, capability_exclude 0.3, focus_margin 0.3, focus_min 0.7, has_reference 0.4, unsupported 0.9.
+
+What the numbers mean.
+
+- Tuning is what makes Haiku safe.
+  With the untuned thresholds it under-routed 2 of 51 and carried the wrong subject in 2 of 55; tuned, both are 0.
+- The price of that safety is over-routing: 19 of 51 questions go to a stronger tier than they need, against 5 of 51 untuned.
+  Most are lookups the model scored below 0.9, which are answered by the strong tier.
+  No answer is worse for it; the answers cost more.
+- Qwen3 32B is twice as fast, and it under-routes even after tuning.
+- Haiku 5.5 takes no `temperature`, so its scores are not exactly repeatable; a second run can differ by a case or two.
+- A median of 1.2 seconds is added before every answer when the classifier is on.
+
+Spend for all runs and probes: at most about 4.5 USD, counted with upper-bound prices.
+
+## Not measured yet
+
+- The golden questions per candidate answer model and per route table: the script supports it, the runs are not paid for yet.
+- The classifier on real conversations: shadow mode on the development server, after focus subjects exist.
+- Thresholds are not yet a setting; the classifier in shadow mode still uses the untuned defaults.
