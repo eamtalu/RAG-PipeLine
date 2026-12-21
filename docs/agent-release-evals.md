@@ -156,8 +156,32 @@ What the numbers mean.
 
 Spend for all runs and probes: at most about 4.5 USD, counted with upper-bound prices.
 
+## Golden questions per answer model, 21 December 2026
+
+`scripts/golden_questions.py --model <candidate>` on the analytics profile (40 questions on the planted data), each model alone.
+`--max-usd` stops a run at a spend, and `--cases a,b` asks only the named questions.
+
+| model | asked | passed | input tokens per question | note |
+| --- | --- | --- | --- | --- |
+| Qwen3 235B (today's model) | 40 of 40 | 29 | 71,000 | 5 seconds per question |
+| Claude Haiku 5.5 | 23 of 40 | 18 | 89,000 | stopped at its spend limit |
+| Claude Sonnet 5.5 | 6 of the 11 Qwen missed | 2 | 105,000 | stopped at its spend limit |
+
+What the numbers mean.
+
+- On the first 23 questions Haiku 5.5 missed 5 and Qwen3 235B missed 6: no clear difference on this sample.
+- Sonnet 5.5 answered two questions that Qwen got wrong ("today's deliveries" and "who are the pickers today", both as the expected table).
+- Two questions (`invented_customers_are_withheld`, `figures_without_any_data_call_are_withheld`) fail for every real model.
+  They expect a made-up figure to be withheld; a real model calls the tools and makes nothing up, so the run ends normally.
+  They test the guard with a scripted model and say nothing about a real one.
+- One question uses 70,000 to 105,000 input tokens, because the tool descriptions and the instructions are sent again on every step of the tool loop and nothing is cached.
+  That, not the model's price per token, is what makes the stronger tiers expensive.
+- The strong tier (Claude Opus 5.5) is not measured: one full run would cost more than the whole budget.
+
+Spend for the golden runs: at most about 8.1 USD, counted with upper-bound prices.
+
 ## Not measured yet
 
-- The golden questions per candidate answer model and per route table: the script supports it, the runs are not paid for yet.
+- The golden questions on every candidate in full, and on a whole route table: the budget covered one full run and two partial ones.
 - The classifier on real conversations: shadow mode on the development server, after focus subjects exist.
 - Thresholds are not yet a setting; the classifier in shadow mode still uses the untuned defaults.
