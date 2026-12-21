@@ -89,7 +89,7 @@ async def test_an_unclear_follow_up_gets_a_card_with_one_button_per_subject(monk
     assert block["type"] == "choice" and block["question"] == replies.WHICH_ONE
     assert [option["id"] for option in block["options"]] == ["s1", "s2"]
     first = block["options"][0]
-    assert "route=14" in first["label"]
+    assert first["label"].startswith("Route 14")  # a line a person can read (chunk 395)
     (saved, scope), = choices.opened
     assert first["command"] == {"kind": "ask_focus",
                                 "payload": {"choice_id": saved["choice_id"], "subject_id": "s1"}}

@@ -36,7 +36,7 @@ CHOICE_GONE = (
 def which_one(lines: Sequence[str]) -> str:
     """The question for an unclear subject, with the subjects to choose from, one per line.
 
-    >>> which_one(["site=BRI | the person named: route=14 | 5 min ago"])
-    'Which of these do you mean?\\n- site=BRI | the person named: route=14 | 5 min ago'
+    >>> which_one(["Route 14 on 17 Dec, BRI, 5 min ago"])
+    'Which of these do you mean?\\n- Route 14 on 17 Dec, BRI, 5 min ago'
     """
     return "\n".join([WHICH_ONE, *(f"- {line}" for line in lines)])
