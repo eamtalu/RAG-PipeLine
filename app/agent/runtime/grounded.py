@@ -298,6 +298,14 @@ class GroundedAgent:
         self._gate_override = gate
         self.router = router or ModelRouter()  # stateless today; breakers make it shared later
 
+    def shown_tools(self, request: AgentRequest):
+        """The tool specs this request would be shown and the names its person's permissions
+        took away, without binding anything.
+
+        (a planned /create-user by someone who may only ask) -> ((), ("propose_create_user",))
+        """
+        return self.registry.permitted(self.profile.namespaces, request)
+
     def resolve_model(self, context: ExecutionContext
                       ) -> tuple[BaseChatModel, TopicGate | None, str]:
         """The pinned model, the gate and the model's name, from the router or the overrides.
@@ -432,7 +440,10 @@ class GroundedAgent:
         history = list(prior_turns)
         # Step 1: Run the profile's pre-guards in its order, because the first decline wins and
         # a declined question must never reach the model or open a session.
-        pipeline = build_pipeline(self.profile.guards, profile=self.profile, gate=gate)
+        # A planned request was already judged by the classifier, so the topic gate's own
+        # model call is not made a second time; it is listed as skipped on the trace.
+        pipeline = build_pipeline(self.profile.guards, profile=self.profile,
+                                  gate=None if request.tool_plan is not None else gate)
         decline = await pipeline.before(question, history, trace)
         if decline is not None:
             logger.log(logging.WARNING if decline.reason == "manipulation" else logging.INFO,

@@ -20,6 +20,14 @@ class AgentRuntime(Protocol):
         """Answer the request under the context; prior turns are the channel's, oldest first."""
         ...
 
+    #: the agent's profile: its namespaces and its decline text are read when a request is routed
+    profile: Any
+
+    def shown_tools(self, request: AgentRequest) -> tuple[Sequence[Any], Sequence[str]]:
+        """The tool specs this request would be shown, and the names of the planned ones its
+        person's permissions took away; nothing is bound and nothing runs."""
+        ...
+
 
 class TraceStore(Protocol):
     async def save(self, row: Mapping[str, Any]) -> None:

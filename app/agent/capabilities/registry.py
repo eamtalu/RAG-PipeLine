@@ -148,18 +148,15 @@ class ToolRegistry:
             if self._namespaces[n].tool_text
         )
 
-    def bind(
-        self,
-        context: ExecutionContext,
-        request: AgentRequest,
-        selected: Sequence[str],
-        *,
-        trace: RunTrace | None = None,
-    ) -> ToolSet:
-        """The tools for one run, each wrapped with the executor, plus the text and the description.
+    def permitted(
+        self, selected: Sequence[str], request: AgentRequest
+    ) -> tuple[tuple[ToolSpec, ...], tuple[str, ...]]:
+        """The specs this request is shown, and the names of the planned ones left out because
+        the person lacks their permission.
 
-        (context for acme, request, ("logs", "analytics")) -> ToolSet(17 tools, the text, None) ;
-        with trace= -> every call is recorded on it
+        (the profile's namespaces, a request with no plan) -> (every spec, ()) ;
+        (a plan for the write group, a person who may only ask) -> (the reminder tool and the
+        tools needing nothing, ("propose_create_user", ...))
         """
         # The request's plan, when the orchestrator made one, narrows the profile's tools; the
         # model is shown nothing the plan left out.
@@ -176,7 +173,23 @@ class ToolRegistry:
             spec for spec in planned
             if plan is None or spec.needs is None or spec.needs in allowed
         )
-        withheld = tuple(spec.name for spec in planned if spec not in specs)
+        return specs, tuple(spec.name for spec in planned if spec not in specs)
+
+    def bind(
+        self,
+        context: ExecutionContext,
+        request: AgentRequest,
+        selected: Sequence[str],
+        *,
+        trace: RunTrace | None = None,
+    ) -> ToolSet:
+        """The tools for one run, each wrapped with the executor, plus the text and the description.
+
+        (context for acme, request, ("logs", "analytics")) -> ToolSet(17 tools, the text, None) ;
+        with trace= -> every call is recorded on it
+        """
+        plan = request.tool_plan
+        specs, withheld = self.permitted(selected, request)
         # The first namespace that can describe its records does, before any model call, so a
         # refusal (a logspace request without a timezone) happens here and not mid-run.
         description = None

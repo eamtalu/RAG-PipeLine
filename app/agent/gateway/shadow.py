@@ -1,6 +1,7 @@
 """Shadow mode: the classifier scores a question beside the answer and only records.
 
-With the mode `shadow` every admitted question is scored while today's recipe answers it. The
+With the mode `on` the same classifier is asked before the answer and its result is used
+(`app/agent/gateway/routing.py`). With the mode `shadow` every admitted question is scored while today's recipe answers it. The
 result is one trace event: what the classifier would have decided, or why it failed. Nothing
 here can change or delay an answer beyond the classifier's own time limit, and nothing raises:
 shadow mode exists to measure the classifier before it is trusted.
@@ -20,7 +21,7 @@ from typing import Any, Sequence
 from app.agent.contracts import AgentRequest, ExecutionContext, RunSettings
 from app.agent.gateway.routes import candidates_for
 from app.agent.intent.classifier import INSTRUCTIONS_VERSION, QuestionClassifier, SubjectOption
-from app.agent.intent.decision import Thresholds, decide
+from app.agent.intent.decision import IntentResult, Thresholds, decide
 from app.agent.intent.scores import ClassifierFailure, ClassifierScores
 from app.agent.router.policy import ModelNeeds, ModelPolicy
 from app.agent.router.router import ModelRouter
@@ -30,8 +31,8 @@ from app.agent.runtime.trace import RunTrace
 logger = logging.getLogger(__name__)
 
 SETTING = "AGENT_CLASSIFIER_MODE"
-OFF, SHADOW = "off", "shadow"
-MODES = (OFF, SHADOW)
+OFF, SHADOW, ON = "off", "shadow", "on"
+MODES = (OFF, SHADOW, ON)
 TASK, TIER = "ask.classify", "small"
 INTENT, CLASSIFIER_FAILED, NO_MODEL = "intent", "classifier_failed", "no_model"
 #: the classifier fills in a form, so its model must call tools; its prompt is small
@@ -83,6 +84,27 @@ class ShadowClassifier:
         (prose instead of the form) -> ("classifier_failed", "schema") ;
         (no model the tenant allows) -> ("classifier_failed", "no_model")
         """
+        _, kind, detail = await self.classify(
+            context, request, run_settings, trace, subjects=subjects, mode=SHADOW
+        )
+        return kind, detail
+
+    async def classify(
+        self,
+        context: ExecutionContext,
+        request: AgentRequest,
+        run_settings: RunSettings,
+        trace: RunTrace,
+        *,
+        subjects: Sequence[SubjectOption] = (),
+        mode: str,
+    ) -> tuple[IntentResult | None, str, str]:
+        """What the message is, with the event to record: the result (None when the classifier
+        failed), the event's kind and its detail. Never raises.
+
+        (a filled-in form) -> (IntentResult, "intent", the decision as JSON) ;
+        (prose, a timeout, no allowed model) -> (None, "classifier_failed", the reason)
+        """
         try:
             # Step 1: Pick the classifier's model under the tenant's rules, so that shadow
             # mode can never send a question to a provider the customer did not allow.
@@ -91,7 +113,7 @@ class ShadowClassifier:
                 candidates=classifier_candidates(run_settings), rules=context.provider_rules,
             ).model
         except ValueError:
-            return CLASSIFIER_FAILED, NO_MODEL
+            return None, CLASSIFIER_FAILED, NO_MODEL
         model = self._router.guarded(
             make_model(replace(context.model, name=name)), name,
             timeout_seconds=context.budgets.call_timeout_seconds, resilience=context.resilience,
@@ -105,26 +127,31 @@ class ShadowClassifier:
                 timeout_seconds=run_settings.classifier_timeout_seconds,
             )
         except ClassifierFailure as failure:
-            return CLASSIFIER_FAILED, failure.reason
-        except Exception:  # noqa: BLE001 - shadow mode must never cost the person their answer
+            return None, CLASSIFIER_FAILED, failure.reason
+        except Exception:  # noqa: BLE001 - a classifier fault must never surface as a crash
             logger.exception("agent.shadow_classifier_failed trace_id=%s", context.trace_id)
-            return CLASSIFIER_FAILED, "error"
+            return None, CLASSIFIER_FAILED, "error"
         # Step 3: Decide with the numbers tuned for the model that scored, because a 0.8 from
         # one model does not mean a 0.8 from another. A model without its own set is untuned.
         thresholds = run_settings.classifier_thresholds.get(name) or self._thresholds
-        return INTENT, json.dumps(self._decision(scores, name, thresholds), sort_keys=True)
+        # Step 4: A command the rule layer allowed makes the work an action whatever the
+        # model scored; the model's scores still decide the subject and what is read.
+        intent = decide(
+            scores, thresholds, work_override="action" if request.command_tool else None
+        )
+        decision = self._decision(intent, scores, name, mode)
+        return intent, INTENT, json.dumps(decision, sort_keys=True)
 
     def _decision(
-        self, scores: ClassifierScores, model_name: str, thresholds: Thresholds
+        self, intent: IntentResult, scores: ClassifierScores, model_name: str, mode: str
     ) -> dict[str, Any]:
         """What the classifier would have decided, with the versions needed to judge it later.
 
         (lookup 0.82 on analytics) -> {"scope": "in_scope", "work": "lookup", "capabilities":
         ["analytics"], "focus": "standalone", "mode": "shadow", "scores": {...}, ...}
         """
-        intent = decide(scores, thresholds)
         return {
-            "mode": SHADOW,
+            "mode": mode,
             "scope": intent.scope,
             "work": intent.work,
             "capabilities": sorted(intent.capabilities),

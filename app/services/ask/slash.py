@@ -47,6 +47,19 @@ def parse(message: str) -> tuple[str, str] | None:
     return command, m.group(2).strip()
 
 
+def command_tool(record: access.AccessRecord | None, message: str) -> str | None:
+    """The tool of the action command a message starts with, when this person may use it.
+
+    (a picker, "/remind-me at 5 check route 14") -> "propose_reminder" ;
+    (a picker, "/create-user Sam") -> None ; ("/graph ...", "/brief", plain words) -> None
+    """
+    parsed = parse(message)
+    spec = actions.spec_of_slash(parsed[0]) if parsed else None
+    if spec is None or not catalogue.may_use(record, spec.capability):
+        return None
+    return actions.DEMO_TOOL if spec.mode == actions.DEMO else spec.tool_name
+
+
 def commands_for(record: access.AccessRecord | None) -> list[str]:
     """The slash commands a record may use, in the registry's order plus the shortcuts.
 

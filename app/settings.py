@@ -501,7 +501,8 @@ class Settings(BaseSettings):
     analytics_agent_routes: str = ""
     # tenant ("*" = default) -> {"providers": [...], "regions": [...]}, JSON; empty allows all
     agent_provider_policy: str = ""
-    # off | shadow (chunk 373): shadow scores every question beside the answer and only records
+    # off | shadow | on. shadow (chunk 373) scores every question beside the answer and only
+    # records; on (chunk 385) classifies first and lets the result plan the answer
     agent_classifier_mode: str = "off"
     agent_classifier_timeout_seconds: float = 3.0
     # classifier model string -> its tuned thresholds, JSON (chunk 378), as printed by

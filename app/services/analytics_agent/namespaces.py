@@ -176,7 +176,8 @@ def actions_namespace(enabled: bool, session_factory: SessionFactory = async_ses
         for action in action_registry.ACTIONS
     }
     specs = (
-        tuple(replace(ToolSpec.from_dict("actions", s), needs=needs.get(s["name"]))
+        # the watch tools belong to no listed action; like every Ask action they need "ask"
+        tuple(replace(ToolSpec.from_dict("actions", s), needs=needs.get(s["name"], "ask"))
               for s in action_tools.ACTION_TOOLS)
         if enabled else ()
     )
