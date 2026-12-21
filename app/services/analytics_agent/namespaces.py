@@ -110,7 +110,11 @@ def analytics_namespace(session_factory: SessionFactory = async_session) -> Name
                 return await forecast_tools.run_forecast_tool(db, context.tenant, name, args)
             if name in usage_tools.USAGE_TOOL_NAMES:
                 # the usage figures name people, so the asker's own record decides
-                return await usage_tools.run_usage_tool(db, context.tenant, request.principal.object_id, name, args)
+                # and a look at names is audited in a session of its own, because this one
+                # may belong to the read-only database user and is never committed
+                return await usage_tools.run_usage_tool(
+                    db, context.tenant, request.principal.object_id, name, args,
+                    audit_session=session_factory)
             if name in activity_tools.ACTIVITY_TOOL_NAMES:
                 return await activity_tools.run_activity_tool(db, context.tenant, name, args)
             if name in story_tools.STORY_TOOL_NAMES:

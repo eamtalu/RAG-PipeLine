@@ -91,3 +91,20 @@ Example: Sam asks "what can I ask you about?"; the usage log gets one record for
 Example: the same for `/nonsense now`, which is answered with the commands Sam may use.
 The record holds no text, like every usage record, and a usage log that fails never costs the reply.
 
+
+## Names in the usage tool (chunk 391)
+
+The Ask tool `app_usage` (`app/services/analytics_agent/usage_tools.py`) answers "how is the app used".
+It used to list the top askers by name to anyone who may manage users or approve requests.
+
+- Anyone who may read usage (manages users, or approves) gets the counts: people active by role, questions per day, how many people asked, actions run.
+- Names (the top askers, who acknowledged advisories) are added only for someone who may manage users.
+- Each look at names is written to the audit log first, as `usage.names_viewed`, in a session of its own that is committed; the tool's own session may be the read-only database user's.
+- If the audit line cannot be written, no name is shown.
+
+Example: an approver who does not manage users asks "who uses the app most?"; the tool returns the counts and "Names are shown only to people who may manage users."
+Example: an Admin asks the same; the audit log gets "Ada Admin viewed usage by name for the last 7 days", and the answer names the top askers.
+
+The report of usage by role and site, with small groups hidden, is deferred (owner, 21 December 2026).
+The no-text usage events stay as the record of requests, cost and failures.
+Looking into one real customer's question is not part of usage reporting: if it is ever needed it is a separate, explicitly authorized and audited look-up.

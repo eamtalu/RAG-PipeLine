@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timedelta, timezone
-from typing import Any, Mapping
+import logging
+from typing import Any, Callable, Mapping
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,20 +17,27 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.persistence.models.teams_conversation_turn import TeamsConversationTurn
 from app.services import access
 
+logger = logging.getLogger(__name__)
+
 APP_USAGE = "app_usage"
 USAGE_TOOL_NAMES = frozenset({APP_USAGE})
 MAX_DAYS = 90
 TOP = 10
+#: what stands in for the names when the asker may not see them (chunk 391)
+NAMES_HIDDEN = "Names are shown only to people who may manage users."
+NAMES_VIEWED = "usage.names_viewed"
 
 USAGE_TOOLS: list[dict[str, Any]] = [
     {
         "name": APP_USAGE,
         "description": (
             "How eSmart Eye itself is used over the last days: how many people were active and by role, "
-            "how many questions were asked each day and who asked the most, which actions were run and "
-            "how often, and which advisories were acknowledged and by whom. Call it for questions about "
-            "the app's users, traffic or activity (\"how many people used it in the last 7 days\"); it is "
-            "not for the warehouse's own figures. Answer only with the counts it returns."
+            "how many questions were asked each day and by how many people, and which actions were run "
+            "and how often. A person who manages users is also told who asked the most and who "
+            "acknowledged advisories; anyone else gets the counts without names, and then you say "
+            "that names are not shown to them. Call it for questions about the app's users, traffic "
+            "or activity (\"how many people used it in the last 7 days\"); it is not for the "
+            "warehouse's own figures. Answer only with the counts it returns."
         ),
         "input_schema": {
             "type": "object",
@@ -50,11 +58,23 @@ def may_read(record: access.AccessRecord | None) -> bool:
     return access.decide(record, "manage_users").is_allowed or access.decide(record, "approve").is_allowed
 
 
-async def usage_rows(db: AsyncSession, customer_code: str, *, days: int, now: datetime) -> dict[str, Any]:
-    """The counts for the window: active people by role, questions per day, top askers, actions,
-    acknowledgements.
+def may_see_names(record: access.AccessRecord | None) -> bool:
+    """Whether a record may be told who asked and who acknowledged: only someone who manages
+    users. An approver who is not an admin reads the counts without any name (chunk 391).
 
-    ("acme", 7 days) -> {"days": 7, "people": {...}, "questions_per_day": [...], "top_askers": [...], ...}
+    (admin) -> True ; (an approver who does not manage users) -> False ; (None) -> False
+    """
+    return record is not None and record.is_active and access.decide(record, "manage_users").is_allowed
+
+
+async def usage_rows(db: AsyncSession, customer_code: str, *, days: int, now: datetime,
+                     with_names: bool = True) -> dict[str, Any]:
+    """The counts for the window: active people by role, questions per day, how many people
+    asked, the actions; with names, also the top askers and who acknowledged advisories.
+
+    ("acme", 7 days) -> {"days": 7, "people": {...}, "questions_per_day": [...], "askers": 4,
+    "top_askers": [...], ...} ; (with_names=False) -> the same without "top_askers" and
+    "advisories_acknowledged", and "names" says why
     """
     since = now - timedelta(days=days)
     # Step 1: Who was active, by role, against everyone who has access, so "12 of 30" reads at once;
@@ -76,23 +96,39 @@ async def usage_rows(db: AsyncSession, customer_code: str, *, days: int, now: da
     by_action = await access.audit_action_counts(db, customer_code, since=since, limit=TOP * 2)
     acknowledged = await access.audit_actor_counts(db, customer_code, since=since,
                                                    action="advisory.acknowledge", limit=TOP)
-    return {
+    askers = per_person.all()
+    counts = {
         "days": days, "since": since.isoformat(),
         "people": {"with_access": people.with_access, "active_in_window": people.active_in_window,
                    "by_role": [{"role": r, "active": n} for r, n in sorted(people.by_role.items())]},
         "questions_per_day": [{"day": d.date().isoformat(), "questions": n} for d, n in per_day.all()],
-        "top_askers": [{"name": names.get(oid, oid), "questions": n} for oid, n in per_person.all()],
+        # how many different people asked, among the most active; a count, never a name
+        "askers": len(askers),
         "actions": [{"action": a, "count": n} for a, n in by_action],
+    }
+    # Step 4: Name people only for an asker who may manage users, so that who asks how much is
+    # not readable by everyone who may approve a request
+    if not with_names:
+        return {**counts, "names": NAMES_HIDDEN}
+    return {
+        **counts,
+        "top_askers": [{"name": names.get(oid, oid), "questions": n} for oid, n in askers],
         "advisories_acknowledged": [{"name": name or names.get(oid, oid), "count": n}
                                     for oid, name, n in acknowledged],
     }
 
 
 async def run_usage_tool(db: AsyncSession, customer_code: str, actor_object_id: str, name: str,
-                         args: Mapping[str, Any], *, now: datetime | None = None) -> str:
-    """Run the usage tool for the asker: the counts as JSON, or the problem.
+                         args: Mapping[str, Any], *, now: datetime | None = None,
+                         audit_session: Callable[[], Any] | None = None) -> str:
+    """Run the usage tool for the asker: the counts as JSON, or the problem. Names are added
+    only for someone who manages users, and only after the look was written to the audit log;
+    `audit_session` opens the session that write is committed in (the tool's own session may
+    be a read-only one).
 
-    ("app_usage", {"days": 7}) -> '{"days": 7, "people": {...}, ...}' ; (a supervisor) -> problems
+    ("app_usage", {"days": 7}) by an admin -> the counts with names, one audit line first ;
+    (by an approver who does not manage users) -> the counts without names ;
+    (a supervisor) -> problems ; (the audit line cannot be written) -> the counts without names
     """
     if name != APP_USAGE:
         return json.dumps({"problems": [f"unknown usage tool {name!r}"]})
@@ -104,4 +140,35 @@ async def run_usage_tool(db: AsyncSession, customer_code: str, actor_object_id: 
     except (TypeError, ValueError):
         days = 7
     now = now or datetime.now(timezone.utc)
-    return json.dumps(await usage_rows(db, customer_code, days=days, now=now), default=str)
+    # The look at who asked how much is written down before the names are read; if it cannot
+    # be written, no name is shown.
+    with_names = may_see_names(record) and await _is_audited(
+        db, customer_code, record, days=days, now=now, audit_session=audit_session)
+    return json.dumps(
+        await usage_rows(db, customer_code, days=days, now=now, with_names=with_names), default=str)
+
+
+async def _is_audited(db: AsyncSession, customer_code: str, record: access.AccessRecord, *,
+                      days: int, now: datetime, audit_session: Callable[[], Any] | None) -> bool:
+    """Write the audit line for a look at usage by name; False when it could not be written.
+
+    (an admin, a working audit session) -> True, one "usage.names_viewed" line committed ;
+    (the audit session fails) -> False, so the names are not shown
+    """
+    event = dict(
+        actor_object_id=record.object_id, actor_name=record.display_name, action=NAMES_VIEWED,
+        capability_code="manage_users", decision="allowed", at=now,
+        text=f"{record.display_name or record.object_id} viewed usage by name for the last "
+             f"{days} days")
+    try:
+        if audit_session is None:
+            await access.record_audit_event(db, customer_code, **event)  # the caller commits
+            return True
+        async with audit_session() as writer:
+            await access.record_audit_event(writer, customer_code, **event)
+            await writer.commit()
+        return True
+    except Exception:  # noqa: BLE001 - a look that cannot be recorded is a look that is not given
+        logger.exception("usage.names_audit_failed customer=%s", customer_code)
+        return False
+
