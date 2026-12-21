@@ -15,11 +15,11 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import replace
-from typing import Any
+from typing import Any, Sequence
 
 from app.agent.contracts import AgentRequest, ExecutionContext, RunSettings
 from app.agent.gateway.routes import candidates_for
-from app.agent.intent.classifier import INSTRUCTIONS_VERSION, QuestionClassifier
+from app.agent.intent.classifier import INSTRUCTIONS_VERSION, QuestionClassifier, SubjectOption
 from app.agent.intent.decision import Thresholds, decide
 from app.agent.intent.scores import ClassifierFailure, ClassifierScores
 from app.agent.router.policy import ModelNeeds, ModelPolicy
@@ -74,6 +74,7 @@ class ShadowClassifier:
         request: AgentRequest,
         run_settings: RunSettings,
         trace: RunTrace,
+        subjects: Sequence[SubjectOption] = (),
     ) -> tuple[str, str]:
         """The event to record for this question: ("intent", the decision as JSON) or
         ("classifier_failed", the reason). Never raises.
@@ -97,10 +98,10 @@ class ShadowClassifier:
             on_call=lambda **call: trace.record_model_call(**call, purpose=TASK),
         )
         try:
-            # Step 2: No subjects and no glossary yet: until focus subjects exist the
-            # classifier is measured on scope, work and capabilities only.
+            # Step 2: Offer the earlier subjects of the conversation, so that shadow mode
+            # also measures which one a follow-up refers to. No glossary yet.
             scores = await QuestionClassifier(model).score(
-                request.text, subjects=(), glossary={},
+                request.text, subjects=subjects, glossary={},
                 timeout_seconds=run_settings.classifier_timeout_seconds,
             )
         except ClassifierFailure as failure:

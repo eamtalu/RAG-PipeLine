@@ -45,6 +45,20 @@ class UsageLog(Protocol):
         ...
 
 
+class SubjectStore(Protocol):
+    async def save(self, row: Mapping[str, Any], *, data_scope: Any) -> None:
+        """Keep one run's focus subject (`subject_row`) with the sites the run could read,
+        taken from its data scope; a repeated request id is a no-op."""
+        ...
+
+    async def recent(
+        self, *, tenant: str, conversation_id: str, partition: str, data_scope: Any, limit: int
+    ) -> Sequence[Mapping[str, Any]]:
+        """The conversation's newest subject rows, newest first, at most `limit`, and only
+        those whose every covered site the data scope may see today."""
+        ...
+
+
 class UsageStore(Protocol):
     async def add(self, rows: Sequence[Mapping[str, Any]]) -> None:
         """Add each row's counters into its (tenant, day, provider, model) row, creating it."""
