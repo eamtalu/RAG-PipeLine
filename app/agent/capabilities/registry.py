@@ -9,7 +9,7 @@ import time
 from typing import Any, Iterable, Mapping, Sequence
 
 from app.agent.capabilities.spec import Namespace, ToolSet, ToolSpec
-from app.agent.contracts import AgentRequest, ExecutionContext
+from app.agent.contracts import AgentRequest, ExecutionContext, ToolPlan
 from app.agent.runtime.guards import wrap_tool
 from app.agent.runtime.trace import RunTrace, collecting_call_notes
 
@@ -57,6 +57,14 @@ def over_limit_reply(name: str, limit: int) -> str:
         "next": "write your answer now as plain text and call no more tools"})
 
 
+def _planned(selected: Sequence[str], plan: ToolPlan | None) -> list[str]:
+    """The profile's namespaces the plan keeps, in the profile's order.
+
+    (("logs", "analytics"), None) -> both ; (the same, a plan for {"analytics"}) -> ["analytics"]
+    """
+    return [name for name in selected if plan is None or name in plan.groups]
+
+
 class ToolRegistry:
     """Holds every namespace; a profile reaches only the tools of the namespaces it lists.
 
@@ -83,11 +91,16 @@ class ToolRegistry:
         """The registered names in order: (logs, then analytics) -> ("logs", "analytics")."""
         return tuple(self._namespaces)
 
-    def offered(self, selected: Sequence[str]) -> tuple[ToolSpec, ...]:
+    def offered(
+        self, selected: Sequence[str], plan: ToolPlan | None = None
+    ) -> tuple[ToolSpec, ...]:
         """The specs a profile may use: its namespaces in its order, each namespace in spec order.
+        With a plan, only the planned groups among them, and a command's group cut to its tool.
 
         (("logs", "analytics")) -> 17 specs ; (("nope",)) -> ValueError ;
-        (("logs", "logspace")) -> ValueError, both expose get_transaction
+        (("logs", "logspace")) -> ValueError, both expose get_transaction ;
+        (("logs", "analytics"), a plan for {"analytics", "actions"}) -> the analytics specs only:
+        a plan can never add a group the profile does not have
         """
         # Step 1: Refuse what the profile cannot mean, so that a typo in a profile fails when the
         # runtime is built rather than as an empty tool list at the first question.
@@ -111,16 +124,28 @@ class ToolRegistry:
                     )
                 owner[spec.name] = name
                 specs.append(spec)
-        return tuple(specs)
+        if plan is None:
+            return tuple(specs)
+        # Step 3: Narrow to the plan after the profile was checked whole, so that the plan can
+        # only take tools away. A command's own tool replaces the rest of the group that owns
+        # it, otherwise one command would show the model every tool that writes.
+        command_group = owner.get(plan.command_tool) if plan.command_tool else None
+        return tuple(
+            spec for spec in specs
+            if spec.namespace in plan.groups
+            and (spec.namespace != command_group or spec.name == plan.command_tool)
+        )
 
-    def tool_text(self, selected: Sequence[str]) -> str:
+    def tool_text(self, selected: Sequence[str], plan: ToolPlan | None = None) -> str:
         """The text the model is given for these namespaces: the non-empty texts, one per line.
 
-        (("logs", "analytics")) -> the analytics text alone, logs has none
+        (("logs", "analytics")) -> the analytics text alone, logs has none ;
+        with a plan -> the texts of the planned groups only
         """
         self.offered(selected)
         return "\n".join(
-            self._namespaces[n].tool_text for n in selected if self._namespaces[n].tool_text
+            self._namespaces[n].tool_text for n in _planned(selected, plan)
+            if self._namespaces[n].tool_text
         )
 
     def bind(
@@ -136,11 +161,14 @@ class ToolRegistry:
         (context for acme, request, ("logs", "analytics")) -> ToolSet(17 tools, the text, None) ;
         with trace= -> every call is recorded on it
         """
-        specs = self.offered(selected)
+        # The request's plan, when the orchestrator made one, narrows the profile's tools; the
+        # model is shown nothing the plan left out.
+        plan = request.tool_plan
+        specs = self.offered(selected, plan)
         # The first namespace that can describe its records does, before any model call, so a
         # refusal (a logspace request without a timezone) happens here and not mid-run.
         description = None
-        for name in selected:
+        for name in _planned(selected, plan):
             namespace = self._namespaces[name]
             if namespace.describe is not None:
                 description = namespace.describe(context, request)
@@ -155,7 +183,7 @@ class ToolRegistry:
             for spec in specs
         )
         return ToolSet(
-            tools=tools, tool_text=self.tool_text(selected), scope_description=description,
+            tools=tools, tool_text=self.tool_text(selected, plan), scope_description=description,
             call_counts=counts,
         )
 
