@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, model_validator
 #: Logged by both sides at start-up, so an operator can see which revision each runs. The
 #: schema_version fields below stay: every addition since v2 is optional, so an older side
 #: ignores what it does not know and a newer side fills in defaults.
-CONTRACT_REVISION = "3.59"
+CONTRACT_REVISION = "3.60"
 
 
 def _now() -> datetime:
@@ -146,6 +146,13 @@ def _now() -> datetime:
 #:   driver_error | other), note?} and delivery_explain_clear {site_id, delivery} (3.58, chunk 358:
 #:   a delivery that did not match is marked as explained, or that is taken back; needs run_actions
 #:   and the site; refused in Test; the backend rewrites the site's DELIVERIES rows).
+#: ask_focus {choice_id, subject_id} (3.60, backend chunk 386, edge step 174: a button of a
+#:   clarification card, "Which of these do you mean?". It is the one command that is a question:
+#:   it rides a tab question job in the thread's own conversation, with the site in view, and the
+#:   backend answers the card's own question with the chosen subject as a full answer. The backend
+#:   claims the card once, for the person it was shown to, in the view it was asked in; a card
+#:   that cannot be claimed answers "That choice is no longer available". It is sent to
+#:   POST /api/chat, never to a /commands route, so it is not in ACCESS_COMMAND_KINDS.)
 ACCESS_COMMAND_KINDS = (
     "access_set_user",
     "access_deactivate_user",
@@ -204,8 +211,9 @@ class Command(BaseModel):
     """An action the tab asks the backend to perform instead of a question: marking a delivery on
     the at-risk board as checked (or taking that back), and since step 7c the access-control
     actions of the Admin tab. Rides on a QuestionJob so it reuses the queue, the consumer and the
-    answer poll; the consumer never runs the agent for one. Added on the backend side on
-    2026-10-02 and mirrored here; both files must stay identical."""
+    answer poll; the consumer never runs the agent for one, except `ask_focus` (3.60), a button
+    of a clarification card, which continues the card's own question. Added on the backend side
+    on 2026-10-02 and mirrored here; both files must stay identical."""
 
     kind: Literal[
         "at_risk_check",
@@ -262,6 +270,7 @@ class Command(BaseModel):
         "stock_levels_reset",
         "delivery_explain",
         "delivery_explain_clear",
+        "ask_focus",
     ]
     #: The at-risk fields; required for the two at-risk kinds, checked by the backend's runner.
     delivery_number: str | None = Field(default=None, max_length=64)

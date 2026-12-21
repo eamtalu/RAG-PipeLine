@@ -102,6 +102,7 @@ from app.persistence.models.quota_window import QuotaWindow
 from app.persistence.models.usage_daily import UsageDaily
 from app.persistence.models.agent_usage_event import AgentUsageEvent
 from app.persistence.models.agent_focus_subject import AgentFocusSubject
+from app.persistence.models.agent_pending_choice import AgentPendingChoice
 from app.persistence.models.tenant_secret import TenantSecret
 
 __all__ = [
@@ -204,5 +205,6 @@ __all__ = [
     "UsageDaily",
     "AgentUsageEvent",
     "AgentFocusSubject",
+    "AgentPendingChoice",
     "TenantSecret",
 ]

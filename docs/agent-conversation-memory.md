@@ -86,3 +86,21 @@ Only shadow mode. With `AGENT_CLASSIFIER_MODE=shadow` the earlier subjects are r
 With the mode `off` subjects are still saved, and nothing reads them.
 Answers are not changed by any of this: the answer model still gets the history it gets today.
 `subject_note` (the selected subject as a data block for the answer model) exists and is used from the run plan onward.
+
+## The clarification card (chunk 386)
+
+When a follow-up fits two earlier subjects equally, the reply with the mode `on` is a card: "Which of these do you mean?" with one button per subject (`app/agent/gateway/choices.py`).
+
+- **Asked once.** The typed reply to a card that is still unclear gets a plain request to say it in full, never a second card.
+- **Saved.** The open choice is kept in `agent_pending_choices` behind the `ChoiceStore` port: the question to continue, what was already decided about it (kind of work, tool groups, a command's tool) and the subjects on the card. No answer and no figure. It expires after 30 minutes.
+- **Used once.** A button sends the command `ask_focus` with the card's id and the subject's id. The Teams handler claims the card with one UPDATE that matches only an open, unexpired card, so a second press or a second device finds nothing.
+- **Bound to the person and the view.** Only the person the card was shown to can claim it, in the same conversation, with the same site selected, in the same data space and company. A card from another view does nothing.
+- **Closed by the next message.** Any new message in the conversation closes the open card, so an old button can no longer act.
+- **Access rechecked on resume.** The person's right to ask is checked before the card is touched. The chosen subject is read again under today's access; if it can no longer be recalled the reply is "That choice is no longer available". The planned tools are cut by today's permissions as for any question.
+- **No second classification.** The saved decision is reused with the chosen subject, whose fields now count as the person's own answer (`clarification_answer`). The answer fetches every figure again.
+- **Never forged.** A run is "resumed" only through a claimed card (`resumed_choice()` in `app/teams_question_steps.py`); nothing a job says about itself can make it one.
+
+Example: Sam has asked about route 14 and about item 100230 and writes "and yesterday?". He gets a card with two buttons, presses "route 14", and is answered for route 14 yesterday. Pressing the other button afterwards does nothing.
+Example: Sam gets the card with Brighton selected, switches to London and presses a button. The card does nothing, and he is told to ask again.
+
+The command kind `ask_focus` is listed in the `Command` model, which is mirrored in the Teams edge repository; the edge needs the same kind before a button can be sent.

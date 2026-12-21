@@ -103,6 +103,7 @@ erDiagram
     customers ||..o{ usage_daily : "soft"
     customers ||..o{ agent_usage_events : "soft"
     customers ||..o{ agent_focus_subjects : "soft"
+    customers ||..o{ agent_pending_choices : "soft"
     customers ||..o{ tenant_secrets : "soft"
 
     customers ||..o{ jobs : "tenant key (soft)"
@@ -1617,6 +1618,8 @@ Every admission for a tenant runs under one Postgres advisory lock, sweeps the t
 It holds no question text, no answer text and no tool result, which is what lets usage be shown by role and site; rows older than `AGENT_USAGE_RETENTION_DAYS` are deleted by the consumer's retention loop.
 `agent_focus_subjects` is the agent's conversation memory (chunk 381): one row per run that read data inside an Ask conversation, saying what the turn was about as fields (the selected site, the arguments of its data tool calls, and whether the person typed them or a model only chose them).
 It holds no question text, no answer text and no figure; it records the data space, the company and the sites the run could read (`data_space`, `company`, `covered_sites`, `covers_every_site`), and reading back returns a subject only to a scope of the same space and company that holds every one of those sites today; rows go with the history retention (`TEAMS_HISTORY_RETENTION_DAYS`), a tenant purge and a person's deletion.
+`agent_pending_choices` holds the open clarification cards (chunk 386): one row per card shown when a follow-up fits two earlier subjects equally, with the question to continue, what was already decided about it and the view it was asked in.
+A button press claims a row exactly once (one UPDATE that matches only an open, unexpired card of the same person, conversation, site, company and data space); the next message of the conversation closes it; expired rows are deleted by the consumer's retention loop, and a tenant purge and a person's deletion remove them.
 
 ```mermaid
 erDiagram
@@ -2271,6 +2274,24 @@ erDiagram
         boolean covers_every_site "the run's scope read every site of the customer"
     }
 
+    agent_pending_choices {
+        uuid id PK
+        string choice_id UK "the id a button of the card sends back"
+        string customer_code "soft tenant key; indexed with conversation_id and with sender_object_id"
+        string conversation_id "soft link to teams_conversations.conversation_id"
+        string partition "empty for Live; test:<label> for Test mode"
+        string sender_object_id "the one person who may claim the card"
+        string site_id "nullable; the site selected when the card was shown"
+        string data_space "the data space the card was asked in"
+        string company "nullable; the enabled company the card was asked in"
+        text question "the question to continue; why the row lives minutes"
+        jsonb subject_ids "the subjects on the card; only these can be claimed"
+        jsonb decision "kind of work, tool groups, command tool; no text, no figure"
+        datetime created_at
+        datetime expires_at "half an hour after it was shown"
+        datetime closed_at "nullable; set by the one claim that wins or by the next message"
+    }
+
     customers ||--o{ teams_tenant_bindings : "is answered from"
     customers ||--o{ tenant_sites : "runs the sites"
     customers ||--o{ tenant_companies : "carries the companies"
@@ -2335,6 +2356,7 @@ erDiagram
     customers ||..o{ usage_daily : "tenant of"
     customers ||..o{ agent_usage_events : "tenant of"
     customers ||..o{ agent_focus_subjects : "tenant of"
+    customers ||..o{ agent_pending_choices : "tenant of"
 ```
 
 ## Subsystem 10: Tenant secrets
@@ -2478,7 +2500,7 @@ The nine `analytics_*` tables add **no rows to this table**. They have no enforc
 
 | Logical parent | Referencing column | Meaning |
 | --- | --- | --- |
-| `customers.customer_code` | `customer_code` on jobs, log_entries, log_transactions, log_regroup_pending, log_regroup_runs, log_ssh_sources, log_ssh_file_checkpoints, log_ssh_fetch_runs, log_source_objects, handheld_events, handheld_sessions, handheld_devices, source_rejected_lines, saved_views, idempotency_keys, teams_conversation_turns, agent_runs, agent_traces, quota_windows, agent_in_flight, usage_daily, agent_usage_events, agent_focus_subjects, tenant_secrets, the notification tables, and every `analytics_*` table including the ML and forecast ones | tenant partition key |
+| `customers.customer_code` | `customer_code` on jobs, log_entries, log_transactions, log_regroup_pending, log_regroup_runs, log_ssh_sources, log_ssh_file_checkpoints, log_ssh_fetch_runs, log_source_objects, handheld_events, handheld_sessions, handheld_devices, source_rejected_lines, saved_views, idempotency_keys, teams_conversation_turns, agent_runs, agent_traces, quota_windows, agent_in_flight, usage_daily, agent_usage_events, agent_focus_subjects, agent_pending_choices, tenant_secrets, the notification tables, and every `analytics_*` table including the ML and forecast ones | tenant partition key |
 | `log_source_objects.id` | `source_object_id` on handheld_events, source_rejected_lines | the queued byte range a row came from; no FK, the row must outlive the queue row |
 | `handheld_sessions (customer_code, session_id)` | `handheld_events (customer_code, session_id)` | the session an event belongs to; no FK, the session row is recomputed from the events |
 | `handheld_devices (customer_code, device_name)` | `handheld_sessions (customer_code, device_name)` | the handheld a session ran on; no FK, the device row is recomputed from the sessions |
