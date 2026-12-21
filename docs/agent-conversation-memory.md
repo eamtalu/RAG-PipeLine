@@ -104,3 +104,18 @@ Example: Sam has asked about route 14 and about item 100230 and writes "and yest
 Example: Sam gets the card with Brighton selected, switches to London and presses a button. The card does nothing, and he is told to ask again.
 
 The command kind `ask_focus` is listed in the `Command` model, which is mirrored in the Teams edge repository; the edge needs the same kind before a button can be sent.
+
+## The mixed-topic follow-up, proven end to end (chunk 387)
+
+`tests/test_agent_mixed_topic_acceptance_chunk387.py` is the acceptance test for carrying a subject.
+Everything in it is real except the two models: the gateway, the run plan, the tool registry and its tools on planted data, and the Postgres subject store.
+
+Sam, with Brighton selected, asks which items were short today, then whether a handheld request went through, then whether route 14 was late.
+Then he writes "Back to the short releases. What about yesterday?".
+
+- The classifier is offered the three earlier subjects as fields, and no earlier answer text.
+- The answer model is sent the question and the one chosen subject: its filter (`where=shortfall<0`) and the site that was selected then (`site=BRI`).
+- Nothing of the two unrelated turns is sent: not the request number, not the route, not either answer.
+- Yesterday's figures come from a new tool call for 17 September, never from the earlier answer.
+
+The carried subject says which site was selected at that turn, so the model knows what the subject was about; what may be read is still decided by the site selected now.
