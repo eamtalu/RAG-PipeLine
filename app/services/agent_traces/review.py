@@ -118,6 +118,47 @@ def list_line(run: Run, site_ids: Sequence[str]) -> str:
                       f"{run.get('duration_ms')} ms", *mark, question])
 
 
+def _event_lines(event: Mapping[str, Any]) -> list[str]:
+    """One trace event as lines a person can read. The routing events (what the classifier
+    decided, the plan, the carried subject) are spelled out; any other is printed as it is.
+
+    ({"kind": "plan", "detail": '{"outcome": "answer", "agent": "analyst", ...}'}) ->
+    ["plan: answer by analyst on the fast tier; ...", "tools shown: ...", ...] ;
+    ({"kind": "retry", "detail": "ungrounded"}) -> ["event retry: ungrounded"]
+    """
+    kind, detail = event.get("kind"), event.get("detail")
+    plain = [f"event {kind}: {detail}"]
+    if kind == "classifier_failed":
+        return [f"classifier failed: {detail}"]
+    if kind not in ("intent", "plan", "context"):
+        return plain
+    try:
+        d = json.loads(detail)
+    except (TypeError, ValueError):
+        return plain
+    if not isinstance(d, dict):
+        return plain
+    if kind == "intent":
+        return [f"classifier: {d.get('scope')}, work {d.get('work')}, "
+                f"tools {', '.join(d.get('capabilities') or []) or 'none'}, focus {d.get('focus')} "
+                f"({d.get('classifier_model')}, thresholds {d.get('thresholds_version')}, "
+                f"instructions {d.get('instructions_version')})"]
+    if kind == "context":
+        who = "the classifier" if d.get("source") == "classifier" else "the person, on a card"
+        return [f"context: subject {d.get('subject')} chosen by {who}: {d.get('fields')}"]
+    if d.get("outcome") != "answer":
+        lines = [f"plan: {d.get('outcome')}, no answer model is called"]
+    else:
+        lines = [f"plan: answer by {d.get('agent')} on the {d.get('tier')} tier; tool groups "
+                 f"{', '.join(d.get('tool_groups') or []) or 'none'}; "
+                 f"subject {d.get('focus') or 'none'}"]
+        lines.append(f"    tools shown: {', '.join(d.get('tools_shown') or []) or 'none'}")
+        lines.append(f"    earlier turns sent to the answer model: {d.get('earlier_turns_sent')}")
+    if d.get("tools_withheld"):
+        lines.append(f"    tools withheld by permissions: {', '.join(d['tools_withheld'])}")
+    return lines
+
+
 def timeline(run: Run) -> list[str]:
     """One run as lines: a header, every model call, tool call and event in order, the answer.
 
@@ -133,6 +174,8 @@ def timeline(run: Run) -> list[str]:
         state = "ok" if call.get("ok") else "FAILED"
         text = (f"model round {call.get('round')} {call.get('model')} {call.get('ms')} ms {state} "
                 f"in={call.get('input_tokens')} out={call.get('output_tokens')}")
+        if call.get("purpose"):
+            text += f" for {call['purpose']}"  # e.g. ask.classify: not the answer's own call
         happened.append((int(call.get("at_ms") or 0), n, text))
     for n, call in enumerate(_calls(run)):
         data = call.get("data") or {}
@@ -142,8 +185,8 @@ def timeline(run: Run) -> list[str]:
                 f"tables={data.get('tables') or []} closed={data.get('closed') or []}")
         happened.append((int(call.get("at_ms") or 0), 1000 + n, text))
     for n, event in enumerate(run.get("events") or []):
-        happened.append((int(event.get("at_ms") or 0), 2000 + n,
-                         f"event {event.get('kind')}: {event.get('detail')}"))
+        for m, text in enumerate(_event_lines(event)):
+            happened.append((int(event.get("at_ms") or 0), 2000 + n * 10 + m, text))
     # Step 2: Print them, and put the model's own words under the tool call they led to, because
     # that is the sentence that explains the choice
     lines = [f"run {run.get('trace_id')} | {_when(run)} | {_who(run)} | "
