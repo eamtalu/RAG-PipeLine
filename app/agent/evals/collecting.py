@@ -18,6 +18,7 @@ from app.agent.evals.cases import EvalCase
 from app.agent.gateway.accounting import cost_of
 from app.agent.intent.classifier import SubjectOption
 from app.agent.intent.scores import ClassifierFailure, ClassifierScores, parse_scores
+from app.agent.runtime.trace import cache_tokens_of
 
 
 class CaseClassifier(Protocol):
@@ -43,6 +44,8 @@ class SpendMeter:
     calls: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
+    cached_tokens: int = 0
+    cache_write_tokens: int = 0
     latencies_ms: list[int] = field(default_factory=list)
 
     def record(self, *, ms: int, ok: bool, usage: Mapping[str, Any] | None, **_: Any) -> None:
@@ -54,13 +57,16 @@ class SpendMeter:
         self.calls += 1
         self.input_tokens += int(usage.get("input_tokens") or 0)
         self.output_tokens += int(usage.get("output_tokens") or 0)
+        cache_read, cache_write = cache_tokens_of(usage)
+        self.cached_tokens += cache_read
+        self.cache_write_tokens += cache_write
         self.latencies_ms.append(int(ms))
 
     @property
     def spent_usd(self) -> float:
         return cost_of(
             self.price, input_tokens=self.input_tokens, output_tokens=self.output_tokens,
-            cached_tokens=0,
+            cached_tokens=self.cached_tokens, cache_write_tokens=self.cache_write_tokens,
         ) or 0.0
 
     @property
