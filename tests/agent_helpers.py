@@ -43,6 +43,13 @@ def tool_registry(session_factory=async_session) -> ToolRegistry:
     )
 
 
+class AgentWithChosenChecks(GroundedAgent):
+    """Test only: an agent that may run a profile with fewer platform checks, so that one
+    check can be tested alone. Production has no way to do this (chunk 398)."""
+
+    required_guards = ()
+
+
 def analytics_runtime(
     cc: str, *, session_factory=async_session, model=None, gate=None, router=None
 ) -> GroundedAgent:

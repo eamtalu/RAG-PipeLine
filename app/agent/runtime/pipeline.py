@@ -241,6 +241,22 @@ def unknown_guards(names: Sequence[str]) -> list[str]:
     return [n for n in names if n not in GUARD_NAMES]
 
 
+#: the checks every agent runs: a profile orders them and may add its own beside them, it
+#: cannot leave one out (chunk 398). Today every check is a platform check.
+PLATFORM_GUARDS = GUARD_NAMES
+
+
+def missing_guards(names: Sequence[str], required: Sequence[str] = PLATFORM_GUARDS) -> list[str]:
+    """The platform checks a list of guard names leaves out.
+
+    >>> missing_guards(["manipulation", "fabrication"])
+    ['topic_gate', 'ungrounded']
+    >>> missing_guards(GUARD_NAMES)
+    []
+    """
+    return [n for n in required if n not in names]
+
+
 @dataclass(frozen=True, slots=True)
 class GuardPipeline:
     """The profile's guards, built for one run, in the profile's order."""

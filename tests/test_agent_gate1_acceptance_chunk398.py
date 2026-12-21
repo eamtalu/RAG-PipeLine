@@ -171,3 +171,47 @@ async def test_an_answer_is_sent_when_access_still_holds(monkeypatch):
     answered = await steps.TeamsQuestionHandler().answer(_teams_job())
     assert answered.payload.status == "ok" and "14 releases" in answered.payload.answer
     assert seen.checks == 2 and seen.recorded == ["14 releases were short at Brighton."]
+
+
+# ── design test 12: no profile can switch off a platform check ──────────────
+
+
+def test_every_shipped_profile_runs_every_platform_check():
+    from pathlib import Path
+
+    import app.agent.profiles as profiles
+    from app.agent.profiles import read_profile
+    from app.agent.runtime.pipeline import PLATFORM_GUARDS, missing_guards
+
+    files = sorted(Path(profiles.__file__).parent.glob("*.yaml"))
+    assert len(files) >= 2
+    for path in files:  # every profile file, also one added later
+        assert missing_guards(read_profile(path).guards) == [], path.name
+    assert missing_guards(["manipulation", "fabrication"]) == ["topic_gate", "ungrounded"]
+    assert set(PLATFORM_GUARDS) == {"manipulation", "topic_gate", "fabrication", "ungrounded"}
+
+
+@pytest.mark.parametrize("dropped", ["manipulation", "topic_gate", "fabrication", "ungrounded"])
+def test_a_profile_that_leaves_out_a_platform_check_cannot_be_run(tmp_path, dropped):
+    from app.agent.profiles import read_profile
+    from app.agent.runtime.grounded import GroundedAgent
+    from app.agent.runtime.pipeline import PLATFORM_GUARDS
+    from tests.agent_helpers import AgentWithChosenChecks, tool_registry
+    from tests.test_agent_profiles_chunk162 import _write
+
+    kept = [name for name in PLATFORM_GUARDS if name != dropped]
+    profile = read_profile(_write(tmp_path, "custom", guards=kept))
+    with pytest.raises(ValueError, match=f"leaves out.*{dropped}.*cannot switch one off"):
+        GroundedAgent("test_c398", profile=profile, registry=tool_registry())
+    # only the tests' own agent may, and it is not importable from the application
+    assert AgentWithChosenChecks("test_c398", profile=profile, registry=tool_registry())
+    assert GroundedAgent.required_guards == PLATFORM_GUARDS
+
+
+def test_no_setting_and_no_application_code_can_shorten_the_required_checks():
+    import subprocess
+
+    found = subprocess.run(["grep", "-rn", "required_guards", "app"], capture_output=True, text=True)
+    lines = [line for line in found.stdout.splitlines() if "__pycache__" not in line]
+    # the one place that sets it, and the one place that reads it, both in the runtime
+    assert lines and all(line.startswith("app/agent/runtime/grounded.py") for line in lines), lines
