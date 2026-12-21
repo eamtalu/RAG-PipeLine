@@ -92,13 +92,15 @@ class ModelRouter:
         timeout_seconds: float,
         resilience: ResilienceSettings,
         on_call=None,
+        caches_prompt: bool = False,
     ) -> GuardedChatModel:
         """The built model behind its provider's guard, for every call of the run; `on_call`
         hears each attempt (provider, model, ms, ok, usage).
 
         (a model named "bedrock_converse:claude", timeout 60) -> GuardedChatModel on the one
         "bedrock" guard of this process ; two runs at once -> two wrappers, the same guard, so
-        a provider that fails for one run is skipped by the next
+        a provider that fails for one run is skipped by the next ; (caches_prompt, a
+        provider with a prompt cache) -> its tool-bound calls mark the fixed front
         """
         adapter = adapter_for(name)
         provider = adapter.name if adapter is not None else name.partition(":")[0]
@@ -109,6 +111,7 @@ class ModelRouter:
             timeout_seconds=timeout_seconds,
             model_name=name,
             on_call=on_call,
+            cache_style=adapter.cache_style if caches_prompt and adapter is not None else None,
         )
 
     def _serves(

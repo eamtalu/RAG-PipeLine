@@ -17,6 +17,7 @@ from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import Runnable, RunnableConfig
 
+from app.agent.router.cache_point import mark_fixed_front
 from app.agent.router.health import ProviderGuard
 from app.agent.router.outbound import scrub_outbound
 
@@ -24,9 +25,11 @@ from app.agent.router.outbound import scrub_outbound
 class GuardedRunnable(Runnable[LanguageModelInput, AIMessage]):
     """The tool-bound model of a run, each `ainvoke` under the provider's guard."""
 
-    def __init__(self, inner: Runnable, guard: ProviderGuard, timeout_seconds: float, on_call=None):
+    def __init__(self, inner: Runnable, guard: ProviderGuard, timeout_seconds: float, on_call=None,
+                 cache_style: str | None = None):
         self.inner, self.guard, self.timeout_seconds = inner, guard, timeout_seconds
         self.on_call = on_call
+        self.cache_style = cache_style  # how to mark the fixed front; None = no mark
 
     def invoke(
         self, input: LanguageModelInput, config: RunnableConfig | None = None, **kwargs: Any
@@ -41,7 +44,8 @@ class GuardedRunnable(Runnable[LanguageModelInput, AIMessage]):
         (the messages so far) -> AIMessage with the next tool call or the answer ;
         (the provider hangs past the timeout) -> ModelCallTimeout
         """
-        outbound = scrub_outbound(input)
+        # The mark goes on after the scrub, so that the scrub never has to understand it.
+        outbound = mark_fixed_front(scrub_outbound(input), self.cache_style)
         return await self.guard.call(
             lambda: self.inner.ainvoke(outbound, config, **kwargs),
             timeout_seconds=self.timeout_seconds,
@@ -57,6 +61,9 @@ class GuardedChatModel(BaseChatModel):
     timeout_seconds: float
     model_name: str = ""  # the model string, for the accounting
     on_call: Any = None  # called per attempt with provider, model, ms, ok, usage
+    #: set only for an answer model the settings name: its tool-bound calls mark the fixed
+    #: front for the provider's prompt cache. The call without tools (the gate) never does.
+    cache_style: str | None = None
 
     @property
     def _llm_type(self) -> str:
@@ -83,7 +90,8 @@ class GuardedChatModel(BaseChatModel):
     def bind_tools(self, tools: Sequence, **kwargs: Any) -> Runnable[LanguageModelInput, AIMessage]:
         """The inner model bound to the tools, still under the guard."""
         return GuardedRunnable(
-            self.inner.bind_tools(tools, **kwargs), self.guard, self.timeout_seconds, self._report
+            self.inner.bind_tools(tools, **kwargs), self.guard, self.timeout_seconds, self._report,
+            cache_style=self.cache_style,
         )
 
     def _report(self, **call: Any) -> None:

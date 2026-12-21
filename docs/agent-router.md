@@ -128,3 +128,32 @@ Example: with the policy empty, as on a development machine, the direct model an
 Checked on 21 December 2026 with one invented classifier question: `anthropic:claude-haiku-5-5` filled in the form (1,744 input and 256 output tokens, 1.4 seconds).
 `anthropic:claude-opus-5-5` refuses a forced tool choice ("tool_choice: type tool and any are not supported for this model"), at the call and not when the tools are bound, so it cannot be the classifier; this does not affect answering, where no tool is forced.
 Only invented data may be sent on this route until a customer has agreed to the provider.
+
+## The prompt cache point (chunk 396)
+
+Every answer call starts with the same front: the built-in tool descriptions, then the system instructions.
+A provider with a prompt cache keeps everything up to a mark, and bills a later call that starts the same way at a fraction of the input price.
+
+- One mark, on the system text, in the provider's own form (`app/agent/router/cache_point.py`). A provider sends the tools before the system text, so the one mark covers both.
+- Placed by the provider's adapter when tools are bound (`ProviderAdapter.cache_style`, `GuardedRunnable`). Bedrock's Converse API gets a block of its own; Anthropic's API gets a property on the text block; a provider without a cache we use gets nothing.
+- Answer calls only. The classifier's call and the topic gate's call are never marked.
+- Nothing after the front is marked: not the conversation, not the question, not a tool result.
+- Off by default. `AGENT_PROMPT_CACHE_MODELS` names the exact model strings, comma separated. Name a model only after it was measured on that provider.
+- The front is the same byte for byte from question to question; a test compares two different questions.
+- A routed run is shown fewer tools than an unrouted one, so each tool set has a cached front of its own.
+
+Example: `AGENT_PROMPT_CACHE_MODELS=bedrock_converse:<model>`. The first step of a question writes the front to the cache; its second step, and the next question within the cache's lifetime, read it.
+Example: the setting is empty. No call carries a mark, and requests are exactly what they were before.
+
+Cache reads and writes are counted and priced apart from fresh input (chunk 379), in the trace, the daily cost table and the usage event.
+
+### Measured on 21 December 2026
+
+`scripts/probe_prompt_cache.py` asks one question of the planted test dataset with the mark off, on (cold) and on again (warm), and prints each call's fresh, cache-read and cache-write input tokens.
+It calls a paid model, so `--max-usd` is required; `--passes` and `--max-steps` bound a run further.
+
+- The fixed front with every tool is 18,328 tokens as the provider counts it (the character count divided by four had said about 13,000).
+- Claude Haiku 5.5 on Bedrock: the first tool-bound step wrote 18,328 tokens, every later step read 18,328, and the next question read them from its first step. The topic gate's call (648 tokens) was never marked.
+- Claude Sonnet 5.5 on Bedrock: one short cold pass, the same write of 18,328 and then a read of 18,328.
+- Input cost of the same four calls on Haiku, at one price for all three passes: off 100%, cold about 54%, warm about 20%. A write costs 1.25 times and a read 0.1 times the input price.
+- Not measured: the direct Anthropic route, and the smaller fronts of a routed run.

@@ -473,6 +473,10 @@ class Settings(BaseSettings):
     # The Console workspace of that key, sent as the anthropic-workspace-id header. Needed only
     # when the key is not tied to one workspace; empty sends no header.
     anthropic_workspace_id: str = ""
+    # Model strings, comma separated, whose answer calls mark the fixed front of the prompt
+    # (tool descriptions and system text) for the provider's prompt cache (chunk 396). Name a
+    # model only after it was measured on that provider. Empty = off.
+    agent_prompt_cache_models: str = ""
     # Several Teams questions run concurrently and share one rate limit, so this is not optional.
 
     # --- Analytics agent on LangGraph (chunk 124): provider-neutral, one string picks the model ---

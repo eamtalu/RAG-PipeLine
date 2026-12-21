@@ -133,6 +133,9 @@ class ModelSettings:
     #: the Console workspace a direct Anthropic call is billed to; a key that is not tied to
     #: one workspace is refused without it (chunk 377)
     anthropic_workspace_id: str = ""
+    #: the model strings whose answer calls mark the fixed front of the prompt for the
+    #: provider's cache (chunk 396); empty = no call is marked
+    prompt_cache_models: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
