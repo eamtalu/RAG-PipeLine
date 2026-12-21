@@ -22,7 +22,8 @@ from app.services import scoped_data
 from app.settings import settings
 from app.api.deps import (DataChoice, admission, get_company_session, get_data_choice,
                           made_choice, get_current_customer, get_active_customer, model_router,
-                          tool_registry, trace_store, usage_log, usage_store)
+                          shadow_classifier, tool_registry, trace_store, usage_log,
+                          usage_store)
 from app.persistence.models.job import Job
 from app.persistence.models.log_entry import LogEntry, LogEntryType
 from app.persistence.models.log_transaction import LogTransaction, LogTransactionStatus
@@ -1218,7 +1219,8 @@ async def debug_ask(
         result = await run_request(request, runtime=runtime,
                                    prior_turns=tuple(t.model_dump() for t in body.history),
                                    trace_store=trace_store(), admission=admission(),
-                                   usage_store=usage_store(), usage_log=usage_log())
+                                   usage_store=usage_store(), usage_log=usage_log(),
+                                   classifier=shadow_classifier())
     except Exception as exc:  # noqa: BLE001 - the model or its provider is down, throttled or misconfigured
         logger.exception("ask eSmart Eye failed for %s", customer)
         raise HTTPException(503, detail=f"eSmart Eye could not answer right now: the language model is not "

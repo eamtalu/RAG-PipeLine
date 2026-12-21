@@ -3,6 +3,7 @@ and record the run in the usage log."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from dataclasses import replace
@@ -13,6 +14,7 @@ from app.agent.contracts import AgentRequest, AgentResult, ExecutionContext, Run
 from app.agent.gateway.accounting import usage_rows
 from app.agent.gateway.context import build_context, snapshot_settings
 from app.agent.gateway.ports import Admission, AgentRuntime, TraceStore, UsageLog, UsageStore
+from app.agent.gateway.shadow import SHADOW, ShadowClassifier
 from app.agent.gateway.usage_log import usage_event_row
 from app.agent.profiles.version import code_version
 from app.agent.router.failures import classify
@@ -43,6 +45,7 @@ async def run_request(
     admission: Admission | None = None,
     usage_store: UsageStore | None = None,
     usage_log: UsageLog | None = None,
+    classifier: ShadowClassifier | None = None,
     on_event: Callable[[str, dict], None] | None = None,
 ) -> AgentResult:
     """Run one request through the runtime under a context built here and nowhere else.
@@ -79,10 +82,16 @@ async def run_request(
         # call and model call it made for the error row and the accounting; a channel that shows
         # progress listens to it (step 6).
         trace = RunTrace(listener=on_event)
+        # Step 5a: In shadow mode the classifier scores the question while the answer is
+        # being made, so that it is measured on real questions without delaying or changing
+        # any of them; its event joins the trace once both have finished.
+        observing = _start_shadow(classifier, context, request, run_settings, trace)
         try:
             try:
                 result = await runtime.run(context, request, prior_turns, trace=trace)
+                result = await _with_shadow_event(observing, trace, result)
             except Exception as exc:
+                await _with_shadow_event(observing, trace, None)
                 # Step 6: A run that raised still leaves a row and its calls are accounted,
                 # because the failed runs are the ones someone will look for and pay for; the
                 # channel's own error handling is unchanged.
@@ -260,3 +269,39 @@ async def _record_usage(
         logger.exception(
             "agent.usage_log_failed trace_id=%s tenant=%s", context.trace_id, context.tenant
         )
+
+
+def _start_shadow(
+    classifier: ShadowClassifier | None,
+    context: ExecutionContext,
+    request: AgentRequest,
+    run_settings: RunSettings,
+    trace: RunTrace,
+) -> asyncio.Task | None:
+    """The classifier's observation as a task beside the run, or None when shadow mode is off.
+
+    (mode "off", or no classifier given) -> None ; (mode "shadow") -> a running task
+    """
+    if classifier is None or run_settings.classifier_mode != SHADOW:
+        return None
+    return asyncio.create_task(classifier.observe(context, request, run_settings, trace))
+
+
+async def _with_shadow_event(
+    observing: asyncio.Task | None, trace: RunTrace, result: AgentResult | None
+) -> AgentResult | None:
+    """Wait for the observation, record its event, and return the result with it in its trace.
+
+    (no task) -> the result unchanged ; (a task that decided) -> the result, its trace's events
+    ending with one "intent" event ; (the run raised, result None) -> None, the event is on
+    the collector for the error row
+    """
+    if observing is None:
+        return result
+    # The observation is bounded by the classifier's own time limit and never raises, so
+    # waiting here cannot hold an answer for longer than that limit.
+    kind, detail = await observing
+    trace.record_event(kind, detail)
+    if result is None or result.trace is None:
+        return result
+    return replace(result, trace=replace(result.trace, events=tuple(dict(e) for e in trace.events)))

@@ -86,21 +86,12 @@ def _model_calls(
     """The run's calls, one line per provider and model, each with what it was for and its cost.
 
     (2 calls on "ollama:x" for task "ask.answer") -> [{"provider": "ollama", "model": "ollama:x",
-    "purpose": "ask.answer", "calls": 2, ...}] ; (no calls) -> []
+    "purpose": "ask.answer", "calls": 2, ...}] ; (no calls) -> [] ; a call the trace marked
+    with its own purpose (the classifier's) is its own line
     """
-    usage = trace.usage
-    if not usage:
-        return []
     return [
         {
-            "provider": row["provider"],
-            "model": row["model"],
-            "purpose": purpose,
-            "calls": row["calls"],
-            "failed_calls": row["failed_calls"],
-            "input_tokens": row["input_tokens"],
-            "output_tokens": row["output_tokens"],
-            "cached_tokens": row["cached_tokens"],
+            **row,
             "cost_usd": cost_of(
                 prices.get(row["model"]),
                 input_tokens=row["input_tokens"],
@@ -108,5 +99,5 @@ def _model_calls(
                 cached_tokens=row["cached_tokens"],
             ),
         }
-        for row in usage["by_model"]
+        for row in trace.calls_by_purpose(default=purpose)
     ]

@@ -21,6 +21,7 @@ from decimal import Decimal
 from app.agent.capabilities.registry import ToolRegistry
 from app.agent.contracts import AgentRequest, ConversationType, Principal
 from app.agent.gateway import run_request
+from app.agent.gateway.shadow import ShadowClassifier
 from app.agent.profiles import load_profile
 from app.agent.router.router import ModelRouter
 from app.agent.runtime.grounded import GroundedAgent
@@ -67,6 +68,8 @@ ROUTER = ModelRouter()
 USAGE = PostgresUsageStore(async_session)
 # Where every run leaves its usage record (agent_usage_events): who, what, outcome, cost.
 USAGE_LOG = PostgresUsageLog(async_session)
+# In shadow mode it scores each question beside the answer and only records (chunk 373).
+CLASSIFIER = ShadowClassifier(ROUTER)
 
 
 class TeamsQuestionHandler:
@@ -386,7 +389,7 @@ async def run_agent_traced(job: QuestionJob, history: list[dict],
                             registry=REGISTRY, router=ROUTER)
     result = await run_request(request, runtime=runtime, prior_turns=tuple(history),
                                trace_store=TRACES, admission=ADMISSION, usage_store=USAGE,
-                               usage_log=USAGE_LOG,
+                               usage_log=USAGE_LOG, classifier=CLASSIFIER,
                                on_event=progress.on_event if progress is not None else None)
     # Step 3: Mark the answer's entities as watched or not and add the one suggestion the
     # watchlist's rules allow (step 14c); a failure here never costs the answer
