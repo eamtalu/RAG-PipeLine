@@ -190,3 +190,17 @@ def test_review8_a_card_without_a_metric_read_earns_the_nudge():
     request = SimpleNamespace(tool_plan=tool_plan_of(spec))
     card_only = {"trace": [{"tool": "show_kpis", "input": {}, "result": "{}"}], "answer": "x"}
     assert _is_untried(request, card_only)
+
+
+def test_review9_failed_calls_are_counted_before_reasons_are_merged():
+    from app.agent.runtime.governed import governed_answer
+
+    answer, _ = governed_answer("", [_served("2026-12-20", 0.912), _refused("2026-12-21"),
+                                     _refused("2026-12-22")])
+    assert "2 requests were not available: no published source covers" in answer
+
+
+def test_review9_the_metric_nudge_names_the_missing_tool():
+    from app.agent.runtime.grounded import METRIC_NUDGE
+
+    assert "get_metric" in METRIC_NUDGE and "without calling any tool" not in METRIC_NUDGE

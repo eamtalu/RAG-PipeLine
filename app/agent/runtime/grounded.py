@@ -495,7 +495,8 @@ class GroundedAgent:
             trace.record_event("retry", problem)
             nudge = (self.profile.ungrounded_nudge.format(figures=", ".join(draft["ungrounded"]))
                      if problem == "ungrounded"
-                     else UNTRIED_NUDGE if problem == UNTRIED else self.profile.retry_nudge)
+                     else (METRIC_NUDGE if is_governed(request.tool_plan) else UNTRIED_NUDGE)
+                     if problem == UNTRIED else self.profile.retry_nudge)
             # the nudge follows the question after a blank line, as the old constants carried it
             draft = await self._draft(graph, prior + [HumanMessage(content=asked + "\n\n" + nudge)],
                                       question, max_iterations=max_iterations, tools=tools,
@@ -727,6 +728,10 @@ UNTRIED_NUDGE = (
     "(Your draft answered without calling any tool. This question is about the warehouse's "
     "data and the tools to read it are offered: call the one that answers it first, then answer "
     "only from what it returns. Say you could not get the data only if a call failed.)")
+#: the nudge for a metric question whose draft did not read the metric (ninth review of step M)
+METRIC_NUDGE = (
+    f"(Your draft did not call {METRICS_TOOL}. This question names a published metric: call "
+    f"{METRICS_TOOL} for it first; the answer is written from what it returns.)")
 #: the tool groups that read data; a plan holding one of them expects a data call
 DATA_GROUPS = frozenset({"analytics", "logs"})
 

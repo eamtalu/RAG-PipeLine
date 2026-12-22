@@ -54,13 +54,14 @@ def governed_answer(answer: str, calls: Sequence[dict]) -> tuple[str, bool]:
     # own arguments, which could carry a figure ("yesterday (99.9% estimate)")
     results = [_result(call) for call in metric_calls]
     served = [line for is_served, line in results if is_served]
-    refused = list(dict.fromkeys(reason for is_served, reason in results if not is_served))
+    failed = [reason for is_served, reason in results if not is_served]
+    refused = list(dict.fromkeys(failed))
     if not served:
         return "That figure is not available: " + "; ".join(refused) + ".", True
     # Step 2: Show every served figure, then name what was refused, so that a partial answer
     # never reads as complete
     if refused:
-        noun = "One request was" if len(refused) == 1 else "Some requests were"
+        noun = "One request was" if len(failed) == 1 else f"{len(failed)} requests were"
         served.append(f"{noun} not available: " + "; ".join(refused) + ".")
     return "\n".join(served), False
 
