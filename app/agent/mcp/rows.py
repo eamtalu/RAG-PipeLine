@@ -34,7 +34,8 @@ class McpRows(Protocol):
     async def get(self, customer_code: str, approval_id: str) -> dict | None: ...
 
     async def try_claim(self, customer_code: str, approval_id: str, *, claimed_by: str,
-                        idempotency_key: str, now: datetime) -> bool: ...
+                        idempotency_key: str, now: datetime, payload_hash: str,
+                        approver: str) -> bool: ...
 
     async def try_reclaim(self, customer_code: str, approval_id: str, *, claimed_by: str,
                           now: datetime, stale_before: datetime) -> bool: ...
@@ -56,7 +57,11 @@ class McpRows(Protocol):
                        max_failures: int) -> bool: ...
 
     async def refuse(self, customer_code: str, approval_id: str, *, status: str,
-                     outcome: Mapping, now: datetime) -> bool: ...
+                     outcome: Mapping, now: datetime, payload_hash: str) -> bool: ...
+
+    async def release_failed(self, customer_code: str, approval_id: str, *, claimed_by: str,
+                             now: datetime, retry_at: datetime,
+                             max_failures: int) -> bool: ...
 
 
 async def save_server(rows: Any, approval: ServerApproval, *, secret_id: Any,
@@ -103,9 +108,11 @@ class RowApprovalStore:
         return None if row is None else _approval(row)
 
     async def try_claim(self, tenant: str, approval_id: str, *, claimed_by: str,
-                        idempotency_key: str, now: datetime) -> bool:
+                        idempotency_key: str, now: datetime, payload_hash: str,
+                        approver: str) -> bool:
         return await self._rows.try_claim(tenant, approval_id, claimed_by=claimed_by,
-                                          idempotency_key=idempotency_key, now=now)
+                                          idempotency_key=idempotency_key, now=now,
+                                          payload_hash=payload_hash, approver=approver)
 
     async def try_reclaim(self, tenant: str, approval_id: str, *, claimed_by: str,
                           now: datetime, stale_before: datetime) -> bool:
@@ -137,9 +144,15 @@ class RowApprovalStore:
                                          max_failures=max_failures)
 
     async def refuse(self, tenant: str, approval_id: str, *, status: str,
-                     outcome: Mapping[str, Any], now: datetime) -> bool:
+                     outcome: Mapping[str, Any], now: datetime, payload_hash: str) -> bool:
         return await self._rows.refuse(tenant, approval_id, status=status, outcome=outcome,
-                                       now=now)
+                                       now=now, payload_hash=payload_hash)
+
+    async def release_failed(self, tenant: str, approval_id: str, *, claimed_by: str,
+                             now: datetime, retry_at: datetime, max_failures: int) -> bool:
+        return await self._rows.release_failed(tenant, approval_id, claimed_by=claimed_by,
+                                               now=now, retry_at=retry_at,
+                                               max_failures=max_failures)
 
 
 def pin_row(pin: PinnedTool) -> dict:
@@ -150,7 +163,8 @@ def pin_row(pin: PinnedTool) -> dict:
             "is_deduplicating": pin.is_deduplicating, "lookup_tool": pin.lookup_tool,
             "site_argument": pin.site_argument, "company_argument": pin.company_argument,
             "result_site_field": pin.result_site_field,
-            "result_company_field": pin.result_company_field, "version": pin.version}
+            "result_company_field": pin.result_company_field,
+            "is_company_neutral": pin.is_company_neutral, "version": pin.version}
 
 
 def approval_row(approval: Approval) -> dict:
@@ -182,7 +196,8 @@ def _server(row: Mapping) -> ServerApproval:
                          site_argument=pin_row_["site_argument"],
                          company_argument=pin_row_["company_argument"],
                          result_site_field=pin_row_["result_site_field"],
-                         result_company_field=pin_row_["result_company_field"])
+                         result_company_field=pin_row_["result_company_field"],
+                         is_company_neutral=bool(pin_row_["is_company_neutral"]))
         if tool_version(pin.name, pin.description, pin.input_schema) != pin_row_["version"]:
             logger.warning("mcp.pin_mismatch tenant=%s server=%s tool=%s",
                            row["customer_code"], row["server"], pin.name)

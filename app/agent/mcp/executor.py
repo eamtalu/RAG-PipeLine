@@ -186,19 +186,23 @@ class ApprovedActionExecutor:
         if approval.status != PENDING:
             return ExecutionResult("already_handled", approval.status, approval)
         # Step 2: Run the gate before the claim, so that a refused approval never shows as
-        # attempted; the card's hash must be the stored one, so the person saw this action.
+        # attempted. A card for another revision of the action is refused without touching
+        # the row, so a stale card can neither claim nor spoil the newer proposal.
         if seen_payload_hash != approval.payload_hash:
-            return await self._refused(approval, REFUSED, "action_changed")
+            return ExecutionResult(REFUSED, "action_changed", approval)
         cleared, reason = await self._gate(approval)
         if reason is not None:
             return await self._refused(approval, EXPIRED if reason == "expired" else REFUSED,
                                        reason)
-        # Step 3: Claim it in one conditional update, the stored intent with its key, so that
-        # two presses (or two processes) write once.
+        # Step 3: Claim exactly the revision and approver checked, in one conditional update
+        # that stores the intent with its key, so two presses write once and a proposal
+        # replaced in the meantime is never claimed by the old card.
         token = self._new_token()
         key = idempotency_key(tenant, approval_id)
         if not await self._store.try_claim(tenant, approval_id, claimed_by=token,
-                                           idempotency_key=key, now=self._clock()):
+                                           idempotency_key=key, now=self._clock(),
+                                           payload_hash=approval.payload_hash,
+                                           approver=approver):
             latest = await self._store.get(tenant, approval_id)
             return ExecutionResult("already_handled", latest.status if latest else None, latest)
         claimed = await self._store.get(tenant, approval_id)
@@ -234,15 +238,24 @@ class ApprovedActionExecutor:
                                              stale_before=now - self._lease):
             latest = await self._store.get(tenant, approval_id)
             return ExecutionResult("already_handled", latest.status if latest else None, latest)
-        claimed = await self._store.get(tenant, approval_id)
-        if not has_way:
-            return await self._finish(claimed, token, UNKNOWN, {
-                "reason": reason or "no_idempotency_guarantee", "sent_again": False})
         # Step 3: Read the destination when a lookup is pinned, otherwise resend by the key
-        # stored at the first claim, which the destination de-duplicates on.
-        if cleared.pin.lookup_tool:
-            return await self._looked_up(claimed, cleared, token)
-        return await self._send(claimed, cleared, token, is_first_send=False)
+        # stored at the first claim, which the destination de-duplicates on. An error on the
+        # way is recorded by this claim's owner, counted and backed off, so it can never come
+        # back stale and fail the same way uncounted.
+        try:
+            claimed = await self._store.get(tenant, approval_id)
+            if not has_way:
+                return await self._finish(claimed, token, UNKNOWN, {
+                    "reason": reason or "no_idempotency_guarantee", "sent_again": False})
+            if cleared.pin.lookup_tool:
+                return await self._looked_up(claimed, cleared, token)
+            return await self._send(claimed, cleared, token, is_first_send=False)
+        except Exception:
+            now = self._clock()
+            await self._store.release_failed(tenant, approval_id, claimed_by=token, now=now,
+                                             retry_at=now + self._lease,
+                                             max_failures=MAX_SWEEP_FAILURES)
+            raise
 
     async def sweep(self, tenant: str, due: DueApprovals) -> list[ExecutionResult]:
         """Reconcile every write of the tenant that is due now, one batch.
@@ -432,7 +445,8 @@ class ApprovedActionExecutor:
     async def _refused(self, approval: Approval, status: str, reason: str) -> ExecutionResult:
         """End a pending approval without any call, and say why."""
         await self._store.refuse(approval.tenant, approval.approval_id, status=status,
-                                 outcome={"reason": reason, "sent": False}, now=self._clock())
+                                 outcome={"reason": reason, "sent": False}, now=self._clock(),
+                                 payload_hash=approval.payload_hash)
         logger.info("mcp.refused tenant=%s approval=%s reason=%s", approval.tenant,
                     approval.approval_id, reason)
         latest = await self._store.get(approval.tenant, approval.approval_id)

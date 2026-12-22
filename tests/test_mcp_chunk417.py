@@ -805,7 +805,7 @@ async def test_a_scheduled_write_that_became_manual_leaves_the_queue():
 async def test_one_failing_write_does_not_stop_the_sweep(served):
     catalog, store, clock, access, executor = await _world(served)
     approval_id = await _proposal(catalog, executor)
-    await store.try_claim(ACME, approval_id, claimed_by="dead", idempotency_key="k", now=NOW)
+    await _claim(store, approval_id, "dead")
 
     class Due:
         async def due(self, tenant, *, now, stale_before):
@@ -832,7 +832,8 @@ async def test_a_read_about_one_site_withholds_an_answer_with_another_sites_reco
     tools = await _bound(catalog, None)
     served.state.site_records = [{"task": "T-1", "site": "BRI"}, {"task": "T-9", "site": "LON"}]
     out = json.loads(await tools["mcp_tasks_list_site_tasks"].ainvoke({"site_id": "BRI"}))
-    assert "outside what was asked (a record for site LON)" in out["error"]
+    assert out["error"] == ("mcp_tasks_list_site_tasks returned data outside what was "
+                            "asked; it was withheld")
     assert "T-9" not in json.dumps(out)
     served.state.site_records = [{"task": "T-1", "site": "BRI"}]
     out = json.loads(await tools["mcp_tasks_list_site_tasks"].ainvoke({"site_id": "BRI"}))
@@ -867,7 +868,7 @@ async def test_a_resumed_step_with_a_narrower_scope_never_makes_a_second_write(s
 async def test_a_write_the_sweep_keeps_failing_on_is_left_for_a_person(served):
     catalog, store, clock, access, executor = await _world(served)
     approval_id = await _proposal(catalog, executor)
-    await store.try_claim(ACME, approval_id, claimed_by="dead", idempotency_key="k", now=NOW)
+    await _claim(store, approval_id, "dead")
 
     async def always_breaks(tenant, approval_id_):
         raise RuntimeError("row cannot be read")
@@ -880,3 +881,55 @@ async def test_a_write_the_sweep_keeps_failing_on_is_left_for_a_person(served):
     assert (row.status, row.check_failures, row.next_check_at) == (UNKNOWN, 5, None)
     clock.now = NOW + timedelta(days=2)
     assert await executor.sweep(ACME, store) == [] and served.state.calls == []
+
+
+async def _claim(store, approval_id, token):
+    """Claim the stored revision as its approver would, for a test that needs a claim."""
+    row = await store.get(ACME, approval_id)
+    return await store.try_claim(ACME, approval_id, claimed_by=token, idempotency_key="k",
+                                 now=NOW, payload_hash=row.payload_hash, approver=row.approver)
+
+
+async def test_an_old_card_neither_claims_nor_spoils_the_replacement(served):
+    catalog, store, _clock, _access, executor = await _world(served)
+    approval = await catalog.approved_server(ACME, "tasks")
+    version = approval.tool("create_task").version
+    broad = _typed(approval, "create_task", version, {"title": "check H-07"})
+    from dataclasses import replace
+    old = await executor.propose(broad)
+    new = await executor.propose(replace(broad, run_scope={"sites": ["BRI"], "company": None}))
+    # the old card is pressed after the replacement: refused, the new proposal untouched
+    stale = await executor.approve(ACME, old.approval_id, approver=SAM,
+                                   seen_payload_hash=old.payload_hash)
+    assert (stale.status, stale.reason) == (REFUSED, "action_changed")
+    assert (await store.get(ACME, new.approval_id)).status == PENDING
+    # a claim for the old revision never takes the new one, even after the hash check
+    assert not await store.try_claim(ACME, new.approval_id, claimed_by="old-card",
+                                     idempotency_key="k", now=NOW,
+                                     payload_hash=old.payload_hash, approver=SAM)
+    assert served.state.calls == []
+    # the new card still approves, and writes once
+    done = await executor.approve(ACME, new.approval_id, approver=SAM,
+                                  seen_payload_hash=new.payload_hash)
+    assert done.status == DONE and len(served.state.calls) == 1
+
+
+async def test_an_error_after_recovery_took_the_claim_is_counted_and_backed_off(served):
+    catalog, store, clock, access, executor = await _world(served, recovery="none")
+    approval_id = await _proposal(catalog, executor)
+    await _claim(store, approval_id, "dead")
+    finish = store.finish
+
+    async def finish_breaks(*args, **kwargs):
+        raise RuntimeError("database hiccup")
+
+    store.finish = finish_breaks
+    for attempt in range(1, 6):
+        clock.now = NOW + timedelta(hours=attempt)
+        if attempt > 1:
+            assert await store.due(ACME, now=clock.now, stale_before=clock.now) == [approval_id]
+        assert [r.status for r in await executor.sweep(ACME, store)] == ["not_settled"]
+    store.finish = finish
+    row = store._rows[(ACME, approval_id)]
+    assert (row.status, row.check_failures, row.next_check_at) == (UNKNOWN, 5, None)
+    assert served.state.calls == []

@@ -27,7 +27,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.persistence.models.tenant_secret import TenantSecret
-from app.services import access
+from app.services import access, scoped_data
 from app.services.secrets import envelope
 
 #: the capability a person needs to approve a write to an outside system
@@ -75,24 +75,43 @@ def run_scope(data_scope: Any) -> dict[str, Any]:
     return {"sites": sites, "company": data_scope.company}
 
 
-def _is_allowed(record: Any, capability: str, pin: Any, arguments: Mapping[str, Any],
-                scope: Mapping[str, Any]) -> bool:
-    """Whether the record allows the capability at the call's site, within the run's scope.
+def _is_within(scope: Mapping[str, Any], pin: Any, arguments: Mapping[str, Any]) -> bool:
+    """Whether a call stays inside one scope: its site and its company.
 
-    (a Brighton supervisor, a task for BRI, run limited to BRI) -> True ; (the same task, run
-    limited to LON) -> False ; (a tool with no site argument, run limited to BRI) -> False, it
-    would reach every site ; (run of company 701, a tool for company 702 or with no company
-    argument) -> False
+    (run limited to BRI, a task for BRI) -> True ; (the same task, run limited to LON) ->
+    False ; (a tool with no site argument, run limited to BRI) -> False, it would reach every
+    site ; (scope of company 701, a tool for company 702 or with no company argument) -> False ;
+    (a tool pinned as handling no company's data) -> the company is not asked
     """
     sites = list(scope.get("sites") or ())
     site = _site(pin, arguments)
     if sites != [access.ALL_SITES] and (site == access.ALL_SITES or site not in sites):
         return False
     company = scope.get("company")
-    if company is not None and (not pin.company_argument or str(
-            arguments.get(pin.company_argument)) != str(company)):
+    if company is None or pin.is_company_neutral:
+        return True
+    return bool(pin.company_argument) and str(arguments.get(pin.company_argument)) == str(
+        company)
+
+
+async def _is_allowed(db: AsyncSession, tenant: str, object_id: str, capability: str,
+                      pin: Any, arguments: Mapping[str, Any],
+                      saved_scope: Mapping[str, Any]) -> bool:
+    """Whether the person may use the capability for this call now: inside the scope the run
+    was limited to, inside the scope the tenant's current policy gives them (its enabled
+    company today, their sites today), and allowed by their record at the call's site.
+
+    (Sam, a task for 701 at BRI, run of 701, 701 still enabled) -> True ; (701 disabled by an
+    admin since the proposal) -> False
+    """
+    record = await access.access_record_for(db, tenant, object_id)
+    if record is None:
         return False
-    return access.decide(record, capability, site).is_allowed
+    # the current policy is read fresh: a company disabled or a site removed since the run
+    # started narrows every later read, approval and recovery
+    current = run_scope(await scoped_data.scope_for(db, record, customer_code=tenant))
+    return (_is_within(saved_scope, pin, arguments) and _is_within(current, pin, arguments)
+            and access.decide(record, capability, _site(pin, arguments)).is_allowed)
 
 
 def approver_access(session_factory: Callable[[], AsyncSession]
@@ -106,9 +125,9 @@ def approver_access(session_factory: Callable[[], AsyncSession]
 
     async def may_approve(approval: Any, _server: Any, pin: Any) -> bool:
         async with session_factory() as db:
-            record = await access.access_record_for(db, approval.tenant, approval.approver)
-        return _is_allowed(record, APPROVE_WRITE_CAPABILITY, pin, approval.arguments,
-                           approval.run_scope)
+            return await _is_allowed(db, approval.tenant, approval.approver,
+                                     APPROVE_WRITE_CAPABILITY, pin, approval.arguments,
+                                     approval.run_scope)
 
     return may_approve
 
@@ -124,8 +143,8 @@ def reader_access(session_factory: Callable[[], AsyncSession]
     async def may_read(tenant: str, object_id: str, pin: Any, arguments: Mapping[str, Any],
                        scope: Mapping[str, Any]) -> bool:
         async with session_factory() as db:
-            record = await access.access_record_for(db, tenant, object_id)
-        return _is_allowed(record, READ_CAPABILITY, pin, arguments, scope)
+            return await _is_allowed(db, tenant, object_id, READ_CAPABILITY, pin, arguments,
+                                     scope)
 
     return may_read
 

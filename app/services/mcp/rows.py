@@ -35,7 +35,7 @@ _APPROVAL_FIELDS = (
     "check_failures")
 _PIN_FIELDS = ("tool_name", "description", "input_schema", "effect", "idempotency_argument",
                "is_deduplicating", "lookup_tool", "site_argument", "company_argument",
-               "result_site_field", "result_company_field", "version")
+               "result_site_field", "result_company_field", "is_company_neutral", "version")
 
 
 class PostgresMcpRows:
@@ -144,12 +144,16 @@ class PostgresMcpRows:
         return None if row is None else {k: getattr(row, k) for k in _APPROVAL_FIELDS}
 
     async def try_claim(self, customer_code: str, approval_id: str, *, claimed_by: str,
-                        idempotency_key: str, now: datetime) -> bool:
-        """Pending and unexpired -> claimed with the key, in one UPDATE; False when lost."""
+                        idempotency_key: str, now: datetime, payload_hash: str,
+                        approver: str) -> bool:
+        """Pending, unexpired, exactly this revision and approver -> claimed with the key, in
+        one UPDATE; False when lost or replaced."""
         return await self._update(
             (McpActionApproval.customer_code == customer_code,
              McpActionApproval.approval_id == approval_id,
-             McpActionApproval.status == PENDING, McpActionApproval.expires_at > now),
+             McpActionApproval.status == PENDING, McpActionApproval.expires_at > now,
+             McpActionApproval.payload_hash == payload_hash,
+             McpActionApproval.approver == approver),
             status=CLAIMED, claimed_by=claimed_by, claimed_at=now,
             idempotency_key=idempotency_key)
 
@@ -212,13 +216,26 @@ class PostgresMcpRows:
             status=status, outcome=dict(outcome), finished_at=now, next_check_at=next_check_at)
 
     async def refuse(self, customer_code: str, approval_id: str, *, status: str,
-                     outcome: Mapping, now: datetime) -> bool:
-        """End a pending approval without a call."""
+                     outcome: Mapping, now: datetime, payload_hash: str) -> bool:
+        """End a pending approval of exactly this revision without a call."""
         return await self._update(
             (McpActionApproval.customer_code == customer_code,
              McpActionApproval.approval_id == approval_id,
-             McpActionApproval.status == PENDING),
+             McpActionApproval.status == PENDING,
+             McpActionApproval.payload_hash == payload_hash),
             status=status, outcome=dict(outcome), finished_at=now)
+
+    async def release_failed(self, customer_code: str, approval_id: str, *, claimed_by: str,
+                             now: datetime, retry_at: datetime, max_failures: int) -> bool:
+        """The claim's owner gives up after an error, in one UPDATE: unknown, the failure
+        counted, due again or left for a person."""
+        failures = McpActionApproval.check_failures + 1
+        return await self._update(
+            (McpActionApproval.customer_code == customer_code,
+             McpActionApproval.approval_id == approval_id,
+             McpActionApproval.status == CLAIMED, McpActionApproval.claimed_by == claimed_by),
+            status=UNKNOWN, claimed_by=None, check_failures=failures,
+            next_check_at=case((failures < max_failures, retry_at), else_=None))
 
     async def due(self, customer_code: str, *, now: datetime,
                   stale_before: datetime) -> list[str]:

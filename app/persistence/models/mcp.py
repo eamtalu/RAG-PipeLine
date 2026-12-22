@@ -93,6 +93,8 @@ class McpPinnedTool(Base):
     # for a read about one site or company: the field of each returned record holding it
     result_site_field: Mapped[str | None] = mapped_column(String(64), nullable=True)
     result_company_field: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # the pinner confirmed the tool handles no company's data (a task desk)
+    is_company_neutral: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     # sha256 of name, description and input schema, checked against the row on every read
     version: Mapped[str] = mapped_column(String(64), nullable=False)
     approved_by: Mapped[str] = mapped_column(String(128), nullable=False)

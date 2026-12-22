@@ -2610,6 +2610,7 @@ erDiagram
         string company_argument "nullable; the argument naming the call's company"
         string result_site_field "nullable; the record field holding a read's site"
         string result_company_field "nullable; the record field holding a read's company"
+        bool is_company_neutral "the pinner confirmed it handles no company's data"
         string version "sha256 of name, description and schema"
         string approved_by
         datetime approved_at

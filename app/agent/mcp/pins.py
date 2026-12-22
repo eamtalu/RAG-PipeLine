@@ -98,6 +98,10 @@ class PinnedTool:
     #: site and its company, so a record outside the request is withheld, never shown
     result_site_field: str | None = None
     result_company_field: str | None = None
+    #: the person who pinned the tool confirmed it handles no company's data (a task list, a
+    #: ticket desk), so a run of one company may use it without a company argument; False
+    #: = it may touch company data, so such a run needs the company argument
+    is_company_neutral: bool = False
 
     @property
     def version(self) -> str:
@@ -175,7 +179,8 @@ class ServerApproval:
         lookup = self.tool(pin.lookup_tool) if pin.lookup_tool else None
         return {"key": pin.idempotency_argument, "dedup": pin.is_deduplicating,
                 "lookup": pin.lookup_tool, "lookup_version": lookup.version if lookup else None,
-                "site": pin.site_argument, "company": pin.company_argument}
+                "site": pin.site_argument, "company": pin.company_argument,
+                "company_neutral": pin.is_company_neutral}
 
     def without_invalid_pins(self) -> ServerApproval:
         """This approval without the pins its problems name, so a misconfigured row is never
@@ -211,6 +216,9 @@ class ServerApproval:
                 if pin.effect == "read" and not field_:
                     problems.append(f"{pin.name} reads one {kind} but names no field of the "
                                     f"records that holds the {kind}")
+            if pin.is_company_neutral and pin.company_argument:
+                problems.append(f"{pin.name} names a company argument but is marked as "
+                                "handling no company's data")
             if pin.lookup_tool is None:
                 continue
             lookup = self.tool(pin.lookup_tool)
@@ -323,7 +331,8 @@ def pin_tool(tool: LiveTool, effect: Effect, idempotency_argument: str | None = 
              is_deduplicating: bool = False, lookup_tool: str | None = None,
              site_argument: str | None = None, company_argument: str | None = None,
              result_site_field: str | None = None,
-             result_company_field: str | None = None) -> PinnedTool:
+             result_company_field: str | None = None,
+             is_company_neutral: bool = False) -> PinnedTool:
     """The pin of a listed tool, as a person approves it; ValueError when it cannot be pinned.
 
     >>> pin_tool(LiveTool("list_tasks", "List open tasks", {"type": "object", "properties": {}}),
@@ -343,4 +352,5 @@ def pin_tool(tool: LiveTool, effect: Effect, idempotency_argument: str | None = 
                       is_deduplicating=is_deduplicating, lookup_tool=lookup_tool,
                       site_argument=site_argument, company_argument=company_argument,
                       result_site_field=result_site_field,
-                      result_company_field=result_company_field)
+                      result_company_field=result_company_field,
+                      is_company_neutral=is_company_neutral)

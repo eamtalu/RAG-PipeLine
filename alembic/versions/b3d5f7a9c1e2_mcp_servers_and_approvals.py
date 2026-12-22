@@ -52,6 +52,8 @@ def upgrade() -> None:
         sa.Column("company_argument", sa.String(64), nullable=True),
         sa.Column("result_site_field", sa.String(64), nullable=True),
         sa.Column("result_company_field", sa.String(64), nullable=True),
+        sa.Column("is_company_neutral", sa.Boolean(), nullable=False,
+                  server_default=sa.false()),
         sa.Column("version", sa.String(64), nullable=False),
         sa.Column("approved_by", sa.String(128), nullable=False),
         sa.Column("approved_at", sa.DateTime(timezone=True), nullable=False),

@@ -148,13 +148,15 @@ async def _read(catalog: McpCatalog, connector: McpConnector, may_read: ReaderAc
         return _error(f"{offered.server} could not be reached; try again later")
     # Step 4: Withhold an answer about one site or company that holds any record outside the
     # request, because an authorized request does not make every returned record authorized.
-    problem = scope_problem(pin, args, result.structured)
+    # Only the checked records go on, never the rest of the answer, and the refusal names no
+    # value from it, because anything else in the answer was never checked.
+    records, problem = scoped_records(pin, args, result.structured)
     if problem:
-        return _error(f"{name} returned data outside what was asked ({problem}); it was "
-                      "withheld")
+        return _error(f"{name} returned data outside what was asked; it was withheld")
     # Step 5: Quote the answer as data, cut to a bounded size, so that text written by the
     # server can neither flood the model nor pass as an instruction.
-    body: Any = result.structured if result.structured is not None else result.text
+    body: Any = (records if records is not None
+                 else result.structured if result.structured is not None else result.text)
     text = body if isinstance(body, str) else json.dumps(body, default=str)
     quoted = {"source": f"mcp.{offered.server}", "note": DATA_NOTE,
               "data": text[:MAX_RESULT_CHARS], "is_cut_short": len(text) > MAX_RESULT_CHARS}
@@ -213,39 +215,42 @@ async def _proposed(proposer: Proposer | None, context: ExecutionContext,
                                "for their Approve; do not say it is done."})
 
 
-def scope_problem(pin: PinnedTool, args: Mapping[str, Any], structured: Any) -> str | None:
-    """Why a read's answer cannot be shown for the site and company asked; None when it can.
+def scoped_records(pin: PinnedTool, args: Mapping[str, Any], structured: Any
+                   ) -> tuple[list | None, str | None]:
+    """The records a read about one site or company may show, or why none may be shown;
+    (None, None) for a tool about no one site or company.
 
     A tool about one site or company must answer with records (a list, or {"records": [...]},
-    maybe under the SDK's {"result": ...}) whose declared fields hold exactly what was asked.
+    maybe under the SDK's {"result": ...}) whose declared fields hold exactly what was asked;
+    only those records are kept, nothing else of the answer.
     >>> pin = PinnedTool("list_tasks", "d", {}, "read", site_argument="site_id",
     ...                  result_site_field="site")
-    >>> scope_problem(pin, {"site_id": "BRI"}, {"result": [{"site": "BRI"}]}) is None
-    True
-    >>> scope_problem(pin, {"site_id": "BRI"}, [{"site": "LON"}])
-    'a record for site LON'
-    >>> scope_problem(pin, {"site_id": "BRI"}, None)
-    'no records to check'
+    >>> scoped_records(pin, {"site_id": "BRI"}, {"records": [{"site": "BRI"}], "note": "x"})
+    ([{'site': 'BRI'}], None)
+    >>> scoped_records(pin, {"site_id": "BRI"}, [{"site": "LON"}])
+    (None, 'a record for another site')
+    >>> scoped_records(pin, {"site_id": "BRI"}, None)
+    (None, 'no records to check')
     """
     expected = [(field_, str(args.get(argument)), kind) for kind, argument, field_ in (
         ("site", pin.site_argument, pin.result_site_field),
         ("company", pin.company_argument, pin.result_company_field)) if argument]
     if not expected:
-        return None
+        return None, None
     value = structured
     if isinstance(value, Mapping) and "result" in value and len(value) == 1:
         value = value["result"]
     if isinstance(value, Mapping) and isinstance(value.get("records"), list):
         value = value["records"]
     if not isinstance(value, list):
-        return "no records to check"
+        return None, "no records to check"
     for record in value:
         if not isinstance(record, Mapping):
-            return "a record that is not an object"
+            return None, "a record that is not an object"
         for field_, want, kind in expected:
             if str(record.get(field_)) != want:
-                return f"a record for {kind} {record.get(field_)}"
-    return None
+                return None, f"a record for another {kind}"
+    return list(value), None
 
 
 def _summary(tool: str, args: Mapping[str, Any]) -> str:

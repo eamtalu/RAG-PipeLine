@@ -196,8 +196,10 @@ class ApprovalStore(Protocol):
         """The tenant's approval. ("acme", "ap-1") -> approval ; another tenant's id -> None"""
 
     async def try_claim(self, tenant: str, approval_id: str, *, claimed_by: str,
-                        idempotency_key: str, now: datetime) -> bool:
-        """Turn a pending, unexpired approval into a claimed one, once.
+                        idempotency_key: str, now: datetime, payload_hash: str,
+                        approver: str) -> bool:
+        """Turn a pending, unexpired approval of exactly this revision and approver into a
+        claimed one, once.
 
         (pending, first press) -> True and the intent is stored ; (second press) -> False ;
         (expired) -> False
@@ -235,8 +237,15 @@ class ApprovalStore(Protocol):
         """Record how the claimed write ended, if this token still holds the claim."""
 
     async def refuse(self, tenant: str, approval_id: str, *, status: str,
-                     outcome: Mapping[str, Any], now: datetime) -> bool:
-        """End a pending approval without a call (refused or expired), once."""
+                     outcome: Mapping[str, Any], now: datetime, payload_hash: str) -> bool:
+        """End a pending approval of exactly this revision without a call, once; a newer
+        revision is left as it is."""
+
+    async def release_failed(self, tenant: str, approval_id: str, *, claimed_by: str,
+                             now: datetime, retry_at: datetime, max_failures: int) -> bool:
+        """The claim's owner gives up after an error: unknown, the failure counted, due again
+        at `retry_at` or left for a person after `max_failures`; only while it holds the
+        claim."""
 
 
 class DueApprovals(Protocol):
@@ -268,9 +277,11 @@ class InMemoryApprovalStore:
         return self._rows.get((tenant, approval_id))
 
     async def try_claim(self, tenant: str, approval_id: str, *, claimed_by: str,
-                        idempotency_key: str, now: datetime) -> bool:
+                        idempotency_key: str, now: datetime, payload_hash: str,
+                        approver: str) -> bool:
         row = self._rows.get((tenant, approval_id))
-        if row is None or row.status != PENDING or row.expires_at <= now:
+        if (row is None or row.status != PENDING or row.expires_at <= now
+                or row.payload_hash != payload_hash or row.approver != approver):
             return False
         self._rows[(tenant, approval_id)] = replace(
             row, status=CLAIMED, claimed_by=claimed_by, claimed_at=now,
@@ -335,10 +346,21 @@ class InMemoryApprovalStore:
         return [r.approval_id for r in sorted(rows, key=lambda r: r.next_check_at
                                               or r.claimed_at)]
 
-    async def refuse(self, tenant: str, approval_id: str, *, status: str,
-                     outcome: Mapping[str, Any], now: datetime) -> bool:
+    async def release_failed(self, tenant: str, approval_id: str, *, claimed_by: str,
+                             now: datetime, retry_at: datetime, max_failures: int) -> bool:
         row = self._rows.get((tenant, approval_id))
-        if row is None or row.status != PENDING:
+        if row is None or row.status != CLAIMED or row.claimed_by != claimed_by:
+            return False
+        failures = row.check_failures + 1
+        self._rows[(tenant, approval_id)] = replace(
+            row, status=UNKNOWN, claimed_by=None, check_failures=failures,
+            next_check_at=retry_at if failures < max_failures else None)
+        return True
+
+    async def refuse(self, tenant: str, approval_id: str, *, status: str,
+                     outcome: Mapping[str, Any], now: datetime, payload_hash: str) -> bool:
+        row = self._rows.get((tenant, approval_id))
+        if row is None or row.status != PENDING or row.payload_hash != payload_hash:
             return False
         self._rows[(tenant, approval_id)] = replace(row, status=status, outcome=dict(outcome),
                                                     finished_at=now)
