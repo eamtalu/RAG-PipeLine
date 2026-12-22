@@ -76,20 +76,26 @@ async def relate(subject_kind: str, subject_key: str, relation: str, object_kind
         raise DictionaryError(f"relation {relation!r} is not one of {sorted(RELATIONS)}")
     if (subject_kind, object_kind) != kinds:
         raise DictionaryError(f"{relation} joins a {kinds[0]} to a {kinds[1]}")
-    # Step 2: Both ends must exist; a metric end must be published.
+    # Step 2: Both ends must exist; a metric end must be published, and the relationship
+    # records the version it was checked against.
     for kind, key in ((subject_kind, subject_key), (object_kind, object_key)):
         await _require_end(kind, key, session_factory)
+    subject_version = None
+    if subject_kind == "metric":
+        subject_version = (await published(subject_key, session_factory=session_factory)).version
     async with session_factory() as db:
         await _require_publisher(db, by)
         exists = await db.scalar(select(DictionaryRelationship.id).where(
             DictionaryRelationship.subject_kind == subject_kind,
             DictionaryRelationship.subject_key == subject_key,
+            DictionaryRelationship.subject_version.is_not_distinct_from(subject_version),
             DictionaryRelationship.relation == relation,
             DictionaryRelationship.object_kind == object_kind,
             DictionaryRelationship.object_key == object_key))
         if exists is None:
             db.add(DictionaryRelationship(
-                subject_kind=subject_kind, subject_key=subject_key, relation=relation,
+                subject_kind=subject_kind, subject_key=subject_key,
+                subject_version=subject_version, relation=relation,
                 object_kind=object_kind, object_key=object_key, status=PUBLISHED,
                 created_by=by, created_at=now))
             await db.commit()
@@ -97,12 +103,27 @@ async def relate(subject_kind: str, subject_key: str, relation: str, object_kind
 
 async def relations_of(subject_kind: str, subject_key: str, *,
                        session_factory: Callable = async_session) -> list[Relationship]:
-    """The published relationships starting at this metric or entity."""
+    """The relationships starting at this metric or entity whose ends are published now: a metric
+    relationship only for the version served now, never carried to a replacement or a block.
+
+    (fill_rate v1 published) -> its v1 relationships ; (fill_rate blocked) -> []
+    """
+    version = None
+    if subject_kind == "metric":
+        served = await published(subject_key, session_factory=session_factory)
+        if served is None:
+            return []
+        version = served.version
     async with session_factory() as db:
-        rows = (await db.execute(select(DictionaryRelationship).where(
-            DictionaryRelationship.subject_kind == subject_kind,
-            DictionaryRelationship.subject_key == subject_key,
-            DictionaryRelationship.status == PUBLISHED).limit(200))).scalars()
+        rows = (await db.execute(
+            select(DictionaryRelationship)
+            .join(DictionaryEntity,
+                  DictionaryEntity.entity_key == DictionaryRelationship.object_key)
+            .where(DictionaryRelationship.subject_kind == subject_kind,
+                   DictionaryRelationship.subject_key == subject_key,
+                   DictionaryRelationship.subject_version.is_not_distinct_from(version),
+                   DictionaryRelationship.status == PUBLISHED,
+                   DictionaryEntity.status == PUBLISHED).limit(200))).scalars()
         return [Relationship(r.subject_kind, r.subject_key, r.relation, r.object_kind,
                              r.object_key) for r in rows]
 

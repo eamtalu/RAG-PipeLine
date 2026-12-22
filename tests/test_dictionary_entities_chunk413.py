@@ -94,3 +94,15 @@ def test_only_metric_words_skip_the_cannot_yet_reply_not_entity_words():
     from app.agent.gateway import routing
 
     assert 'request.glossary.get("metrics"' in open(routing.__file__).read()
+
+
+# ---- Codex's second review of step M ----
+
+async def test_review2_a_metric_relationship_is_served_only_while_its_version_is_published(
+        publisher):
+    await entities.add_entity("pick_line_ent2", kind="pick_line", name="Pick line ent2",
+                              by=OWNER, now=NOW)
+    await entities.relate("metric", KEY, "counts", "entity", "pick_line_ent2", by=OWNER, now=NOW)
+    assert [r.object_key for r in await entities.relations_of("metric", KEY)] == ["pick_line_ent2"]
+    await dictionary.block(KEY, 1, reason="rules changed", by=OWNER, now=NOW)
+    assert await entities.relations_of("metric", KEY) == []

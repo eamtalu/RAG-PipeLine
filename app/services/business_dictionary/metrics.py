@@ -234,13 +234,32 @@ async def published_metrics(*, session_factory: Callable = async_session) -> lis
         return [_metric(row) for row in rows]
 
 
-async def glossary(*, session_factory: Callable = async_session) -> dict[str, tuple[str, ...]]:
-    """The words of the published metrics, for the classifier, so a newly published metric is
-    known by name (plan C10). (fill_rate published) -> {"metrics": ("Fill rate", "fill rate", ...)}
+async def glossary(*, customer_code: str, sites: tuple[str, ...],
+                   session_factory: Callable = async_session) -> dict[str, tuple[str, ...]]:
+    """The words of the published metrics this customer can be served at these sites: a
+    published mapping approved for the served version covers at least one of them. A published
+    word alone is not coverage (second review of step M).
+
+    (tmp-live, BRI; fill_rate mapped for every site) -> {"metrics": ("Fill rate", ...)} ;
+    (a customer with no mapping) -> {}
     """
+    from app.persistence.models.business_dictionary import DictionaryMapping
+    from sqlalchemy import exists, or_
+
+    if not sites:
+        return {}
+    m = DictionaryMapping
+    covered = exists().where(
+        m.customer_code == customer_code, m.metric_key == DictionaryMetric.metric_key,
+        m.metric_version == DictionaryMetric.version, m.status == PUBLISHED,
+        or_(m.sites.is_(None), *[m.sites.contains([site]) for site in sites]))
+    async with session_factory() as db:
+        rows = (await db.execute(select(DictionaryMetric).where(
+            DictionaryMetric.status == PUBLISHED, covered)
+            .order_by(DictionaryMetric.metric_key).limit(1000))).scalars().all()
     words: list[str] = []
-    for metric in await published_metrics(session_factory=session_factory):
-        words += [metric.name, *metric.aliases]
+    for row in rows:
+        words += [row.name, *(row.aliases or ())]
     return {"metrics": tuple(dict.fromkeys(words))} if words else {}
 
 

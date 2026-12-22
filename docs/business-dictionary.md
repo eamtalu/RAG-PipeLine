@@ -110,6 +110,17 @@ Until a Data Publisher publishes a metric and a mapping, the glossary is empty a
 - Entities and typed relationships, and two more drafts bound to the fill-rate builder: `short_lines` ("short releases") and `units_short`.
   The delivery-performance and handheld-offline metrics wait for the owner's parked KPI decisions.
 
+## Second review of step M (Codex, 22 Dec 2026)
+
+- The fill-rate builder runs through the person's scoped reader (its categories, company, sites and the database's own row rules), inside its read-only snapshot; a scope without operations reads no pick row.
+- All sites is refused consistently, even when only one site is active.
+- The glossary holds only the metrics this customer has a published mapping for, approved for the served version, covering the person's selected site, so "I can't do that yet" is skipped only when the dictionary can serve the site; a date no mapping covers is left to the tool, which answers with an error and no number.
+- A named site the person does not hold gets a fixed refusal before any read ("London is not one of your sites, so I can't answer about it here."); plan C4: no figures.
+- Mappings are staged per metric version: one published per customer, metric, source and metric version; publishing locks the bound metric version and rechecks it, and retires only the same version's mapping.
+- An adapter declares the kinds of source it may back, so a source labelled `api` cannot read the WMS.
+- Metric relationships are bound to the reviewed version and served only while both ends are published.
+- The at-risk delivery figures and the two other chunk I builders moved out of chunk M in the plan: they wait for the owner's parked KPI decisions.
+
 Known limit: the web chat endpoints do not fill the glossary yet; only the Teams channel does.
 
 Nothing in chunk 411 changes what anyone sees: no tool, page or answer reads the dictionary yet.

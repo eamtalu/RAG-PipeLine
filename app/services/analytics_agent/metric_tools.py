@@ -19,9 +19,9 @@ from datetime import date, datetime, time, timedelta
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
-from app.config.database import async_session
+from app.config.database import async_session, reader_session_factory
 from app.persistence.repositories.customer_repository import get_customer_timezone
-from app.services import source_adapters
+from app.services import scoped_data, source_adapters
 from app.services.business_dictionary import resolver
 from app.services.scoped_data import DataScope
 from app.services.teams.sites import list_sites
@@ -86,11 +86,13 @@ async def _serve(scope: DataScope, args: Mapping[str, Any]) -> dict:
     # sites" to a site of its choosing (review of step M).
     if scope.is_closed:
         raise resolver.Unsupported("closed_scope", scope.closed_reason)
-    allowed = await _allowed_sites(scope)
-    site = scope.selected_site or (allowed[0] if len(allowed) == 1 else None)
-    if site is None:
+    if scope.all_sites or not (scope.selected_site or len(scope.site_ids) == 1):
+        # All sites, even with one active site: the metric is served per selected site, and the
+        # scope of All sites names no warehouse pairs to read (second review of step M)
         raise resolver.Unsupported("all_sites_not_supported",
                                    "this metric is served for one selected site")
+    allowed = await _allowed_sites(scope)
+    site = scope.selected_site or scope.site_ids[0]
     if args.get("site") and str(args["site"]) != site:
         raise resolver.Unsupported("site_mismatch", f"the selected site is {site}")
     # Step 3: Resolve the metric by id or words and its source, in one snapshot.
@@ -104,8 +106,15 @@ async def _serve(scope: DataScope, args: Mapping[str, Any]) -> dict:
     begin = datetime.combine(start, time.min, tzinfo=tz)
     finish = datetime.combine(end + timedelta(days=1), time.min, tzinfo=tz)
     places = tuple((p.company, p.warehouse) for p in scope.site_places)
+    if not places:
+        raise resolver.Unsupported("no_site", "the scope names no warehouse to read")
+
+    def scoped_reader():
+        # the person's scoped reader: categories, company, sites and the database's row rules
+        return scoped_data.open_session(reader_session_factory(async_session), scope)
+
     result = await source_adapters.run(picked.adapter, scope.customer_code, site, places, begin,
-                                       finish)
+                                       finish, session_factory=scoped_reader)
     return {
         "metric": {"key": picked.metric.key, "name": picked.metric.name,
                    "version": picked.metric.version, "unit": picked.metric.unit},

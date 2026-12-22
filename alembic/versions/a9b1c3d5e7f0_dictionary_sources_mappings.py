@@ -61,7 +61,7 @@ def upgrade() -> None:
                             name="uq_dictionary_mappings_version"),
     )
     op.create_index("uq_dictionary_mappings_published", "dictionary_mappings",
-                    ["customer_code", "metric_key", "source_key"], unique=True,
+                    ["customer_code", "metric_key", "source_key", "metric_version"], unique=True,
                     postgresql_where=sa.text("status = 'published'"))
     op.create_index("ix_dictionary_mappings_customer_metric", "dictionary_mappings",
                     ["customer_code", "metric_key", "status"])
@@ -80,14 +80,16 @@ def upgrade() -> None:
         sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
         sa.Column("subject_kind", sa.String(16), nullable=False),
         sa.Column("subject_key", sa.String(64), nullable=False),
+        sa.Column("subject_version", sa.Integer(), nullable=True),
         sa.Column("relation", sa.String(32), nullable=False),
         sa.Column("object_kind", sa.String(16), nullable=False),
         sa.Column("object_key", sa.String(64), nullable=False),
         sa.Column("status", sa.String(16), nullable=False),
         sa.Column("created_by", sa.String(128), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
-        sa.UniqueConstraint("subject_kind", "subject_key", "relation", "object_kind", "object_key",
-                            name="uq_dictionary_relationships"),
+        sa.UniqueConstraint("subject_kind", "subject_key", "subject_version", "relation",
+                            "object_kind", "object_key", name="uq_dictionary_relationships",
+                            postgresql_nulls_not_distinct=True),
     )
     op.create_index("ix_dictionary_relationships_subject", "dictionary_relationships",
                     ["subject_kind", "subject_key"])

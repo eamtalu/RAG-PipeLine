@@ -135,9 +135,10 @@ class DictionaryMapping(Base):
     __table_args__ = (
         UniqueConstraint("customer_code", "metric_key", "source_key", "version",
                          name="uq_dictionary_mappings_version"),
-        # one served version per customer, metric and source
+        # one served version per customer, metric, source and metric version, so a mapping for the
+        # next metric version can be staged while the current one still serves
         Index("uq_dictionary_mappings_published", "customer_code", "metric_key", "source_key",
-              unique=True, postgresql_where=text("status = 'published'")),
+              "metric_version", unique=True, postgresql_where=text("status = 'published'")),
         # "this customer's published mappings of a metric", the resolver's read
         Index("ix_dictionary_mappings_customer_metric", "customer_code", "metric_key", "status"),
     )
@@ -194,8 +195,9 @@ class DictionaryRelationship(Base):
 
     __tablename__ = "dictionary_relationships"
     __table_args__ = (
-        UniqueConstraint("subject_kind", "subject_key", "relation", "object_kind", "object_key",
-                         name="uq_dictionary_relationships"),
+        UniqueConstraint("subject_kind", "subject_key", "subject_version", "relation",
+                         "object_kind", "object_key", name="uq_dictionary_relationships",
+                         postgresql_nulls_not_distinct=True),
         Index("ix_dictionary_relationships_subject", "subject_kind", "subject_key"),
     )
 
@@ -203,6 +205,9 @@ class DictionaryRelationship(Base):
     # metric | entity
     subject_kind: Mapped[str] = mapped_column(String(16), nullable=False)
     subject_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    # the metric version the relationship was checked against; NULL for an entity subject. It is
+    # served only while that version is the published one (second review of step M).
+    subject_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # counts | measured_per | belongs_to
     relation: Mapped[str] = mapped_column(String(32), nullable=False)
     object_kind: Mapped[str] = mapped_column(String(16), nullable=False)

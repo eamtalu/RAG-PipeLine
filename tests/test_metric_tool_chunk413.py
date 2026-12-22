@@ -136,7 +136,7 @@ async def test_the_tool_is_offered_to_the_analyst_in_the_analytics_namespace():
 # ---- the glossary ----
 
 async def test_the_glossary_holds_the_published_metrics_words(served):
-    words = (await dictionary.glossary())["metrics"]
+    words = (await dictionary.glossary(customer_code=CC, sites=("BRI",)))["metrics"]
     assert "Fill rate 413" in words and "fill rate 413" in words
 
 
@@ -205,3 +205,29 @@ async def test_review_the_model_cannot_narrow_all_sites_to_one_site(served):
     assert out["unsupported"] == "site_mismatch"
     schema = metric_tools.METRIC_TOOLS[0]["input_schema"]["properties"]
     assert "site" not in schema
+
+
+# ---- Codex's second review of step M, 22 Dec 2026 ----
+
+async def test_review2_a_scope_without_operations_reads_no_pick_rows(served):
+    """The metric runs through the scoped reader: a scope whose categories exclude operations
+    gets no operational row, so no figure."""
+    no_operations = DataScope(CC, site_ids=("BRI",), selected_site="BRI", categories=())
+    out = await _ask(no_operations, metric=KEY, start=str(DAY), end=str(DAY))
+    assert out.get("value") is None
+
+
+async def test_review2_all_sites_is_refused_even_when_one_site_is_active(served):
+    async with async_session() as db:
+        await db.execute(delete(TenantSite).where(TenantSite.customer_code == CC,
+                                                  TenantSite.site_id == "LON"))
+        await db.commit()
+    out = await _ask(DataScope(CC, all_sites=True), metric=KEY, start=str(DAY), end=str(DAY))
+    assert out["unsupported"] == "all_sites_not_supported"
+
+
+async def test_review2_the_glossary_holds_only_metrics_mapped_for_the_persons_site(served):
+    covered = await dictionary.glossary(customer_code=CC, sites=("BRI",))
+    assert "Fill rate 413" in covered["metrics"]
+    assert await dictionary.glossary(customer_code="nobody-413", sites=("BRI",)) == {}
+    assert await dictionary.glossary(customer_code=CC, sites=()) == {}  # All sites: none

@@ -28,18 +28,18 @@ class AdapterResult:
 
 
 Places = tuple[tuple[str | None, str], ...]
-Adapter = Callable[[str, str, Places, datetime, datetime], Awaitable[AdapterResult]]
+Adapter = Callable[..., Awaitable[AdapterResult]]
 
 
 async def _fill_rate_builder(customer_code: str, site: str, places: Places, start: datetime,
-                             end: datetime) -> AdapterResult:
+                             end: datetime, *, session_factory: Callable) -> AdapterResult:
     """The WMS fill-rate builder as an adapter, read by the scope's (company, warehouse) pairs.
 
     (tmp-live, BRI, ((701, BRI),), 21 Dec) -> fill 0.9 of company 701's Brighton lines only
     """
     try:
         report = await fill_rate.build(customer_code, start=start, end=end, site_id=site,
-                                       places=places)
+                                       places=places, session_factory=session_factory)
     except fill_rate.settle_reads.ReadProblem as problem:
         raise AdapterUnavailable(str(problem)) from None
     except fill_rate.settle_reads.UnknownSettlement as missing:
@@ -49,6 +49,11 @@ async def _fill_rate_builder(customer_code: str, site: str, places: Places, star
 
 ADAPTERS: dict[str, Adapter] = {
     "report_builder:fill_rate": _fill_rate_builder,
+}
+#: the kinds of source each adapter may back, so a source labelled "api" can never read the WMS
+#: and present it as the vendor's (second review of step M)
+ADAPTER_KINDS: dict[str, tuple[str, ...]] = {
+    "report_builder:fill_rate": ("builder", "database"),
 }
 #: the canonical outputs each adapter supplies; a mapping is published only to an adapter that
 #: supplies its metric's output (review of step M)
@@ -67,9 +72,10 @@ def supplies(adapter: str, output: str) -> bool:
 
 
 async def run(adapter: str, customer_code: str, site: str, places: Places, start: datetime,
-              end: datetime) -> AdapterResult:
-    """Run the named adapter; an adapter the code does not have is unavailable, never guessed."""
+              end: datetime, *, session_factory: Callable) -> AdapterResult:
+    """Run the named adapter through the caller's sessions (the person's scoped reader); an
+    adapter the code does not have is unavailable, never guessed."""
     runner = ADAPTERS.get(adapter)
     if runner is None:
         raise AdapterUnavailable(f"no adapter {adapter!r} in this build")
-    return await runner(customer_code, site, places, start, end)
+    return await runner(customer_code, site, places, start, end, session_factory=session_factory)
