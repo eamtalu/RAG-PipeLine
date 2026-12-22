@@ -1,25 +1,27 @@
 """The database adapter: approved queries or views only, read-only and bounded (chunk 414).
 
-A query is reviewed code, never written by a model: its SQL is fixed, it takes only the trusted
-tenant, places and window as parameters, and its rows are turned into canonical facts by a named
-function. Raw SQL does not inherit the scoped reader's ORM filters, so a query must bind the
-scope itself: it names `:warehouses` and `:companies`, the person's (company, warehouse) pairs as
-two parallel arrays (a company of NULL reads every company), and is refused when built if it does
-not (first review of step N). The read runs in the caller's session, in one read-only snapshot,
-inside an outer `LIMIT` of one row over the limit: a read over the limit is partial, never a
-smaller number, and the database never returns more than that.
+A query is reviewed code, never written by a model: its SQL is fixed and takes no parameters,
+and its rows are turned into canonical facts by a named function. Raw SQL does not inherit the
+scoped reader's ORM filters, so the adapter binds the scope itself, around the query, and a query
+never binds it (second review of step N): the query exposes the columns `customer_code`,
+`company`, `warehouse` and `at`, and the adapter keeps only the tenant's rows of the person's
+(company, warehouse) pairs (a pair with no company reads every company of that warehouse) with
+`at` in the window. A query that names a parameter of its own is refused when built.
+
+The read runs in the caller's session, in one read-only snapshot, inside an outer `LIMIT` of one
+row over the limit: a read over the limit is partial, never a smaller number, and the database
+never returns more than that.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import Decimal
 from typing import Callable, Mapping, Sequence
 
 from sqlalchemy import TextClause, text
 
 from app.services.report_builders import fill_rate
-from app.services.source_adapters.canonical import FILL_RATE_CONTRACT
+from app.services.source_adapters.canonical import FILL_RATE_CONTRACT, pick_line
 from app.services.source_adapters.contract import (
     AdapterSpec,
     AdapterUnavailable,
@@ -45,36 +47,42 @@ def pick_lines_to_fill_rate(rows: Sequence[Mapping], request: SourceRequest) -> 
 
     ([{expected 10, picked 8}, {expected 10, picked 12}]) -> fill 0.9, lines in full 0.5
     """
-    lines = [fill_rate.PickLineFact(
-        expected=None if row["expected"] is None else Decimal(str(row["expected"])),
-        picked=Decimal(str(row["picked"]))) for row in rows]
+    # each quantity must be finite and not negative, or the read is refused (second review)
+    lines = [pick_line(row["expected"], row["picked"]) for row in rows]
     report = fill_rate.report_from_lines(lines, site_id=request.site, start=request.start,
                                          end=request.end, source="database")
     # the query keeps no watermark, so the data's age is not claimed (first review of step N)
     return SourceFacts(record=report.to_record(), is_complete=report.is_complete)
 
 
-#: the parameters a query must name so that the read is limited to the person's scope
-SCOPE_PARAMETERS = frozenset({"warehouses", "companies"})
-
-
 def bounded(sql: TextClause) -> TextClause:
-    """The approved SQL inside an outer LIMIT, so the database stops at the row limit.
+    """The approved SQL inside the scope the adapter binds and an outer LIMIT.
 
-    >>> str(bounded(text("SELECT 1 AS x")))
-    'SELECT * FROM (SELECT 1 AS x) AS approved LIMIT :row_limit'
+    >>> sql = str(bounded(text("SELECT 1 AS x")))
+    >>> sql.startswith("SELECT approved.* FROM (SELECT 1 AS x) AS approved"), sql.endswith(
+    ...     "LIMIT :row_limit")
+    (True, True)
+    >>> "approved.customer_code = :customer_code" in sql, "scope.company IS NULL" in sql
+    (True, True)
     """
-    return text(f"SELECT * FROM ({sql.text}) AS approved LIMIT :row_limit")
+    return text(
+        f"SELECT approved.* FROM ({sql.text}) AS approved\n"
+        "JOIN unnest(CAST(:warehouses AS text[]), CAST(:companies AS text[])) "
+        "AS scope(warehouse, company)\n"
+        "ON approved.warehouse = scope.warehouse\n"
+        "AND (scope.company IS NULL OR approved.company = scope.company)\n"
+        "WHERE approved.customer_code = :customer_code AND approved.at >= :start "
+        "AND approved.at < :end\n"
+        "LIMIT :row_limit")
 
 
 def spec_of(query: ApprovedQuery, *, outputs: tuple[str, ...],
             contract: FactContract = FILL_RATE_CONTRACT,
             limits: SourceLimits = SourceLimits(timeout_seconds=20)) -> AdapterSpec:
-    """The adapter that runs one approved query; a query that does not bind the scope is
-    refused here, before it can ever run (ValueError)."""
-    named = set(query.sql.compile().params)
-    if not SCOPE_PARAMETERS <= named:
-        raise ValueError(f"approved query {query.name} must bind :warehouses and :companies")
+    """The adapter that runs one approved query; a query that binds a parameter of its own is
+    refused here, before it can ever run (ValueError), because the scope is the adapter's."""
+    if query.sql.compile().params:
+        raise ValueError(f"approved query {query.name} must take no parameters")
     sql = bounded(query.sql)
 
     async def fetch(request: SourceRequest) -> SourceFacts:
@@ -83,18 +91,15 @@ def spec_of(query: ApprovedQuery, *, outputs: tuple[str, ...],
         # code are never read.
         if not request.places:
             raise AdapterUnavailable("scope_unenforceable", "the scope names no warehouse")
-        offered = {"customer_code": request.customer_code, "site": request.site,
-                   "warehouses": [warehouse for _, warehouse in request.places],
-                   "companies": [company for company, _ in request.places],
-                   "start": request.start, "end": request.end,
-                   "row_limit": limits.max_rows + 1}
+        bound = {"customer_code": request.customer_code,
+                 "warehouses": [warehouse for _, warehouse in request.places],
+                 "companies": [company for company, _ in request.places],
+                 "start": request.start, "end": request.end, "row_limit": limits.max_rows + 1}
         async with request.session_factory() as db:
             # Step 2: Read in one read-only snapshot, so the rows agree with each other.
             await db.connection(execution_options={"isolation_level": "REPEATABLE READ",
                                                    "postgresql_readonly": True})
-            rows = (await db.execute(
-                sql, {k: v for k, v in offered.items() if k in named | {"row_limit"}}
-            )).mappings().all()
+            rows = (await db.execute(sql, bound)).mappings().all()
         # Step 3: Refuse a read over the row limit, otherwise a cut read would be a smaller
         # number.
         if len(rows) > limits.max_rows:

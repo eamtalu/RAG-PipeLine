@@ -123,13 +123,17 @@ async def test_a_window_the_source_holds_no_history_for_is_refused():
 
 # ---- the database adapter: approved queries only ----
 
-# two companies share warehouse BRI; the scope reads company 701's only (first review of step N)
+# the approved query only exposes its rows; the adapter binds the tenant, the (company,
+# warehouse) pairs and the window itself (second review of step N). Company 702 shares warehouse
+# BRI, another tenant has the same codes, and one line falls outside the window.
 VALUES = text(
-    "SELECT t.expected, t.picked FROM (VALUES (10, 8, '701', 'BRI'), (10, 12, '701', 'BRI'), "
-    "(10, 0, '702', 'BRI')) AS t(expected, picked, company, warehouse) "
-    "JOIN unnest(CAST(:warehouses AS text[]), CAST(:companies AS text[])) AS s(warehouse, company) "
-    "ON t.warehouse = s.warehouse AND (s.company IS NULL OR t.company = s.company) "
-    "WHERE CAST(:customer_code AS text) IS NOT NULL")
+    "SELECT * FROM (VALUES "
+    f"('{CC}', '701', 'BRI', TIMESTAMPTZ '2026-12-21 08:00+00', 10, 8), "
+    f"('{CC}', '701', 'BRI', TIMESTAMPTZ '2026-12-21 09:00+00', 10, 12), "
+    f"('{CC}', '702', 'BRI', TIMESTAMPTZ '2026-12-21 09:00+00', 10, 0), "
+    "('another-tenant', '701', 'BRI', TIMESTAMPTZ '2026-12-21 09:00+00', 10, 0), "
+    f"('{CC}', '701', 'BRI', TIMESTAMPTZ '2026-12-22 09:00+00', 10, 0)"
+    ") AS t(customer_code, company, warehouse, at, expected, picked)")
 
 
 async def test_the_database_adapter_runs_its_approved_query_within_its_row_limit():
@@ -158,17 +162,27 @@ class FakeVendor:
 
     def __init__(self, pages: list[list[dict]], *, as_of=None, history_from="2026-01-01"):
         self.pages, self.asked = pages, []
-        # current data by default: a vendor whose data stops before the window ends does not
-        # cover it (see the no-history test)
-        self.as_of = as_of or (datetime.now(UTC) - timedelta(minutes=10)).isoformat()
+        # by default the data reaches 30 minutes past the window, 30 minutes before the tests'
+        # clock (END + 1 hour); the tests through the metrics tool run on the real clock and
+        # pass a recent time (_recent)
+        self.as_of = as_of or (END + timedelta(minutes=30)).isoformat()
         self.history_from = history_from
 
-    async def get(self, endpoint: str, params: dict) -> dict:
+    async def get(self, endpoint: str, params: dict, *, max_bytes: int) -> bytes:
         self.asked.append((endpoint, dict(params)))
+        self.max_bytes = max_bytes
         page = int(params.get("cursor") or 0)
+        return json.dumps(self.body(page)).encode()
+
+    def body(self, page: int) -> dict:
         return {"as_of": self.as_of, "history_from": self.history_from,
                 "items": self.pages[page],
                 "next_cursor": str(page + 1) if page + 1 < len(self.pages) else None}
+
+
+def _recent() -> str:
+    """A watermark ten minutes before the real clock, for reads through the metrics tool."""
+    return (datetime.now(UTC) - timedelta(minutes=10)).isoformat()
 
 
 def _connect(monkeypatch, vendor: FakeVendor, account: str = "acct-bri", site: str = "V-BRI",
@@ -176,6 +190,7 @@ def _connect(monkeypatch, vendor: FakeVendor, account: str = "acct-bri", site: s
     def connection_for(customer_code: str, site_id: str):
         assert (customer_code, site_id) == (CC, "BRI")
         return vendor_api.VendorConnection(client=vendor, account=account, vendor_site=site,
+                                           warehouses=frozenset({"BRI"}),
                                            filters_by_company=filters_by_company)
 
     monkeypatch.setattr(vendor_api, "connection_for", connection_for)
@@ -281,7 +296,7 @@ async def test_a_vendor_published_first_serves_the_metric_through_the_same_tool(
     await _publish_vendor_binding(precedence=0)
     vendor = FakeVendor([[_line(1, "PICKED_SHORT", 10, 5,
                                 at=datetime.combine(DAY, datetime.min.time(), UTC)
-                                + timedelta(hours=10))]])
+                                + timedelta(hours=10))]], as_of=_recent())
     _connect(monkeypatch, vendor)
     out = await _ask(BRIGHTON, metric=KEY, start=str(DAY), end=str(DAY))
     assert out["value"] == pytest.approx(0.5)
@@ -326,7 +341,8 @@ async def test_n1_the_database_read_binds_company_and_warehouse_pairs():
     assert result.record["pick_lines"] == 2 and result.record["fill_rate"] == 0.9
 
 
-def test_n1_a_query_that_cannot_enforce_the_scope_is_refused_when_built():
+def test_n1_a_query_that_binds_its_own_parameters_is_refused_when_built():
+    # the scope is the adapter's to bind; a query with its own parameters could bind it wrongly
     blind = database.ApprovedQuery(
         name="test:blind", version="q1",
         sql=text("SELECT 10 AS expected, 8 AS picked WHERE :warehouses IS NOT NULL"),
@@ -357,13 +373,8 @@ async def test_n1_a_vendor_that_cannot_filter_companies_is_refused_before_readin
 async def test_n1_pages_from_different_snapshots_are_refused(monkeypatch):
     vendor = FakeVendor([[_line(1, "PICKED_SHORT", 10, 8)], [_line(2, "PICKED_FULL", 1, 1)]])
     late = (datetime.now(UTC) - timedelta(minutes=1)).isoformat()
-    original = vendor.get
-
-    async def drifting(endpoint, params):
-        page = await original(endpoint, params)
-        return {**page, "as_of": late} if params.get("cursor") else page
-
-    vendor.get = drifting
+    original = vendor.body
+    vendor.body = lambda page: {**original(page), "as_of": late} if page else original(page)
     _connect(monkeypatch, vendor)
     with pytest.raises(AdapterUnavailable) as down:
         await _vendor()
@@ -378,26 +389,23 @@ async def test_n1_query_time_is_not_shown_as_data_freshness():
 
 
 async def test_n1_today_is_served_through_a_fresh_watermark_and_the_future_refused(monkeypatch):
-    now = datetime.now(UTC)
-    today = datetime(now.year, now.month, now.day, tzinfo=UTC)
-    at = max(today, now - timedelta(hours=1))
-    vendor = FakeVendor([[_line(1, "PICKED_SHORT", 10, 8, at=at)]],
+    now = START + timedelta(hours=12)                       # 21 Dec, noon
+    vendor = FakeVendor([[_line(1, "PICKED_SHORT", 10, 8, at=START + timedelta(hours=9))]],
                         as_of=(now - timedelta(minutes=5)).isoformat())
     _connect(monkeypatch, vendor)
     result = await source_adapters.run(vendor_api.PICK_LINES, CC, "BRI", (("701", "BRI"),),
-                                       today, today + timedelta(days=1), now=now,
-                                       session_factory=async_session)
+                                       START, END, now=now, session_factory=async_session)
     assert result.record["pick_lines"] == 1
     with pytest.raises(AdapterUnavailable) as down:
         await source_adapters.run(vendor_api.PICK_LINES, CC, "BRI", (("701", "BRI"),),
-                                  today + timedelta(days=1), today + timedelta(days=2), now=now,
+                                  END, END + timedelta(days=1), now=now,
                                   session_factory=async_session)
     assert down.value.reason == "future_window"
 
 
 async def test_n1_upstream_failures_and_malformed_responses_are_plain_refusals(monkeypatch):
     class Down:
-        async def get(self, endpoint, params):
+        async def get(self, endpoint, params, *, max_bytes):
             raise ConnectionError("connect to vendor.example failed with token abc123")
 
     _connect(monkeypatch, Down())
@@ -448,7 +456,7 @@ async def test_n1_a_query_without_its_own_limit_is_still_bounded_in_the_database
     with pytest.raises(AdapterUnavailable) as down:
         await _gate(small)
     assert down.value.reason == "partial"
-    assert "LIMIT" in str(database.bounded(VALUES)).upper()
+    assert "LIMIT :row_limit" in str(database.bounded(VALUES))
 
 
 async def test_n1_the_wms_and_the_vendor_give_one_figure_for_the_same_lines(monkeypatch,
@@ -457,9 +465,141 @@ async def test_n1_the_wms_and_the_vendor_give_one_figure_for_the_same_lines(monk
     await _publish_vendor_binding(precedence=0)
     noon = datetime.combine(DAY, datetime.min.time(), UTC) + timedelta(hours=10)
     _connect(monkeypatch, FakeVendor([[_line(1, "PICKED_SHORT", 10, 8, at=noon),
-                                       _line(2, "PICKED_OVER", 10, 12, at=noon)]]))
+                                       _line(2, "PICKED_OVER", 10, 12, at=noon)]],
+                                     as_of=_recent()))
     vendor = await _ask(BRIGHTON, metric=KEY, start=str(DAY), end=str(DAY))
     assert vendor["source"]["key"] == "vendor_414" and wms["source"]["key"] == "wms_413"
     assert vendor["value"] == wms["value"] == pytest.approx(0.9)
     for field in ("pick_lines", "units_expected", "lines_in_full", "units_over"):
         assert vendor["evidence"][field] == wms["evidence"][field], field
+
+
+# ---- Codex's second review of step N, 22 Dec 2026 ----
+
+async def test_n2_the_database_adapter_binds_tenant_pairs_and_window_itself():
+    query = database.ApprovedQuery(name="test:values", version="q1", sql=VALUES,
+                                   to_facts=database.pick_lines_to_fill_rate)
+    spec = database.spec_of(query, outputs=("fill_rate",))
+    result = await _gate(spec)
+    # 701's two lines on 21 Dec only: not 702's, not the other tenant's, not 22 Dec's
+    assert result.record["pick_lines"] == 2 and result.record["fill_rate"] == 0.9
+    every = await _gate(spec, places=((None, "BRI"),))
+    assert every.record["pick_lines"] == 3                  # 702's line too, same tenant
+    # the other tenant reads its own line only
+    assert (await _gate(spec, customer_code="another-tenant")).record["pick_lines"] == 1
+
+
+async def test_n2_a_watermark_before_the_window_is_no_coverage_not_a_zero(monkeypatch):
+    now = START + timedelta(minutes=3)                       # just after midnight
+    _connect(monkeypatch, FakeVendor([[]], as_of=(START - timedelta(minutes=2)).isoformat()))
+    with pytest.raises(AdapterUnavailable) as down:
+        await source_adapters.run(vendor_api.PICK_LINES, CC, "BRI", (("701", "BRI"),),
+                                  START, END, now=now, session_factory=async_session)
+    assert down.value.reason == "no_history"
+
+
+async def test_n2_a_watermark_in_the_future_is_refused(monkeypatch):
+    now = START + timedelta(hours=12)
+    _connect(monkeypatch, FakeVendor([[]], as_of=(now + timedelta(hours=1)).isoformat()))
+    with pytest.raises(AdapterUnavailable) as down:
+        await source_adapters.run(vendor_api.PICK_LINES, CC, "BRI", (("701", "BRI"),),
+                                  START, END, now=now, session_factory=async_session)
+    assert down.value.reason == "contract_broken"
+
+
+async def test_n2_a_record_after_the_watermark_is_refused(monkeypatch):
+    now = START + timedelta(hours=12)
+    as_of = now - timedelta(hours=1)
+    _connect(monkeypatch, FakeVendor([[_line(1, "PICKED_SHORT", 10, 8,
+                                             at=as_of + timedelta(minutes=30))]],
+                                     as_of=as_of.isoformat()))
+    with pytest.raises(AdapterUnavailable) as down:
+        await source_adapters.run(vendor_api.PICK_LINES, CC, "BRI", (("701", "BRI"),),
+                                  START, END, now=now, session_factory=async_session)
+    assert down.value.reason == "contract_broken"
+
+
+@pytest.mark.parametrize("cursor", ["missing", "", 7])
+async def test_n2_a_page_must_say_explicitly_whether_another_follows(monkeypatch, cursor):
+    vendor = FakeVendor([[_line(1, "PICKED_SHORT", 10, 8)]])
+    original = vendor.body
+
+    def body(page):
+        out = dict(original(page))
+        if cursor == "missing":
+            del out["next_cursor"]
+        else:
+            out["next_cursor"] = cursor
+        return out
+
+    vendor.body = body
+    _connect(monkeypatch, vendor)
+    with pytest.raises(AdapterUnavailable) as down:
+        await _vendor()
+    assert down.value.reason == "contract_broken"
+
+
+def test_n2_infinite_quantities_and_impossible_units_break_the_contract():
+    from app.services.source_adapters.contract import FieldRule
+
+    assert FieldRule("quantity").problem("Infinity") == "not a finite quantity"
+    assert FILL_RATE_CONTRACT.consistency({**GOOD, "units_short": "30",
+                                           "fill_rate": 0.0}) is not None
+
+
+async def test_n2_a_negative_quantity_from_a_query_refuses_the_read():
+    negative = text(
+        f"SELECT * FROM (VALUES ('{CC}', '701', 'BRI', TIMESTAMPTZ '2026-12-21 08:00+00', 10, -1)"
+        ") AS t(customer_code, company, warehouse, at, expected, picked)")
+    query = database.ApprovedQuery(name="test:negative", version="q1", sql=negative,
+                                   to_facts=database.pick_lines_to_fill_rate)
+    with pytest.raises(AdapterUnavailable) as down:
+        await _gate(database.spec_of(query, outputs=("fill_rate",)))
+    assert down.value.reason == "contract_broken"
+
+
+async def test_n2_an_http_client_failure_reaches_the_tool_as_a_plain_refusal(monkeypatch,
+                                                                            vendor_bound):
+    import httpx
+
+    class Refusing:
+        async def get(self, endpoint, params, *, max_bytes):
+            raise httpx.ConnectError("vendor.example:443 refused, key=s3cret")
+
+    await _publish_vendor_binding(precedence=0)
+    _connect(monkeypatch, Refusing())
+    out = await _ask(BRIGHTON, metric=KEY, start=str(DAY), end=str(DAY))
+    assert out["unsupported"] == "source_unavailable" and "upstream_failed" in out["detail"]
+    assert "s3cret" not in json.dumps(out) and "vendor.example" not in json.dumps(out)
+
+
+async def test_n2_the_response_size_is_capped_before_it_is_decoded(monkeypatch):
+    vendor = FakeVendor([[{**_line(1, "PICKED_SHORT", 10, 8), "note": "x" * 2_000}]])
+    _connect(monkeypatch, vendor)
+    monkeypatch.setattr(vendor_api, "LIMITS", SourceLimits(
+        timeout_seconds=1, max_pages=20, max_rows=100, max_bytes=1_000,
+        max_staleness=timedelta(hours=6)))
+    with pytest.raises(AdapterUnavailable) as down:
+        await _vendor()
+    assert down.value.reason == "partial" and vendor.max_bytes == 1_000
+
+
+async def test_n2_a_site_standing_for_another_warehouse_code_is_served(monkeypatch):
+    # site BRI is warehouse BRX for company 911 (a trusted site mapping, chunk 223)
+    vendor = FakeVendor([[_line(1, "PICKED_SHORT", 10, 8, company="911")]])
+
+    def connection_for(customer_code, site_id):
+        return vendor_api.VendorConnection(client=vendor, account="acct", vendor_site="V-BRI",
+                                           warehouses=frozenset({"BRX"}),
+                                           filters_by_company=True)
+
+    monkeypatch.setattr(vendor_api, "connection_for", connection_for)
+    result = await source_adapters.run(vendor_api.PICK_LINES, CC, "BRI", (("911", "BRX"),),
+                                       START, END, now=END + timedelta(hours=1),
+                                       session_factory=async_session)
+    assert result.record["pick_lines"] == 1
+    with pytest.raises(AdapterUnavailable) as down:      # a warehouse the account does not hold
+        await source_adapters.run(vendor_api.PICK_LINES, CC, "BRI", (("911", "LON"),),
+                                  START, END, now=END + timedelta(hours=1),
+                                  session_factory=async_session)
+    assert down.value.reason == "scope_unenforceable"

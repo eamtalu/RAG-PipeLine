@@ -18,13 +18,18 @@ is added. Credentials never reach the model or the trace.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Mapping, Protocol
 
 from app.services.report_builders import fill_rate
-from app.services.source_adapters.canonical import FILL_RATE_CONTRACT, FILL_RATE_OUTPUTS
+from app.services.source_adapters.canonical import (
+    FILL_RATE_CONTRACT,
+    FILL_RATE_OUTPUTS,
+    pick_line,
+)
 from app.services.source_adapters.contract import (
     AdapterSpec,
     AdapterUnavailable,
@@ -48,8 +53,9 @@ FIELDS = ("line_id", "status", "ordered_qty", "picked_qty", "site", "company",
 class VendorClient(Protocol):
     """A read-only HTTP client for one vendor, holding its credentials server-side."""
 
-    async def get(self, endpoint: str, params: Mapping[str, str]) -> Mapping:
-        """The JSON body of one GET of an approved endpoint."""
+    async def get(self, endpoint: str, params: Mapping[str, str], *, max_bytes: int) -> bytes:
+        """The raw body of one GET of an approved endpoint, read no further than one byte past
+        `max_bytes`, so an oversized response is never held whole or decoded."""
 
 
 @dataclass(frozen=True)
@@ -59,6 +65,9 @@ class VendorConnection:
     client: VendorClient
     account: str
     vendor_site: str
+    #: the warehouse codes the account's data covers, from the trusted site mapping; a scope
+    #: pair of another warehouse is never read through it (second review of step N)
+    warehouses: frozenset[str] = frozenset()
     #: whether the vendor filters by company; one that cannot is never read for a scope that
     #: holds only some companies of a warehouse (first review of step N)
     filters_by_company: bool = False
@@ -84,7 +93,7 @@ async def _fetch(request: SourceRequest) -> SourceFacts:
     # Step 2: Bind the whole scope into the read before anything is fetched: the site, and the
     # companies when the scope holds only some of the warehouse's, because the vendor's data of
     # another company under the same warehouse must never be counted.
-    companies = _companies(request)
+    companies = _companies(request, connection)
     if companies and not connection.filters_by_company:
         raise AdapterUnavailable("scope_unenforceable",
                                  "the vendor cannot limit the read to the scope's companies")
@@ -96,9 +105,8 @@ async def _fetch(request: SourceRequest) -> SourceFacts:
     lines: dict[str, fill_rate.PickLineFact] = {}
     cursor, snapshot, records = None, None, 0
     for _ in range(LIMITS.max_pages):
-        page = await connection.client.get(ENDPOINT, {**scope,
-                                                      **({"cursor": cursor} if cursor else {})})
-        as_of, history_from, items, cursor = _page(page)
+        body = await _get(connection, {**scope, **({"cursor": cursor} if cursor else {})})
+        as_of, history_from, items, cursor = _page(body)
         if snapshot is not None and snapshot != (as_of, history_from):
             raise AdapterUnavailable("contract_broken", "pages from different snapshots")
         snapshot = (as_of, history_from)
@@ -107,7 +115,7 @@ async def _fetch(request: SourceRequest) -> SourceFacts:
         if records > LIMITS.max_rows:
             raise AdapterUnavailable("partial", f"more than {LIMITS.max_rows} records")
         for item in items:
-            line_id, fact = _normalise(item, connection.vendor_site, companies, request)
+            line_id, fact = _normalise(item, connection.vendor_site, companies, request, as_of)
             _keep_once(lines, line_id, fact)
         if cursor is None:
             break
@@ -123,34 +131,57 @@ async def _fetch(request: SourceRequest) -> SourceFacts:
                                                      tzinfo=request.start.tzinfo))
 
 
-def _page(page: Mapping) -> tuple[datetime, date, list, str | None]:
-    """One page's freshness, history start, records and next cursor, or contract_broken."""
+async def _get(connection: VendorConnection, params: Mapping[str, str]) -> bytes:
+    """One page's raw body within the byte limit; any failure of the transport is a plain
+    refusal naming only its kind, because its message could carry a host or a credential."""
     try:
+        body = await connection.client.get(ENDPOINT, params, max_bytes=LIMITS.max_bytes)
+    except AdapterUnavailable:
+        raise
+    except Exception as failed:  # noqa: BLE001 - the transport boundary: every failure refuses
+        raise AdapterUnavailable("upstream_failed", type(failed).__name__) from None
+    if not isinstance(body, (bytes, bytearray)):
+        raise AdapterUnavailable("contract_broken", "the transport did not return a body")
+    if len(body) > LIMITS.max_bytes:
+        raise AdapterUnavailable("partial", f"a response over {LIMITS.max_bytes} bytes")
+    return bytes(body)
+
+
+def _page(body: bytes) -> tuple[datetime, date, list, str | None]:
+    """One page's freshness, history start, records and next cursor, or contract_broken. The
+    cursor must be given: null for the last page, a non-empty text otherwise, because a page
+    whose cursor is missing would end the read early and look complete."""
+    try:
+        page = json.loads(body)
         as_of = _instant(page["as_of"])
         history_from = date.fromisoformat(str(page["history_from"]))
-        items, cursor = page["items"], page.get("next_cursor")
+        items, cursor = page["items"], page["next_cursor"]
     except (KeyError, TypeError, ValueError):
-        raise AdapterUnavailable("contract_broken", "a page lacks as_of, history_from or items")
-    if not isinstance(items, list) or (cursor is not None and not isinstance(cursor, str)):
+        raise AdapterUnavailable(
+            "contract_broken", "a page lacks as_of, history_from, items or next_cursor") from None
+    if not isinstance(items, list) or not (cursor is None or (isinstance(cursor, str) and cursor)):
         raise AdapterUnavailable("contract_broken", "a page's items or cursor have a wrong type")
     return as_of, history_from, items, cursor
 
 
-def _companies(request: SourceRequest) -> frozenset[str]:
-    """The companies the scope limits the site to; empty when it reads every company.
+def _companies(request: SourceRequest, connection: VendorConnection) -> frozenset[str]:
+    """The companies the scope limits the site to; empty when it reads every company. The scope's
+    warehouses must be ones the account covers, by the trusted site mapping, not by name.
 
-    (((701, BRI),)) -> {701} ; (((None, BRI), (701, BRI))) -> {} ; (((701, LON),)) -> refused
+    (((701, BRI),), account of BRI) -> {701} ; (((None, BRI), (701, BRI))) -> {} ; (((701,
+    LON),), account of BRI) -> scope_unenforceable
     """
-    if not request.places or any(warehouse != request.site for _, warehouse in request.places):
+    if not request.places or any(warehouse not in connection.warehouses
+                                 for _, warehouse in request.places):
         raise AdapterUnavailable("scope_unenforceable",
-                                 "the scope's warehouses are not the selected site")
+                                 "the scope's warehouses are not the account's")
     if any(company is None for company, _ in request.places):
         return frozenset()
     return frozenset(str(company) for company, _ in request.places)
 
 
-def _normalise(item, vendor_site: str, companies: frozenset[str],
-               request: SourceRequest) -> tuple[str, fill_rate.PickLineFact]:
+def _normalise(item, vendor_site: str, companies: frozenset[str], request: SourceRequest,
+               as_of: datetime) -> tuple[str, fill_rate.PickLineFact]:
     """One vendor record as a canonical pick line, or contract_broken.
 
     ({line L1, PICKED_SHORT, ordered 10, picked 8, V-BRI, 701, 21 Dec 02:00}) -> ("L1",
@@ -175,14 +206,17 @@ def _normalise(item, vendor_site: str, companies: frozenset[str],
         raise AdapterUnavailable("contract_broken", "a record time is not a time with a zone")
     if not request.start <= at < request.end:
         raise AdapterUnavailable("contract_broken", "a record outside the window")
+    # a record after the response's own watermark contradicts it (second review of step N)
+    if at > as_of:
+        raise AdapterUnavailable("contract_broken", "a record after the data's as-of time")
     # Step 2: Normalise the quantities and hold the status to them, so a vendor record that
     # says "picked in full" with 8 of 10 never counts as fulfilled.
     is_unknown = item["status"] == "AWAITING" or item["ordered_qty"] is None
-    expected = None if is_unknown else _quantity(item["ordered_qty"])
-    picked = _quantity(item["picked_qty"])
-    if expected is not None and not _status_fits(item["status"], expected, picked):
+    fact = pick_line(None if is_unknown else item["ordered_qty"], item["picked_qty"])
+    if fact.expected is not None and not _status_fits(item["status"], fact.expected,
+                                                      fact.picked):
         raise AdapterUnavailable("contract_broken", "a record's status contradicts its quantities")
-    return item["line_id"], fill_rate.PickLineFact(expected=expected, picked=picked)
+    return item["line_id"], fact
 
 
 def _status_fits(status: str, expected: Decimal, picked: Decimal) -> bool:
@@ -200,19 +234,6 @@ def _keep_once(lines: dict, line_id: str, fact: fill_rate.PickLineFact) -> None:
     """Keep one record per line id (the vendor's identity rule); a differing repeat refuses."""
     if lines.setdefault(line_id, fact) != fact:
         raise AdapterUnavailable("contract_broken", f"two versions of record {line_id}")
-
-
-def _quantity(value) -> Decimal:
-    """A non-negative quantity, or contract_broken. (8) -> Decimal('8') ; ("ten") -> refused"""
-    try:
-        if isinstance(value, bool):
-            raise InvalidOperation
-        quantity = Decimal(str(value))
-    except InvalidOperation:
-        raise AdapterUnavailable("contract_broken", "a quantity is not a number") from None
-    if not quantity.is_finite() or quantity < 0:
-        raise AdapterUnavailable("contract_broken", "a quantity is negative or not finite")
-    return quantity
 
 
 def _instant(value) -> datetime:

@@ -208,3 +208,14 @@ Every figure records what it rests on (C6): the metric version, the mapping vers
 - A record must keep the definition: a non-empty line id, a known status that agrees with the quantities (PICKED_FULL with 8 of 10 refuses), finite quantities; and each rate must be the one its counts and units give.
 - The work is bounded before it is done: an approved query runs inside an outer `LIMIT`, and every vendor record, repeats included, counts against the record limit before it is processed.
 - The WMS and the vendor give the same figure and evidence for the same lines through the same metric (tested).
+
+## Second review of step N (Codex, 22 Dec 2026)
+
+- The database adapter binds the scope itself, around the approved query, and a query never binds it: the query takes no parameters and exposes `customer_code`, `company`, `warehouse` and `at`; the adapter keeps only the tenant's rows of the person's (company, warehouse) pairs with `at` in the window (`database.bounded`).
+  Example: company 702 shares warehouse BRI and another tenant uses the same codes; a person reading company 701 on 21 December gets 701's two lines only.
+- A watermark must reach into the window: one from 23:58 the day before is no coverage of today, never a zero; a watermark more than 2 minutes ahead of our clock is not believed; a vendor record after the response's own `as_of` refuses the read.
+- Every vendor page must say whether another follows: `next_cursor` is null on the last page and a non-empty text otherwise; a missing or invalid cursor refuses the read rather than end it early.
+- Quantities are finite and not negative in every source (`canonical.pick_line`, shared by the database and vendor adapters), units short can never exceed units expected, and arithmetic on a malformed record stays inside the refusal path.
+- Any failure of the vendor's transport (an HTTP client error included) is `upstream_failed` naming only its kind; the metrics tool shows it as "its source cannot answer right now", with no host or credential.
+- The transport hands over at most `max_bytes` (5 MB by default) before anything is decoded; a larger body is partial.
+- A site may stand for a warehouse with another code (site B is warehouse BRI for company 911): the vendor connection lists the warehouses its account covers, and a scope pair of another warehouse is never read through it.

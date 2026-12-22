@@ -16,7 +16,7 @@ of its canonical fields, coverage of the window and freshness. A read that fails
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import InvalidOperation
 from typing import Callable
 
@@ -33,6 +33,9 @@ from app.services.source_adapters.contract import (
 
 __all__ = ["ADAPTERS", "ADAPTER_KINDS", "ADAPTER_OUTPUTS", "AdapterResult",
            "AdapterUnavailable", "run", "run_spec", "supplies"]
+
+#: how far ahead of our clock a source's watermark may be before it is not believed
+CLOCK_TOLERANCE = timedelta(minutes=2)
 
 ADAPTERS: dict[str, AdapterSpec] = {spec.name: spec for spec in (builder.FILL_RATE,
                                                                  vendor_api.SPEC)}
@@ -97,14 +100,25 @@ async def run_spec(spec: AdapterSpec, request: SourceRequest) -> AdapterResult:
                                  f"{spec.name}: malformed ({type(malformed).__name__})") from None
     # Step 3: Check the canonical fields, because a changed schema or response must block the
     # mapping rather than give a wrong number.
-    spec.contract.check(facts.record)
+    try:
+        spec.contract.check(facts.record)
+    except (TypeError, ValueError, KeyError, InvalidOperation) as malformed:
+        # arithmetic on a malformed record stays inside the refusal path
+        raise AdapterUnavailable("contract_broken",
+                                 f"{spec.name}: malformed ({type(malformed).__name__})") from None
+    # a watermark ahead of our clock is not believed: it would make any data look fresh
+    latest = request.now + CLOCK_TOLERANCE
+    if any(at and at > latest for at in (facts.fresh_at, facts.covered_to)):
+        raise AdapterUnavailable("contract_broken", f"{spec.name} reports a time in the future")
     # Step 4: Refuse a window the source holds no history for, because a current status does
     # not establish yesterday's history. A closed window must be covered to its end; a window
-    # still running (today) is served through the source's watermark, which step 5 holds to
-    # the freshness limit.
+    # still running (today) is served through the source's watermark, which must reach into
+    # the window (a watermark from before midnight is no coverage of today, not a zero) and
+    # which step 5 holds to the freshness limit.
     is_closed = request.end <= request.now
-    if (facts.covered_from and facts.covered_from > request.start) or (
-            is_closed and facts.covered_to and facts.covered_to < request.end):
+    falls_short = facts.covered_to is not None and (
+        facts.covered_to < request.end if is_closed else facts.covered_to <= request.start)
+    if (facts.covered_from and facts.covered_from > request.start) or falls_short:
         raise AdapterUnavailable("no_history", f"{spec.name} does not cover the whole window")
     # Step 5: Refuse stale data rather than give it as current.
     limit = spec.limits.max_staleness

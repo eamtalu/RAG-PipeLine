@@ -35,6 +35,8 @@ class SourceLimits:
     timeout_seconds: float
     max_pages: int = 50
     max_rows: int = 50_000
+    #: the largest response body a transport may hand over, checked before it is decoded
+    max_bytes: int = 5_000_000
     #: None when the source has no freshness to judge (a database read of settled rows)
     max_staleness: timedelta | None = None
 
@@ -88,9 +90,12 @@ class FieldRule:
             is_count = isinstance(value, int) and not isinstance(value, bool) and value >= 0
             return None if is_count else "not a whole count"
         try:
-            return None if Decimal(str(value)) >= 0 else "a negative quantity"
+            quantity = Decimal(str(value))
         except InvalidOperation:
             return "not a quantity"
+        if not quantity.is_finite():
+            return "not a finite quantity"
+        return None if quantity >= 0 else "a negative quantity"
 
 
 @dataclass(frozen=True)

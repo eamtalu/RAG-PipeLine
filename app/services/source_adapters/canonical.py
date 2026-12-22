@@ -8,9 +8,10 @@ that do not add up make the source unavailable, never a number.
 
 from __future__ import annotations
 
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
-from app.services.source_adapters.contract import FactContract, FieldRule
+from app.services.report_builders import fill_rate
+from app.services.source_adapters.contract import AdapterUnavailable, FactContract, FieldRule
 
 #: how far a rate may differ from the one its supporting facts give (float rounding only)
 TOLERANCE = 1e-9
@@ -30,6 +31,8 @@ def _record_agrees(record: dict) -> str | None:
     if problem:
         return problem
     expected, short = Decimal(str(record["units_expected"])), Decimal(str(record["units_short"]))
+    if short > expected:
+        return "more units short than units expected"
     fill = None if expected <= 0 else float(max(Decimal(0), (expected - short) / expected))
     judged = record["pick_lines"] - record["lines_unknown"]
     in_full = None if judged <= 0 else record["lines_in_full"] / judged
@@ -71,3 +74,29 @@ FILL_RATE_CONTRACT = FactContract(
 )
 #: the fill-rate figures a fill-rate source supplies
 FILL_RATE_OUTPUTS = ("fill_rate", "lines_in_full_rate", "units_short", "short_lines")
+
+
+def pick_line(expected, picked) -> fill_rate.PickLineFact:
+    """One source's pick line in canonical fields; a quantity that is not a finite, non-negative
+    number refuses the read (second review of step N).
+
+    >>> pick_line(10, 8)
+    PickLineFact(expected=Decimal('10'), picked=Decimal('8'))
+    >>> pick_line(None, 3).expected is None
+    True
+    """
+    return fill_rate.PickLineFact(expected=None if expected is None else _quantity(expected),
+                                  picked=_quantity(picked))
+
+
+def _quantity(value) -> Decimal:
+    """A finite, non-negative quantity, or contract_broken. (8) -> Decimal('8') ; (-1) -> refused"""
+    try:
+        if isinstance(value, bool):
+            raise InvalidOperation
+        quantity = Decimal(str(value))
+    except InvalidOperation:
+        raise AdapterUnavailable("contract_broken", "a quantity is not a number") from None
+    if not quantity.is_finite() or quantity < 0:
+        raise AdapterUnavailable("contract_broken", "a quantity is negative or not finite")
+    return quantity
