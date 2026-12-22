@@ -17,8 +17,14 @@ State and ownership (`workflow_state`):
   step that failed stays failed.
 
 Resume checks access first (`may_resume`, plan C2), before it returns or reuses anything: the
-stored results were read under the scope the run had when they were made. A refused resume
+stored results were read under the scope the run had when they were made. It then checks the
+run was started under this very version of the workflow (`workflow.plan_version`), so a report
+never mixes sections made under old rules with steps run under new ones. A refused resume
 returns no step data at all.
+
+When a stage stops early (the process is stopping, or the claim was lost), every one of its
+workers is cancelled and waited for before the stage exits, so no worker can save a result
+after the run has let go of it.
 
 A step never writes (`workflow.check_plan`), so running an unfinished step again repeats a read,
 never a change. The agents run behind `StepRunner` (the `GroundedAgent` runtime, chunk J), which
@@ -28,7 +34,6 @@ checks access at each agent call and tool call.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import uuid
 from dataclasses import dataclass, replace
@@ -37,7 +42,13 @@ from typing import Any, Awaitable, Callable, Mapping, Protocol
 
 from app.agent.orchestration.agents import AgentSpec
 from app.agent.orchestration.handoff import Handoff, Missing, type_name
-from app.agent.orchestration.workflow import PlanError, StepPlan, WorkflowPlan, check_plan
+from app.agent.orchestration.workflow import (
+    PlanError,
+    StepPlan,
+    WorkflowPlan,
+    check_plan,
+    plan_version,
+)
 from app.agent.orchestration.workflow_state import (
     DONE,
     FAILED,
@@ -148,7 +159,8 @@ class Orchestrator:
         # and take it over only if this one stops renewing.
         now, token = self._clock(), uuid.uuid4().hex
         run = RunRecord(run_id=run_id or uuid.uuid4().hex, customer_code=customer_code,
-                        workflow=plan.name, input=given.to_record(), status=RUNNING,
+                        workflow=plan.name, workflow_version=plan_version(plan, self._agents),
+                        input=given.to_record(), status=RUNNING,
                         started_at=now, claimed_at=now, claimed_by=token,
                         parent_run_id=parent_run_id)
         await self._store.create_run(run)
@@ -177,7 +189,13 @@ class Orchestrator:
         if not await self._may_resume(run):
             if run.status == RUNNING:
                 await self._end_refused_run(run, token)
-            return self._refused(plan, run_id)
+            return self._refused(plan, run_id, "access_withdrawn")
+        # Step 2b: Refuse a run started under another version of the workflow, because its
+        # stored sections were made under rules the steps run now no longer follow.
+        if run.workflow_version != plan_version(plan, self._agents):
+            if run.status == RUNNING:
+                await self._end_refused_run(run, token)
+            return self._refused(plan, run_id, "workflow_changed")
         # Step 3: Give back a run that has ended as it was stored, because running it again
         # would repeat its reads for nothing.
         if run.status != RUNNING:
@@ -242,21 +260,33 @@ class Orchestrator:
         return self._result(plan, run.run_id, status, outcomes)
 
     async def _run_stage(self, run: RunRecord, token: str, steps: list) -> list[StepOutcome]:
-        """The stage's outcomes; a lost claim cancels the stage and raises `ClaimLost`."""
-        stage = asyncio.ensure_future(asyncio.gather(*steps))
+        """The stage's outcomes, in step order; the first worker to stop the stage wins.
+
+        (three workers done) -> their outcomes ; (one cancelled, or the claim lost) -> the
+        others are cancelled and waited for, then the cancellation or `ClaimLost` is raised
+        """
+        workers = [asyncio.ensure_future(step) for step in steps]
         keeper = asyncio.ensure_future(self._keep_claim(run, token))
         try:
-            await asyncio.wait({stage, keeper}, return_when=asyncio.FIRST_COMPLETED)
-            if not stage.done():
-                # the claim was lost: stop the stage, because its writes would be refused
-                stage.cancel()
-                keeper.result()
-            return stage.result()
+            # Step 1: Wait until every worker ends, or until one stops the stage (a crash) or
+            # the keeper reports the claim lost.
+            pending = set(workers)
+            while pending:
+                done, pending = await asyncio.wait(
+                    pending | {keeper}, return_when=asyncio.FIRST_COMPLETED)
+                pending.discard(keeper)
+                if keeper.done():
+                    keeper.result()  # raises ClaimLost
+                for task in done:
+                    if task is not keeper and (task.cancelled() or task.exception()):
+                        task.result()  # raises the worker's cancellation or error
+            return [worker.result() for worker in workers]
         finally:
-            for task in (stage, keeper):
+            # Step 2: Stop every worker still running and wait for all of them, otherwise one
+            # could save a result after the run let go of its claim.
+            for task in (*workers, keeper):
                 task.cancel()
-            with contextlib.suppress(BaseException):
-                await asyncio.gather(stage, keeper, return_exceptions=True)
+            await asyncio.wait([*workers, keeper])
 
     async def _keep_claim(self, run: RunRecord, token: str) -> None:
         """Renew the claim on a timer until cancelled; raise `ClaimLost` once it is refused."""
@@ -346,10 +376,9 @@ class Orchestrator:
                            failure=step.failure, attempts=step.attempts, was_reused=True)
 
     @staticmethod
-    def _refused(plan: WorkflowPlan, run_id: str) -> WorkflowResult:
-        """A refused resume: failed, with no step's data, every step missing for access."""
-        missing = tuple(Missing(step.key, "access_withdrawn")
-                        for stage in plan.stages for step in stage)
+    def _refused(plan: WorkflowPlan, run_id: str, failure: str) -> WorkflowResult:
+        """A refused resume: failed, with no step's data, every step missing for that reason."""
+        missing = tuple(Missing(step.key, failure) for stage in plan.stages for step in stage)
         return WorkflowResult(run_id, FAILED, {}, None, missing)
 
     @staticmethod

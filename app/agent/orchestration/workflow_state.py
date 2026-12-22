@@ -31,6 +31,8 @@ class RunRecord:
     run_id: str
     customer_code: str
     workflow: str
+    #: the plan version and agents' fingerprint it started under (`workflow.plan_version`)
+    workflow_version: str
     input: dict
     status: str
     started_at: datetime

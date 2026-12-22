@@ -21,7 +21,8 @@ import pytest
 from app.agent.orchestration.agents import AgentSpec
 from app.agent.orchestration.handoff import FAILURE_MESSAGES, Handoff, Missing, accepts
 from app.agent.orchestration.orchestrator import Orchestrator
-from app.agent.orchestration.workflow import PlanError, StepPlan, WorkflowPlan
+from app.agent.orchestration.workflow import (
+    MAX_WORKFLOW_STEPS, PlanError, StepPlan, WorkflowPlan)
 from app.agent.orchestration.workflow_state import ClaimLost, InMemoryWorkflowStore
 
 CC = "tenant-408"
@@ -80,7 +81,7 @@ REVIEW = AgentSpec(name="review", job="Relate the week's facts.", profile="analy
 AGENTS = {spec.name: spec for spec in
           (_worker("stock"), _worker("deliveries"), _worker("handhelds"), REVIEW)}
 WEEKLY = WorkflowPlan.of(
-    "weekly_review", Week,
+    "weekly_review", "2026-12-22", Week,
     (StepPlan("stock", "stock"), StepPlan("deliveries", "deliveries"),
      StepPlan("handhelds", "handhelds")),
     (StepPlan("review", "review"),),
@@ -420,7 +421,7 @@ async def test_review_review_receives_the_handoff_it_declared():
 def test_review_a_later_stage_declared_to_take_a_bare_result_is_refused():
     bare = AgentSpec(name="bare_review", job="Relate.", profile="analytics",
                      input_type=Section, output_type=Brief)
-    plan = WorkflowPlan.of("w", Week, (StepPlan("stock", "stock"),),
+    plan = WorkflowPlan.of("w", "1", Week, (StepPlan("stock", "stock"),),
                            (StepPlan("bare_review", "bare_review"),))
     with pytest.raises(PlanError, match=r"takes Section, but .* hands on Handoff\[Section\]"):
         _check(plan, {**AGENTS, "bare_review": bare})
@@ -476,6 +477,73 @@ async def test_a_step_interrupted_on_its_first_attempt_gets_its_one_retry_on_res
     assert (resumed.status, steps["review"].attempts) == ("done", 2)
 
 
+# ---- second review, 22 Dec 2026 ----
+
+async def test_review2_a_stage_stopped_by_a_crash_stops_and_waits_for_all_its_workers():
+    """Stock is cancelled while Deliveries still waits for data: Deliveries must be stopped
+    before the stage exits, so it cannot save a result after the run let go of its claim."""
+    store = InMemoryWorkflowStore()
+    deliveries_waiting = asyncio.Event()
+    finished = {"deliveries": False}
+
+    async def stock_dies(given):
+        await deliveries_waiting.wait()
+        raise asyncio.CancelledError()
+
+    async def slow_deliveries(given):
+        deliveries_waiting.set()
+        await asyncio.sleep(0.2)
+        finished["deliveries"] = True
+        return Section("deliveries", ("late",))
+
+    with pytest.raises(asyncio.CancelledError):
+        await _orchestrator(FakeRunner(stock=stock_dies, deliveries=slow_deliveries),
+                            store).start(WEEKLY, Week("2026-12-21"), customer_code=CC,
+                                         run_id="run-stop")
+    await asyncio.sleep(0.3)  # long enough for a worker left running to save its result
+    _, steps = await store.load(CC, "run-stop")
+    assert finished["deliveries"] is False
+    assert steps["deliveries"].status == "running" and steps["deliveries"].output is None
+
+
+async def test_review2_a_run_started_under_another_version_is_not_resumed_or_mixed():
+    """Monday's Stock section was made under the old rules; after a deploy with new rules the
+    run is not finished with it, and it says a fresh run is needed."""
+    store = InMemoryWorkflowStore()
+    await _stopped_in_review(store, "run-old")
+
+    new_rules = WorkflowPlan.of("weekly_review", "2026-12-29", Week, *WEEKLY.stages)
+    runner = FakeRunner()
+    resumed = await _orchestrator(runner, store, at=NOW + timedelta(hours=1)).resume(
+        new_rules, customer_code=CC, run_id="run-old")
+
+    assert runner.calls == []
+    assert (resumed.status, resumed.output, resumed.outcomes) == ("failed", None, {})
+    assert {m.failure for m in resumed.missing} == {"workflow_changed"}
+    assert "fresh run" in resumed.missing[0].message
+    run, _ = await store.load(CC, "run-old")
+    assert run.status == "failed"
+
+
+async def test_review2_a_changed_agent_behind_a_step_changes_the_version_on_its_own():
+    """Swapping the agent behind the stock step (new groups, here) is caught even when nobody
+    bumped the plan's version."""
+    store = InMemoryWorkflowStore()
+    await _stopped_in_review(store, "run-swap")
+    swapped = {**AGENTS, "stock": _worker("stock", read_groups=frozenset({"logs"}))}
+
+    resumed = await Orchestrator(swapped, FakeRunner(), store, may_resume=still_allowed,
+                                 clock=lambda: NOW + timedelta(hours=1)).resume(
+        WEEKLY, customer_code=CC, run_id="run-swap")
+    assert {m.failure for m in resumed.missing} == {"workflow_changed"}
+
+
+def test_review2_a_plan_with_more_steps_than_the_state_can_reload_is_refused():
+    many = tuple(StepPlan(f"s{i}", "stock") for i in range(MAX_WORKFLOW_STEPS + 1))
+    with pytest.raises(PlanError, match="steps"):
+        _check(WorkflowPlan.of("big", "1", Week, many))
+
+
 async def test_a_run_of_another_tenant_or_unknown_id_is_not_found():
     store = InMemoryWorkflowStore()
     done = await _orchestrator(FakeRunner(), store).start(
@@ -499,16 +567,16 @@ def _check(plan, agents=AGENTS):
 
 def test_a_step_whose_agent_writes_is_refused_because_writes_need_an_approved_action():
     writer = _worker("tasks", write_groups=frozenset({"actions"}))
-    plan = WorkflowPlan.of("w", Week, (StepPlan("tasks", "tasks"),))
+    plan = WorkflowPlan.of("w", "1", Week, (StepPlan("tasks", "tasks"),))
     with pytest.raises(PlanError, match="writes"):
         _check(plan, {**AGENTS, "tasks": writer})
 
 
 def test_a_hand_off_between_types_that_do_not_match_is_refused():
-    plan = WorkflowPlan.of("w", Week, (StepPlan("review", "review"),))
+    plan = WorkflowPlan.of("w", "1", Week, (StepPlan("review", "review"),))
     with pytest.raises(PlanError, match=r"review takes Handoff\[Section\], but the workflow"):
         _check(plan)
-    plan = WorkflowPlan.of("w", Week, (StepPlan("stock", "stock"),),
+    plan = WorkflowPlan.of("w", "1", Week, (StepPlan("stock", "stock"),),
                            (StepPlan("deliveries", "deliveries"),))
     with pytest.raises(PlanError, match="deliveries takes Week"):
         _check(plan)
@@ -516,21 +584,22 @@ def test_a_hand_off_between_types_that_do_not_match_is_refused():
 
 def test_an_undeclared_agent_a_repeated_step_or_an_empty_stage_is_refused():
     with pytest.raises(PlanError, match="not declared"):
-        _check(WorkflowPlan.of("w", Week, (StepPlan("s", "ghost"),)))
+        _check(WorkflowPlan.of("w", "1", Week, (StepPlan("s", "ghost"),)))
     with pytest.raises(PlanError, match="twice"):
-        _check(WorkflowPlan.of("w", Week, (StepPlan("s", "stock"), StepPlan("s", "deliveries"))))
+        _check(WorkflowPlan.of("w", "1", Week,
+                               (StepPlan("s", "stock"), StepPlan("s", "deliveries"))))
     with pytest.raises(PlanError, match="empty"):
-        _check(WorkflowPlan.of("w", Week, ()))
+        _check(WorkflowPlan.of("w", "1", Week, ()))
 
 
 def test_a_result_type_that_cannot_be_stored_is_refused_because_resume_needs_it():
     odd = _worker("odd", output_type=NotRecordable)
     with pytest.raises(PlanError, match="cannot be stored"):
-        _check(WorkflowPlan.of("w", Week, (StepPlan("odd", "odd"),)), {**AGENTS, "odd": odd})
+        _check(WorkflowPlan.of("w", "1", Week, (StepPlan("odd", "odd"),)), {**AGENTS, "odd": odd})
 
 
 def test_a_declaration_broken_on_its_own_is_refused_by_the_registry_rules():
     bad_tier = _worker("stock", minimum_tier="huge")
     with pytest.raises(PlanError, match="tier"):
-        _check(WorkflowPlan.of("w", Week, (StepPlan("stock", "stock"),)),
+        _check(WorkflowPlan.of("w", "1", Week, (StepPlan("stock", "stock"),)),
                {**AGENTS, "stock": bad_tier})

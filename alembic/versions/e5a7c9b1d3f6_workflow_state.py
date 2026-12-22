@@ -28,6 +28,7 @@ def upgrade() -> None:
         sa.Column("run_id", sa.String(64), nullable=False),
         sa.Column("customer_code", sa.String(64), nullable=False),
         sa.Column("workflow", sa.String(64), nullable=False),
+        sa.Column("workflow_version", sa.String(80), nullable=False),
         sa.Column("parent_run_id", sa.String(64), nullable=True),
         sa.Column("status", sa.String(16), nullable=False),
         sa.Column("input", postgresql.JSONB(), nullable=False),

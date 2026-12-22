@@ -1627,6 +1627,7 @@ A button press claims a row exactly once (one UPDATE that matches only an open, 
 The orchestrator writes a step when it starts and again when it ends, so after a crash a resume reuses the steps that are `done` and runs only the others; a step never writes, so running one again repeats a read, never a change.
 A run is owned by one process: `claimed_by` is its claim token and `claimed_at` its last renewal (every few minutes while a stage runs); every write names the token, so a process that was taken over cannot overwrite the new owner, and a resume takes over only a run nobody renewed for ten minutes, in one UPDATE.
 A step's foreign key is (`customer_code`, `run_id`), so a step can only belong to a run of its own tenant.
+`workflow_version` is the plan's version plus a fingerprint of its agents; a run is resumed only under the same one, so a report never mixes old and new rules.
 `failure` is an approved code (`timeout`, `error`, `wrong_result`, `interrupted`), never an exception's text; a tenant purge removes both tables' rows, and the consumer's retention sweep deletes runs (with their steps) that finished, or started without finishing, more than `AGENT_WORKFLOW_RETENTION_DAYS` ago (30, the owner's choice of 22 Dec 2026, like conversation history).
 
 ```mermaid
@@ -2305,6 +2306,7 @@ erDiagram
         string run_id UK "the run's id; also unique with customer_code, which steps point at"
         string customer_code "soft tenant key; indexed with started_at"
         string workflow "the plan's name, such as weekly_review"
+        string workflow_version "the plan's version and its agents' fingerprint; resume needs the same"
         string parent_run_id "nullable; what started the run, such as a schedule firing"
         string status "running, done, partial or failed"
         jsonb input "the workflow's typed input as data, rebuilt on resume"

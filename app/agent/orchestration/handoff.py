@@ -21,6 +21,8 @@ FAILURE_MESSAGES = {
     "interrupted": "the step was interrupted and its retries are used up",
     "not_run": "not run: the stage before it had nothing to hand on",
     "access_withdrawn": "not run: access to the run was withdrawn",
+    "workflow_changed": ("not resumed: the workflow changed since this run started; "
+                         "start a fresh run"),
 }
 
 

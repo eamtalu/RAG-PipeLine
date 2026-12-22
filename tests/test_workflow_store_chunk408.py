@@ -78,7 +78,8 @@ async def test_a_stale_run_is_claimed_once_and_never_from_another_tenant():
 
 def _run(run_id: str, **over) -> RunRecord:
     values = dict(run_id=run_id, customer_code=CC, workflow="weekly_review",
-                  input={"start": "2026-12-21"}, status=RUNNING, started_at=NOW,
+                  workflow_version="2026-12-22+test", input={"start": "2026-12-21"},
+                  status=RUNNING, started_at=NOW,
                   claimed_at=NOW, claimed_by="first-owner")
     return RunRecord(**{**values, **over})
 
@@ -177,3 +178,26 @@ def test_the_retention_setting_defaults_to_thirty_days():
     from app.settings import Settings
 
     assert Settings.model_fields["agent_workflow_retention_days"].default == 30
+
+
+def test_review2_the_postgres_reload_reads_more_steps_than_a_plan_may_have():
+    from app.agent.orchestration.workflow import MAX_WORKFLOW_STEPS
+    from app.services.agent_workflows.store import MAX_STEPS_PER_RUN
+
+    assert MAX_STEPS_PER_RUN > MAX_WORKFLOW_STEPS
+
+
+async def test_review2_a_stored_run_with_too_many_steps_is_refused_not_half_reloaded():
+    from app.services.agent_workflows.store import MAX_STEPS_PER_RUN, TooManySteps
+
+    await _wipe()
+    rows = PostgresWorkflowRows(async_session)
+    await RowWorkflowStore(rows).create_run(_run("pg-run-big"))
+    async with async_session() as db:
+        db.add_all(WorkflowStep(run_id="pg-run-big", customer_code=CC, step_key=f"s{i}",
+                                stage=0, agent="stock", status="done", input={}, attempts=1,
+                                started_at=NOW) for i in range(MAX_STEPS_PER_RUN + 1))
+        await db.commit()
+    with pytest.raises(TooManySteps):
+        await rows.load(CC, "pg-run-big")
+    await _wipe()

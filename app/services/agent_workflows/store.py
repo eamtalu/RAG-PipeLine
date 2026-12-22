@@ -17,8 +17,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.persistence.models.workflow_run import WorkflowRun, WorkflowStep
 
-#: a workflow has a handful of steps; this guards a load against a run gone wrong
+#: more than a plan may have (`workflow.MAX_WORKFLOW_STEPS`, 100), so a load never cuts a run
+#: short; a run with more rows than this is refused loudly rather than half reloaded
 MAX_STEPS_PER_RUN = 200
+
+
+class TooManySteps(RuntimeError):
+    """A stored run has more steps than a reload reads; resuming it would lose some."""
 RUNNING = "running"
 #: runs deleted per purge call, so one call never holds a long transaction
 PURGE_BATCH = 500
@@ -95,7 +100,10 @@ class PostgresWorkflowRows:
                 .where(WorkflowStep.customer_code == customer_code,
                        WorkflowStep.run_id == run_id)
                 .order_by(WorkflowStep.stage, WorkflowStep.started_at)
-                .limit(MAX_STEPS_PER_RUN))).scalars().all()
+                .limit(MAX_STEPS_PER_RUN + 1))).scalars().all()
+        # a cut-off list would make finished steps look unfinished and run them again
+        if len(rows) > MAX_STEPS_PER_RUN:
+            raise TooManySteps(f"run {run_id!r} has more than {MAX_STEPS_PER_RUN} steps")
         return _run_row(run), [_step_row(row) for row in rows]
 
     async def try_claim(self, customer_code: str, run_id: str, *, claimed_by: str,
@@ -149,6 +157,7 @@ async def _renew(db: AsyncSession, customer_code: str, run_id: str, claimed_by: 
 
 def _run_row(row: WorkflowRun) -> dict:
     return {"run_id": row.run_id, "customer_code": row.customer_code, "workflow": row.workflow,
+            "workflow_version": row.workflow_version,
             "input": row.input, "status": row.status, "started_at": row.started_at,
             "claimed_at": row.claimed_at, "claimed_by": row.claimed_by,
             "parent_run_id": row.parent_run_id,

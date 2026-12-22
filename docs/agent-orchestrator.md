@@ -25,6 +25,16 @@ That gives three moves and no others:
 - Hand off: a later stage.
   Example: Review is declared to take `Handoff[Section]` and is given exactly that: the three sections, or two of them and "handhelds: timeout".
 
+## A plan has a version
+
+A plan carries a version the team bumps when a step's rules change without its declaration changing, such as a report builder's new definition of fill rate.
+A run records `plan_version`: that version plus a fingerprint of every step's agent declaration (types, groups, tier, checks, profile), so a swapped agent changes it even if nobody bumped the version.
+A run is resumed only under the version it started with; otherwise it is ended `failed` with `workflow_changed`, no stored section is returned, and a fresh run is needed.
+
+- Example: Monday's review stops before Review; on Tuesday a new Stock builder ships as version "2026-12-29".
+  Resuming Monday's run would put an old-rules Stock section next to new-rules steps, so it is refused and the scheduler starts a fresh run.
+- Example: someone points the `stock` step at a worker that reads `logs` instead of `analytics`; the fingerprint changes and the same refusal follows.
+
 ## A plan is checked before anything runs
 
 `check_plan` refuses a plan that could go wrong half way through a person's report:
@@ -34,7 +44,8 @@ That gives three moves and no others:
 - A hand-off that does not match what the agent will really receive is refused.
   Example: Review declared to take a bare `Section` in the second stage fails with "takes Section, but stage ['stock'] hands on Handoff[Section]", because a later stage is always given the envelope.
   Example: Review put first, where it would be handed the week, fails with "review takes Handoff[Section], but the workflow hands on Week".
-- An undeclared agent, a repeated step key, an empty stage, or a result type the state cannot store (no `to_record` and `from_record`) is refused.
+- An undeclared agent, a repeated step key, an empty stage, a result type the state cannot store (no `to_record` and `from_record`), or more than 100 steps (`MAX_WORKFLOW_STEPS`) is refused.
+  The Postgres reload reads up to 200 steps of a run and refuses a run with more (`TooManySteps`), so a resume never sees half a run and runs finished steps again.
 - The registry's own rules for a declaration (tier, added checks, groups) apply to every step's agent.
 
 ## Every attempt is recorded
@@ -64,6 +75,7 @@ A missing step is named with one of a fixed set of codes, each with a message a 
 | `interrupted` | the step was interrupted and its retries are used up |
 | `not_run` | not run: the stage before it had nothing to hand on |
 | `access_withdrawn` | not run: access to the run was withdrawn |
+| `workflow_changed` | not resumed: the workflow changed since this run started; start a fresh run |
 
 An exception's text can carry data, such as a query with a customer's name in it.
 It goes to the server log (`workflow.step_failed`) and never into the workflow state, the hand-off or a report.
@@ -73,6 +85,7 @@ It goes to the server log (`workflow.step_failed`) and never into the workflow s
 The process running a run owns it by a claim token (`claimed_by`) and renews `claimed_at` every few minutes while a stage runs, as well as at every saved step.
 Every write names the token: a step, a renewal, the run's ending.
 A write from a process that no longer owns the run is refused, and that process stops with `ClaimLost`.
+When a stage stops early, because the process is stopping or the claim was lost, every worker in it is cancelled and waited for before the stage exits, so no worker saves a result after the run let go of it.
 
 - Example: Review takes half an hour on a slow model.
   Its process keeps renewing, so a second process that looks at the run finds it fresh and leaves it alone.
@@ -86,6 +99,7 @@ A step is written as running before an attempt starts, so a crash leaves it visi
 
 1. It asks `may_resume` whether the run may still be seen and go on, before it returns or reuses anything (plan C2).
    A refusal returns `failed` with no step data at all, and a running run is ended `failed`.
+   It then checks the run's recorded version is this plan's version; a run of another version is refused the same way, with `workflow_changed`.
 2. A run that has ended is given back as stored, and nothing runs again.
 3. A running run is taken over only when nobody renewed it for ten minutes, in one UPDATE, and its state is read again after the takeover.
 4. Finished steps are reused, failed steps stay failed, and an interrupted step continues from its stored attempt count.

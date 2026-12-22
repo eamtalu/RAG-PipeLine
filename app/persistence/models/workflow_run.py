@@ -40,6 +40,8 @@ class WorkflowRun(Base):
     run_id: Mapped[str] = mapped_column(String(64), nullable=False)
     customer_code: Mapped[str] = mapped_column(String(64), nullable=False)
     workflow: Mapped[str] = mapped_column(String(64), nullable=False)
+    # the plan's version plus a fingerprint of its agents; resume refuses another version
+    workflow_version: Mapped[str] = mapped_column(String(80), nullable=False)
     # what started the run, such as a schedule's firing; NULL when started by hand
     parent_run_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     # running | done | partial | failed
