@@ -13,6 +13,11 @@ Issues page cannot disagree about what a gap is.
 
 One read of the last 7 days per kind of fact serves both windows (today, last 7 days). The
 arithmetic runs in a worker thread, because the consumer answers Teams questions on the same loop.
+
+Each window also carries `fill`: the fill-rate report (chunk 410,
+`app/services/report_builders/fill_rate.py`), the one calculation of fill rate and lines
+fulfilled in full that answers and reviews will read too; None where the data space has no pick
+settlement.
 """
 
 from __future__ import annotations
@@ -32,6 +37,8 @@ from app.persistence.repositories.customer_repository import get_customer_timezo
 from app.services import scoped_data
 from app.services.advisories import level_settings, levels
 from app.services.advisories.agents import stock as stock_agent
+from app.services.analytics.settle_reads import ReadProblem, UnknownSettlement
+from app.services.report_builders import fill_rate
 from app.services.teams import stock_stats as ss
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, write_company_row
 from app.services.teams.sites import ALL_SITES_ID, Site, company_reader, list_sites
@@ -436,6 +443,20 @@ def panels(reads: dict[str, list[dict]], names: dict, units: dict, settings: dic
     }
 
 
+async def _fill(db: AsyncSession, customer_code: str, site: Site | None, start: datetime,
+                end: datetime) -> dict | None:
+    """The window's fill-rate report as row data; None where there is no pick settlement.
+
+    (BRI, today) -> {"fill_rate": 0.9, "lines_in_full_rate": 0.5, ...} ; (no pick_release) -> None
+    """
+    try:
+        report = await fill_rate.build(customer_code, start=start, end=end,
+                                       site_id=site.site_id if site else None)
+    except (UnknownSettlement, ReadProblem):
+        return None
+    return report.to_record()
+
+
 # ============================================================== the row
 
 
@@ -498,6 +519,11 @@ async def compute(db: AsyncSession, customer_code: str, site: Site | None = None
     settings = await _settings(db, customer_code)
     # Step 4: The arithmetic off the event loop, which also answers Teams questions
     built = await asyncio.to_thread(panels, reads, names, units, settings, now, tz)
+    # Step 5: Each window's fill-rate report from the one shared builder, so this page and an
+    # answer about the same window can never show two different fill rates
+    for window in built["windows"].values():
+        start = datetime.fromisoformat(window["start"])
+        window["fill"] = await _fill(db, customer_code, site, start, now)
     moments = [rows[-1]["at"] for rows in reads.values() if rows]
     return fit({
         "available": True, "as_of": now.isoformat(), "cutoff": _iso(max(moments), tz) if moments else None,
