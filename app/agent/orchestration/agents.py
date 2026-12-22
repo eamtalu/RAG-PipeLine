@@ -20,10 +20,11 @@ start-up and in tests, not in front of a person:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Mapping
+from typing import Any, Mapping
 
 from app.agent.contracts import TIERS, AgentRequest, AgentResult
 from app.agent.intent.decision import UNKNOWN
+from app.agent.orchestration.handoff import is_handoff_of
 from app.agent.intent.scores import WORK_KINDS
 from app.agent.safeguards import PROFILE_CHECKS
 
@@ -46,7 +47,8 @@ class AgentSpec:
     job: str
     #: the profile file its instructions come from (app/agent/profiles/<profile>.yaml)
     profile: str
-    input_type: type
+    #: a plain type, or `Handoff[T]` for a later workflow stage handed the results of type T
+    input_type: Any
     output_type: type
     read_groups: frozenset[str] = frozenset()
     write_groups: frozenset[str] = frozenset()
@@ -115,11 +117,12 @@ class AgentRegistry:
         return self.agents[self.by_work.get(work, self.by_work[UNKNOWN])]
 
     def can_hand_off(self, from_agent: str, to_agent: str) -> bool:
-        """Whether the first agent's result is what the second agent takes.
+        """Whether the second agent takes the hand-off of the first agent's results.
 
-        (stock worker returning facts, review taking facts) -> True ; the other way -> False
+        (stock worker returning Facts, review taking Handoff[Facts]) -> True ; the other way, or
+        review taking a bare Facts -> False, because a later stage is given a `Handoff`
         """
-        return self.get(from_agent).output_type is self.get(to_agent).input_type
+        return is_handoff_of(self.get(to_agent).input_type, self.get(from_agent).output_type)
 
 
 def check_declaration(spec: AgentSpec) -> None:

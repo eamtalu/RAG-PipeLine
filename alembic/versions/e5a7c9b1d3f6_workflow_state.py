@@ -6,8 +6,9 @@ Create Date: 2026-12-22
 
 Chunk 408 (Gate 2 chunk H). A workflow runs stages of steps; the orchestrator stores the run when
 it starts and each step when it starts and when it ends, with the step's typed result. After a
-crash, resume reuses the finished steps and runs only the others. Both tables are new and empty,
-so plain CREATE INDEX takes no lock anyone waits on.
+crash, resume reuses the finished steps and runs only the others. A step's foreign key is
+(customer_code, run_id), so it can only belong to a run of its own tenant. Both tables are new
+and empty, so plain CREATE INDEX takes no lock anyone waits on.
 """
 
 import sqlalchemy as sa
@@ -32,16 +33,17 @@ def upgrade() -> None:
         sa.Column("input", postgresql.JSONB(), nullable=False),
         sa.Column("started_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("claimed_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("claimed_by", sa.String(64), nullable=False),
         sa.Column("finished_at", sa.DateTime(timezone=True), nullable=True),
         sa.UniqueConstraint("run_id", name="uq_workflow_runs_run_id"),
+        sa.UniqueConstraint("customer_code", "run_id", name="uq_workflow_runs_customer_run"),
     )
     op.create_index(
         "ix_workflow_runs_customer_started", "workflow_runs", ["customer_code", "started_at"])
     op.create_table(
         "workflow_steps",
         sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
-        sa.Column("run_id", sa.String(64),
-                  sa.ForeignKey("workflow_runs.run_id", ondelete="CASCADE"), nullable=False),
+        sa.Column("run_id", sa.String(64), nullable=False),
         sa.Column("customer_code", sa.String(64), nullable=False),
         sa.Column("step_key", sa.String(64), nullable=False),
         sa.Column("stage", sa.Integer(), nullable=False),
@@ -50,17 +52,18 @@ def upgrade() -> None:
         sa.Column("input", postgresql.JSONB(), nullable=False),
         sa.Column("output", postgresql.JSONB(), nullable=True),
         sa.Column("attempts", sa.Integer(), nullable=False, server_default="1"),
-        sa.Column("reason", sa.String(200), nullable=True),
+        sa.Column("failure", sa.String(32), nullable=True),
         sa.Column("started_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("finished_at", sa.DateTime(timezone=True), nullable=True),
-        sa.UniqueConstraint("run_id", "step_key", name="uq_workflow_steps_run_step"),
+        sa.ForeignKeyConstraint(
+            ["customer_code", "run_id"], ["workflow_runs.customer_code", "workflow_runs.run_id"],
+            name="fk_workflow_steps_run", ondelete="CASCADE"),
+        sa.UniqueConstraint("customer_code", "run_id", "step_key",
+                            name="uq_workflow_steps_customer_run_step"),
     )
-    op.create_index(
-        "ix_workflow_steps_customer_run", "workflow_steps", ["customer_code", "run_id"])
 
 
 def downgrade() -> None:
-    op.drop_index("ix_workflow_steps_customer_run", table_name="workflow_steps")
     op.drop_table("workflow_steps")
     op.drop_index("ix_workflow_runs_customer_started", table_name="workflow_runs")
     op.drop_table("workflow_runs")

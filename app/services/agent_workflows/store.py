@@ -35,40 +35,50 @@ class PostgresWorkflowRows:
             db.add(WorkflowRun(**run))
             await db.commit()
 
-    async def save_step(self, step: Mapping) -> None:
-        """Store the step over its earlier record and move the run's claim on.
+    async def save_step(self, step: Mapping, *, claimed_by: str) -> bool:
+        """Store the step over its earlier record if this token owns the run; False if not.
 
-        (stock running, attempt 1) then (stock done) -> one row for stock, done, attempts 1
+        (stock done, owner's token) -> True, one row for stock, the claim renewed ;
+        (a token that lost the claim) -> False, nothing written
         """
         values = dict(step)
         values["step_key"] = values.pop("key")
         statement = pg_insert(WorkflowStep).values(**values)
         changed = {k: statement.excluded[k] for k in
-                   ("status", "input", "output", "attempts", "reason", "started_at",
+                   ("status", "input", "output", "attempts", "failure", "started_at",
                     "finished_at")}
         async with self._session_factory() as db:
-            # Step 1: Replace the step's row in place, because one row per step is what resume
-            # reads back.
+            # Step 1: Renew the claim only where this token still owns the running run, and
+            # write nothing otherwise, so a process that was taken over cannot overwrite.
+            if not await _renew(db, step["customer_code"], step["run_id"], claimed_by,
+                                step["finished_at"] or step["started_at"]):
+                await db.rollback()
+                return False
+            # Step 2: Replace the step's row in place, inside the same transaction, because one
+            # row per step in the tenant is what resume reads back.
             await db.execute(statement.on_conflict_do_update(
-                index_elements=[WorkflowStep.run_id, WorkflowStep.step_key], set_=changed))
-            # Step 2: Show this process is still working on the run, otherwise a resume
-            # elsewhere could take it over while it runs.
-            await db.execute(
-                update(WorkflowRun)
-                .where(WorkflowRun.customer_code == step["customer_code"],
-                       WorkflowRun.run_id == step["run_id"])
-                .values(claimed_at=step["finished_at"] or step["started_at"]))
+                index_elements=[WorkflowStep.customer_code, WorkflowStep.run_id,
+                                WorkflowStep.step_key],
+                set_=changed))
             await db.commit()
+        return True
 
-    async def finish_run(
-        self, customer_code: str, run_id: str, status: str, finished_at: datetime
-    ) -> None:
+    async def renew(self, customer_code: str, run_id: str, *, claimed_by: str,
+                    now: datetime) -> bool:
         async with self._session_factory() as db:
-            await db.execute(
+            renewed = await _renew(db, customer_code, run_id, claimed_by, now)
+            await db.commit()
+        return renewed
+
+    async def finish_run(self, customer_code: str, run_id: str, *, claimed_by: str,
+                         status: str, finished_at: datetime) -> bool:
+        async with self._session_factory() as db:
+            result = await db.execute(
                 update(WorkflowRun)
-                .where(WorkflowRun.customer_code == customer_code, WorkflowRun.run_id == run_id)
+                .where(*_owned(customer_code, run_id, claimed_by))
                 .values(status=status, finished_at=finished_at))
             await db.commit()
+        return result.rowcount == 1
 
     async def load(
         self, customer_code: str, run_id: str
@@ -88,9 +98,8 @@ class PostgresWorkflowRows:
                 .limit(MAX_STEPS_PER_RUN))).scalars().all()
         return _run_row(run), [_step_row(row) for row in rows]
 
-    async def try_claim(
-        self, customer_code: str, run_id: str, *, now: datetime, stale_before: datetime
-    ) -> bool:
+    async def try_claim(self, customer_code: str, run_id: str, *, claimed_by: str,
+                        now: datetime, stale_before: datetime) -> bool:
         """Take over a stale running run in one UPDATE, so two processes cannot both win."""
         async with self._session_factory() as db:
             result = await db.execute(
@@ -99,10 +108,9 @@ class PostgresWorkflowRows:
                        WorkflowRun.run_id == run_id,
                        WorkflowRun.status == RUNNING,
                        WorkflowRun.claimed_at < stale_before)
-                .values(claimed_at=now))
+                .values(claimed_at=now, claimed_by=claimed_by))
             await db.commit()
         return result.rowcount == 1
-
 
     async def purge_once(self, *, now: datetime, retention_days: int) -> int:
         """Delete one batch of runs older than the retention, with their steps; 0 = none left.
@@ -124,10 +132,26 @@ class PostgresWorkflowRows:
             await db.commit()
         return int(result.rowcount or 0)
 
+
+def _owned(customer_code: str, run_id: str, claimed_by: str) -> tuple:
+    """The conditions that the run is running and owned by this token, in this tenant."""
+    return (WorkflowRun.customer_code == customer_code, WorkflowRun.run_id == run_id,
+            WorkflowRun.status == RUNNING, WorkflowRun.claimed_by == claimed_by)
+
+
+async def _renew(db: AsyncSession, customer_code: str, run_id: str, claimed_by: str,
+                 now: datetime) -> bool:
+    """Move the owner's claim on in this transaction; False when the token no longer owns it."""
+    result = await db.execute(
+        update(WorkflowRun).where(*_owned(customer_code, run_id, claimed_by))
+        .values(claimed_at=now))
+    return result.rowcount == 1
+
 def _run_row(row: WorkflowRun) -> dict:
     return {"run_id": row.run_id, "customer_code": row.customer_code, "workflow": row.workflow,
             "input": row.input, "status": row.status, "started_at": row.started_at,
-            "claimed_at": row.claimed_at, "parent_run_id": row.parent_run_id,
+            "claimed_at": row.claimed_at, "claimed_by": row.claimed_by,
+            "parent_run_id": row.parent_run_id,
             "finished_at": row.finished_at}
 
 
@@ -135,4 +159,4 @@ def _step_row(row: WorkflowStep) -> dict:
     return {"run_id": row.run_id, "customer_code": row.customer_code, "key": row.step_key,
             "stage": row.stage, "agent": row.agent, "status": row.status, "input": row.input,
             "started_at": row.started_at, "attempts": row.attempts, "output": row.output,
-            "reason": row.reason, "finished_at": row.finished_at}
+            "failure": row.failure, "finished_at": row.finished_at}

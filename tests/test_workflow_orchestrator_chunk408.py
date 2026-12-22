@@ -1,12 +1,15 @@
 """Chunk 408 (Gate 2 chunk H): the orchestrator runs a workflow's steps, keeps their state, resumes.
 
 A workflow is stages of steps. The steps of one stage run at the same time; each later stage is
-handed the typed results of the stage before it. Every step is recorded as it starts and ends,
-so a run that stopped half way is resumed without running its finished steps again. A step that
-fails is tried once more; if it still fails the run goes on without it and says what is missing.
+handed a typed `Handoff` of the stage before: its results and the steps that are missing. Every
+attempt is recorded as it starts and ends, so a run that stopped half way is resumed without
+running its finished steps again. A step that fails is tried once more, counted across restarts;
+if it still fails the run goes on without it and names it with a safe failure code.
 
 The weekly review is the example throughout: Stock, Deliveries and Handhelds read in parallel,
-then Review is handed their sections.
+then Review is handed their sections. The review of chunk 408 (Codex, 22 Dec 2026) added the
+tests marked "review": access before any stored data, claim ownership, the real hand-off type,
+retries across restarts, and no exception text in the state.
 """
 
 import asyncio
@@ -16,9 +19,10 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from app.agent.orchestration.agents import AgentSpec
+from app.agent.orchestration.handoff import FAILURE_MESSAGES, Handoff, Missing, accepts
 from app.agent.orchestration.orchestrator import Orchestrator
 from app.agent.orchestration.workflow import PlanError, StepPlan, WorkflowPlan
-from app.agent.orchestration.workflow_state import InMemoryWorkflowStore
+from app.agent.orchestration.workflow_state import ClaimLost, InMemoryWorkflowStore
 
 CC = "tenant-408"
 NOW = datetime(2026, 12, 28, 7, 0, tzinfo=timezone.utc)
@@ -72,7 +76,7 @@ def _worker(name: str, **over) -> AgentSpec:
 
 
 REVIEW = AgentSpec(name="review", job="Relate the week's facts.", profile="analytics",
-                   input_type=Section, output_type=Brief, minimum_tier="strong")
+                   input_type=Handoff[Section], output_type=Brief, minimum_tier="strong")
 AGENTS = {spec.name: spec for spec in
           (_worker("stock"), _worker("deliveries"), _worker("handhelds"), REVIEW)}
 WEEKLY = WorkflowPlan.of(
@@ -88,13 +92,16 @@ async def still_allowed(run) -> bool:
 
 
 class FakeRunner:
-    """Runs each agent with a scripted behaviour and records every call."""
+    """Runs each agent with a scripted behaviour, records every call, and enforces the declared
+    input type the way the real runner will, so a hand-off mismatch cannot hide here."""
 
     def __init__(self, **behaviours):
         self.behaviours = behaviours
         self.calls: list[str] = []
 
     async def run(self, agent, given, *, customer_code, run_id):
+        if not accepts(agent.input_type, given):
+            pytest.fail(f"{agent.name} was given {type(given).__name__}")
         self.calls.append(agent.name)
         behaviour = self.behaviours.get(agent.name)
         if behaviour is not None:
@@ -104,9 +111,21 @@ class FakeRunner:
         return Section(agent.name, (f"{agent.name} line",))
 
 
-def _orchestrator(runner, store=None, **over) -> Orchestrator:
+def _orchestrator(runner, store=None, *, at=NOW, **over) -> Orchestrator:
+    clock = at if callable(at) else (lambda: at)
     return Orchestrator(AGENTS, runner, store or InMemoryWorkflowStore(),
-                        clock=lambda: NOW, **{"may_resume": still_allowed, **over})
+                        clock=clock, **{"may_resume": still_allowed, **over})
+
+
+async def _process_dies(given):
+    raise asyncio.CancelledError()
+
+
+async def _stopped_in_review(store, run_id, **behaviours):
+    """A weekly review whose process died while Review ran, its three sections stored."""
+    with pytest.raises(asyncio.CancelledError):
+        await _orchestrator(FakeRunner(review=_process_dies, **behaviours), store).start(
+            WEEKLY, Week("2026-12-21"), customer_code=CC, run_id=run_id)
 
 
 async def test_parallel_workers_then_review_is_handed_their_sections():
@@ -176,11 +195,12 @@ async def test_a_step_that_fails_twice_leaves_a_partial_report_that_names_the_mi
 
     assert result.status == "partial"
     assert result.output == Brief("stock:1 | deliveries:1")
-    assert result.missing == (("handhelds", "TimeoutError: handheld feed unreachable"),)
+    assert result.missing == (Missing("handhelds", "timeout"),)
+    assert result.missing[0].message == "the source did not answer in time"
     _, steps = await store.load(CC, result.run_id)
     assert (steps["handhelds"].status, steps["handhelds"].attempts) == ("failed", 2)
-    assert steps["review"].input["missing"] == [
-        {"step": "handhelds", "reason": "TimeoutError: handheld feed unreachable"}]
+    assert steps["handhelds"].failure == "timeout"
+    assert steps["review"].input["missing"] == [{"step": "handhelds", "failure": "timeout"}]
 
 
 async def test_review_is_told_what_is_missing_so_it_never_reads_silence_as_nothing_happened():
@@ -195,7 +215,32 @@ async def test_review_is_told_what_is_missing_so_it_never_reads_silence_as_nothi
 
     await _orchestrator(FakeRunner(deliveries=broken, review=review)).start(
         WEEKLY, Week("2026-12-21"), customer_code=CC)
-    assert seen["missing"] == (("deliveries", "RuntimeError: no rows"),)
+    assert seen["missing"] == (Missing("deliveries", "error"),)
+
+
+async def test_review_exception_text_is_never_stored_or_handed_on():
+    """Review: an error message can carry data (a query, a customer's value); the state and
+    the next agent get only an approved code, and the text stays in the server log."""
+    seen = {}
+
+    async def review(given):
+        seen["handoff"] = given
+        return Brief("ok")
+
+    async def leaky(given):
+        raise RuntimeError("SELECT * FROM orders WHERE customer='Brighton Foods' failed")
+
+    store = InMemoryWorkflowStore()
+    result = await _orchestrator(FakeRunner(stock=leaky, review=review), store).start(
+        WEEKLY, Week("2026-12-21"), customer_code=CC)
+
+    _, steps = await store.load(CC, result.run_id)
+    stored = repr(steps) + repr(seen["handoff"].to_record()) + repr(result.missing)
+    assert "Brighton Foods" not in stored and "SELECT" not in stored
+    assert steps["stock"].failure == "error"
+    assert set(FAILURE_MESSAGES) >= {m.failure for m in result.missing}
+    with pytest.raises(ValueError):
+        Missing("stock", "RuntimeError: anything")
 
 
 async def test_when_every_worker_fails_review_is_not_run_and_the_run_failed():
@@ -208,7 +253,8 @@ async def test_when_every_worker_fails_review_is_not_run_and_the_run_failed():
     assert result.status == "failed"
     assert result.output is None
     assert "review" not in runner.calls
-    assert [key for key, _ in result.missing] == ["stock", "deliveries", "handhelds", "review"]
+    assert result.missing == (Missing("stock", "error"), Missing("deliveries", "error"),
+                              Missing("handhelds", "error"), Missing("review", "not_run"))
 
 
 async def test_a_result_of_the_wrong_type_is_a_failed_attempt_not_a_handed_on_result():
@@ -217,28 +263,20 @@ async def test_a_result_of_the_wrong_type_is_a_failed_attempt_not_a_handed_on_re
 
     result = await _orchestrator(FakeRunner(stock=wrong)).start(
         WEEKLY, Week("2026-12-21"), customer_code=CC)
-    assert result.missing == (("stock", "returned str, declared Section"),)
+    assert result.missing == (Missing("stock", "wrong_result"),)
 
 
 async def test_a_crash_mid_workflow_resumes_without_running_the_finished_steps_again():
     store = InMemoryWorkflowStore()
-
-    async def process_dies(given):
-        raise asyncio.CancelledError()
-
-    first = FakeRunner(review=process_dies)
-    with pytest.raises(asyncio.CancelledError):
-        await _orchestrator(first, store).start(
-            WEEKLY, Week("2026-12-21"), customer_code=CC, run_id="run-1")
+    await _stopped_in_review(store, "run-1")
     run, steps = await store.load(CC, "run-1")
     assert run.status == "running"
     assert {k: s.status for k, s in steps.items()} == {
         "stock": "done", "deliveries": "done", "handhelds": "done", "review": "running"}
 
     # an hour later another process picks the run up
-    later = NOW + timedelta(hours=1)
     second = FakeRunner()
-    resumed = await Orchestrator(AGENTS, second, store, may_resume=still_allowed, clock=lambda: later).resume(
+    resumed = await _orchestrator(second, store, at=NOW + timedelta(hours=1)).resume(
         WEEKLY, customer_code=CC, run_id="run-1")
 
     assert second.calls == ["review"]
@@ -248,18 +286,11 @@ async def test_a_crash_mid_workflow_resumes_without_running_the_finished_steps_a
         "stock", "deliveries", "handhelds"}
 
 
-async def test_a_run_whose_access_was_withdrawn_is_not_resumed_and_nothing_is_handed_on():
-    """Plan C2: access is checked again on resume. A section stored before the crash was read
-    under the scope of that time; if the run may no longer go on, it is not handed to Review."""
+# ---- review finding 1: access is checked before any stored data is returned ----
+
+async def test_review_a_stopped_run_whose_access_was_withdrawn_returns_no_step_data():
     store = InMemoryWorkflowStore()
-
-    async def process_dies(given):
-        raise asyncio.CancelledError()
-
-    with pytest.raises(asyncio.CancelledError):
-        await _orchestrator(FakeRunner(review=process_dies), store).start(
-            WEEKLY, Week("2026-12-21"), customer_code=CC, run_id="run-3")
-
+    await _stopped_in_review(store, "run-3")
     asked = []
 
     async def withdrawn(run) -> bool:
@@ -268,33 +299,30 @@ async def test_a_run_whose_access_was_withdrawn_is_not_resumed_and_nothing_is_ha
 
     later = NOW + timedelta(hours=1)
     runner = FakeRunner()
-    resumed = await Orchestrator(AGENTS, runner, store, may_resume=withdrawn,
-                                 clock=lambda: later).resume(WEEKLY, customer_code=CC,
-                                                             run_id="run-3")
+    resumed = await _orchestrator(runner, store, at=later, may_resume=withdrawn).resume(
+        WEEKLY, customer_code=CC, run_id="run-3")
+
     assert asked == [(CC, "run-3")]
     assert runner.calls == []
-    assert (resumed.status, resumed.output) == ("failed", None)
-    assert resumed.missing == (("review", "not run: access to the run was withdrawn"),)
+    assert (resumed.status, resumed.output, resumed.outcomes) == ("failed", None, {})
+    assert {m.failure for m in resumed.missing} == {"access_withdrawn"}
     run, _ = await store.load(CC, "run-3")
     assert (run.status, run.finished_at) == ("failed", later)
 
 
-async def test_a_run_that_is_still_being_worked_on_is_not_resumed_by_a_second_process():
+async def test_review_a_finished_run_is_not_returned_once_access_is_withdrawn():
     store = InMemoryWorkflowStore()
+    done = await _orchestrator(FakeRunner(), store).start(
+        WEEKLY, Week("2026-12-21"), customer_code=CC)
 
-    async def process_dies(given):
-        raise asyncio.CancelledError()
+    async def withdrawn(run) -> bool:
+        return False
 
-    with pytest.raises(asyncio.CancelledError):
-        await _orchestrator(FakeRunner(review=process_dies), store).start(
-            WEEKLY, Week("2026-12-21"), customer_code=CC, run_id="run-2")
-
-    soon = NOW + timedelta(minutes=2)
-    runner = FakeRunner()
-    resumed = await Orchestrator(AGENTS, runner, store, may_resume=still_allowed, clock=lambda: soon).resume(
-        WEEKLY, customer_code=CC, run_id="run-2")
-    assert resumed is None
-    assert runner.calls == []
+    again = await _orchestrator(FakeRunner(), store, may_resume=withdrawn).resume(
+        WEEKLY, customer_code=CC, run_id=done.run_id)
+    assert (again.status, again.output, again.outcomes) == ("failed", None, {})
+    run, _ = await store.load(CC, done.run_id)
+    assert run.status == "done"  # the stored ending is left as it was
 
 
 async def test_resuming_a_finished_run_gives_its_stored_result_and_runs_nothing():
@@ -307,6 +335,145 @@ async def test_resuming_a_finished_run_gives_its_stored_result_and_runs_nothing(
         WEEKLY, customer_code=CC, run_id=done.run_id)
     assert runner.calls == []
     assert (again.status, again.output) == ("done", done.output)
+
+
+# ---- review finding 2: the claim is owned, renewed while working, and checked on write ----
+
+async def test_a_run_that_is_still_being_worked_on_is_not_resumed_by_a_second_process():
+    store = InMemoryWorkflowStore()
+    await _stopped_in_review(store, "run-2")
+
+    runner = FakeRunner()
+    resumed = await _orchestrator(runner, store, at=NOW + timedelta(minutes=2)).resume(
+        WEEKLY, customer_code=CC, run_id="run-2")
+    assert resumed is None
+    assert runner.calls == []
+
+
+async def test_review_a_healthy_slow_step_renews_its_claim_and_is_not_taken_over():
+    store = InMemoryWorkflowStore()
+    now = {"t": NOW}
+    release = asyncio.Event()
+
+    async def slow_review(given):
+        await release.wait()
+        return Brief("slow but fine")
+
+    first = _orchestrator(FakeRunner(review=slow_review), store, at=lambda: now["t"],
+                          renew_every_seconds=0.01)
+    running = asyncio.ensure_future(first.start(WEEKLY, Week("2026-12-21"), customer_code=CC,
+                                                run_id="run-slow"))
+    await asyncio.sleep(0.02)
+    now["t"] = NOW + timedelta(minutes=30)  # Review has been working for half an hour
+    await asyncio.sleep(0.05)               # the keeper renews at the new time
+
+    other = FakeRunner()
+    assert await _orchestrator(other, store, at=now["t"]).resume(
+        WEEKLY, customer_code=CC, run_id="run-slow") is None
+    release.set()
+    result = await running
+    assert (result.status, result.output) == ("done", Brief("slow but fine"))
+    assert other.calls == []
+
+
+async def test_review_a_process_that_lost_its_claim_cannot_overwrite_the_new_owner():
+    store = InMemoryWorkflowStore()
+    release = asyncio.Event()
+
+    async def stalled_review(given):
+        await release.wait()
+        return Brief("late answer from the old owner")
+
+    # the first owner never renews (a stalled process), so the run looks abandoned
+    first = _orchestrator(FakeRunner(review=stalled_review), store, renew_every_seconds=3600)
+    running = asyncio.ensure_future(first.start(WEEKLY, Week("2026-12-21"), customer_code=CC,
+                                                run_id="run-taken"))
+    await asyncio.sleep(0.02)
+    later = NOW + timedelta(hours=1)
+    assert await store.try_claim(CC, "run-taken", claimed_by="new-owner", now=later,
+                                 stale_before=later - timedelta(minutes=10))
+
+    release.set()
+    with pytest.raises(ClaimLost):
+        await running
+    run, steps = await store.load(CC, "run-taken")
+    assert (run.status, run.claimed_by) == ("running", "new-owner")
+    assert steps["review"].status == "running" and steps["review"].output is None
+
+
+# ---- review finding 3: the declared hand-off type is what the next agent receives ----
+
+async def test_review_review_receives_the_handoff_it_declared():
+    seen = {}
+
+    async def review(given):
+        seen["given"] = given
+        return Brief("ok")
+
+    await _orchestrator(FakeRunner(review=review)).start(
+        WEEKLY, Week("2026-12-21"), customer_code=CC)
+    assert accepts(REVIEW.input_type, seen["given"])
+    assert seen["given"].item_type is Section
+    assert seen["given"].received == ("stock", "deliveries", "handhelds")
+
+
+def test_review_a_later_stage_declared_to_take_a_bare_result_is_refused():
+    bare = AgentSpec(name="bare_review", job="Relate.", profile="analytics",
+                     input_type=Section, output_type=Brief)
+    plan = WorkflowPlan.of("w", Week, (StepPlan("stock", "stock"),),
+                           (StepPlan("bare_review", "bare_review"),))
+    with pytest.raises(PlanError, match=r"takes Section, but .* hands on Handoff\[Section\]"):
+        _check(plan, {**AGENTS, "bare_review": bare})
+
+
+# ---- review finding 4: the retry limit holds across restarts ----
+
+async def test_review_a_step_interrupted_on_its_last_attempt_is_not_run_again_on_resume():
+    store = InMemoryWorkflowStore()
+    calls = {"n": 0}
+
+    async def fails_then_dies(given):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("first attempt fails")
+        raise asyncio.CancelledError()  # the process dies during the second attempt
+
+    with pytest.raises(asyncio.CancelledError):
+        await _orchestrator(FakeRunner(stock=fails_then_dies), store).start(
+            WEEKLY, Week("2026-12-21"), customer_code=CC, run_id="run-retry")
+
+    resumed = await _orchestrator(FakeRunner(stock=fails_then_dies), store,
+                                  at=NOW + timedelta(hours=1)).resume(
+        WEEKLY, customer_code=CC, run_id="run-retry")
+    assert calls["n"] == 2  # never a third or fourth attempt
+    assert resumed.status == "partial"
+    assert Missing("stock", "interrupted") in resumed.missing
+    _, steps = await store.load(CC, "run-retry")
+    assert (steps["stock"].status, steps["stock"].attempts) == ("failed", 2)
+
+
+async def test_review_a_step_that_used_up_its_retries_stays_failed_after_a_restart():
+    store = InMemoryWorkflowStore()
+
+    async def broken(given):
+        raise TimeoutError()
+
+    await _stopped_in_review(store, "run-failed", handhelds=broken)
+    runner = FakeRunner()
+    resumed = await _orchestrator(runner, store, at=NOW + timedelta(hours=1)).resume(
+        WEEKLY, customer_code=CC, run_id="run-failed")
+    assert runner.calls == ["review"]
+    assert resumed.missing == (Missing("handhelds", "timeout"),)
+
+
+async def test_a_step_interrupted_on_its_first_attempt_gets_its_one_retry_on_resume():
+    store = InMemoryWorkflowStore()
+    await _stopped_in_review(store, "run-one-left")
+    runner = FakeRunner()
+    resumed = await _orchestrator(runner, store, at=NOW + timedelta(hours=1)).resume(
+        WEEKLY, customer_code=CC, run_id="run-one-left")
+    _, steps = await store.load(CC, "run-one-left")
+    assert (resumed.status, steps["review"].attempts) == ("done", 2)
 
 
 async def test_a_run_of_another_tenant_or_unknown_id_is_not_found():
@@ -326,8 +493,8 @@ async def test_the_workflow_input_must_be_of_the_declared_type():
 # ---- plan checks: a wrong workflow is refused before anything runs ----
 
 def _check(plan, agents=AGENTS):
-    _orchestrator(FakeRunner()).check(plan) if agents is AGENTS else Orchestrator(
-        agents, FakeRunner(), InMemoryWorkflowStore(), may_resume=still_allowed).check(plan)
+    Orchestrator(agents, FakeRunner(), InMemoryWorkflowStore(),
+                 may_resume=still_allowed).check(plan)
 
 
 def test_a_step_whose_agent_writes_is_refused_because_writes_need_an_approved_action():
@@ -339,7 +506,7 @@ def test_a_step_whose_agent_writes_is_refused_because_writes_need_an_approved_ac
 
 def test_a_hand_off_between_types_that_do_not_match_is_refused():
     plan = WorkflowPlan.of("w", Week, (StepPlan("review", "review"),))
-    with pytest.raises(PlanError, match="review takes Section"):
+    with pytest.raises(PlanError, match=r"review takes Handoff\[Section\], but the workflow"):
         _check(plan)
     plan = WorkflowPlan.of("w", Week, (StepPlan("stock", "stock"),),
                            (StepPlan("deliveries", "deliveries"),))

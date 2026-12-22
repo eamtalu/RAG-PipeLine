@@ -1,51 +1,60 @@
 """The orchestrator: runs a workflow plan's stages, records every step, resumes a stopped run.
 
 Deterministic code, no supervising model (plan C5). For each stage it runs the steps at the same
-time, tries a failed step once more (its own retry limit, C7), and hands the typed results on to
-the next stage together with the list of steps that are missing and why. A run whose steps all
-worked ends `done`; one that went on without a step ends `partial`, and its report can name the
-missing section instead of reading silence as "nothing happened"; one that had nothing left to
-hand on ends `failed`.
+time, tries a failed step once more (its own retry limit, C7), and hands the next stage a typed
+`Handoff`: the results that exist and the steps that are missing, each with an approved failure
+code. A run whose steps all worked ends `done`; one that went on without a step ends `partial`,
+so its report can name the missing section instead of reading silence as "nothing happened";
+one that had nothing left to hand on ends `failed`.
 
-Every step is stored as it starts and as it ends (`workflow_state`). After a crash, `resume`
-reuses the finished steps and runs only the rest. A step never writes (`workflow.check_plan`),
-so running an unfinished step again can repeat a read, never a change.
+State and ownership (`workflow_state`):
 
-The agents themselves run behind `StepRunner`: the orchestrator decides what runs and when; the
-runner (the shared `GroundedAgent` runtime, chunk J) decides how, with its own access checks at
-each agent call and tool call. Resume asks `may_resume` first (plan C2: access is checked again
-on resume), because the finished steps it reuses were read under the scope of their own time;
-a run that may not go on is ended `failed` and nothing is handed on.
+- Every attempt is stored as it starts and as it ends, so a crash leaves it visibly unfinished.
+- The process running a run owns it by a claim token and renews the claim while a stage runs;
+  every write names the token, and a process that lost the claim stops (`ClaimLost`) instead
+  of overwriting the new owner's work.
+- The retry limit counts stored attempts, so a restart never gives a step a fresh budget, and a
+  step that failed stays failed.
+
+Resume checks access first (`may_resume`, plan C2), before it returns or reuses anything: the
+stored results were read under the scope the run had when they were made. A refused resume
+returns no step data at all.
+
+A step never writes (`workflow.check_plan`), so running an unfinished step again repeats a read,
+never a change. The agents run behind `StepRunner` (the `GroundedAgent` runtime, chunk J), which
+checks access at each agent call and tool call.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import logging
 import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Mapping, Protocol
 
 from app.agent.orchestration.agents import AgentSpec
+from app.agent.orchestration.handoff import Handoff, Missing, type_name
 from app.agent.orchestration.workflow import PlanError, StepPlan, WorkflowPlan, check_plan
 from app.agent.orchestration.workflow_state import (
     DONE,
     FAILED,
     PARTIAL,
     RUNNING,
+    ClaimLost,
     RunRecord,
     StepRecord,
     WorkflowStore,
 )
 
-#: how many times a failed step is tried again before the run goes on without it
+logger = logging.getLogger(__name__)
+
+#: how many times a failed step is tried again, across restarts, before the run goes on
 READ_RETRIES = 1
-#: a running run nobody has touched for this long is taken to be stopped, and may be resumed
+#: a running run whose claim nobody renewed for this long is taken to be stopped
 CLAIM_LEASE = timedelta(minutes=10)
-#: the longest failure reason kept, so an error's message cannot fill the table
-REASON_LIMIT = 200
-NOT_RUN = "not run: the stage before it had nothing to hand on"
-ACCESS_WITHDRAWN = "not run: access to the run was withdrawn"
 
 
 class StepRunner(Protocol):
@@ -62,36 +71,15 @@ class StepOutcome:
     #: done or failed
     status: str
     output: Any = None
-    reason: str | None = None
+    #: an approved failure code when the step failed (`handoff.FAILURE_MESSAGES`)
+    failure: str | None = None
     attempts: int = 0
-    #: the result came from the stored state of an earlier attempt at the run
+    #: the outcome came from the stored state of an earlier process
     was_reused: bool = False
 
     @property
     def is_done(self) -> bool:
         return self.status == DONE
-
-
-@dataclass(frozen=True, slots=True)
-class Handoff:
-    """What a later stage is given: the results that exist and the steps that are missing."""
-
-    outputs: tuple[Any, ...]
-    received: tuple[str, ...]
-    missing: tuple[tuple[str, str], ...]
-
-    @classmethod
-    def of(cls, outcomes: tuple[StepOutcome, ...]) -> "Handoff":
-        done = [o for o in outcomes if o.is_done]
-        return cls(
-            outputs=tuple(o.output for o in done),
-            received=tuple(o.key for o in done),
-            missing=tuple((o.key, o.reason or "") for o in outcomes if not o.is_done),
-        )
-
-    def to_record(self) -> dict:
-        return {"received": list(self.received),
-                "missing": [{"step": key, "reason": reason} for key, reason in self.missing]}
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,8 +90,8 @@ class WorkflowResult:
     outcomes: Mapping[str, StepOutcome]
     #: the final step's result when the last stage is one step that worked; otherwise None
     output: Any
-    #: every step without a result, in plan order, with the reason
-    missing: tuple[tuple[str, str], ...]
+    #: every step without a result, in plan order
+    missing: tuple[Missing, ...]
 
 
 class Orchestrator:
@@ -119,14 +107,18 @@ class Orchestrator:
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         read_retries: int = READ_RETRIES,
         lease: timedelta = CLAIM_LEASE,
+        renew_every_seconds: float | None = None,
     ):
         self._agents = agents
         self._runner = runner
         self._store = store
         self._may_resume = may_resume
         self._clock = clock
-        self._read_retries = read_retries
+        self._attempt_limit = read_retries + 1
         self._lease = lease
+        # renew well inside the lease, so a healthy slow step never looks abandoned
+        self._renew_every = (renew_every_seconds if renew_every_seconds is not None
+                             else lease.total_seconds() / 3)
 
     def check(self, plan: WorkflowPlan) -> None:
         """Nothing when the plan can run over these agents; otherwise a `PlanError`."""
@@ -144,7 +136,7 @@ class Orchestrator:
         """Run the workflow from its first stage and return how it ended.
 
         (weekly review, Week 21 Dec) -> done with Review's brief ; one worker down -> partial,
-        missing names it
+        missing names it ; (another process took the run over) -> raises ClaimLost
         """
         # Step 1: Check the plan and the input before storing anything, so that a wrong
         # workflow leaves no half-made run behind.
@@ -152,23 +144,24 @@ class Orchestrator:
         if not isinstance(given, plan.input_type):
             raise PlanError(f"workflow {plan.name!r} takes {plan.input_type.__name__}, "
                             f"not {type(given).__name__}")
-        # Step 2: Store the run, claimed by this process, so another process can see it and
-        # resume it if this one stops.
-        now = self._clock()
+        # Step 2: Store the run owned by a fresh claim token, so another process can see it,
+        # and take it over only if this one stops renewing.
+        now, token = self._clock(), uuid.uuid4().hex
         run = RunRecord(run_id=run_id or uuid.uuid4().hex, customer_code=customer_code,
                         workflow=plan.name, input=given.to_record(), status=RUNNING,
-                        started_at=now, claimed_at=now, parent_run_id=parent_run_id)
+                        started_at=now, claimed_at=now, claimed_by=token,
+                        parent_run_id=parent_run_id)
         await self._store.create_run(run)
-        return await self._carry_on(plan, run, given, finished={})
+        return await self._carry_on(plan, run, token, given, ended={}, attempts_used={})
 
     async def resume(
         self, plan: WorkflowPlan, *, customer_code: str, run_id: str
     ) -> WorkflowResult | None:
-        """Finish a stopped run, reusing its finished steps; None when there is nothing to do.
+        """Finish a stopped run from its stored state; None when there is nothing to do.
 
-        (run stopped in Review) -> Review runs, the workers are reused ; (finished run) -> its
-        stored result ; (run another process is working on, or unknown run) -> None ;
-        (access withdrawn since it stopped) -> failed, nothing run or handed on
+        (run stopped in Review) -> Review runs, the workers are reused ; (ended run) -> its
+        stored result ; (access withdrawn) -> failed with no step data ; (run another process
+        is renewing, or unknown run) -> None
         """
         # Step 1: Find the run in this tenant only, so a run id cannot reach another tenant.
         self.check(plan)
@@ -178,137 +171,209 @@ class Orchestrator:
         run, steps = loaded
         if run.workflow != plan.name:
             raise PlanError(f"run {run_id!r} is a {run.workflow!r} run, not {plan.name!r}")
-        finished = {key: self._outcome_of(step) for key, step in steps.items()
-                    if step.status == DONE}
-        # Step 2: Give back a run that has ended as it was stored, because running it again
+        token = uuid.uuid4().hex
+        # Step 2: Check access before returning or reusing anything, because every stored
+        # result was read under the scope the run had when it was made.
+        if not await self._may_resume(run):
+            if run.status == RUNNING:
+                await self._end_refused_run(run, token)
+            return self._refused(plan, run_id)
+        # Step 3: Give back a run that has ended as it was stored, because running it again
         # would repeat its reads for nothing.
         if run.status != RUNNING:
-            failed = {key: self._outcome_of(step) for key, step in steps.items()
-                      if step.status == FAILED}
-            return self._result(plan, run.run_id, run.status, {**failed, **finished})
-        # Step 3: Claim it only when nobody has touched it for the lease, otherwise two
-        # processes would run the same steps side by side.
+            return self._result(plan, run_id, run.status, self._ended(steps))
+        # Step 4: Take the run over only when nobody renewed it for the lease, then read its
+        # state again, because the previous owner may have saved a step in between.
         now = self._clock()
-        if not await self._store.try_claim(customer_code, run_id, now=now,
+        if not await self._store.try_claim(customer_code, run_id, claimed_by=token, now=now,
                                            stale_before=now - self._lease):
             return None
-        # Step 4: Check access again before anything is reused or run, because the stored
-        # results were read under the scope the run had before it stopped.
-        if not await self._may_resume(run):
-            await self._store.finish_run(customer_code, run_id, FAILED, self._clock())
-            return self._result(plan, run.run_id, FAILED, finished, absent=ACCESS_WITHDRAWN)
+        reloaded = await self._store.load(customer_code, run_id)
+        if reloaded is None:
+            return None
+        run, steps = reloaded
+        attempts_used = {key: step.attempts for key, step in steps.items()
+                         if step.status == RUNNING}
         given = plan.input_type.from_record(run.input)
-        return await self._carry_on(plan, run, given, finished=finished)
+        return await self._carry_on(plan, run, token, given, ended=self._ended(steps),
+                                    attempts_used=attempts_used)
 
     async def _carry_on(
-        self, plan: WorkflowPlan, run: RunRecord, given: Any, *, finished: dict[str, StepOutcome]
+        self,
+        plan: WorkflowPlan,
+        run: RunRecord,
+        token: str,
+        given: Any,
+        *,
+        ended: dict[str, StepOutcome],
+        attempts_used: dict[str, int],
     ) -> WorkflowResult:
-        """Run every stage from the first, reusing finished steps, and store how the run ended."""
+        """Run every stage from the first, reusing ended steps, and store how the run ended."""
         outcomes: dict[str, StepOutcome] = {}
         for index, stage in enumerate(plan.stages):
-            # Step 1: Hand a later stage what the stage before it produced; stop when that is
-            # nothing, because its agents would have nothing to work from.
+            # Step 1: Hand a later stage the typed results of the stage before; stop when there
+            # are none, because its agents would have nothing to work from.
             if index:
-                handoff = Handoff.of(tuple(outcomes[step.key] for step in plan.stages[index - 1]))
-                if not handoff.outputs:
+                before = plan.stages[index - 1]
+                item_type = self._agents[before[0].agent].output_type
+                stage_input = _handoff(item_type, tuple(outcomes[s.key] for s in before))
+                if not stage_input.outputs:
                     break
-                stage_input, input_record = handoff, handoff.to_record()
             else:
-                stage_input, input_record = given, given.to_record()
-            # Step 2: Run the stage's steps at the same time.
-            results = await asyncio.gather(*(
-                self._run_step(run, index, step, stage_input, input_record, finished)
-                for step in stage))
+                stage_input = given
+            # Step 2: Run the stage's steps at the same time while the claim is kept renewed.
+            results = await self._run_stage(run, token, [
+                self._run_step(run, token, index, step, stage_input, ended,
+                               attempts_used.get(step.key, 0))
+                for step in stage])
             outcomes.update((outcome.key, outcome) for outcome in results)
-        # Step 3: Store the ending: done when every step worked, failed when the last stage
-        # produced nothing, otherwise partial.
+        # Step 3: Store the ending, only while still the owner: done when every step worked,
+        # failed when the last stage produced nothing, otherwise partial.
         last = [outcomes.get(step.key) for step in plan.stages[-1]]
-        if all(o is not None and o.is_done for o in outcomes.values()) and None not in last:
+        if None not in last and all(o.is_done for o in outcomes.values()):
             status = DONE
         elif not any(o is not None and o.is_done for o in last):
             status = FAILED
         else:
             status = PARTIAL
-        await self._store.finish_run(run.customer_code, run.run_id, status, self._clock())
+        if not await self._store.finish_run(run.customer_code, run.run_id, claimed_by=token,
+                                            status=status, finished_at=self._clock()):
+            raise ClaimLost(run.run_id)
         return self._result(plan, run.run_id, status, outcomes)
+
+    async def _run_stage(self, run: RunRecord, token: str, steps: list) -> list[StepOutcome]:
+        """The stage's outcomes; a lost claim cancels the stage and raises `ClaimLost`."""
+        stage = asyncio.ensure_future(asyncio.gather(*steps))
+        keeper = asyncio.ensure_future(self._keep_claim(run, token))
+        try:
+            await asyncio.wait({stage, keeper}, return_when=asyncio.FIRST_COMPLETED)
+            if not stage.done():
+                # the claim was lost: stop the stage, because its writes would be refused
+                stage.cancel()
+                keeper.result()
+            return stage.result()
+        finally:
+            for task in (stage, keeper):
+                task.cancel()
+            with contextlib.suppress(BaseException):
+                await asyncio.gather(stage, keeper, return_exceptions=True)
+
+    async def _keep_claim(self, run: RunRecord, token: str) -> None:
+        """Renew the claim on a timer until cancelled; raise `ClaimLost` once it is refused."""
+        while True:
+            await asyncio.sleep(self._renew_every)
+            if not await self._store.renew(run.customer_code, run.run_id, claimed_by=token,
+                                           now=self._clock()):
+                raise ClaimLost(run.run_id)
 
     async def _run_step(
         self,
         run: RunRecord,
+        token: str,
         stage: int,
         step: StepPlan,
         given: Any,
-        input_record: dict,
-        finished: dict[str, StepOutcome],
+        ended: dict[str, StepOutcome],
+        used: int,
     ) -> StepOutcome:
-        """The step's outcome: reused when it finished before, else run with one more try."""
-        if step.key in finished:
-            return finished[step.key]
+        """The step's outcome: reused when it ended before, else run within its attempt limit."""
+        if step.key in ended:
+            return ended[step.key]
         agent = self._agents[step.agent]
-        started = self._clock()
         record = StepRecord(run_id=run.run_id, customer_code=run.customer_code, key=step.key,
-                            stage=stage, agent=agent.name, status=RUNNING, input=input_record,
-                            started_at=started)
-        reason = ""
-        for attempt in range(1, self._read_retries + 2):
-            # Step 1: Record the attempt before it runs, so that a crash leaves the step
-            # visibly unfinished and resume runs it again.
-            await self._store.save_step(_with(record, attempts=attempt))
+                            stage=stage, agent=agent.name, status=RUNNING,
+                            input=given.to_record(), started_at=self._clock(), attempts=used)
+        failure = "interrupted"
+        # Step 1: Go on from the stored attempt count, because a restart must not give a
+        # step a fresh retry budget; an interrupted attempt counts as used.
+        for attempt in range(used + 1, self._attempt_limit + 1):
+            # Step 2: Record the attempt before it runs, so that a crash leaves it visibly
+            # unfinished and counted.
+            record = replace(record, attempts=attempt)
+            await self._save(record, token)
             try:
                 output = await self._runner.run(agent, given, customer_code=run.customer_code,
                                                 run_id=run.run_id)
-            except Exception as error:  # a cancelled task (process stopping) is not caught
-                reason = f"{type(error).__name__}: {error}"[:REASON_LIMIT]
+            except TimeoutError:
+                failure = "timeout"
                 continue
-            # Step 2: Accept only the declared type, otherwise the next stage would be handed
+            except Exception:  # a cancelled task (process stopping) is not caught
+                failure = "error"
+                # the error's text stays in the server log, never in the state or a report
+                logger.warning("workflow.step_failed run=%s step=%s attempt=%s",
+                               run.run_id, step.key, attempt, exc_info=True)
+                continue
+            # Step 3: Accept only the declared type, otherwise the next stage would be handed
             # a value it was never written for.
-            if not isinstance(output, agent.output_type):
-                reason = (f"returned {type(output).__name__}, "
-                          f"declared {agent.output_type.__name__}")
-                continue
-            await self._store.save_step(_with(record, attempts=attempt, status=DONE,
-                                              output=output.to_record(),
-                                              finished_at=self._clock()))
-            return StepOutcome(step.key, agent.name, DONE, output=output, attempts=attempt)
-        # Step 3: Record the failure with its reason and let the run go on without it.
-        attempts = self._read_retries + 1
-        await self._store.save_step(_with(record, attempts=attempts, status=FAILED,
-                                          reason=reason, finished_at=self._clock()))
-        return StepOutcome(step.key, agent.name, FAILED, reason=reason, attempts=attempts)
+            if isinstance(output, agent.output_type):
+                await self._save(replace(record, status=DONE, output=output.to_record(),
+                                         finished_at=self._clock()), token)
+                return StepOutcome(step.key, agent.name, DONE, output=output, attempts=attempt)
+            failure = "wrong_result"
+            logger.warning("workflow.step_wrong_result run=%s step=%s returned=%s want=%s",
+                           run.run_id, step.key, type(output).__name__,
+                           type_name(agent.output_type))
+        # Step 4: Record the failure with its code and let the run go on without the step.
+        await self._save(replace(record, status=FAILED, failure=failure,
+                                 finished_at=self._clock()), token)
+        return StepOutcome(step.key, agent.name, FAILED, failure=failure,
+                           attempts=record.attempts)
+
+    async def _save(self, step: StepRecord, token: str) -> None:
+        """Store the step while still the owner; otherwise stop with `ClaimLost`."""
+        if not await self._store.save_step(step, claimed_by=token):
+            raise ClaimLost(step.run_id)
+
+    async def _end_refused_run(self, run: RunRecord, token: str) -> None:
+        """End a running run whose access was withdrawn, if no live process still owns it."""
+        now = self._clock()
+        if await self._store.try_claim(run.customer_code, run.run_id, claimed_by=token,
+                                       now=now, stale_before=now - self._lease):
+            await self._store.finish_run(run.customer_code, run.run_id, claimed_by=token,
+                                         status=FAILED, finished_at=now)
+
+    def _ended(self, steps: Mapping[str, StepRecord]) -> dict[str, StepOutcome]:
+        """The stored steps that ended, done or failed, as outcomes to reuse."""
+        return {key: self._outcome_of(step) for key, step in steps.items()
+                if step.status in (DONE, FAILED)}
 
     def _outcome_of(self, step: StepRecord) -> StepOutcome:
         """A stored step as an outcome, its result rebuilt as the agent's declared type."""
         output = None
         if step.status == DONE and step.output is not None:
             output = self._agents[step.agent].output_type.from_record(step.output)
-        return StepOutcome(step.key, step.agent, step.status, output=output, reason=step.reason,
-                           attempts=step.attempts, was_reused=True)
+        return StepOutcome(step.key, step.agent, step.status, output=output,
+                           failure=step.failure, attempts=step.attempts, was_reused=True)
+
+    @staticmethod
+    def _refused(plan: WorkflowPlan, run_id: str) -> WorkflowResult:
+        """A refused resume: failed, with no step's data, every step missing for access."""
+        missing = tuple(Missing(step.key, "access_withdrawn")
+                        for stage in plan.stages for step in stage)
+        return WorkflowResult(run_id, FAILED, {}, None, missing)
 
     @staticmethod
     def _result(
-        plan: WorkflowPlan,
-        run_id: str,
-        status: str,
-        outcomes: Mapping[str, StepOutcome],
-        *,
-        absent: str = NOT_RUN,
+        plan: WorkflowPlan, run_id: str, status: str, outcomes: Mapping[str, StepOutcome]
     ) -> WorkflowResult:
-        """The run's result: the final step's output and every missing step with its reason."""
+        """The run's result: the final step's output and every missing step."""
         missing = tuple(
-            (step.key, _reason(outcomes.get(step.key), absent))
+            Missing(step.key, (outcomes[step.key].failure or "error")
+                    if step.key in outcomes else "not_run")
             for stage in plan.stages for step in stage
             if step.key not in outcomes or not outcomes[step.key].is_done)
         last = plan.stages[-1]
-        # a run stopped for withdrawn access hands nothing on, not even a final result it had
         final = outcomes.get(last[0].key) if len(last) == 1 else None
-        output = final.output if final is not None and final.is_done and absent == NOT_RUN else None
+        output = final.output if final is not None and final.is_done else None
         return WorkflowResult(run_id, status, dict(outcomes), output, missing)
 
 
-def _with(record: StepRecord, **changes: Any) -> StepRecord:
-    return replace(record, **changes)
-
-
-def _reason(outcome: StepOutcome | None, absent: str) -> str:
-    """Why a step has no result: its failure, or why it never ran."""
-    return absent if outcome is None else outcome.reason or ""
+def _handoff(item_type: type, outcomes: tuple[StepOutcome, ...]) -> Handoff:
+    """What the next stage is given from these outcomes: results, and the missing steps."""
+    done = [o for o in outcomes if o.is_done]
+    return Handoff(
+        item_type=item_type,
+        outputs=tuple(o.output for o in done),
+        received=tuple(o.key for o in done),
+        missing=tuple(Missing(o.key, o.failure or "error") for o in outcomes if not o.is_done),
+    )

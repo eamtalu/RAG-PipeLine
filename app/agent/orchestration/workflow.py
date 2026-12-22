@@ -7,7 +7,9 @@ its three moves and no others:
 - run one: a stage with one step (Ask today);
 - run in parallel: a stage with several steps (Stock, Deliveries and Handhelds in the weekly
   review);
-- hand off: a later stage (Review is handed the three sections).
+- hand off: a later stage (Review is handed the three sections). Its agents are declared to
+  take `Handoff[Section]`, which is what they receive: the sections that exist and the steps
+  that are missing (`handoff.py`).
 
 A plan is checked against the declared agents before anything runs (`check_plan`), so a wrong
 workflow fails in tests and at start-up, never half way through a person's report.
@@ -19,6 +21,7 @@ from dataclasses import dataclass
 from typing import Mapping, Protocol, runtime_checkable
 
 from app.agent.orchestration.agents import AgentSpec, RegistryError, check_declaration
+from app.agent.orchestration.handoff import Handoff, is_handoff_of, type_name
 
 
 class PlanError(ValueError):
@@ -77,16 +80,19 @@ def check_plan(plan: WorkflowPlan, agents: Mapping[str, AgentSpec]) -> None:
     for stage in plan.stages:
         for step in stage:
             _check_step_agent(plan, step, agents)
-    # Step 3: Check every hand-off is typed end to end, otherwise an agent would be given a
-    # value it was never written for.
+    # Step 3: Check every hand-off is typed end to end, as the agent will really receive it:
+    # the workflow input for the first stage, `Handoff[T]` of the stage before for the others.
     given, given_by = plan.input_type, "the workflow"
-    for stage in plan.stages:
+    for index, stage in enumerate(plan.stages):
         for step in stage:
             agent = agents[step.agent]
-            if agent.input_type is not given:
+            fits = (is_handoff_of(agent.input_type, given) if index
+                    else agent.input_type is given)
+            if not fits:
+                wanted = Handoff[given] if index else given
                 raise PlanError(
-                    f"{step.key} takes {agent.input_type.__name__}, but {given_by} hands on "
-                    f"{given.__name__}")
+                    f"{step.key} takes {type_name(agent.input_type)}, but {given_by} hands on "
+                    f"{type_name(wanted)}")
         outputs = {agents[step.agent].output_type for step in stage}
         if len(outputs) > 1:
             names = sorted(t.__name__ for t in outputs)

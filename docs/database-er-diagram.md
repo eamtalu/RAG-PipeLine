@@ -1623,10 +1623,11 @@ It holds no question text, no answer text and no tool result, which is what lets
 It holds no question text, no answer text and no figure; it records the data space, the company and the sites the run could read (`data_space`, `company`, `covered_sites`, `covers_every_site`), and reading back returns a subject only to a scope of the same space and company that holds every one of those sites today; rows go with the history retention (`TEAMS_HISTORY_RETENTION_DAYS`), a tenant purge and a person's deletion.
 `agent_pending_choices` holds the open clarification cards (chunk 386): one row per card shown when a follow-up fits two earlier subjects equally, with the question to continue, what was already decided about it and the view it was asked in.
 A button press claims a row exactly once (one UPDATE that matches only an open, unexpired card of the same person, conversation, site, company and data space); the next message of the conversation closes it; expired rows are deleted by the consumer's retention loop, and a tenant purge and a person's deletion remove them.
-`workflow_runs` and `workflow_steps` are the orchestrator's state (chunk 408, Gate 2 chunk H): one row per workflow run, such as a weekly review, and one per step of it, with the step's agent, stage, input, typed result, status, attempts and failure reason.
+`workflow_runs` and `workflow_steps` are the orchestrator's state (chunk 408, Gate 2 chunk H): one row per workflow run, such as a weekly review, and one per step of it, with the step's agent, stage, input, typed result, status, attempts and failure code.
 The orchestrator writes a step when it starts and again when it ends, so after a crash a resume reuses the steps that are `done` and runs only the others; a step never writes, so running one again repeats a read, never a change.
-`claimed_at` is when a process last showed it is working on the run; a resume takes over only a run untouched for ten minutes, in one UPDATE, so two processes never run it side by side.
-`reason` holds a failed step's error kind and message, never question or answer text; a tenant purge removes both tables' rows, and the consumer's retention sweep deletes runs (with their steps) that finished, or started without finishing, more than `AGENT_WORKFLOW_RETENTION_DAYS` ago (30, the owner's choice of 22 Dec 2026, like conversation history).
+A run is owned by one process: `claimed_by` is its claim token and `claimed_at` its last renewal (every few minutes while a stage runs); every write names the token, so a process that was taken over cannot overwrite the new owner, and a resume takes over only a run nobody renewed for ten minutes, in one UPDATE.
+A step's foreign key is (`customer_code`, `run_id`), so a step can only belong to a run of its own tenant.
+`failure` is an approved code (`timeout`, `error`, `wrong_result`, `interrupted`), never an exception's text; a tenant purge removes both tables' rows, and the consumer's retention sweep deletes runs (with their steps) that finished, or started without finishing, more than `AGENT_WORKFLOW_RETENTION_DAYS` ago (30, the owner's choice of 22 Dec 2026, like conversation history).
 
 ```mermaid
 erDiagram
@@ -2301,29 +2302,30 @@ erDiagram
 
     workflow_runs {
         uuid id PK
-        string run_id UK "the run's id; steps point at it"
+        string run_id UK "the run's id; also unique with customer_code, which steps point at"
         string customer_code "soft tenant key; indexed with started_at"
         string workflow "the plan's name, such as weekly_review"
         string parent_run_id "nullable; what started the run, such as a schedule firing"
         string status "running, done, partial or failed"
         jsonb input "the workflow's typed input as data, rebuilt on resume"
         datetime started_at
-        datetime claimed_at "last sign of a process working on it; resume takes a stale one"
+        datetime claimed_at "the owner's last renewal; resume takes over a stale run"
+        string claimed_by "the owning process's claim token; every write must name it"
         datetime finished_at "nullable"
     }
 
     workflow_steps {
         uuid id PK
-        string run_id FK "workflow_runs.run_id, CASCADE; unique with step_key"
-        string customer_code "soft tenant key; indexed with run_id"
+        string run_id FK "with customer_code to workflow_runs, CASCADE; unique with step_key"
+        string customer_code FK "the tenant; part of the foreign key to its run"
         string step_key "the step's key in the plan"
         int stage "0 for the first stage; later stages are handed its results"
         string agent "the declared agent that ran it"
         string status "running, done or failed"
         jsonb input "the workflow input, or which steps were handed on and which are missing"
         jsonb output "nullable; the typed result as data"
-        int attempts "1, or 2 when the step was tried again"
-        string reason "nullable; error kind and message, at most 200 characters"
+        int attempts "attempts started, interrupted ones included; at most 2 across restarts"
+        string failure "nullable; timeout, error, wrong_result or interrupted"
         datetime started_at
         datetime finished_at "nullable"
     }
@@ -2532,7 +2534,7 @@ No table or column changed.
 | `customers.customer_code` | `watch_not_now.customer_code` | CASCADE |
 | `notification_events.id` | `notification_deliveries.event_id` | CASCADE |
 | `customer_notification_channels.id` | `notification_deliveries.channel_id` | SET NULL |
-| `workflow_runs.run_id` | `workflow_steps.run_id` | CASCADE |
+| `workflow_runs.(customer_code, run_id)` | `workflow_steps.(customer_code, run_id)` | CASCADE |
 
 The nine `analytics_*` tables add **no rows to this table**. They have no enforced foreign keys of any kind, including to `jobs`, so nothing cascades on their behalf and a tenant purge must delete from each of them explicitly.
 

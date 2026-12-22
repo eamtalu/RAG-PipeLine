@@ -1,8 +1,13 @@
 """Workflow state: one record per run and one per step, kept so a stopped run can be resumed.
 
-The orchestrator writes a step's record when the step starts and again when it ends, with the
-typed result as plain data (`Recordable.to_record`). On resume the finished steps are read back
-and reused; only the others run again.
+The orchestrator writes a step's record when an attempt starts and again when it ends, with the
+typed result as plain data (`Recordable.to_record`). On resume the ended steps are read back:
+finished ones are reused, failed ones stay failed, and an interrupted one continues from its
+stored attempt count.
+
+A run is owned by one process at a time. The owner holds a claim token (`claimed_by`) and
+renews `claimed_at` while it works; every write names the token, and a write by a process that
+lost the claim is refused, so a slow process taken over by another can never overwrite it.
 
 `WorkflowStore` is the port the orchestrator uses. `InMemoryWorkflowStore` is the twin for
 tests. `RowWorkflowStore` puts the port over `WorkflowRows`, a store of plain dict rows: the
@@ -29,8 +34,10 @@ class RunRecord:
     input: dict
     status: str
     started_at: datetime
-    #: when a process last showed it is working on the run; resume takes over a stale claim
+    #: when the owning process last showed it is working on the run
     claimed_at: datetime
+    #: the owning process's claim token; only it may write the run's steps and ending
+    claimed_by: str
     #: what started the run, such as a schedule's firing; None when started by hand
     parent_run_id: str | None = None
     finished_at: datetime | None = None
@@ -47,42 +54,50 @@ class StepRecord:
     status: str
     input: dict
     started_at: datetime
+    #: attempts started so far, interrupted ones included; the retry limit counts these
     attempts: int = 1
     output: dict | None = None
-    #: why the step failed; the error's kind and message, never question or answer text
-    reason: str | None = None
+    #: an approved failure code (`handoff.FAILURE_MESSAGES`), never an exception's text
+    failure: str | None = None
     finished_at: datetime | None = None
+
+
+class ClaimLost(RuntimeError):
+    """This process no longer owns the run: another process took it over."""
 
 
 class WorkflowStore(Protocol):
     """Where workflow runs and their steps are kept."""
 
     async def create_run(self, run: RunRecord) -> None:
-        """Store a new run. (RunRecord run-1) -> stored ; the same run id again -> error"""
+        """Store a new run, owned by its `claimed_by`. (run-1) -> stored ; run-1 again -> error"""
 
-    async def save_step(self, step: StepRecord) -> None:
-        """Store the step, replacing its earlier record, and mark the run as being worked on.
+    async def save_step(self, step: StepRecord, *, claimed_by: str) -> bool:
+        """Store the step over its earlier record if this token owns the run; False if not.
 
-        (stock running, attempt 1) then (stock done) -> one record for stock, done
+        (stock done, owner's token) -> True and the run's claim is renewed ;
+        (a token that lost the claim) -> False and nothing is written
         """
 
-    async def finish_run(
-        self, customer_code: str, run_id: str, status: str, finished_at: datetime
-    ) -> None:
-        """Record how the run ended. (tenant, run-1, partial, 07:04) -> run-1 partial"""
+    async def renew(self, customer_code: str, run_id: str, *, claimed_by: str,
+                    now: datetime) -> bool:
+        """Show the owner is still working. (owner, 07:05) -> True ; (lost claim) -> False"""
+
+    async def finish_run(self, customer_code: str, run_id: str, *, claimed_by: str,
+                         status: str, finished_at: datetime) -> bool:
+        """Record how the run ended if this token owns it. (owner, partial) -> True ; else False"""
 
     async def load(
         self, customer_code: str, run_id: str
     ) -> tuple[RunRecord, dict[str, StepRecord]] | None:
         """The run and its steps by key. (tenant, run-1) -> (run, {stock: ...}) ; else None"""
 
-    async def try_claim(
-        self, customer_code: str, run_id: str, *, now: datetime, stale_before: datetime
-    ) -> bool:
-        """Take over a running run nobody has touched since `stale_before`, once.
+    async def try_claim(self, customer_code: str, run_id: str, *, claimed_by: str,
+                        now: datetime, stale_before: datetime) -> bool:
+        """Take over a running run nobody has renewed since `stale_before`, once.
 
-        (run last touched 06:00, stale_before 06:50) -> True, then False for a second process ;
-        (run touched 06:58) -> False ; (finished run) -> False
+        (run renewed 06:00, stale_before 06:50) -> True, then False for a second process ;
+        (run renewed 06:58) -> False ; (finished run) -> False
         """
 
 
@@ -93,6 +108,10 @@ class InMemoryWorkflowStore:
         self._runs: dict[tuple[str, str], RunRecord] = {}
         self._steps: dict[tuple[str, str], dict[str, StepRecord]] = {}
 
+    def _owns(self, customer_code: str, run_id: str, claimed_by: str) -> bool:
+        run = self._runs.get((customer_code, run_id))
+        return run is not None and run.status == RUNNING and run.claimed_by == claimed_by
+
     async def create_run(self, run: RunRecord) -> None:
         key = (run.customer_code, run.run_id)
         if key in self._runs:
@@ -100,16 +119,29 @@ class InMemoryWorkflowStore:
         self._runs[key] = run
         self._steps[key] = {}
 
-    async def save_step(self, step: StepRecord) -> None:
+    async def save_step(self, step: StepRecord, *, claimed_by: str) -> bool:
+        if not self._owns(step.customer_code, step.run_id, claimed_by):
+            return False
         key = (step.customer_code, step.run_id)
         self._steps[key][step.key] = step
         self._runs[key] = replace(self._runs[key], claimed_at=step.finished_at or step.started_at)
+        return True
 
-    async def finish_run(
-        self, customer_code: str, run_id: str, status: str, finished_at: datetime
-    ) -> None:
+    async def renew(self, customer_code: str, run_id: str, *, claimed_by: str,
+                    now: datetime) -> bool:
+        if not self._owns(customer_code, run_id, claimed_by):
+            return False
+        self._runs[(customer_code, run_id)] = replace(self._runs[(customer_code, run_id)],
+                                                      claimed_at=now)
+        return True
+
+    async def finish_run(self, customer_code: str, run_id: str, *, claimed_by: str,
+                         status: str, finished_at: datetime) -> bool:
+        if not self._owns(customer_code, run_id, claimed_by):
+            return False
         key = (customer_code, run_id)
         self._runs[key] = replace(self._runs[key], status=status, finished_at=finished_at)
+        return True
 
     async def load(
         self, customer_code: str, run_id: str
@@ -119,13 +151,12 @@ class InMemoryWorkflowStore:
             return None
         return self._runs[key], dict(self._steps[key])
 
-    async def try_claim(
-        self, customer_code: str, run_id: str, *, now: datetime, stale_before: datetime
-    ) -> bool:
+    async def try_claim(self, customer_code: str, run_id: str, *, claimed_by: str,
+                        now: datetime, stale_before: datetime) -> bool:
         run = self._runs.get((customer_code, run_id))
         if run is None or run.status != RUNNING or run.claimed_at >= stale_before:
             return False
-        self._runs[(customer_code, run_id)] = replace(run, claimed_at=now)
+        self._runs[(customer_code, run_id)] = replace(run, claimed_at=now, claimed_by=claimed_by)
         return True
 
 
@@ -134,17 +165,18 @@ class WorkflowRows(Protocol):
 
     async def create_run(self, run: Mapping) -> None: ...
 
-    async def save_step(self, step: Mapping) -> None: ...
+    async def save_step(self, step: Mapping, *, claimed_by: str) -> bool: ...
 
-    async def finish_run(
-        self, customer_code: str, run_id: str, status: str, finished_at: datetime
-    ) -> None: ...
+    async def renew(self, customer_code: str, run_id: str, *, claimed_by: str,
+                    now: datetime) -> bool: ...
+
+    async def finish_run(self, customer_code: str, run_id: str, *, claimed_by: str,
+                         status: str, finished_at: datetime) -> bool: ...
 
     async def load(self, customer_code: str, run_id: str) -> tuple[dict, list[dict]] | None: ...
 
-    async def try_claim(
-        self, customer_code: str, run_id: str, *, now: datetime, stale_before: datetime
-    ) -> bool: ...
+    async def try_claim(self, customer_code: str, run_id: str, *, claimed_by: str,
+                        now: datetime, stale_before: datetime) -> bool: ...
 
 
 class RowWorkflowStore:
@@ -156,13 +188,17 @@ class RowWorkflowStore:
     async def create_run(self, run: RunRecord) -> None:
         await self._rows.create_run(asdict(run))
 
-    async def save_step(self, step: StepRecord) -> None:
-        await self._rows.save_step(asdict(step))
+    async def save_step(self, step: StepRecord, *, claimed_by: str) -> bool:
+        return await self._rows.save_step(asdict(step), claimed_by=claimed_by)
 
-    async def finish_run(
-        self, customer_code: str, run_id: str, status: str, finished_at: datetime
-    ) -> None:
-        await self._rows.finish_run(customer_code, run_id, status, finished_at)
+    async def renew(self, customer_code: str, run_id: str, *, claimed_by: str,
+                    now: datetime) -> bool:
+        return await self._rows.renew(customer_code, run_id, claimed_by=claimed_by, now=now)
+
+    async def finish_run(self, customer_code: str, run_id: str, *, claimed_by: str,
+                         status: str, finished_at: datetime) -> bool:
+        return await self._rows.finish_run(customer_code, run_id, claimed_by=claimed_by,
+                                           status=status, finished_at=finished_at)
 
     async def load(
         self, customer_code: str, run_id: str
@@ -173,8 +209,7 @@ class RowWorkflowStore:
         run, steps = loaded
         return RunRecord(**run), {step["key"]: StepRecord(**step) for step in steps}
 
-    async def try_claim(
-        self, customer_code: str, run_id: str, *, now: datetime, stale_before: datetime
-    ) -> bool:
-        return await self._rows.try_claim(customer_code, run_id, now=now,
-                                          stale_before=stale_before)
+    async def try_claim(self, customer_code: str, run_id: str, *, claimed_by: str,
+                        now: datetime, stale_before: datetime) -> bool:
+        return await self._rows.try_claim(customer_code, run_id, claimed_by=claimed_by,
+                                          now=now, stale_before=stale_before)

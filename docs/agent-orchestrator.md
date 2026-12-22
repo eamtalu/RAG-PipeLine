@@ -1,7 +1,7 @@
 # The orchestrator: workflows, their state, resume and partial reports
 
-Gate 2 chunk H (chunk 408).
-Code: `app/agent/orchestration/workflow.py`, `orchestrator.py`, `workflow_state.py`, and the Postgres rows `app/services/agent_workflows/store.py` (plain rows, so it imports nothing from the agent package).
+Gate 2 chunk H (chunk 408), with the changes from its review of 22 Dec 2026.
+Code: `app/agent/orchestration/workflow.py`, `handoff.py`, `orchestrator.py`, `workflow_state.py`, and the Postgres rows `app/services/agent_workflows/store.py` (plain rows, so it imports nothing from the agent package).
 
 ## What it is for
 
@@ -14,7 +14,7 @@ No model decides what runs next.
 
 A `WorkflowPlan` has a name, the type it starts from, and stages.
 The steps of one stage run at the same time.
-Every step of a later stage is handed the typed results of the stage before it.
+Every step of a later stage is handed a `Handoff` of the stage before: the typed results that exist and the steps that are missing.
 
 That gives three moves and no others:
 
@@ -23,7 +23,7 @@ That gives three moves and no others:
 - Run in parallel: a stage with several steps.
   Example: on Monday at 07:00 the weekly review starts Stock, Deliveries and Handhelds together, each reading the week of 21 Dec.
 - Hand off: a later stage.
-  Example: Review is handed the three sections and writes the brief.
+  Example: Review is declared to take `Handoff[Section]` and is given exactly that: the three sections, or two of them and "handhelds: timeout".
 
 ## A plan is checked before anything runs
 
@@ -31,53 +31,83 @@ That gives three moves and no others:
 
 - A step whose agent writes is refused.
   Example: a step running an agent with the `actions` group fails at start-up; a change is proposed as a typed action for approval instead (chunk K).
-- A hand-off between types that do not match is refused.
-  Example: Review takes a section; putting Review first, where it would be handed the week, fails with "review takes Section, but the workflow hands on Week".
+- A hand-off that does not match what the agent will really receive is refused.
+  Example: Review declared to take a bare `Section` in the second stage fails with "takes Section, but stage ['stock'] hands on Handoff[Section]", because a later stage is always given the envelope.
+  Example: Review put first, where it would be handed the week, fails with "review takes Handoff[Section], but the workflow hands on Week".
 - An undeclared agent, a repeated step key, an empty stage, or a result type the state cannot store (no `to_record` and `from_record`) is refused.
 - The registry's own rules for a declaration (tier, added checks, groups) apply to every step's agent.
 
-## Every step is recorded
+## Every attempt is recorded
 
 The run is stored in `workflow_runs` when it starts.
-Each step is stored in `workflow_steps` when an attempt starts and again when it ends, with its input, its typed result as JSON, its status, its attempts and, when it failed, the reason.
-The reason is the error's kind and message, at most 200 characters, never question or answer text.
+Each step is stored in `workflow_steps` when an attempt starts and again when it ends, with its input, its typed result as JSON, its status, its attempts and, when it failed, its failure code.
+A step's foreign key is (`customer_code`, `run_id`), so it can only belong to a run of its own tenant, and every write names the tenant.
 
 ## A failed step is tried once more, then the run goes on without it
 
 - Example: the Stock step times out once on a slow database, works on the second try, and is stored done with two attempts.
-- Example: the handheld feed is down; Handhelds fails twice, the run goes on, and Review is handed the two sections it has plus "handhelds is missing: TimeoutError: handheld feed unreachable".
+- Example: the handheld feed is down; Handhelds fails twice, the run goes on, and Review is handed the two sections it has plus "handhelds: timeout".
   The run ends `partial`, and the report can say the section is not available this week, rather than reading silence as "no handheld went offline".
 
 A result of the wrong type counts as a failed attempt, so a later stage is never handed something it was not written for.
 When every step of a stage fails, the later stages do not run and the run ends `failed`.
 
+## Failure codes, never error text
+
+A missing step is named with one of a fixed set of codes, each with a message a report may show (`handoff.FAILURE_MESSAGES`):
+
+| Code | Message |
+| --- | --- |
+| `timeout` | the source did not answer in time |
+| `error` | the step could not be completed |
+| `wrong_result` | the step returned a result of the wrong kind |
+| `interrupted` | the step was interrupted and its retries are used up |
+| `not_run` | not run: the stage before it had nothing to hand on |
+| `access_withdrawn` | not run: access to the run was withdrawn |
+
+An exception's text can carry data, such as a query with a customer's name in it.
+It goes to the server log (`workflow.step_failed`) and never into the workflow state, the hand-off or a report.
+
+## One owner at a time
+
+The process running a run owns it by a claim token (`claimed_by`) and renews `claimed_at` every few minutes while a stage runs, as well as at every saved step.
+Every write names the token: a step, a renewal, the run's ending.
+A write from a process that no longer owns the run is refused, and that process stops with `ClaimLost`.
+
+- Example: Review takes half an hour on a slow model.
+  Its process keeps renewing, so a second process that looks at the run finds it fresh and leaves it alone.
+- Example: a process stalls for an hour and another takes the run over.
+  When the stalled process wakes and tries to save Review's late answer, the write is refused and the new owner's work stands.
+
 ## Resume after a crash
 
-A step is written as running before it starts, so a crash leaves it visibly unfinished.
-`resume` reads the run back in the same tenant only, reuses every step that is done, and runs only the rest.
+A step is written as running before an attempt starts, so a crash leaves it visibly unfinished and counted.
+`resume` reads the run back in the same tenant only.
+
+1. It asks `may_resume` whether the run may still be seen and go on, before it returns or reuses anything (plan C2).
+   A refusal returns `failed` with no step data at all, and a running run is ended `failed`.
+2. A run that has ended is given back as stored, and nothing runs again.
+3. A running run is taken over only when nobody renewed it for ten minutes, in one UPDATE, and its state is read again after the takeover.
+4. Finished steps are reused, failed steps stay failed, and an interrupted step continues from its stored attempt count.
 
 - Example: the server restarts while Review is running.
-  An hour later the run is resumed: Stock, Deliveries and Handhelds are reused from the stored state and only Review runs.
-- Example: a second process tries to resume the same run two minutes after the first one last saved a step.
-  It gets nothing to do, because a run is taken over only when nobody has touched it for ten minutes, and the takeover is one UPDATE that only one process can win.
-
-Before anything is reused or run, resume asks `may_resume` whether the run may still go on (plan C2: access is checked again on resume).
-The finished sections were read under the scope the run had before it stopped, so they are not handed on unchecked.
-
+  An hour later the run is resumed: Stock, Deliveries and Handhelds are reused and only Review runs, as its second attempt.
 - Example: Dave started a weekly review for Brighton, the server crashed, and his Brighton access was removed the same morning.
-  On resume the check refuses, the run ends `failed`, nothing runs, and the stored Stock section is not handed to Review; the result says "not run: access to the run was withdrawn".
+  On resume the check refuses; nothing runs, and neither the stored sections nor the earlier brief are returned.
+- Example: Stock failed once, then the process died during its second attempt.
+  On resume Stock is not run a third time; it is missing with `interrupted`, and the run ends `partial`.
 
 Steps never write, so running an unfinished step again can repeat a read, never a change.
 Writes come with chunk K, through an intent row with an idempotency key, never through a step.
-A finished run that is resumed gives back its stored result and runs nothing.
-
-## What it leaves to later chunks
-
-- The step runner over `GroundedAgent`, the workers and their typed facts, and per-agent budgets: chunk J.
-- What `may_resume` checks for a scheduled review (the person who owns the schedule still holds the scope it was frozen with) comes with the scheduler in chunk L; the runner also checks access at each agent call and tool call (chunk J), and delivery checks it again (chunk L).
 
 ## How long runs are kept
 
 Runs and their steps are kept 30 days, like conversation history (owner, 22 Dec 2026; `AGENT_WORKFLOW_RETENTION_DAYS`).
 The consumer's retention sweep deletes, in batches, runs that finished more than 30 days ago and runs that started more than 30 days ago without finishing; their steps go by the foreign key's cascade.
 A tenant purge removes them at once.
+
+## What it leaves to later chunks
+
+- The step runner over `GroundedAgent`, the workers and their typed facts, and per-agent budgets: chunk J.
+- What `may_resume` checks for a scheduled review (the person who owns the schedule still holds the scope it was frozen with): chunk L, with the scheduler.
+  The runner also checks access at each agent call and tool call (chunk J), and delivery checks it again (chunk L).
