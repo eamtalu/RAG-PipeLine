@@ -1,5 +1,6 @@
-# The backend's CI: the whole test suite on every push and pull request, against a fresh
-# pgvector Postgres, with the same Python and test tools as the developer's .venv.
+# The backend's CI: the whole test suite on every push and pull request, split across four jobs
+# with a fresh pgvector Postgres each, plus a fast check of the touched tests on pull requests;
+# the same Python and test tools as the developer's .venv.
 # docs/ci-and-golden-questions.md explains the jobs.
 
 name: tests
@@ -23,10 +24,21 @@ env:
   PYTHONPATH: ${{ github.workspace }}
 
 jobs:
-  tests:
+  # The whole suite, split by test file across four jobs (tests/ci_shards.py), each with its own
+  # Postgres, so the tests of one job never meet another job's rows. Every test still runs on
+  # every push; the split only makes it about three times faster (chunk 409).
+  suite:
     if: github.event_name != 'schedule'
+    name: suite ${{ matrix.shard }}/4
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      CI_SHARDS: "4"
+      CI_SHARD: ${{ matrix.shard }}
     services:
       postgres:
         image: pgvector/pgvector:pg17
@@ -54,8 +66,67 @@ jobs:
         run: pip install -r requirements.txt -r requirements-dev.txt
       - name: Apply the migrations
         run: alembic upgrade head
-      - name: Run the suite
+      - name: Run this shard of the suite
         run: pytest -q -p no:cacheprovider
+
+  # One check named "tests", as before: it passes only when every shard passed.
+  tests:
+    if: always() && github.event_name != 'schedule'
+    needs: suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every shard passed
+        run: test "${{ needs.suite.result }}" = "success"
+
+  # A fast signal on every pull-request push (chunk 409): only the tests that import the changed
+  # code, and the migration round trip when a migration or a model changed
+  # (scripts/ci_fast_tests.py). It does not replace the full suite above.
+  fast-check:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: rag
+          POSTGRES_PASSWORD: rag
+          POSTGRES_DB: rag
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U rag -d rag"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+      - name: Install the app and the test tools
+        run: pip install -r requirements.txt -r requirements-dev.txt
+      - name: Pick the tests the change touches
+        id: pick
+        run: >-
+          git diff --name-only "origin/${{ github.base_ref }}...HEAD"
+          | python scripts/ci_fast_tests.py
+      - name: Apply the migrations
+        run: alembic upgrade head
+      - name: Check the newest migration goes down and up again
+        if: steps.pick.outputs.migration == 'true'
+        run: alembic downgrade -1 && alembic upgrade head
+      - name: Run the picked tests
+        if: steps.pick.outputs.tests != ''
+        env:
+          FAST_TESTS: ${{ steps.pick.outputs.tests }}
+        run: pytest -q -p no:cacheprovider $FAST_TESTS
 
   # The golden questions against the real model (docs/ci-and-golden-questions.md). Needs the
   # repository secrets BEDROCK_AWS_ACCESS_KEY_ID and BEDROCK_AWS_SECRET_ACCESS_KEY and the variable
