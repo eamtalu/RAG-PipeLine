@@ -93,8 +93,10 @@ async def test_the_tool_returns_the_figure_with_its_source_versions_window_and_e
     assert out["metric"] == {"key": KEY, "name": "Fill rate 413", "version": 1, "unit": "share"}
     assert out["value"] == pytest.approx(0.9)
     assert out["site"] == "BRI"
-    assert out["source"] == {"key": "wms_413", "mapping_version": 1,
-                             "rule": "precedence 1 of 1 covering mappings"}
+    assert out["source"].items() >= {"key": "wms_413", "mapping_version": 1,
+                                     "rule": "precedence 1 of 1 covering mappings",
+                                     "adapter": "report_builder:fill_rate",
+                                     "adapter_version": "fill_rate.1"}.items()
     assert out["evidence"]["units_expected"] == "20" and out["evidence"]["pick_lines"] == 2
     assert out["is_complete"] is True
     assert out["window"]["from"] == str(DAY) and out["window"]["to"] == str(DAY)

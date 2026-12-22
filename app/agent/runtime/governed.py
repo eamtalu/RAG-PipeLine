@@ -11,6 +11,7 @@ site, window, source and versions; a refusal is written as the refusal, whatever
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from typing import Sequence
 
 from app.agent.orchestration.run_plan import METRICS_TOOL
@@ -26,6 +27,7 @@ REASONS = {
     "closed_scope": "nothing can be read in this scope",
     "bad_window": "the period must be whole days, at most 92",
     "source_unavailable": "its source cannot answer right now",
+    "source_no_history": "its source has no history for that period",
     "ambiguous_precedence": "two sources claim it equally, which needs fixing by a data owner",
 }
 
@@ -83,7 +85,26 @@ def _result(call: dict) -> tuple[bool, str]:
     note = "" if out.get("is_complete", True) else "; some lines had no expected quantity"
     return True, (f"{metric['name']} at {out['site']}, {period}: "
                   f"{_value(out['value'], metric['unit'])} (source {source['key']}, "
-                  f"mapping v{source['mapping_version']}, metric v{metric['version']}{note})")
+                  f"mapping v{source['mapping_version']}, metric v{metric['version']}"
+                  f"{_read_by(source)}{note})")
+
+
+def _read_by(source: dict) -> str:
+    """The adapter and the data's time, when the result names them (chunk 414).
+
+    >>> _read_by({"adapter": "partner:lines", "adapter_version": "lines.1",
+    ...           "fresh_at": "2026-12-22T06:00:00+00:00"})
+    ', read by partner:lines lines.1, data as of 2026-12-22 06:00 UTC'
+    >>> _read_by({})
+    ''
+    """
+    text = ""
+    if source.get("adapter"):
+        text += f", read by {source['adapter']} {source.get('adapter_version', '')}".rstrip()
+    if source.get("fresh_at"):
+        at = datetime.fromisoformat(source["fresh_at"]).astimezone(timezone.utc)
+        text += f", data as of {at:%Y-%m-%d %H:%M} UTC"
+    return text
 
 
 def _period(args: dict) -> str:

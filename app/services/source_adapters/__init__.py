@@ -3,63 +3,43 @@
 The business dictionary names an adapter on each source (`dictionary_sources.adapter`); the
 metrics tool runs the one the resolver chose. An adapter knows how to reach its source and how to
 check and normalise what comes back; it never decides which source serves a question (plan C10).
-Chunk 413 brings the fixed-rule builder adapter; chunk N adds the full connector boundary.
+
+Every adapter is run through one gate, `run_spec` (chunk 414): its time limit, the contract check
+of its canonical fields, coverage of the window and freshness. A read that fails any of them is
+`AdapterUnavailable` with a stable reason, never a number. The adapters this build has:
+
+- `report_builder:fill_rate` (`builder.py`): the WMS fill-rate builder;
+- `vendor_api:pick_lines` (`vendor_api.py`): a read-only vendor API of pick-line events;
+- approved database queries are built with `database.spec_of` and listed here when reviewed.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime
-from typing import Awaitable, Callable
+import asyncio
+from datetime import datetime, timezone
+from typing import Callable
 
-from app.services.report_builders import fill_rate
+from app.services.source_adapters import builder, vendor_api
+from app.services.source_adapters.contract import (
+    AdapterResult,
+    AdapterSpec,
+    AdapterUnavailable,
+    Places,
+    SourceRequest,
+)
 
+__all__ = ["ADAPTERS", "ADAPTER_KINDS", "ADAPTER_OUTPUTS", "AdapterResult",
+           "AdapterUnavailable", "run", "run_spec", "supplies"]
 
-class AdapterUnavailable(RuntimeError):
-    """The source cannot answer now (contract check failed, refused, timed out): no number."""
-
-
-@dataclass(frozen=True)
-class AdapterResult:
-    """One source's facts for a window, in the builder's canonical fields."""
-
-    record: dict
-    is_complete: bool
-
-
-Places = tuple[tuple[str | None, str], ...]
-Adapter = Callable[..., Awaitable[AdapterResult]]
-
-
-async def _fill_rate_builder(customer_code: str, site: str, places: Places, start: datetime,
-                             end: datetime, *, session_factory: Callable) -> AdapterResult:
-    """The WMS fill-rate builder as an adapter, read by the scope's (company, warehouse) pairs.
-
-    (tmp-live, BRI, ((701, BRI),), 21 Dec) -> fill 0.9 of company 701's Brighton lines only
-    """
-    try:
-        report = await fill_rate.build(customer_code, start=start, end=end, site_id=site,
-                                       places=places, session_factory=session_factory)
-    except fill_rate.settle_reads.ReadProblem as problem:
-        raise AdapterUnavailable(str(problem)) from None
-    except fill_rate.settle_reads.UnknownSettlement as missing:
-        raise AdapterUnavailable(str(missing)) from None
-    return AdapterResult(record=report.to_record(), is_complete=report.is_complete)
-
-
-ADAPTERS: dict[str, Adapter] = {
-    "report_builder:fill_rate": _fill_rate_builder,
-}
+ADAPTERS: dict[str, AdapterSpec] = {spec.name: spec for spec in (builder.FILL_RATE,
+                                                                 vendor_api.SPEC)}
 #: the kinds of source each adapter may back, so a source labelled "api" can never read the WMS
 #: and present it as the vendor's (second review of step M)
-ADAPTER_KINDS: dict[str, tuple[str, ...]] = {
-    "report_builder:fill_rate": ("builder", "database"),
-}
+ADAPTER_KINDS: dict[str, tuple[str, ...]] = {name: spec.kinds for name, spec in ADAPTERS.items()}
 #: the canonical outputs each adapter supplies; a mapping is published only to an adapter that
 #: supplies its metric's output (review of step M)
 ADAPTER_OUTPUTS: dict[str, tuple[str, ...]] = {
-    "report_builder:fill_rate": ("fill_rate", "lines_in_full_rate", "units_short", "short_lines"),
-}
+    name: spec.outputs for name, spec in ADAPTERS.items()}
 
 
 def supplies(adapter: str, output: str) -> bool:
@@ -72,10 +52,45 @@ def supplies(adapter: str, output: str) -> bool:
 
 
 async def run(adapter: str, customer_code: str, site: str, places: Places, start: datetime,
-              end: datetime, *, session_factory: Callable) -> AdapterResult:
-    """Run the named adapter through the caller's sessions (the person's scoped reader); an
-    adapter the code does not have is unavailable, never guessed."""
-    runner = ADAPTERS.get(adapter)
-    if runner is None:
-        raise AdapterUnavailable(f"no adapter {adapter!r} in this build")
-    return await runner(customer_code, site, places, start, end, session_factory=session_factory)
+              end: datetime, *, session_factory: Callable,
+              now: datetime | None = None) -> AdapterResult:
+    """Run the named adapter through the gate, with the caller's sessions (the person's scoped
+    reader); an adapter the code does not have is unavailable, never guessed."""
+    spec = ADAPTERS.get(adapter)
+    if spec is None:
+        raise AdapterUnavailable("no_adapter", f"no adapter {adapter!r} in this build")
+    request = SourceRequest(customer_code=customer_code, site=site, places=places, start=start,
+                            end=end, now=now or datetime.now(timezone.utc),
+                            session_factory=session_factory)
+    return await run_spec(spec, request)
+
+
+async def run_spec(spec: AdapterSpec, request: SourceRequest) -> AdapterResult:
+    """One adapter's read that passed the gate, or AdapterUnavailable with its reason.
+
+    (a read within its time, contract, coverage and freshness) -> its facts and version ;
+    (a share of 1.3) -> contract_broken ; (data 2 days old, 6 hours allowed) -> stale
+    """
+    # Step 1: Bound the read's time, so that a slow source cannot hold the question open.
+    try:
+        facts = await asyncio.wait_for(spec.fetch(request), spec.limits.timeout_seconds)
+    except TimeoutError:
+        raise AdapterUnavailable(
+            "timed_out", f"{spec.name} gave no answer in {spec.limits.timeout_seconds:g} s"
+        ) from None
+    # Step 2: Check the canonical fields, because a changed schema or response must block the
+    # mapping rather than give a wrong number.
+    spec.contract.check(facts.record)
+    # Step 3: Refuse a window the source holds no history for, because a current status does
+    # not establish yesterday's history.
+    reached = min(request.end, request.now)
+    if (facts.covered_from and facts.covered_from > request.start) or (
+            facts.covered_to and facts.covered_to < reached):
+        raise AdapterUnavailable("no_history", f"{spec.name} does not cover the whole window")
+    # Step 4: Refuse stale data rather than give it as current.
+    limit = spec.limits.max_staleness
+    if limit is not None and (facts.fresh_at is None or request.now - facts.fresh_at > limit):
+        raise AdapterUnavailable("stale", f"{spec.name} data is older than {limit}")
+    return AdapterResult(record=facts.record, is_complete=facts.is_complete, adapter=spec.name,
+                         adapter_version=spec.version, fresh_at=facts.fresh_at,
+                         covered_from=facts.covered_from, covered_to=facts.covered_to)

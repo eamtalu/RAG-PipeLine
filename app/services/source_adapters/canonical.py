@@ -1,0 +1,42 @@
+"""The canonical fill-rate facts every fill-rate source must return (plan C10, chunk 414).
+
+The WMS builder, an approved database query and a vendor API all return the same record
+(`FillRateReport.to_record`), so the metric's definition and formula never change with the
+source. The contract is checked on every read: a field missing, a wrong type or unit, or counts
+that do not add up make the source unavailable, never a number.
+"""
+
+from __future__ import annotations
+
+from app.services.source_adapters.contract import FactContract, FieldRule
+
+
+def _lines_add_up(record: dict) -> str | None:
+    """Why the line counts disagree, or None.
+
+    >>> _lines_add_up({"pick_lines": 3, "lines_in_full": 1, "short_lines": 1, "lines_unknown": 1})
+    >>> _lines_add_up({"pick_lines": 2, "lines_in_full": 1, "short_lines": 5, "lines_unknown": 0})
+    'short, in-full and unknown lines do not add up to the pick lines'
+    """
+    parts = record["lines_in_full"] + record["short_lines"] + record["lines_unknown"]
+    if parts != record["pick_lines"]:
+        return "short, in-full and unknown lines do not add up to the pick lines"
+    return None
+
+
+FILL_RATE_CONTRACT = FactContract(
+    fields={
+        "fill_rate": FieldRule("rate", is_nullable=True),
+        "lines_in_full_rate": FieldRule("rate", is_nullable=True),
+        "pick_lines": FieldRule("count"),
+        "lines_in_full": FieldRule("count"),
+        "lines_unknown": FieldRule("count"),
+        "short_lines": FieldRule("count"),
+        "units_expected": FieldRule("quantity"),
+        "units_short": FieldRule("quantity"),
+        "units_over": FieldRule("quantity"),
+    },
+    consistency=_lines_add_up,
+)
+#: the fill-rate figures a fill-rate source supplies
+FILL_RATE_OUTPUTS = ("fill_rate", "lines_in_full_rate", "units_short", "short_lines")

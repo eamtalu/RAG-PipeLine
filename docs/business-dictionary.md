@@ -162,3 +162,35 @@ The migrations of step M were changed in place while no server had run them; an 
 Known limit: the web chat endpoints do not fill the glossary yet; only the Teams channel does.
 
 Nothing in chunk 411 changes what anyone sees: no tool, page or answer reads the dictionary yet.
+
+## Chunk 414 (Gate 2 step N): the source connector boundary
+
+An adapter reaches one source and returns its facts in canonical fields; it never decides which source serves a question.
+The code is in `app/services/source_adapters/`.
+
+- `contract.py` holds the types: what an adapter is asked (`SourceRequest`: the trusted tenant, site, places and a validated window), what it returns (`SourceFacts`: canonical fields, freshness and the period it covers), its limits (`SourceLimits`: time, pages, rows, staleness) and its field contract (`FactContract`).
+- `run_spec` in `__init__.py` is the one gate every adapter passes, in this order: the time limit, the contract check, coverage of the window, then freshness.
+  A read that fails any of them is `AdapterUnavailable` with a stable reason (`timed_out`, `contract_broken`, `no_history`, `stale`, `partial`, `no_vendor_account`, `refused`, `no_adapter`), never a number.
+- `canonical.py` holds the fill-rate contract every fill-rate source must keep: the rates are shares from 0 to 1 or none, the counts are whole and add up (short, in-full and unknown lines make the pick lines), and the quantities are not negative.
+- `report_from_lines` in `app/services/report_builders/fill_rate.py` applies the builder's one formula to canonical pick lines, so another source supplies lines, never its own arithmetic.
+
+The three adapter kinds:
+
+- `report_builder:fill_rate` (`builder.py`): the WMS builder, backing a builder or database source.
+- `database.spec_of(ApprovedQuery)` (`database.py`): a reviewed query with fixed SQL that takes only the trusted tenant, warehouses and window, read in one read-only snapshot through the person's scoped reader, fetching one row over its limit so a cut read is refused as partial.
+  No approved query is listed in this build; one is added by review, with its own name and version.
+- `vendor_api:pick_lines` (`vendor_api.py`): a read-only vendor API of pick-line events, backing an `api` source only.
+  The endpoint, the vendor account and the vendor's site code come from trusted context (`connection_for`), never from a model.
+  Pages are followed to the end; a read past 20 pages or 20,000 records is partial.
+  Every record is checked (fields, a known status, numeric quantities, the account's site, a time with a zone inside the window) and one record per line id is kept; two different versions of one record refuse the read.
+  The response's `as_of` is its freshness (at most 6 hours old) and `history_from` the start of the history it holds.
+  No vendor connection is configured, so the adapter answers "no vendor account" until a reviewed connection with credentials from the server's secret store is added.
+
+Examples:
+
+- The owner publishes a vendor mapping for fill rate at Brighton with precedence 0, before the WMS's 1.
+  "What was fill rate at Brighton on 18 September?" is answered from the vendor's pick lines by the same tool, formula and metric version, and the answer says "read by vendor_api:pick_lines pick_lines.1, data as of ..."; nothing in the classifier, the agent registry or the orchestrator changed.
+- The vendor's data was last updated at 23:50 on 21 December, so a question about the whole of 21 December is refused: "its source has no history for that period".
+  There is no silent fallback to the WMS mapping; only the published precedence chooses a source.
+
+Every figure records what it rests on (C6): the metric version, the mapping version, the adapter and its version, and the time of the data.

@@ -204,3 +204,17 @@ def test_review9_the_metric_nudge_names_the_missing_tool():
     from app.agent.runtime.grounded import METRIC_NUDGE
 
     assert "get_metric" in METRIC_NUDGE and "without calling any tool" not in METRIC_NUDGE
+
+
+def test_chunk414_the_answer_names_its_adapter_version_and_freshness():
+    import json
+
+    from app.agent.runtime.governed import governed_answer
+
+    call = _served("2026-12-21", 0.912)
+    out = json.loads(call["result"])
+    out["source"].update(adapter="vendor_api:pick_lines", adapter_version="pick_lines.1",
+                         fresh_at="2026-12-22T06:00:00+00:00")
+    answer, _ = governed_answer("", [{**call, "result": json.dumps(out)}])
+    assert "read by vendor_api:pick_lines pick_lines.1" in answer
+    assert "data as of 2026-12-22 06:00 UTC" in answer
