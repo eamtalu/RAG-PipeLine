@@ -1,0 +1,91 @@
+"""The business dictionary from the server: publisher grants and the life of a metric definition.
+
+    PYTHONPATH=. venv/bin/python scripts/business_dictionary.py grant <object id>
+    PYTHONPATH=. venv/bin/python scripts/business_dictionary.py revoke <object id>
+    PYTHONPATH=. venv/bin/python scripts/business_dictionary.py seed --as <object id>
+    PYTHONPATH=. venv/bin/python scripts/business_dictionary.py list
+    PYTHONPATH=. venv/bin/python scripts/business_dictionary.py approve fill_rate 1 --as <object id>
+    PYTHONPATH=. venv/bin/python scripts/business_dictionary.py publish fill_rate 1 --as <object id>
+    PYTHONPATH=. venv/bin/python scripts/business_dictionary.py block fill_rate 1 "why" \\
+        --as <object id>
+
+`grant` gives a person the Data Publisher role for shared definitions ("*"); during the pilot only
+the owner holds it (owner, 22 Dec 2026). Server access is the trust root for grants, as it is for
+`teams_users.py set`. The object id is the person's Entra object id. `seed` writes the code's
+proposed definitions (app/services/business_dictionary/seed.py) as drafts, skipping a key that
+already has a version; nothing is served until it is approved and published.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+from datetime import datetime, timezone
+
+from app.services.business_dictionary import metrics as dictionary
+from app.services.business_dictionary.seed import SEED
+
+
+async def seed(by: str) -> list[str]:
+    """Write each proposed definition as a draft unless its key has a version already.
+
+    (empty dictionary) -> ["fill_rate v1", "lines_in_full v1"] ; (run again) -> []
+    """
+    written = []
+    for draft in SEED:
+        try:
+            await dictionary.version(draft.key, 1)
+            continue
+        except dictionary.DictionaryError:
+            pass
+        number = await dictionary.create_draft(draft, by=by, now=datetime.now(timezone.utc))
+        written.append(f"{draft.key} v{number}")
+    return written
+
+
+async def main(args: argparse.Namespace) -> None:
+    """Run one command and print what it did."""
+    now = datetime.now(timezone.utc)
+    if args.command == "grant":
+        await dictionary.grant_publisher(args.principal, scope=dictionary.SHARED,
+                                         granted_by="server operator", now=now)
+        print(f"Data Publisher (shared) granted to {args.principal}")
+    elif args.command == "revoke":
+        await dictionary.revoke_publisher(args.principal, scope=dictionary.SHARED, now=now)
+        print(f"Data Publisher (shared) revoked for {args.principal}")
+    elif args.command == "seed":
+        print("drafts written:", ", ".join(await seed(args.as_)) or "none")
+    elif args.command == "list":
+        for metric in await dictionary.published_metrics():
+            print(f"{metric.key} v{metric.version} published by {metric.published_by}")
+    elif args.command in ("approve", "publish"):
+        step = dictionary.approve if args.command == "approve" else dictionary.publish
+        await step(args.key, args.version, by=args.as_, now=now)
+        print(f"{args.key} v{args.version} {args.command}d")
+    elif args.command == "block":
+        await dictionary.block(args.key, args.version, reason=args.reason, by=args.as_, now=now)
+        print(f"{args.key} v{args.version} blocked")
+
+
+def parse(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("grant", "revoke"):
+        commands.add_parser(name).add_argument("principal")
+    commands.add_parser("seed").add_argument("--as", dest="as_", required=True)
+    commands.add_parser("list")
+    for name in ("approve", "publish"):
+        step = commands.add_parser(name)
+        step.add_argument("key")
+        step.add_argument("version", type=int)
+        step.add_argument("--as", dest="as_", required=True)
+    blocking = commands.add_parser("block")
+    blocking.add_argument("key")
+    blocking.add_argument("version", type=int)
+    blocking.add_argument("reason")
+    blocking.add_argument("--as", dest="as_", required=True)
+    return parser.parse_args(argv)
+
+
+if __name__ == "__main__":
+    asyncio.run(main(parse()))
