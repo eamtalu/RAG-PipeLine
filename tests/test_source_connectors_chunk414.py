@@ -355,7 +355,8 @@ async def test_n1_the_vendor_is_asked_for_the_site_and_companies_and_held_to_the
     vendor = FakeVendor([[_line(1, "PICKED_SHORT", 10, 8)]])
     _connect(monkeypatch, vendor)
     await _vendor()
-    assert vendor.asked[0][1]["site"] == "V-BRI" and vendor.asked[0][1]["pairs"] == "701:BRI"
+    assert vendor.asked[0][1]["site"] == "V-BRI"
+    assert json.loads(vendor.asked[0][1]["pairs"]) == [["701", "BRI"]]
     _connect(monkeypatch, FakeVendor([[_line(1, "PICKED_SHORT", 10, 8, company="702")]]))
     with pytest.raises(AdapterUnavailable) as down:
         await _vendor()
@@ -626,8 +627,8 @@ async def test_n3_the_vendor_is_asked_for_the_exact_pairs_and_held_to_them(monke
     await source_adapters.run(vendor_api.PICK_LINES, CC, "B", (("701", "BRX"), ("701", "BRY")),
                               START, END, now=END + timedelta(hours=1),
                               session_factory=async_session)
-    assert one.asked[0][1]["pairs"] == "701:BRX"
-    assert both.asked[0][1]["pairs"] == "701:BRX,701:BRY"
+    assert json.loads(one.asked[0][1]["pairs"]) == [["701", "BRX"]]
+    assert json.loads(both.asked[0][1]["pairs"]) == [["701", "BRX"], ["701", "BRY"]]
     # a record of a pair the scope does not hold refuses the read
     wider = FakeVendor([[_line(1, "PICKED_SHORT", 10, 8, site="V-B", warehouse="BRY")]])
     _two_warehouses(monkeypatch, wider)
@@ -667,3 +668,49 @@ async def test_n3_quantities_outside_the_supported_range_are_refused(monkeypatch
     with pytest.raises(AdapterUnavailable) as down:
         await _vendor()
     assert down.value.reason == "contract_broken"
+
+
+# ---- Codex's fourth review of step N, 22 Dec 2026 ----
+
+async def test_n4_a_warehouse_code_with_a_comma_keeps_its_scope(monkeypatch):
+    vendor = FakeVendor([[_line(1, "PICKED_SHORT", 10, 8, site="V-N",
+                                warehouse="North, Annex")]])
+
+    def connection_for(customer_code, site_id):
+        return vendor_api.VendorConnection(client=vendor, account="acct", vendor_site="V-N",
+                                           warehouses=frozenset({"North, Annex"}),
+                                           filters_by_pair=True)
+
+    monkeypatch.setattr(vendor_api, "connection_for", connection_for)
+    result = await source_adapters.run(vendor_api.PICK_LINES, CC, "N",
+                                       (("701", "North, Annex"),), START, END,
+                                       now=END + timedelta(hours=1),
+                                       session_factory=async_session)
+    assert result.record["pick_lines"] == 1
+    assert json.loads(vendor.asked[0][1]["pairs"]) == [["701", "North, Annex"]]
+
+
+async def test_n4_numeric_json_quantities_keep_their_precision(monkeypatch):
+    class Raw(FakeVendor):
+        async def get(self, endpoint, params, *, max_bytes):
+            self.asked.append((endpoint, dict(params)))
+            item = _line(1, "PICKED_SHORT", 0, 0)
+            body = json.dumps({**self.body(0), "items": [item]})
+            # numeric JSON values a float cannot hold: a millionth short of a trillion
+            return body.replace('"ordered_qty": 0', '"ordered_qty": 999999999999.999999').replace(
+                '"picked_qty": 0', '"picked_qty": 999999999999.999998').encode()
+
+    _connect(monkeypatch, Raw([[]]))
+    result = await _vendor()
+    assert result.record["short_lines"] == 1 and result.record["units_short"] == "0.000001"
+
+
+async def test_n4_the_same_line_id_in_two_warehouses_is_two_lines(monkeypatch):
+    vendor = FakeVendor([[_line(1, "PICKED_SHORT", 10, 8, site="V-B", warehouse="BRX"),
+                          _line(1, "PICKED_SHORT", 10, 8, site="V-B", warehouse="BRY")]])
+    _two_warehouses(monkeypatch, vendor)
+    result = await source_adapters.run(vendor_api.PICK_LINES, CC, "B",
+                                       (("701", "BRX"), ("701", "BRY")), START, END,
+                                       now=END + timedelta(hours=1),
+                                       session_factory=async_session)
+    assert result.record["pick_lines"] == 2

@@ -100,10 +100,10 @@ async def _fetch(request: SourceRequest) -> SourceFacts:
                                  "the vendor cannot limit the read to the scope's pairs")
     scope = {"account": connection.account, "site": connection.vendor_site,
              "from": request.start.isoformat(), "to": request.end.isoformat(),
-             **({} if is_whole_account else {"pairs": _pair_text(pairs)})}
+             **({} if is_whole_account else {"pairs": _pair_filter(pairs)})}
     # Step 3: Follow the pages to the end within the limits, all from one snapshot, otherwise a
     # cut read would be a smaller number and pages of two snapshots one wrong number.
-    lines: dict[str, fill_rate.PickLineFact] = {}
+    lines: dict[tuple, fill_rate.PickLineFact] = {}
     cursor, snapshot, records = None, None, 0
     for _ in range(LIMITS.max_pages):
         body = await _get(connection, {**scope, **({"cursor": cursor} if cursor else {})})
@@ -116,8 +116,8 @@ async def _fetch(request: SourceRequest) -> SourceFacts:
         if records > LIMITS.max_rows:
             raise AdapterUnavailable("partial", f"more than {LIMITS.max_rows} records")
         for item in items:
-            line_id, fact = _normalise(item, connection.vendor_site, pairs, request, as_of)
-            _keep_once(lines, line_id, fact)
+            key, fact = _normalise(item, connection.vendor_site, pairs, request, as_of)
+            _keep_once(lines, key, fact)
         if cursor is None:
             break
     else:
@@ -152,7 +152,8 @@ def _page(body: bytes) -> tuple[datetime, date, list, str | None]:
     cursor must be given: null for the last page, a non-empty text otherwise, because a page
     whose cursor is missing would end the read early and look complete."""
     try:
-        page = json.loads(body)
+        # decimals are read exactly: a float would round a millionth shortage away
+        page = json.loads(body, parse_float=Decimal)
         as_of = _instant(page["as_of"])
         history_from = date.fromisoformat(str(page["history_from"]))
         items, cursor = page["items"], page["next_cursor"]
@@ -182,13 +183,15 @@ def _pairs(request: SourceRequest,
                      for company, warehouse in request.places)
 
 
-def _pair_text(pairs) -> str:
-    """The pairs as the vendor's filter, "*" for every company.
+def _pair_filter(pairs) -> str:
+    """The pairs as the vendor's filter: a JSON list of [company, warehouse], null for every
+    company, so a code holding a comma or a colon keeps its meaning (fourth review of step N).
 
-    >>> _pair_text({("701", "BRY"), ("701", "BRX"), (None, "LON")})
-    '*:LON,701:BRX,701:BRY'
+    >>> _pair_filter({("701", "BRY"), ("701", "North, Annex"), (None, "LON")})
+    '[["701", "BRY"], ["701", "North, Annex"], [null, "LON"]]'
     """
-    return ",".join(sorted(f"{company or '*'}:{warehouse}" for company, warehouse in pairs))
+    ordered = sorted(pairs, key=lambda pair: (pair[0] is None, pair[0] or "", pair[1]))
+    return json.dumps([[company, warehouse] for company, warehouse in ordered])
 
 
 def _in_scope(pairs, company, warehouse) -> bool:
@@ -197,7 +200,7 @@ def _in_scope(pairs, company, warehouse) -> bool:
 
 
 def _normalise(item, vendor_site: str, pairs: frozenset, request: SourceRequest,
-               as_of: datetime) -> tuple[str, fill_rate.PickLineFact]:
+               as_of: datetime) -> tuple[tuple, fill_rate.PickLineFact]:
     """One vendor record as a canonical pick line, or contract_broken.
 
     ({line L1, PICKED_SHORT, ordered 10, picked 8, V-BRI, 701, 21 Dec 02:00}) -> ("L1",
@@ -232,7 +235,7 @@ def _normalise(item, vendor_site: str, pairs: frozenset, request: SourceRequest,
     if fact.expected is not None and not _status_fits(item["status"], fact.expected,
                                                       fact.picked):
         raise AdapterUnavailable("contract_broken", "a record's status contradicts its quantities")
-    return item["line_id"], fact
+    return (item["company"], item["warehouse"], item["line_id"]), fact
 
 
 def _status_fits(status: str, expected: Decimal, picked: Decimal) -> bool:
@@ -246,10 +249,11 @@ def _status_fits(status: str, expected: Decimal, picked: Decimal) -> bool:
             "PICKED_OVER": picked > expected}.get(status, False)
 
 
-def _keep_once(lines: dict, line_id: str, fact: fill_rate.PickLineFact) -> None:
-    """Keep one record per line id (the vendor's identity rule); a differing repeat refuses."""
-    if lines.setdefault(line_id, fact) != fact:
-        raise AdapterUnavailable("contract_broken", f"two versions of record {line_id}")
+def _keep_once(lines: dict, key: tuple, fact: fill_rate.PickLineFact) -> None:
+    """Keep one record per (company, warehouse, line id), the vendor's identity rule: line ids
+    are unique within a warehouse only; a differing repeat refuses (fourth review of step N)."""
+    if lines.setdefault(key, fact) != fact:
+        raise AdapterUnavailable("contract_broken", "two versions of one record")
 
 
 def _instant(value) -> datetime:

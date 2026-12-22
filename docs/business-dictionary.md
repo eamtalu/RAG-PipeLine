@@ -226,3 +226,9 @@ Every figure records what it rests on (C6): the metric version, the mapping vers
 - The database adapter tests scope membership with `EXISTS`, so a pair listed twice, or beside "every company" of the same warehouse, never counts a row twice.
 - A refusal raised by the vendor's transport keeps none of its words: it becomes `upstream_failed` naming only its kind.
 - Quantities are bounded (at most a trillion, in steps of a millionth), and any decimal arithmetic failure is `contract_broken`, never an error that escapes.
+
+## Fourth review of step N (Codex, 22 Dec 2026)
+
+- The vendor's pair filter is a JSON list of `[company, warehouse]` (null for every company), so a warehouse code such as "North, Annex" keeps its meaning.
+- Vendor JSON numbers are read as exact decimals, so a millionth shortage on a large line is never rounded away.
+- A vendor line is identified by (company, warehouse, line id): line ids are unique within a warehouse only, so L1 at BRX and L1 at BRY are two lines.
