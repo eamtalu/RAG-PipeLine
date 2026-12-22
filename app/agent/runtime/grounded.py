@@ -33,7 +33,7 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMe
 from langgraph.errors import GraphRecursionError
 
 from app.agent.orchestration.run_plan import METRICS_TOOL
-from app.agent.runtime.governed import governed_answer
+from app.agent.runtime.governed import governed_answer, is_governed
 from app.agent.contracts import (AgentRequest, AgentResult, ExecutionContext, ModelSettings,
                                  ToolCall)
 from app.agent.presentation import presentation_for
@@ -487,7 +487,9 @@ class GroundedAgent:
         # A draft that already proposed a write is not drafted again: the second pass would
         # run the tool loop, and so the proposal, a second time. Its unbacked figures are
         # still withheld below.
-        problem = draft["problem"] or (UNTRIED if _is_untried(request, draft) else None)
+        # a metric run's prose is never shown, so only a missing tool call is worth a second draft
+        untried = UNTRIED if _is_untried(request, draft) else None
+        problem = untried if is_governed(request.tool_plan) else draft["problem"] or untried
         if problem and not trace.has_proposed_write:
             retries = 1
             trace.record_event("retry", problem)
@@ -498,6 +500,8 @@ class GroundedAgent:
             draft = await self._draft(graph, prior + [HumanMessage(content=asked + "\n\n" + nudge)],
                                       question, max_iterations=max_iterations, tools=tools,
                                       trace=trace, pipeline=pipeline)
+        if is_governed(request.tool_plan):
+            return self._governed_result(context, request, trace, model_name, retries, draft)
         answer, stop_reason, calls = draft["answer"], draft["stop_reason"], draft["trace"]
         withheld_figures: list[str] = []
         table: str | None = None
@@ -522,14 +526,6 @@ class GroundedAgent:
                                self.customer_code, withheld_figures, answer[:200])
                 answer = ("I could not verify these figures against the data, so I am not giving them: "
                           + ", ".join(withheld_figures) + ". Ask again more narrowly, or ask me to show the rows.")
-                stop_reason = "withheld"
-        # A governed figure needs a successful metrics-tool result; otherwise the person is shown
-        # the tool's refusal (fifth review of Gate 2 step M).
-        plan = request.tool_plan
-        if plan is not None and plan.command_tool == METRICS_TOOL and stop_reason != "withheld":
-            answer, is_withheld = governed_answer(answer, calls)
-            if is_withheld:
-                trace.record_event("governed_withheld", answer)
                 stop_reason = "withheld"
         blocks: list[dict] = []
         if draft["problem"] != "fabricated":
@@ -560,6 +556,30 @@ class GroundedAgent:
             request_id=context.request_id, trace_id=context.trace_id,
             profile_version=self.profile.version, code_version=code_version())
         # Step 3: Finish the trace from the result, so the stored record and the answer agree.
+        return replace(result, trace=trace.finish(context, request, result))
+
+    def _governed_result(self, context: ExecutionContext, request: AgentRequest, trace,
+                         model_name: str, retries: int, draft: dict) -> AgentResult:
+        """The result of a metric run: the answer written from the metrics tool's results, with
+        no model prose, card, table or chart (seventh review of Gate 2 step M).
+
+        (get_metric served 0.912 for BRI, a draft card of 99.9%) -> "Fill rate at BRI, ...: 91.2%
+        (...)", no blocks ; (no call made) -> the fixed "not read" reply, stop "withheld"
+        """
+        # Step 1: Write the answer from the structured results only, so that nothing the model
+        # wrote or drew can contradict the figure the dictionary served.
+        calls = draft["trace"]
+        answer, is_withheld = governed_answer(draft["answer"], calls)
+        stop_reason = "withheld" if is_withheld else draft["stop_reason"]
+        if is_withheld:
+            trace.record_event("governed_withheld", answer)
+        # Step 2: Finish the trace from the result, so the stored record and the answer agree.
+        result = AgentResult(
+            answer=answer, stop_reason=stop_reason, model=model_name,
+            tool_calls=tuple(ToolCall(t["tool"], t["input"]) for t in calls),
+            iterations=len(calls), retries=retries, usage=trace.usage,
+            request_id=context.request_id, trace_id=context.trace_id,
+            profile_version=self.profile.version, code_version=code_version())
         return replace(result, trace=trace.finish(context, request, result))
 
     def _verified_rest(self, answer: str, calls: list[dict], question: str,

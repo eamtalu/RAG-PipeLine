@@ -148,3 +148,19 @@ def test_review6_punctuation_and_decomposed_accents_match_on_both_sides():
     assert names_a_published_word(f"la {decomposed} à Brighton", {"metrics": ("réserve",)})
     for words in ("fill rate (units)", decomposed, "Taux de Conformité!"):
         assert normalise(words) == _plain(words)
+
+
+# ---- Codex's seventh review of step M, 22 Dec 2026 ----
+
+def test_review7_no_metric_read_always_gives_the_fixed_reply():
+    from app.agent.runtime.governed import NOT_READ, governed_answer
+
+    assert governed_answer("There were zero short lines.", []) == (NOT_READ, True)
+
+
+def test_review7_large_counts_are_exact():
+    from app.agent.runtime.governed import _value
+
+    assert _value(1234567, "lines") == "1,234,567"
+    assert _value(1234567.0, "units") == "1,234,567"
+    assert _value(12.5, "units") == "12.5"

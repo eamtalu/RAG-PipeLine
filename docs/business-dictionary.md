@@ -147,6 +147,11 @@ Until a Data Publisher publishes a metric and a mapping, the glossary is empty a
 - The answer to a metric question is written by code from the metrics tool's results, one line per call with its metric, site, window, source and versions; the model's draft is not shown. A result for 20 December can no longer be reported as 21 December, a draft's "99.9%" never replaces the tool's 91.2%, and a refusal is shown as the refusal however the draft is worded.
 - One word rule on every side: accents removed (composed or decomposed), case folded, every run of punctuation, hyphens and underscores one space, so "fill rate (units)" and a decomposed "réserve" match.
 
+## Seventh review of step M (Codex, 22 Dec 2026)
+
+- A metric run has one answer path (`GroundedAgent._governed_result`): the structured results, or the fixed reply "That figure is not available: the metric was not read." when no call was made. The model's prose, cards, tables and charts are never shown, and the ordinary figure check no longer asks the model for a second draft that would not be shown.
+- Exact counts are written in full: 1,234,567 lines, never 1.23457e+06.
+
 The migrations of step M were changed in place while no server had run them; an upgrade from the last deployed revision (`e5a7c9b1d3f6`) to the head runs both cleanly.
 
 Known limit: the web chat endpoints do not fill the glossary yet; only the Teams channel does.

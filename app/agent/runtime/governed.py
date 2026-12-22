@@ -30,19 +30,26 @@ REASONS = {
 }
 
 
+#: the reply when no metrics-tool call was made: no figure and no prose of the model's is shown
+NOT_READ = "That figure is not available: the metric was not read."
+
+
+def is_governed(plan) -> bool:
+    """Whether a run's plan is a metric question, answered from the metrics tool's results only."""
+    return plan is not None and plan.command_tool == METRICS_TOOL
+
+
 def governed_answer(answer: str, calls: Sequence[dict]) -> tuple[str, bool]:
     """The answer of a metric run written from its results, and whether no figure could be given.
 
     (draft "21 Dec was 91.2%", [result for 20 Dec 0.912, refusal for 21 Dec]) ->
     ("Fill rate at BRI, 2026-12-20: 91.2% (...)\\nfill rate, 2026-12-21: not available: ...",
-    False) ; (no metrics-tool call and a draft with no figure) -> the draft, False
+    False) ; (no metrics-tool call, whatever the draft) -> (NOT_READ, True)
     """
     metric_calls = [c for c in calls if (c.get("tool") or c.get("name")) == METRICS_TOOL]
     if not metric_calls:
-        # no call at all: a figure cannot stand; words without one can
-        if any(ch.isdigit() for ch in answer):
-            return "That figure is not available: the metric was not read.", True
-        return answer, False
+        # no call at all: the model's prose is never shown, with or without a figure ("zero")
+        return NOT_READ, True
     lines = [_line(call) for call in metric_calls]
     if all(" not available: " in line for line in lines):
         return "That figure is not available: " + "; ".join(
@@ -81,8 +88,8 @@ def _value(value, unit: str) -> str:
 
     >>> _value(0.912, "share"), _value(0.99996, "share of lines"), _value(1, "share")
     ('91.2%', '>99.9%', '100%')
-    >>> _value(7, "lines")
-    '7'
+    >>> _value(7, "lines"), _value(1234567, "lines")
+    ('7', '1,234,567')
     """
     if value is None:
         return "no figure (nothing to count in that period)"
@@ -91,4 +98,7 @@ def _value(value, unit: str) -> str:
         if percent >= 100 and float(value) < 1:
             return ">99.9%"
         return f"{percent:g}%"
-    return f"{value:g}" if isinstance(value, (int, float)) else str(value)
+    # an exact count is written in full, never rounded ("1,234,567", not "1.23457e+06")
+    if isinstance(value, int) or (isinstance(value, float) and value.is_integer()):
+        return f"{int(value):,}"
+    return str(value)
