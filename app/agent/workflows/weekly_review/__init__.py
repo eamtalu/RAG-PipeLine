@@ -73,3 +73,10 @@ class WeeklyReviewRunner:
         if agent.name == "review":
             return await workers.review(given, self._proposer)
         raise ValueError(f"the weekly review has no agent {agent.name!r}")
+
+    async def finalize(self, agent: AgentSpec, given: Any, *, progress: dict) -> Any:
+        """The section an interrupted step leaves from its saved progress, reading nothing; None
+        when the agent keeps no progress. (stock, 90% saved, short lines pending) -> StepResult"""
+        if agent.name == "stock":
+            return workers.stock_from_progress(workers.StockProgress.from_record(progress))
+        return None

@@ -18,7 +18,7 @@ The code is in `app/agent/workflows/weekly_review/`, with the governed reader in
 - Stock reads each saved metric for the week being run through `ScopedMetricReader`: the reader refuses a scope of another tenant or site than that week's, then runs the executor's scope check (`metric_tools.authorize`), the governed metrics tool and the executor's check of its declared definition.
   A fact is kept only when it is the saved metric, matches its evidence and is the week asked for (`evidence.fact_problem`).
 - Stock keeps the reasons apart: a metric with no published definition is "not defined yet"; one with no covering mapping "has no source for this period"; one whose lines all lacked an expected quantity says "no lines could be assessed", never a zero; one with some such lines is "incomplete".
-- A read whose source timed out or could not be reached is the Stock step's one retry (C5, C7), counted and stored by the orchestrator, so a restart never gives a fresh budget: before its last attempt the step hands over what it checked (`RetryWithProgress`: the facts kept, the reads settled, the reads pending), the orchestrator stores it on the running step and gives it back, and the next attempt re-reads only the pending reads; on the last attempt (`is_last_attempt`) the figures read stand, the failure is named in the section, and the section's `has_failures` makes the run `partial`.
+- A read whose source timed out or could not be reached is the Stock step's one retry (C5, C7), counted and stored by the orchestrator, so a restart never gives a fresh budget: before its last attempt the step hands over what it checked (`RetryWithProgress`: the facts kept, the reads settled, the reads pending), the orchestrator stores it on the running step and gives it back, and the next attempt re-reads only the first failed read (the step's one read retry; any other failed read is named at once); on the last attempt (`is_last_attempt`) the figures read stand, the failure is named in the section, and the section's `has_failures` makes the run `partial`.
 - Deliveries and Handhelds have no published definition yet (owner, parked 22 Dec 2026): they say "not defined yet" and read nothing.
 
 ## Review and the C6 validator
@@ -79,4 +79,9 @@ Handhelds: not defined yet: handheld offline intervals are parked until their de
 ## Sixth review of step J part 2 (Codex, 22 Dec 2026)
 
 - The retry re-reads only the failed reads and keeps the figures already checked, after a restart too: fill rate read (90%) and short lines timing out, then short lines served on the retry, gives both figures and a `done` run, and fill rate is not read again.
-  Example of reads with two timeouts: fill rate, short lines, units short, then short lines and units short; five reads, two stored attempts.
+  Example of reads with two timeouts: fill rate, short lines, units short, then short lines alone (seventh review); four reads, two stored attempts.
+
+## Seventh review of step J part 2 (Codex, 22 Dec 2026)
+
+- One read is retried per step (C5, C7): when short lines and units short both time out, only short lines (the first in the plan's order) is read again, and units short is named "could not be read: the source did not respond in time"; four reads in all.
+- A step whose attempts ran out with saved progress, a crash during its last attempt included, ends from that progress (`WeeklyReviewRunner.finalize`), reading nothing again: the 90% stands, the unfinished reads are named ("could not be read: the step was interrupted"), and the run is `partial`.

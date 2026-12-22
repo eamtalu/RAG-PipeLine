@@ -529,29 +529,14 @@ async def test_r5_the_step_retry_is_the_orchestrators_stored_one():
                                 proposer=workers.NoRelations())
     result = await Orchestrator(AGENTS, runner, InMemoryWorkflowStore(),
                                 may_resume=_allowed).start(WEEKLY_REVIEW, WEEK3, customer_code=CC)
-    # one retry of the step, counted and stored by the orchestrator, re-reading only the two
-    # failed reads (sixth review)
-    assert reads == ["fill_rate", "short_lines", "units_short", "short_lines", "units_short"]
+    # one retry of the step, counted and stored by the orchestrator, re-reading only the first
+    # failed read (seventh review: one read retried per step, C5, C7)
+    assert reads == ["fill_rate", "short_lines", "units_short", "short_lines"]
     assert result.outcomes["stock"].attempts == 2 and result.status == "partial"
     assert result.outcomes["stock"].output.facts[0].value == pytest.approx(0.9)
 
 
-async def test_r5_a_crash_during_the_retry_gives_no_fresh_budget_on_resume():
-    from datetime import datetime, timedelta, timezone
-
-    reads, store = [], InMemoryWorkflowStore()
-    start = datetime(2026, 12, 28, 7, 0, tzinfo=timezone.utc)
-    runner = WeeklyReviewRunner(reader_for=lambda _w: _sequence_reader(reads, dies_on=5),
-                                proposer=workers.NoRelations())
-    first = Orchestrator(AGENTS, runner, store, may_resume=_allowed, clock=lambda: start)
-    with pytest.raises(asyncio.CancelledError):
-        await first.start(WEEKLY_REVIEW, WEEK3, customer_code=CC, run_id="run-r5")
-    assert len(reads) == 5                               # attempt 2 died on its second read
-    later = Orchestrator(AGENTS, runner, store, may_resume=_allowed,
-                         clock=lambda: start + timedelta(hours=1))
-    resumed = await later.resume(WEEKLY_REVIEW, customer_code=CC, run_id="run-r5")
-    assert len(reads) == 5                               # Stock is not run a third time
-    assert [m.step for m in resumed.missing] == ["stock"] and resumed.status == "partial"
+# (a crash during the retry: test_r7_a_crash_during_the_last_attempt_keeps_the_saved_figures)
 
 
 # ---- Codex's sixth review of step J part 2, 22 Dec 2026 ----
@@ -581,3 +566,29 @@ async def test_r6_a_retry_rereads_only_the_failed_read_and_keeps_the_figure():
                                                           ("short_lines", 1)]
     assert [f.id for f in stock.facts] == ["stock-1", "stock-2"]
     assert result.status == "done" and not stock.has_failures
+
+
+# ---- Codex's seventh review of step J part 2, 22 Dec 2026 ----
+
+async def test_r7_a_crash_during_the_last_attempt_keeps_the_saved_figures():
+    from datetime import datetime, timedelta, timezone
+
+    reads, store = [], InMemoryWorkflowStore()
+    start = datetime(2026, 12, 28, 7, 0, tzinfo=timezone.utc)
+    # attempt 1: fill 90%, short and units time out; attempt 2 dies retrying short lines
+    runner = WeeklyReviewRunner(reader_for=lambda _w: _sequence_reader(reads, dies_on=4),
+                                proposer=workers.NoRelations())
+    with pytest.raises(asyncio.CancelledError):
+        await Orchestrator(AGENTS, runner, store, may_resume=_allowed,
+                           clock=lambda: start).start(WEEKLY_REVIEW, WEEK3, customer_code=CC,
+                                                      run_id="run-r7")
+    resumed = await Orchestrator(AGENTS, runner, store, may_resume=_allowed,
+                                 clock=lambda: start + timedelta(hours=1)).resume(
+        WEEKLY_REVIEW, customer_code=CC, run_id="run-r7")
+    assert len(reads) == 4                       # no new source call on resume
+    stock = resumed.outcomes["stock"].output
+    assert stock.facts[0].value == pytest.approx(0.9) and stock.has_failures
+    assert "short_lines could not be read" in stock.reason
+    assert "units_short could not be read" in stock.reason
+    assert resumed.status == "partial" and "0.9" not in resumed.output.text
+    assert "90%" in resumed.output.text

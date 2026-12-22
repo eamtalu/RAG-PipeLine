@@ -106,7 +106,9 @@ async def stock_section(week: Week, reader: GovernedReader, *, is_last_attempt: 
         # Step 2: Read through the governed path only, so the executor's scope check and the
         # published definition apply to every figure of the brief.
         result = await reader.read(week, metric)
-        if _is_retryable(result) and not is_last_attempt:
+        # the step's one retry goes to its first failed read only (C5, C7); any other failed
+        # read is named at once (seventh review of step J part 2)
+        if _is_retryable(result) and not is_last_attempt and not pending:
             pending.append(metric)
             continue
         fact = _checked_fact(week, number, metric, result, notes)
@@ -121,6 +123,21 @@ async def stock_section(week: Week, reader: GovernedReader, *, is_last_attempt: 
             pending=tuple(pending)).to_record())
     facts.sort(key=lambda fact: int(fact.id.rsplit("-", 1)[1]))
     return _section(facts, notes)
+
+
+def stock_from_progress(progress: StockProgress) -> StepResult:
+    """The section an interrupted last attempt leaves: the figures already checked kept, the
+    unfinished reads named, and no source read again (seventh review of step J part 2).
+
+    (90% kept, short lines pending) -> ok, has_failures, "short_lines could not be read: the
+    step was interrupted"
+    """
+    notes = {key: list(progress.notes.get(key, ()))
+             for key in ("undefined", "uncovered", "unreadable", "incomplete", "unassessable")}
+    notes["unreadable"] += [f"{metric} could not be read: the step was interrupted"
+                            for metric in progress.pending]
+    facts = sorted(progress.facts, key=lambda fact: int(fact.id.rsplit("-", 1)[1]))
+    return _section(list(facts), notes)
 
 
 def _checked_fact(week: Week, number: int, metric: str, result: Mapping[str, Any],

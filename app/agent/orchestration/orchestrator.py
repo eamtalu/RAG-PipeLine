@@ -375,7 +375,18 @@ class Orchestrator:
             logger.warning("workflow.step_wrong_result run=%s step=%s returned=%s want=%s",
                            run.run_id, step.key, type(output).__name__,
                            type_name(agent.output_type))
-        # Step 4: Record the failure with its code and let the run go on without the step.
+        # Step 4: A step that saved progress before its attempts ran out (a crash during the last
+        # one included) ends from that progress when its runner can finalize it, reading
+        # nothing again, so checked figures are never dropped (seventh review of step J).
+        finalize = getattr(self._runner, "finalize", None)
+        if progress and finalize is not None:
+            output = await finalize(agent, given, progress=progress)
+            if isinstance(output, agent.output_type):
+                await self._save(replace(record, status=DONE, output=output.to_record(),
+                                         finished_at=self._clock()), token)
+                return StepOutcome(step.key, agent.name, DONE, output=output,
+                                   attempts=record.attempts)
+        # Step 5: Record the failure with its code and let the run go on without the step.
         await self._save(replace(record, status=FAILED, failure=failure,
                                  finished_at=self._clock()), token)
         return StepOutcome(step.key, agent.name, FAILED, failure=failure,
