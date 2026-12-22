@@ -54,15 +54,19 @@ def _no_arguments(settings: ModelSettings) -> dict[str, Any]:
 
 
 def _anthropic_arguments(settings: ModelSettings) -> dict[str, Any]:
-    """What a direct Anthropic chat model is built with: its workspace header, when one is set.
-    The key itself is read from ANTHROPIC_API_KEY by the client, never passed here.
+    """What a direct Anthropic chat model is built with: the key from the settings and its
+    workspace header, each when set. Without a key in the settings the client falls back to
+    ANTHROPIC_API_KEY in the process environment, as before (chunk 402).
 
-    (workspace "wrkspc_x") -> {"default_headers": {"anthropic-workspace-id": "wrkspc_x"}} ;
-    (no workspace) -> {}
+    (key "sk-ant-x", workspace "wrkspc_x") -> {"api_key": "sk-ant-x", "default_headers":
+    {"anthropic-workspace-id": "wrkspc_x"}} ; (neither) -> {}
     """
-    if not settings.anthropic_workspace_id:
-        return {}
-    return {"default_headers": {"anthropic-workspace-id": settings.anthropic_workspace_id}}
+    arguments: dict[str, Any] = {}
+    if settings.anthropic_api_key:
+        arguments["api_key"] = settings.anthropic_api_key
+    if settings.anthropic_workspace_id:
+        arguments["default_headers"] = {"anthropic-workspace-id": settings.anthropic_workspace_id}
+    return arguments
 
 
 def _local_region(settings: ModelSettings) -> str:

@@ -133,6 +133,10 @@ class ModelSettings:
     #: the Console workspace a direct Anthropic call is billed to; a key that is not tied to
     #: one workspace is refused without it (chunk 377)
     anthropic_workspace_id: str = ""
+    #: the key of the direct Claude API, from the settings (chunk 402): a process whose
+    #: environment does not hold ANTHROPIC_API_KEY (the Teams consumer) still has it. Left out
+    #: of every printed form of the settings.
+    anthropic_api_key: str = field(default="", repr=False)
     #: the model strings whose answer calls mark the fixed front of the prompt for the
     #: provider's cache (chunk 396); empty = no call is marked
     prompt_cache_models: tuple[str, ...] = ()
