@@ -1,0 +1,122 @@
+"""A workflow plan: which agents run, in which stages, and what each is handed (Gate 2, chunk H).
+
+A workflow is a list of stages. The steps of one stage run at the same time; every step of a
+later stage is handed the typed results of the stage before it. That gives the orchestrator
+its three moves and no others:
+
+- run one: a stage with one step (Ask today);
+- run in parallel: a stage with several steps (Stock, Deliveries and Handhelds in the weekly
+  review);
+- hand off: a later stage (Review is handed the three sections).
+
+A plan is checked against the declared agents before anything runs (`check_plan`), so a wrong
+workflow fails in tests and at start-up, never half way through a person's report.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Mapping, Protocol, runtime_checkable
+
+from app.agent.orchestration.agents import AgentSpec, RegistryError, check_declaration
+
+
+class PlanError(ValueError):
+    """A workflow plan that breaks one of the orchestrator's rules."""
+
+
+@runtime_checkable
+class Recordable(Protocol):
+    """A typed value the workflow state can store and give back after a crash."""
+
+    def to_record(self) -> dict:
+        """The value as plain JSON data; `from_record` of it gives an equal value."""
+
+    @classmethod
+    def from_record(cls, data: dict) -> "Recordable":
+        """The value back from `to_record`'s data."""
+
+
+@dataclass(frozen=True, slots=True)
+class StepPlan:
+    """One step: a key unique in the workflow, and the declared agent that runs it."""
+
+    key: str
+    agent: str
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowPlan:
+    """A named workflow: the type it starts from and its stages, in order."""
+
+    name: str
+    input_type: type
+    stages: tuple[tuple[StepPlan, ...], ...]
+
+    @classmethod
+    def of(cls, name: str, input_type: type, *stages: tuple[StepPlan, ...]) -> "WorkflowPlan":
+        return cls(name=name, input_type=input_type, stages=tuple(tuple(s) for s in stages))
+
+
+def check_plan(plan: WorkflowPlan, agents: Mapping[str, AgentSpec]) -> None:
+    """Nothing when the plan can run; otherwise a `PlanError` naming the rule it breaks.
+
+    (stock, deliveries, handhelds then review) -> None ; (a step whose agent writes) -> PlanError
+    "writes" ; (review handed a Week) -> PlanError "review takes Section, ..."
+    """
+    # Step 1: Refuse an empty plan or stage and a repeated key, because the stored steps are
+    # found by key on resume and an empty stage would hand nothing on.
+    if not plan.stages or any(not stage for stage in plan.stages):
+        raise PlanError(f"workflow {plan.name!r} has an empty stage")
+    keys = [step.key for stage in plan.stages for step in stage]
+    repeated = sorted({key for key in keys if keys.count(key) > 1})
+    if repeated:
+        raise PlanError(f"workflow {plan.name!r} names step(s) {repeated} twice")
+    _require_storable(plan.input_type, f"workflow {plan.name!r} input")
+    # Step 2: Check each step's agent on its own: declared, valid, read only and storable.
+    for stage in plan.stages:
+        for step in stage:
+            _check_step_agent(plan, step, agents)
+    # Step 3: Check every hand-off is typed end to end, otherwise an agent would be given a
+    # value it was never written for.
+    given, given_by = plan.input_type, "the workflow"
+    for stage in plan.stages:
+        for step in stage:
+            agent = agents[step.agent]
+            if agent.input_type is not given:
+                raise PlanError(
+                    f"{step.key} takes {agent.input_type.__name__}, but {given_by} hands on "
+                    f"{given.__name__}")
+        outputs = {agents[step.agent].output_type for step in stage}
+        if len(outputs) > 1:
+            names = sorted(t.__name__ for t in outputs)
+            raise PlanError(f"the steps of one stage return different types {names}")
+        given, given_by = outputs.pop(), f"stage {[step.key for step in stage]}"
+
+
+def _check_step_agent(plan: WorkflowPlan, step: StepPlan, agents: Mapping[str, AgentSpec]) -> None:
+    """Refuse a step whose agent is unknown, wrongly declared, writes, or returns unstorable data.
+
+    (stock worker) -> None ; (ghost) -> PlanError "not declared"
+    """
+    agent = agents.get(step.agent)
+    if agent is None:
+        raise PlanError(f"step {step.key!r}: agent {step.agent!r} is not declared")
+    try:
+        check_declaration(agent)
+    except RegistryError as error:
+        raise PlanError(str(error)) from error
+    # writes are proposed as typed actions and run by the approval executor, never by a step
+    if agent.can_write:
+        raise PlanError(
+            f"step {step.key!r}: agent {agent.name!r} writes; a workflow step only reads, and a "
+            f"change is proposed for approval instead")
+    _require_storable(agent.output_type, f"step {step.key!r} result")
+
+
+def _require_storable(value_type: type, what: str) -> None:
+    """Refuse a type without `to_record` and `from_record`, because resume rebuilds it."""
+    if not (callable(getattr(value_type, "to_record", None))
+            and callable(getattr(value_type, "from_record", None))):
+        raise PlanError(f"{what} {value_type.__name__} cannot be stored: it needs "
+                        f"to_record and from_record")

@@ -1,0 +1,68 @@
+# workflow_run.py - workflow state: one row per workflow run and one per step (Gate 2, chunk H)
+#
+#   The orchestrator (app/agent/orchestration/orchestrator.py) stores a run when it starts and
+#   each step when it starts and when it ends, with the step's typed result as JSON. After a
+#   crash, resume reuses the steps that are done and runs only the others. A step never writes,
+#   so running an unfinished step again repeats a read, never a change.
+#
+#   claimed_at is when a process last showed it is working on the run: every saved step moves
+#   it on, and a resume takes over only a run untouched for the lease (ten minutes), once.
+#
+#   reason holds a failed step's error kind and message (at most 200 characters), never question
+#   or answer text. customer_code is the soft tenant key; a tenant purge deletes the rows.
+#   Retention of finished runs is the owner's decision still to come (plan C4).
+
+import uuid
+from datetime import datetime
+
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, UniqueConstraint
+from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.config.database import Base
+
+
+class WorkflowRun(Base):
+    __tablename__ = "workflow_runs"
+    __table_args__ = (
+        UniqueConstraint("run_id", name="uq_workflow_runs_run_id"),
+        # "this tenant's runs of a window, newest first"
+        Index("ix_workflow_runs_customer_started", "customer_code", "started_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    run_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    customer_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    workflow: Mapped[str] = mapped_column(String(64), nullable=False)
+    # what started the run, such as a schedule's firing; NULL when started by hand
+    parent_run_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # running | done | partial | failed
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    input: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    claimed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class WorkflowStep(Base):
+    __tablename__ = "workflow_steps"
+    __table_args__ = (
+        UniqueConstraint("run_id", "step_key", name="uq_workflow_steps_run_step"),
+        Index("ix_workflow_steps_customer_run", "customer_code", "run_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    run_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("workflow_runs.run_id", ondelete="CASCADE"), nullable=False)
+    customer_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    step_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    stage: Mapped[int] = mapped_column(Integer, nullable=False)
+    agent: Mapped[str] = mapped_column(String(32), nullable=False)
+    # running | done | failed
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    input: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    output: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    reason: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

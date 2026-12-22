@@ -6,7 +6,7 @@ platform's own, and the kinds of work it answers. All agents run on the same `Gr
 runtime; a declaration changes what an agent is offered, never how a run is guarded.
 
 The run plan (`run_plan.plan_run`) reads the registry to choose the agent for a message, and
-the orchestrator (chunk H) will read it to hand one agent's typed result to the next. The
+the orchestrator (`orchestrator.py`, chunk H) reads it to hand one agent's typed result on. The
 rules that keep Ask safe are checked when a registry is built, so a wrong declaration fails at
 start-up and in tests, not in front of a person:
 
@@ -82,7 +82,7 @@ class AgentRegistry:
         for spec in specs:
             if spec.name in agents:
                 raise RegistryError(f"agent {spec.name!r} is declared twice")
-            _check_alone(spec)
+            check_declaration(spec)
             agents[spec.name] = spec
         # Step 2: Give every kind of work exactly one agent, otherwise a message of that kind
         # would have no one to answer it, or two that could each claim it.
@@ -122,7 +122,7 @@ class AgentRegistry:
         return self.get(from_agent).output_type is self.get(to_agent).input_type
 
 
-def _check_alone(spec: AgentSpec) -> None:
+def check_declaration(spec: AgentSpec) -> None:
     """Refuse a declaration that is wrong on its own: tier, checks, groups, works."""
     if spec.minimum_tier not in TIERS:
         raise RegistryError(

@@ -38,5 +38,5 @@ The plan they produce is unchanged by this chunk: `tests/test_agent_run_plan_chu
 
 ## Not in this chunk
 
-- A per-agent budget (rounds, tokens): it is needed by workflow steps and comes with the orchestrator (chunk H).
+- A per-agent budget (rounds, tokens): it is enforced by the step runner, so it comes with the runner and the workers (chunk J); the orchestrator (chunk H, `docs/agent-orchestrator.md`) only decides what runs and when.
 - Workers and their typed facts: chunk J.
