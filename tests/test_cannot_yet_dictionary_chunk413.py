@@ -126,7 +126,7 @@ def test_review6_the_answer_is_written_from_the_results_never_from_the_draft():
     answer, _ = governed_answer("Fill rate on 21 Dec was 91.2%.",
                                 [_served("2026-12-20", 0.912), _refused("2026-12-21")])
     assert "Fill rate at BRI, 2026-12-20: 91.2%" in answer
-    assert "fill rate, 2026-12-21: not available" in answer
+    assert "One request was not available: no published source covers" in answer
     assert "21 Dec was 91.2%" not in answer
     # the draft's own figure never replaces the result's
     answer, _ = governed_answer("Fill rate was 99.9%.", [_served("2026-12-21", 0.912)])
@@ -164,3 +164,29 @@ def test_review7_large_counts_are_exact():
     assert _value(1234567, "lines") == "1,234,567"
     assert _value(1234567.0, "units") == "1,234,567"
     assert _value(12.5, "units") == "12.5"
+
+
+# ---- Codex's eighth review of step M, 22 Dec 2026 ----
+
+def test_review8_a_refusal_never_echoes_the_models_arguments():
+    from app.agent.runtime.governed import governed_answer
+
+    planted = {"tool": "get_metric",
+               "args": {"metric": "fill rate", "start": "yesterday (99.9% estimate)",
+                        "end": "yesterday"},
+               "result": '{"error": "bad window", "unsupported": "bad_window", "detail": "x"}'}
+    answer, _ = governed_answer("", [_served("2026-12-21", 0.912), planted])
+    assert "91.2%" in answer and "99.9" not in answer and "estimate" not in answer
+    assert "One request was not available: the period must be whole days" in answer
+
+
+def test_review8_a_card_without_a_metric_read_earns_the_nudge():
+    from app.agent.runtime.grounded import _is_untried
+    from tests.test_cannot_yet_dictionary_chunk413 import _lookup  # noqa: F401
+    from app.agent.orchestration.run_plan import tool_plan_of
+    from types import SimpleNamespace
+
+    spec = plan_run(_lookup(), is_presentation_on=True, names_published_metric=True)
+    request = SimpleNamespace(tool_plan=tool_plan_of(spec))
+    card_only = {"trace": [{"tool": "show_kpis", "input": {}, "result": "{}"}], "answer": "x"}
+    assert _is_untried(request, card_only)

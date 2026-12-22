@@ -575,8 +575,8 @@ class GroundedAgent:
             trace.record_event("governed_withheld", answer)
         # Step 2: Finish the trace from the result, so the stored record and the answer agree.
         result = AgentResult(
-            answer=answer, stop_reason=stop_reason, model=model_name,
-            tool_calls=tuple(ToolCall(t["tool"], t["input"]) for t in calls),
+            answer=redact_secrets(strip_image_marks(answer)), stop_reason=stop_reason,
+            model=model_name, tool_calls=tuple(ToolCall(t["tool"], t["input"]) for t in calls),
             iterations=len(calls), retries=retries, usage=trace.usage,
             request_id=context.request_id, trace_id=context.trace_id,
             profile_version=self.profile.version, code_version=code_version())
@@ -735,11 +735,14 @@ def _is_untried(request: AgentRequest, draft: dict) -> bool:
     """Whether a planned data question was answered without a single tool call.
 
     (a plan with analytics, the draft "I could not get that." and no call) -> True ;
-    (no plan, as with routing off) -> False ; (a plan that reads no data) -> False
+    (no plan, as with routing off) -> False ; (a plan that reads no data) -> False ;
+    (a metric plan whose draft only drew a card) -> True
     """
     plan = request.tool_plan
-    # a metric question (its plan names the metrics tool) is a data question too
-    is_data_plan = plan is not None and plan.command_tool in (None, METRICS_TOOL)
-    return (is_data_plan and bool(plan.groups & DATA_GROUPS)
+    # a metric question needs a metrics-tool read; a drawing call does not count (eighth review
+    # of Gate 2 step M)
+    if is_governed(plan):
+        return not any(call["tool"] == METRICS_TOOL for call in draft["trace"])
+    return (plan is not None and plan.command_tool is None and bool(plan.groups & DATA_GROUPS)
             and not draft["trace"] and bool(draft["answer"].strip()))
 

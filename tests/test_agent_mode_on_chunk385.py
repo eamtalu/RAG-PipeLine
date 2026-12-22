@@ -47,6 +47,13 @@ def _scores(**over) -> CapturingModel:
                           messages=[], bound=[])
 
 
+def _never_reads() -> CapturingModel:
+    """An answer model in a metric run that never calls get_metric, on its first draft or on
+    the nudged second one (eighth review of Gate 2 step M)."""
+    return CapturingModel(script=[AIMessage(content="Fine."), AIMessage(content="Still fine.")],
+                          seen=[], messages=[], bound=[])
+
+
 def _answer(text: str = "Fine.") -> CapturingModel:
     """The answer model of a planned data run: it reads, then answers (chunk 403: a planned
     data question answered without any tool call is drafted once more)."""
@@ -247,7 +254,7 @@ async def test_review_a_published_metric_is_answered_although_the_classifier_vot
     metric for it. The classifier votes the fill-rate question unsupported; the request's glossary
     holds "fill rate", so the run goes to the answer model."""
     nothing = {"analytics": 0.02, "logs": 0.03, "tasks": 0.04}
-    answer = _answer()
+    answer = _never_reads()
     result, asked, row = await _ask(monkeypatch, _scores(capabilities=nothing, unsupported=0.95),
                                     answer=answer,
                                     question="what was fill rate at Brighton today?",
@@ -292,6 +299,7 @@ async def test_review6_punctuated_and_decomposed_aliases_reach_the_metrics_plan(
                            (f"la {decomposed} à Brighton", "réserve")):
         result, _asked, _row = await _ask(monkeypatch,
                                           _scores(capabilities=nothing, unsupported=0.95),
+                                          answer=_never_reads(),
                                           question=question, glossary={"metrics": (word,)})
         assert result.answer != replies.CANNOT_YET, question
 
@@ -331,3 +339,27 @@ async def test_review7_a_governed_answer_has_one_path_and_no_model_drawn_card(mo
     assert result.answer.startswith("Fill rate at BRI, 2026-12-21: 91.2%")
     assert "99.9" not in result.answer and "4,321" not in result.answer
     assert result.blocks == () and result.evidence is None
+
+
+async def test_review8_a_card_only_first_draft_is_nudged_to_read_the_metric(monkeypatch):
+    """Codex's eighth review of Gate 2 step M: a first draft that only drew a card used up the
+    second draft, so the metric was never read."""
+    from app.services.analytics_agent import metric_tools
+
+    async def served(_scope, _args):
+        return _served_fill_rate(0.912)
+
+    monkeypatch.setattr(metric_tools, "run_metric_tool", served)
+    card = [{"id": "k1", "name": "show_kpis", "args": {"labels": ["Fill rate"], "values": ["99%"]}}]
+    read = [{"id": "m1", "name": "get_metric",
+             "args": {"metric": "fill rate", "start": "2026-12-21", "end": "2026-12-21"}}]
+    answer = CapturingModel(script=[AIMessage(content="", tool_calls=card),
+                                    AIMessage(content="Here it is."),
+                                    AIMessage(content="", tool_calls=read),
+                                    AIMessage(content="Done.")],
+                            seen=[], messages=[], bound=[])
+    result, _asked, _row = await _ask(monkeypatch, _scores(), answer=answer,
+                                      question="what was fill rate at Brighton yesterday?",
+                                      glossary={"metrics": ("fill rate",)})
+    assert result.retries == 1
+    assert result.answer.startswith("Fill rate at BRI, 2026-12-21: 91.2%")

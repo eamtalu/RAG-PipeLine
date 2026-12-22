@@ -90,8 +90,10 @@ async def test_review5_a_resumed_question_naming_a_covered_metric_keeps_the_metr
     the metrics tool alone for a question naming a covered metric."""
     import json
 
+    from tests.test_agent_mode_on_chunk385 import _never_reads
+
     for chosen in ("standalone", "s1"):
-        answer = _answer("Done.")
+        answer = _never_reads()  # nudged once to read the metric, so it answers twice
         result, _asked, _row = await _ask(
             monkeypatch, answer=answer, choices=MemoryChoices(),
             subjects=_store(_subject(1, **ROUTE)),
