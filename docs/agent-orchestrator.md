@@ -61,6 +61,12 @@ A step is written as running before it starts, so a crash leaves it visibly unfi
 - Example: a second process tries to resume the same run two minutes after the first one last saved a step.
   It gets nothing to do, because a run is taken over only when nobody has touched it for ten minutes, and the takeover is one UPDATE that only one process can win.
 
+Before anything is reused or run, resume asks `may_resume` whether the run may still go on (plan C2: access is checked again on resume).
+The finished sections were read under the scope the run had before it stopped, so they are not handed on unchecked.
+
+- Example: Dave started a weekly review for Brighton, the server crashed, and his Brighton access was removed the same morning.
+  On resume the check refuses, the run ends `failed`, nothing runs, and the stored Stock section is not handed to Review; the result says "not run: access to the run was withdrawn".
+
 Steps never write, so running an unfinished step again can repeat a read, never a change.
 Writes come with chunk K, through an intent row with an idempotency key, never through a step.
 A finished run that is resumed gives back its stored result and runs nothing.
@@ -68,5 +74,10 @@ A finished run that is resumed gives back its stored result and runs nothing.
 ## What it leaves to later chunks
 
 - The step runner over `GroundedAgent`, the workers and their typed facts, and per-agent budgets: chunk J.
-- Access is checked by the runner at each agent invocation and tool call, so a resumed step is checked again when it runs; delivery checks it again in chunk L.
-- How long finished runs are kept is the owner's decision still to come; until then a tenant purge removes them.
+- What `may_resume` checks for a scheduled review (the person who owns the schedule still holds the scope it was frozen with) comes with the scheduler in chunk L; the runner also checks access at each agent call and tool call (chunk J), and delivery checks it again (chunk L).
+
+## How long runs are kept
+
+Runs and their steps are kept 30 days, like conversation history (owner, 22 Dec 2026; `AGENT_WORKFLOW_RETENTION_DAYS`).
+The consumer's retention sweep deletes, in batches, runs that finished more than 30 days ago and runs that started more than 30 days ago without finishing; their steps go by the foreign key's cascade.
+A tenant purge removes them at once.

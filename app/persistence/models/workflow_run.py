@@ -9,8 +9,8 @@
 #   it on, and a resume takes over only a run untouched for the lease (ten minutes), once.
 #
 #   reason holds a failed step's error kind and message (at most 200 characters), never question
-#   or answer text. customer_code is the soft tenant key; a tenant purge deletes the rows.
-#   Retention of finished runs is the owner's decision still to come (plan C4).
+#   or answer text. customer_code is the soft tenant key; a tenant purge deletes the rows, and
+#   the consumer's retention sweep deletes runs older than AGENT_WORKFLOW_RETENTION_DAYS (30).
 
 import uuid
 from datetime import datetime

@@ -21,6 +21,7 @@ from app.background import setup_logging
 from app.config.database import async_session, engine
 from app.services import access, preferences
 from app.services.advisories import runner as advisories_runner
+from app.services.agent_workflows.store import PostgresWorkflowRows
 from app.services.ask import mirror as ask_mirror
 from app.services.checks import site_checks
 from app.services.groups import mirror as groups_mirror
@@ -44,6 +45,8 @@ from app.services.watchlist import runner as watch_runner
 from app.settings import settings
 
 logger = logging.getLogger(__name__)
+#: workflow state, purged by the retention sweep below (chunk 408)
+WORKFLOW_ROWS = PostgresWorkflowRows(async_session)
 
 
 async def _purge_old_history_loop(stop: asyncio.Event) -> None:
@@ -186,6 +189,10 @@ async def _sync_access_rows_loop(stop: asyncio.Event) -> None:
                 pass
             # an expired clarification card holds a question's text and can never be used again
             while await steps.CHOICES.purge_once(now=history.utc_now()):
+                pass
+            # workflow runs and their steps are kept as long as conversation history (owner)
+            while await WORKFLOW_ROWS.purge_once(
+                    now=history.utc_now(), retention_days=settings.agent_workflow_retention_days):
                 pass
             written = await access.sweep_edge_rows(mirror, tracker=tracker)
             logger.debug("access rows written %s", written)

@@ -8,10 +8,10 @@ short session: nothing is held open while an agent works.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Callable, Mapping
 
-from sqlalchemy import select, update
+from sqlalchemy import and_, delete, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,6 +20,8 @@ from app.persistence.models.workflow_run import WorkflowRun, WorkflowStep
 #: a workflow has a handful of steps; this guards a load against a run gone wrong
 MAX_STEPS_PER_RUN = 200
 RUNNING = "running"
+#: runs deleted per purge call, so one call never holds a long transaction
+PURGE_BATCH = 500
 
 
 class PostgresWorkflowRows:
@@ -101,6 +103,26 @@ class PostgresWorkflowRows:
             await db.commit()
         return result.rowcount == 1
 
+
+    async def purge_once(self, *, now: datetime, retention_days: int) -> int:
+        """Delete one batch of runs older than the retention, with their steps; 0 = none left.
+
+        (now, 30) with runs finished 31 and 29 days ago -> 1 ; a run started 40 days ago that
+        never finished -> deleted too, since no resume can still be coming for it
+        """
+        cutoff = now - timedelta(days=retention_days)
+        async with self._session_factory() as db:
+            # Step 1: Pick finished runs by their end and unfinished ones by their start,
+            # because a run nobody resumed for a month is dead and would otherwise stay forever.
+            old = (select(WorkflowRun.id)
+                   .where(or_(WorkflowRun.finished_at < cutoff,
+                              and_(WorkflowRun.finished_at.is_(None),
+                                   WorkflowRun.started_at < cutoff)))
+                   .limit(PURGE_BATCH).scalar_subquery())
+            # Step 2: Delete the runs; their steps go by the foreign key's cascade.
+            result = await db.execute(delete(WorkflowRun).where(WorkflowRun.id.in_(old)))
+            await db.commit()
+        return int(result.rowcount or 0)
 
 def _run_row(row: WorkflowRun) -> dict:
     return {"run_id": row.run_id, "customer_code": row.customer_code, "workflow": row.workflow,

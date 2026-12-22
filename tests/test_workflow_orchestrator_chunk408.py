@@ -83,6 +83,10 @@ WEEKLY = WorkflowPlan.of(
 )
 
 
+async def still_allowed(run) -> bool:
+    return True
+
+
 class FakeRunner:
     """Runs each agent with a scripted behaviour and records every call."""
 
@@ -102,7 +106,7 @@ class FakeRunner:
 
 def _orchestrator(runner, store=None, **over) -> Orchestrator:
     return Orchestrator(AGENTS, runner, store or InMemoryWorkflowStore(),
-                        clock=lambda: NOW, **over)
+                        clock=lambda: NOW, **{"may_resume": still_allowed, **over})
 
 
 async def test_parallel_workers_then_review_is_handed_their_sections():
@@ -234,7 +238,7 @@ async def test_a_crash_mid_workflow_resumes_without_running_the_finished_steps_a
     # an hour later another process picks the run up
     later = NOW + timedelta(hours=1)
     second = FakeRunner()
-    resumed = await Orchestrator(AGENTS, second, store, clock=lambda: later).resume(
+    resumed = await Orchestrator(AGENTS, second, store, may_resume=still_allowed, clock=lambda: later).resume(
         WEEKLY, customer_code=CC, run_id="run-1")
 
     assert second.calls == ["review"]
@@ -242,6 +246,37 @@ async def test_a_crash_mid_workflow_resumes_without_running_the_finished_steps_a
     assert resumed.output == Brief("stock:1 | deliveries:1 | handhelds:1")
     assert {key for key, outcome in resumed.outcomes.items() if outcome.was_reused} == {
         "stock", "deliveries", "handhelds"}
+
+
+async def test_a_run_whose_access_was_withdrawn_is_not_resumed_and_nothing_is_handed_on():
+    """Plan C2: access is checked again on resume. A section stored before the crash was read
+    under the scope of that time; if the run may no longer go on, it is not handed to Review."""
+    store = InMemoryWorkflowStore()
+
+    async def process_dies(given):
+        raise asyncio.CancelledError()
+
+    with pytest.raises(asyncio.CancelledError):
+        await _orchestrator(FakeRunner(review=process_dies), store).start(
+            WEEKLY, Week("2026-12-21"), customer_code=CC, run_id="run-3")
+
+    asked = []
+
+    async def withdrawn(run) -> bool:
+        asked.append((run.customer_code, run.run_id))
+        return False
+
+    later = NOW + timedelta(hours=1)
+    runner = FakeRunner()
+    resumed = await Orchestrator(AGENTS, runner, store, may_resume=withdrawn,
+                                 clock=lambda: later).resume(WEEKLY, customer_code=CC,
+                                                             run_id="run-3")
+    assert asked == [(CC, "run-3")]
+    assert runner.calls == []
+    assert (resumed.status, resumed.output) == ("failed", None)
+    assert resumed.missing == (("review", "not run: access to the run was withdrawn"),)
+    run, _ = await store.load(CC, "run-3")
+    assert (run.status, run.finished_at) == ("failed", later)
 
 
 async def test_a_run_that_is_still_being_worked_on_is_not_resumed_by_a_second_process():
@@ -256,7 +291,7 @@ async def test_a_run_that_is_still_being_worked_on_is_not_resumed_by_a_second_pr
 
     soon = NOW + timedelta(minutes=2)
     runner = FakeRunner()
-    resumed = await Orchestrator(AGENTS, runner, store, clock=lambda: soon).resume(
+    resumed = await Orchestrator(AGENTS, runner, store, may_resume=still_allowed, clock=lambda: soon).resume(
         WEEKLY, customer_code=CC, run_id="run-2")
     assert resumed is None
     assert runner.calls == []
@@ -292,7 +327,7 @@ async def test_the_workflow_input_must_be_of_the_declared_type():
 
 def _check(plan, agents=AGENTS):
     _orchestrator(FakeRunner()).check(plan) if agents is AGENTS else Orchestrator(
-        agents, FakeRunner(), InMemoryWorkflowStore()).check(plan)
+        agents, FakeRunner(), InMemoryWorkflowStore(), may_resume=still_allowed).check(plan)
 
 
 def test_a_step_whose_agent_writes_is_refused_because_writes_need_an_approved_action():

@@ -12,7 +12,10 @@ reuses the finished steps and runs only the rest. A step never writes (`workflow
 so running an unfinished step again can repeat a read, never a change.
 
 The agents themselves run behind `StepRunner`: the orchestrator decides what runs and when; the
-runner (the shared `GroundedAgent` runtime, chunk J) decides how, with its own access checks.
+runner (the shared `GroundedAgent` runtime, chunk J) decides how, with its own access checks at
+each agent call and tool call. Resume asks `may_resume` first (plan C2: access is checked again
+on resume), because the finished steps it reuses were read under the scope of their own time;
+a run that may not go on is ended `failed` and nothing is handed on.
 """
 
 from __future__ import annotations
@@ -21,7 +24,7 @@ import asyncio
 import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Mapping, Protocol
+from typing import Any, Awaitable, Callable, Mapping, Protocol
 
 from app.agent.orchestration.agents import AgentSpec
 from app.agent.orchestration.workflow import PlanError, StepPlan, WorkflowPlan, check_plan
@@ -42,6 +45,7 @@ CLAIM_LEASE = timedelta(minutes=10)
 #: the longest failure reason kept, so an error's message cannot fill the table
 REASON_LIMIT = 200
 NOT_RUN = "not run: the stage before it had nothing to hand on"
+ACCESS_WITHDRAWN = "not run: access to the run was withdrawn"
 
 
 class StepRunner(Protocol):
@@ -111,6 +115,7 @@ class Orchestrator:
         runner: StepRunner,
         store: WorkflowStore,
         *,
+        may_resume: Callable[[RunRecord], Awaitable[bool]],
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         read_retries: int = READ_RETRIES,
         lease: timedelta = CLAIM_LEASE,
@@ -118,6 +123,7 @@ class Orchestrator:
         self._agents = agents
         self._runner = runner
         self._store = store
+        self._may_resume = may_resume
         self._clock = clock
         self._read_retries = read_retries
         self._lease = lease
@@ -161,7 +167,8 @@ class Orchestrator:
         """Finish a stopped run, reusing its finished steps; None when there is nothing to do.
 
         (run stopped in Review) -> Review runs, the workers are reused ; (finished run) -> its
-        stored result ; (run another process is working on, or unknown run) -> None
+        stored result ; (run another process is working on, or unknown run) -> None ;
+        (access withdrawn since it stopped) -> failed, nothing run or handed on
         """
         # Step 1: Find the run in this tenant only, so a run id cannot reach another tenant.
         self.check(plan)
@@ -185,6 +192,11 @@ class Orchestrator:
         if not await self._store.try_claim(customer_code, run_id, now=now,
                                            stale_before=now - self._lease):
             return None
+        # Step 4: Check access again before anything is reused or run, because the stored
+        # results were read under the scope the run had before it stopped.
+        if not await self._may_resume(run):
+            await self._store.finish_run(customer_code, run_id, FAILED, self._clock())
+            return self._result(plan, run.run_id, FAILED, finished, absent=ACCESS_WITHDRAWN)
         given = plan.input_type.from_record(run.input)
         return await self._carry_on(plan, run, given, finished=finished)
 
@@ -274,16 +286,22 @@ class Orchestrator:
 
     @staticmethod
     def _result(
-        plan: WorkflowPlan, run_id: str, status: str, outcomes: Mapping[str, StepOutcome]
+        plan: WorkflowPlan,
+        run_id: str,
+        status: str,
+        outcomes: Mapping[str, StepOutcome],
+        *,
+        absent: str = NOT_RUN,
     ) -> WorkflowResult:
         """The run's result: the final step's output and every missing step with its reason."""
         missing = tuple(
-            (step.key, _reason(outcomes.get(step.key)))
+            (step.key, _reason(outcomes.get(step.key), absent))
             for stage in plan.stages for step in stage
             if step.key not in outcomes or not outcomes[step.key].is_done)
         last = plan.stages[-1]
+        # a run stopped for withdrawn access hands nothing on, not even a final result it had
         final = outcomes.get(last[0].key) if len(last) == 1 else None
-        output = final.output if final is not None and final.is_done else None
+        output = final.output if final is not None and final.is_done and absent == NOT_RUN else None
         return WorkflowResult(run_id, status, dict(outcomes), output, missing)
 
 
@@ -291,6 +309,6 @@ def _with(record: StepRecord, **changes: Any) -> StepRecord:
     return replace(record, **changes)
 
 
-def _reason(outcome: StepOutcome | None) -> str:
-    """Why a step has no result: its failure, or that it never ran."""
-    return NOT_RUN if outcome is None else outcome.reason or ""
+def _reason(outcome: StepOutcome | None, absent: str) -> str:
+    """Why a step has no result: its failure, or why it never ran."""
+    return absent if outcome is None else outcome.reason or ""

@@ -1626,7 +1626,7 @@ A button press claims a row exactly once (one UPDATE that matches only an open, 
 `workflow_runs` and `workflow_steps` are the orchestrator's state (chunk 408, Gate 2 chunk H): one row per workflow run, such as a weekly review, and one per step of it, with the step's agent, stage, input, typed result, status, attempts and failure reason.
 The orchestrator writes a step when it starts and again when it ends, so after a crash a resume reuses the steps that are `done` and runs only the others; a step never writes, so running one again repeats a read, never a change.
 `claimed_at` is when a process last showed it is working on the run; a resume takes over only a run untouched for ten minutes, in one UPDATE, so two processes never run it side by side.
-`reason` holds a failed step's error kind and message, never question or answer text; a tenant purge removes both tables' rows, and the retention period for finished runs is still to be decided.
+`reason` holds a failed step's error kind and message, never question or answer text; a tenant purge removes both tables' rows, and the consumer's retention sweep deletes runs (with their steps) that finished, or started without finishing, more than `AGENT_WORKFLOW_RETENTION_DAYS` ago (30, the owner's choice of 22 Dec 2026, like conversation history).
 
 ```mermaid
 erDiagram
