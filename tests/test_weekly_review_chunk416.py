@@ -721,6 +721,7 @@ async def test_r10_an_unrelated_database_error_still_escapes(monkeypatch):
 @pytest.mark.parametrize("lost", [
     lambda: ConnectionRefusedError("connection refused"),
     lambda: _driver_error("08006"),                      # the driver's wrapped disconnect
+    lambda: __import__("socket").gaierror(-3, "Temporary failure in name resolution"),
 ])
 async def test_r11_a_lost_metadata_connection_retries_only_that_read(monkeypatch, lost):
     from app.services.analytics_agent import metric_tools

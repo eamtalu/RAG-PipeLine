@@ -105,3 +105,7 @@ Handhelds: not defined yet: handheld offline intervals are parked until their de
 
 - One classifier at the reader's boundary decides which failures on the way to a figure are that metric's refusal (`database_failure_kind`): a timeout or SQLSTATE 57014 is `timed_out`; a refused or lost connection (a `ConnectionError`, SQLSTATE class 08, an invalidated connection, an operational error) is `upstream_failed`; anything else, and a cancellation, escapes.
   Example: fill rate read (90%), short lines' lookup loses its connection: the retry reads short lines alone, both figures stand, and the run is `done`.
+
+## Twelfth review of step J part 2 (Codex, 22 Dec 2026)
+
+- A database host name that could not be resolved for now (`socket.gaierror`) is a lost connection too: that metric's `upstream_failed` refusal, retried alone; other `OSError`s are not caught.

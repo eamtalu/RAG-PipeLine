@@ -10,6 +10,7 @@ is refused before anything is read (reviews of step J part 2).
 from __future__ import annotations
 
 import json
+import socket
 from typing import Any, Mapping
 
 from sqlalchemy import exc as sqlalchemy_exc
@@ -35,7 +36,9 @@ def database_failure_kind(failed: BaseException) -> str | None:
     """
     if isinstance(failed, (TimeoutError, sqlalchemy_exc.TimeoutError)):
         return "timed_out"
-    if isinstance(failed, (ConnectionError, sqlalchemy_exc.InterfaceError)):
+    # a refused or lost connection, or a database host name that could not be resolved for
+    # now (socket.gaierror, twelfth review); not every OSError, which could be a bug
+    if isinstance(failed, (ConnectionError, socket.gaierror, sqlalchemy_exc.InterfaceError)):
         return "upstream_failed"
     if isinstance(failed, sqlalchemy_exc.DBAPIError):
         state = _sqlstate(failed) or ""
