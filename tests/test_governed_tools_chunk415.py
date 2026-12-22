@@ -501,3 +501,20 @@ async def test_j5_an_empty_short_flag_is_valid_only_for_an_unknown_line():
     spec, request = _rows_gate(({**_row("BREAD", "10", "8"), "is_short": None},), 1)
     with pytest.raises(AdapterUnavailable):
         await source_adapters.run_rows_spec(spec, request, "short_lines", 5)
+
+
+async def test_j6_a_truly_cut_short_list_cannot_order_more_than_the_figure():
+    from datetime import datetime
+    from decimal import Decimal
+
+    from app.services.report_builders import fill_rate
+    from app.services.source_adapters.contract import AdapterUnavailable
+
+    # two short lines of 10 ordered (20 in all); one row of 25 ordered shown out of two
+    two_short = fill_rate.report_from_lines(
+        [fill_rate.PickLineFact(Decimal(10), Decimal(9))] * 2, site_id="BRI",
+        start=datetime(2026, 12, 21), end=datetime(2026, 12, 22)).to_record()
+    spec, request = _rows_gate((_row("A", "25", "24"),), 2, two_short)
+    with pytest.raises(AdapterUnavailable) as down:
+        await source_adapters.run_rows_spec(spec, request, "short_lines", 1)
+    assert "units_expected" in str(down.value)
