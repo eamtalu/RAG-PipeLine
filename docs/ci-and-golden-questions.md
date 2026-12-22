@@ -6,8 +6,36 @@ Since 10 November 2026 (step 15 of `docs/esmart-agent-execution-plan.md`) every 
 
 | job | when | what |
 | --- | --- | --- |
-| `tests` | push to `main`, pull request, manual | a `pgvector/pgvector:pg17` service, Python 3.11, `pip install -r requirements.txt -r requirements-dev.txt`, `alembic upgrade head`, `pytest -q` |
+| `suite 1/4` to `suite 4/4` | push to `main`, pull request, manual | the whole suite split by test file across four jobs, each with its own `pgvector/pgvector:pg17` service: Python 3.11, `pip install -r requirements.txt -r requirements-dev.txt`, `alembic upgrade head`, `pytest -q` with `CI_SHARD` and `CI_SHARDS=4` |
+| `migration-check` | pull request | when a file under `alembic/versions/` or `app/persistence/models/` changed: `alembic upgrade head`, `downgrade` to the base branch's head, `upgrade head`; otherwise it passes at once |
+| `tests` | after the shards and the migration check | passes only when every shard passed and, on a pull request, the migration check passed; the check keeps its old name |
+| `fast-check` | pull request | early feedback only: the tests that import the changed code (`scripts/ci_fast_tests.py`) |
 | `golden-nightly` | 03:00 UTC daily, manual | the same Postgres and install, then `scripts/golden_questions.py` for both profiles against the real model; skipped with a notice when the Bedrock secrets are not set |
+
+### The split and the fast check (chunk 409, 22 Dec 2026)
+
+The suite took about 15 minutes in one job, and each push to a pull request cancelled the run before it and started again.
+It now runs as four jobs at the same time, so a run takes about a third as long, and every test still runs on every push.
+`tests/ci_shards.py` gives each test file to one shard, largest first to the emptiest shard, so the shards hold about the same number of tests (1,297 or 1,298 each of 5,189 on 22 Dec 2026); `tests/conftest.py` keeps only the shard's files when `CI_SHARDS` is set, and runs everything when it is not.
+A file is never split, and each shard has its own Postgres, so tests that reuse a fixed customer code never meet another shard's rows.
+
+The fast check gives a pull request a first answer in a couple of minutes while the shards run.
+It reads `git diff --name-only` against the base branch and picks:
+
+- every test file that names the changed code's package: a change to `app/agent/orchestration/orchestrator.py` picks the tests that mention `app.agent.orchestration`;
+- the agent layout tests for any change under `app/agent/`, always, because they guard the package's boundaries and take a second;
+- a changed test file itself.
+
+A changed file named by more than 60 test files, such as `app/settings.py` or `app/agent/contracts.py`, is left to the full suite; the rest of the change is still checked, and a change under `app/agent/` still runs the layout tests.
+
+The migration round trip is its own job, `migration-check`, and its result is part of `tests`: a migration whose downgrade fails blocks the merge even when every test passes.
+It rolls back to the base branch's migration head (read with `alembic heads` from a worktree of the base branch), not one step, so a pull request that adds migrations A and B rolls back both; a base branch with more than one head fails the check.
+A change to `.github/workflows/tests.yml` or `scripts/ci_fast_tests.py` runs the migration check too, so a change to the check is itself exercised.
+The same script decides whether a pull request touches the schema.
+Docs-only changes run no tests.
+Run it by hand: `git diff --name-only origin/main...HEAD | python scripts/ci_fast_tests.py`.
+
+The fast check does not replace the full suite: a pull request is merged as before, when the `tests` check passes, and that check now also covers the migration round trip.
 
 The runner's environment: `DATABASE_URL` to the service, `TZ=Europe/London` (the developer Mac's zone, so day-boundary tests behave the same), `LOG_OUTPUT=text`.
 No `.env` is needed; no setting is required, and the vector extension is created by the app.

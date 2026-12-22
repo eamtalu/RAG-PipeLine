@@ -156,3 +156,28 @@ def _empty_stock_drill_down_memory():
     from app.services.teams import stock_extra
 
     stock_extra.forget_writes()
+
+
+def pytest_collection_modifyitems(config, items):
+    """Keep only this CI shard's test files when CI_SHARDS is set (chunk 409).
+
+    (CI_SHARDS=4, CI_SHARD=2) -> the second quarter of the files by test count ; unset -> all
+    """
+    shards = int(os.environ.get("CI_SHARDS", "1"))
+    if shards <= 1:
+        return
+    from tests.ci_shards import files_for_shard
+
+    # Step 1: Count tests per file from what was collected, so every job computes the same
+    # split from the same collection.
+    counts: dict[str, int] = {}
+    for item in items:
+        path = item.nodeid.split("::", 1)[0]
+        counts[path] = counts.get(path, 0) + 1
+    mine = files_for_shard(counts, shards=shards, shard=int(os.environ["CI_SHARD"]))
+    # Step 2: Deselect the other shards' tests, reported as deselected so the summary adds up.
+    kept = [item for item in items if item.nodeid.split("::", 1)[0] in mine]
+    dropped = [item for item in items if item.nodeid.split("::", 1)[0] not in mine]
+    if dropped:
+        config.hook.pytest_deselected(items=dropped)
+    items[:] = kept
