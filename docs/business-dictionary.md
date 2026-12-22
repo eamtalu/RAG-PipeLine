@@ -142,6 +142,11 @@ Until a Data Publisher publishes a metric and a mapping, the glossary is empty a
 - The tool's evidence holds the supporting counts only; another metric's figure (units short, short lines) needs its own resolution.
 - One word-matching rule everywhere: `metrics.normalise` and the routing's `_plain` remove accents and fold case the same way, and a test keeps them equal.
 
+## Sixth review of step M (Codex, 22 Dec 2026)
+
+- The answer to a metric question is written by code from the metrics tool's results, one line per call with its metric, site, window, source and versions; the model's draft is not shown. A result for 20 December can no longer be reported as 21 December, a draft's "99.9%" never replaces the tool's 91.2%, and a refusal is shown as the refusal however the draft is worded.
+- One word rule on every side: accents removed (composed or decomposed), case folded, every run of punctuation, hyphens and underscores one space, so "fill rate (units)" and a decomposed "réserve" match.
+
 The migrations of step M were changed in place while no server had run them; an upgrade from the last deployed revision (`e5a7c9b1d3f6`) to the head runs both cleanly.
 
 Known limit: the web chat endpoints do not fill the glossary yet; only the Teams channel does.

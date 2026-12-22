@@ -1,20 +1,20 @@
-"""A governed figure is shown only when the metrics tool served it (fifth review of Gate 2 step M).
+"""A governed figure is written from the metrics tool's result, never from the model's draft
+(fifth and sixth reviews of Gate 2 step M).
 
-A question naming a published metric is planned with the metrics tool alone (`run_plan`). If no
-call of it succeeded, the answer may not state a figure: percentages skip the ordinary grounding
-check, so "Fill rate was 91.2%" could otherwise follow a refusal. The person is shown the tool's
-refusal in plain words instead.
+A question naming a published metric is planned with the metrics tool alone (`run_plan`). Its
+answer is then not the model's prose: a draft can report a result for the wrong day, a different
+value, or "zero" after a refusal, and percentages skip the ordinary grounding check. The answer
+is written by code from the structured results, one line per call, each with its own metric,
+site, window, source and versions; a refusal is written as the refusal, whatever the draft says.
 """
 
 from __future__ import annotations
 
 import json
-import re
 from typing import Sequence
 
 from app.agent.orchestration.run_plan import METRICS_TOOL
 
-_FIGURE = re.compile(r"\d")
 #: the tool's refusal reasons in words a person reads
 REASONS = {
     "no_coverage": "no published source covers that site and period",
@@ -31,25 +31,64 @@ REASONS = {
 
 
 def governed_answer(answer: str, calls: Sequence[dict]) -> tuple[str, bool]:
-    """The answer to show for a metric run, and whether its figures were withheld.
+    """The answer of a metric run written from its results, and whether no figure could be given.
 
-    ("Fill rate was 91.2%.", [get_metric refused no_coverage]) -> ("That figure is not
-    available: no published source covers that site and period.", True) ;
-    (the same answer, a successful get_metric) -> unchanged, False ; (no figure) -> unchanged
+    (draft "21 Dec was 91.2%", [result for 20 Dec 0.912, refusal for 21 Dec]) ->
+    ("Fill rate at BRI, 2026-12-20: 91.2% (...)\\nfill rate, 2026-12-21: not available: ...",
+    False) ; (no metrics-tool call and a draft with no figure) -> the draft, False
     """
-    metric_calls = [c for c in calls if c.get("tool") == METRICS_TOOL]
-    served = [c for c in metric_calls
-              if not str(c.get("result", "")).lstrip().startswith('{"error"')]
-    if served or not _FIGURE.search(answer):
+    metric_calls = [c for c in calls if (c.get("tool") or c.get("name")) == METRICS_TOOL]
+    if not metric_calls:
+        # no call at all: a figure cannot stand; words without one can
+        if any(ch.isdigit() for ch in answer):
+            return "That figure is not available: the metric was not read.", True
         return answer, False
-    reason = _reason(metric_calls[-1]) if metric_calls else "the metric was not read"
-    return f"That figure is not available: {reason}.", True
+    lines = [_line(call) for call in metric_calls]
+    if all(" not available: " in line for line in lines):
+        return "That figure is not available: " + "; ".join(
+            line.split(" not available: ", 1)[1] for line in lines) + ".", True
+    return "\n".join(lines), False
 
 
-def _reason(call: dict) -> str:
-    """The refusal of one call in words. (no_coverage) -> "no published source covers ..." """
+def _line(call: dict) -> str:
+    """One call's result as a line. (0.912 for BRI on 20 Dec) -> "Fill rate at BRI, 2026-12-20:
+    91.2% (source wms, mapping v1, metric v1)" ; (refused) -> "fill rate, 2026-12-21: not
+    available: no published source covers that site and period" """
+    args = call.get("input") or call.get("args") or {}
     try:
-        unsupported = json.loads(str(call.get("result", ""))).get("unsupported", "")
-    except (ValueError, AttributeError):
-        unsupported = ""
-    return REASONS.get(unsupported, "the metric could not be read")
+        out = json.loads(str(call.get("result", "")))
+    except ValueError:
+        out = {"unsupported": "source_unavailable"}
+    if not isinstance(out, dict) or "error" in out or "value" not in out:
+        reason = REASONS.get(out.get("unsupported", "") if isinstance(out, dict) else "",
+                             "the metric could not be read")
+        return f"{args.get('metric', 'the metric')}, {_period(args)}: not available: {reason}"
+    metric, window, source = out["metric"], out["window"], out["source"]
+    period = _period({"start": window["from"], "end": window["to"]})
+    note = "" if out.get("is_complete", True) else "; some lines had no expected quantity"
+    return (f"{metric['name']} at {out['site']}, {period}: {_value(out['value'], metric['unit'])} "
+            f"(source {source['key']}, mapping v{source['mapping_version']}, "
+            f"metric v{metric['version']}{note})")
+
+
+def _period(args: dict) -> str:
+    start, end = args.get("start", "?"), args.get("end", "?")
+    return start if start == end else f"{start} to {end}"
+
+
+def _value(value, unit: str) -> str:
+    """A figure as a person reads it: a share as a percentage, "100%" only when exact.
+
+    >>> _value(0.912, "share"), _value(0.99996, "share of lines"), _value(1, "share")
+    ('91.2%', '>99.9%', '100%')
+    >>> _value(7, "lines")
+    '7'
+    """
+    if value is None:
+        return "no figure (nothing to count in that period)"
+    if unit.startswith("share"):
+        percent = round(float(value) * 1000) / 10
+        if percent >= 100 and float(value) < 1:
+            return ">99.9%"
+        return f"{percent:g}%"
+    return f"{value:g}" if isinstance(value, (int, float)) else str(value)

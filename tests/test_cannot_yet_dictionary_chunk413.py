@@ -86,9 +86,9 @@ def test_review5_a_governed_answer_without_a_successful_metric_shows_the_refusal
     answer, is_withheld = governed_answer("Fill rate was 91.2%.", refused)
     assert is_withheld and "91.2" not in answer
     assert answer.startswith("That figure is not available")
-    served = [{"tool": "get_metric", "result": '{"value": 0.912, "metric": {"key": "fill_rate"}}'}]
-    assert governed_answer("Fill rate was 91.2%.", served) == ("Fill rate was 91.2%.", False)
-    assert governed_answer("I could not find it.", refused) == ("I could not find it.", False)
+    # sixth review: a refusal is shown as the refusal however the draft is worded
+    answer, is_withheld = governed_answer("I could not find it.", refused)
+    assert is_withheld and answer.startswith("That figure is not available")
 
 
 def test_review5_the_two_normalisations_agree():
@@ -96,4 +96,55 @@ def test_review5_the_two_normalisations_agree():
     from app.services.business_dictionary.metrics import normalise
 
     for words in ("Taux de Conformité", "fill-rate", "kpi_042", "  Units   short "):
+        assert normalise(words) == _plain(words)
+
+
+# ---- Codex's sixth review of step M, 22 Dec 2026 ----
+
+def _served(day: str, value: float) -> dict:
+    import json
+
+    return {"tool": "get_metric", "args": {"metric": "fill rate", "start": day, "end": day},
+            "result": json.dumps({"metric": {"key": "fill_rate", "name": "Fill rate", "version": 1,
+                                             "unit": "share"},
+                                  "value": value, "site": "BRI",
+                                  "window": {"from": day, "to": day, "timezone": "Europe/London"},
+                                  "source": {"key": "wms", "mapping_version": 1, "rule": "p1"},
+                                  "is_complete": True, "evidence": {}})}
+
+
+def _refused(day: str) -> dict:
+    return {"tool": "get_metric", "args": {"metric": "fill rate", "start": day, "end": day},
+            "result": '{"error": "metric not available: no_coverage", "unsupported": '
+                      '"no_coverage", "detail": "x"}'}
+
+
+def test_review6_the_answer_is_written_from_the_results_never_from_the_draft():
+    from app.agent.runtime.governed import governed_answer
+
+    # a result for the 20th cannot be reported as the 21st, and a refused 21st stays refused
+    answer, _ = governed_answer("Fill rate on 21 Dec was 91.2%.",
+                                [_served("2026-12-20", 0.912), _refused("2026-12-21")])
+    assert "Fill rate at BRI, 2026-12-20: 91.2%" in answer
+    assert "fill rate, 2026-12-21: not available" in answer
+    assert "21 Dec was 91.2%" not in answer
+    # the draft's own figure never replaces the result's
+    answer, _ = governed_answer("Fill rate was 99.9%.", [_served("2026-12-21", 0.912)])
+    assert "91.2%" in answer and "99.9%" not in answer
+    # a refusal stays a refusal however the draft is worded
+    answer, is_withheld = governed_answer("There were zero short lines.", [_refused("2026-12-21")])
+    assert is_withheld and "zero" not in answer and "not available" in answer
+
+
+def test_review6_punctuation_and_decomposed_accents_match_on_both_sides():
+    import unicodedata
+
+    from app.agent.intent.glossary import _plain
+    from app.services.business_dictionary.metrics import normalise
+
+    decomposed = unicodedata.normalize("NFD", "réserve")
+    assert names_a_published_word("what was fill rate (units) today?",
+                                  {"metrics": ("fill rate (units)",)})
+    assert names_a_published_word(f"la {decomposed} à Brighton", {"metrics": ("réserve",)})
+    for words in ("fill rate (units)", decomposed, "Taux de Conformité!"):
         assert normalise(words) == _plain(words)

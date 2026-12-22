@@ -13,19 +13,19 @@ import unicodedata
 from typing import Mapping, Sequence
 
 
-_NOT_A_WORD = re.compile(r"[^\w\- ]")
-
-
 def _plain(words: str) -> str:
-    """Words as both sides are matched: accents removed, case folded, hyphens and underscores
-    as spaces, single spaces (fourth review of step M: the same on the question and the entry).
+    """Words as both sides are matched: accents removed (composed or decomposed), case folded,
+    every run of punctuation, hyphens and underscores one space (sixth review of step M: the
+    same rule on the question, the glossary entry and `metrics.normalise`).
 
     >>> _plain("Taux de Conformité"), _plain("fill-rate"), _plain("kpi_042")
     ('taux de conformite', 'fill rate', 'kpi 042')
+    >>> _plain("Fill rate (units)?")
+    'fill rate units'
     """
     without_accents = "".join(c for c in unicodedata.normalize("NFKD", words)
                               if not unicodedata.combining(c))
-    return re.sub(r"\s+", " ", re.sub(r"[-_]", " ", without_accents)).strip().casefold()
+    return " ".join(re.sub(r"[\W_]+", " ", without_accents).split()).casefold()
 
 
 def names_a_published_word(question: str, glossary: Mapping[str, Sequence[str]]) -> bool:
@@ -36,6 +36,6 @@ def names_a_published_word(question: str, glossary: Mapping[str, Sequence[str]])
     >>> names_a_published_word("refill rates of the printers", {"metrics": ("fill rate",)})
     False
     """
-    text = " " + _plain(_NOT_A_WORD.sub(" ", question)) + " "
+    text = " " + _plain(question) + " "
     return any(f" {_plain(word)} " in text
                for words in glossary.values() for word in words if _plain(word))

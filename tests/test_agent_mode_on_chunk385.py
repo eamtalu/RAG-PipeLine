@@ -276,3 +276,18 @@ async def test_review5_a_refused_metric_never_reaches_the_person_as_a_percentage
                                       glossary={"metrics": ("fill rate",)})
     assert "91.2" not in result.answer
     assert result.answer.startswith("That figure is not available")
+
+
+async def test_review6_punctuated_and_decomposed_aliases_reach_the_metrics_plan(monkeypatch):
+    """Codex's sixth review of Gate 2 step M: "fill rate (units)" and a decomposed "réserve"
+    were missed by routing and got the fixed "can't do that yet" reply."""
+    import unicodedata
+
+    nothing = {"analytics": 0.02, "logs": 0.03, "tasks": 0.04}
+    decomposed = unicodedata.normalize("NFD", "réserve")
+    for question, word in (("what was fill rate (units) at Brighton today?", "fill rate (units)"),
+                           (f"la {decomposed} à Brighton", "réserve")):
+        result, _asked, _row = await _ask(monkeypatch,
+                                          _scores(capabilities=nothing, unsupported=0.95),
+                                          question=question, glossary={"metrics": (word,)})
+        assert result.answer != replies.CANNOT_YET, question
