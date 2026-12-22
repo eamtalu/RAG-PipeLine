@@ -133,6 +133,19 @@ class AdapterSpec:
     contract: FactContract
     limits: SourceLimits
     fetch: Callable[[SourceRequest], Awaitable[SourceFacts]]
+    #: the supporting rows of a figure with the facts, from one snapshot (Gate 2 step J): given
+    #: the request, which rows ("short" or "all") and a limit; None when the source cannot list
+    rows: Callable[[SourceRequest, str, int], Awaitable["SourceRows"]] | None = None
+
+
+@dataclass(frozen=True)
+class SourceRows:
+    """The facts and the rows that support one of their figures, read in one snapshot."""
+
+    facts: SourceFacts
+    rows: tuple[dict, ...]
+    #: every supporting row, counted even when `rows` is cut at the limit
+    total: int
 
 
 @dataclass(frozen=True)
@@ -149,3 +162,6 @@ class AdapterResult:
     fresh_at: datetime | None = None
     covered_from: datetime | None = None
     covered_to: datetime | None = None
+    #: the supporting rows, for a read through `run_rows`; empty otherwise
+    rows: tuple[dict, ...] = ()
+    total: int | None = None

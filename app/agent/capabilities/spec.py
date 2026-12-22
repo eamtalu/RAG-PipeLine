@@ -42,6 +42,11 @@ class ToolSpec:
     #: The permission a person needs to be shown this tool (chunk 384), in the host's own
     #: words, e.g. "manage_users". None = shown to everyone; the tool still checks for itself.
     needs: str | None = None
+    #: The dictionary definition a governed tool serves (Gate 2 step J): "resolved" when it
+    #: resolves a published key from its input, a fixed key otherwise; None for a tool that
+    #: gives no governed business answer, such as a lookup by id. The executor checks every
+    #: successful result of a governed tool names its definition (`governed.py`).
+    governed_definition: str | None = None
 
     @classmethod
     def from_dict(cls, namespace: str, raw: Mapping[str, Any]) -> ToolSpec:
@@ -55,6 +60,7 @@ class ToolSpec:
             name=raw["name"],
             description=raw["description"],
             input_schema=raw["input_schema"],
+            governed_definition=raw.get("governed_definition"),
         )
 
     def as_dict(self) -> dict:

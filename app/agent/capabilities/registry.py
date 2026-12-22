@@ -8,6 +8,7 @@ import logging
 import time
 from typing import Any, Iterable, Mapping, Sequence
 
+from app.agent.capabilities.governed import checked_governed_result
 from app.agent.capabilities.arguments import checked_arguments
 from app.agent.capabilities.spec import Namespace, ToolSet, ToolSpec
 from app.agent.contracts import AgentRequest, ExecutionContext, ToolPlan
@@ -288,6 +289,9 @@ class ToolRegistry:
                             )
                     else:
                         result = await call
+                    # a governed tool's success must name its published definition, otherwise
+                    # it is withheld before the model reads it (Gate 2 step J)
+                    result = checked_governed_result(spec.governed_definition, name, result)
                     ok = not result.lstrip().startswith('{"error"')
                     # a data result whose picture the page draws itself is remembered, so a table
                     # or chart of it is refused at once; the next data read forgets it

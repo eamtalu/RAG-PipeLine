@@ -84,6 +84,10 @@ FILL_RATE_CONTRACT = FactContract(
 )
 #: the fill-rate figures a fill-rate source supplies
 FILL_RATE_OUTPUTS = ("fill_rate", "lines_in_full_rate", "units_short", "short_lines")
+#: the rows that support each figure, so a list reconciles to its count at the same grain: the
+#: short lines for the short counts, every pick line for the rates (Gate 2 step J)
+SUPPORTING_ROWS = {"short_lines": "short", "units_short": "short", "fill_rate": "all",
+                   "lines_in_full_rate": "all"}
 
 
 def pick_line(expected, picked) -> fill_rate.PickLineFact:

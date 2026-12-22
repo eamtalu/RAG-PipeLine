@@ -15,8 +15,9 @@ lines in full.
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 from zoneinfo import ZoneInfo
 
 from app.config.database import async_session, reader_session_factory
@@ -33,34 +34,68 @@ GET_METRIC = METRICS_TOOL
 #: the longest window one call may ask for, so a call stays a bounded read
 MAX_WINDOW_DAYS = 92
 
+LIST_METRIC_ROWS = "list_metric_rows"
+#: the most supporting rows one call returns; the total still counts every one
+MAX_ROWS = 200
+_WINDOW = {
+    "metric": {"type": "string", "description": "the metric's id or its usual words"},
+    "start": {"type": "string", "description": "first day, YYYY-MM-DD"},
+    "end": {"type": "string", "description": "last day, YYYY-MM-DD, inclusive"},
+}
+
 METRIC_TOOLS = [{
     "name": GET_METRIC,
     "description": (
         "A published business metric (for example fill rate) for the site the person has "
         "selected, over a window of whole days, from the source the business dictionary chooses. "
         "Name the metric by its id or its usual words; never compute it yourself. Returns the "
-        "figure with its source, versions, window and evidence, or an error with the reason."),
-    "input_schema": {
-        "type": "object",
-        "properties": {
-            "metric": {"type": "string", "description": "the metric's id or its usual words"},
-            "start": {"type": "string", "description": "first day, YYYY-MM-DD"},
-            "end": {"type": "string", "description": "last day, YYYY-MM-DD, inclusive"},
-        },
-        "required": ["metric", "start", "end"],
-    },
+        "figure with its definition, provenance, window and evidence, or an error with the "
+        "reason."),
+    "input_schema": {"type": "object", "properties": dict(_WINDOW),
+                     "required": ["metric", "start", "end"]},
+    # a governed tool: it resolves a published definition from its input (Gate 2 step J)
+    "governed_definition": "resolved",
+}, {
+    "name": LIST_METRIC_ROWS,
+    "description": (
+        "The rows behind a published metric's figure (for example the short pick lines behind "
+        "the short-line count), for the selected site and window, read with the figure from one "
+        "snapshot of the same source, so the list reconciles to the count. Returns the rows, "
+        "their total and the same definition and provenance as get_metric."),
+    "input_schema": {"type": "object", "properties": {
+        **_WINDOW,
+        "limit": {"type": "integer", "description": f"rows to return, at most {MAX_ROWS}"}},
+        "required": ["metric", "start", "end"]},
+    "governed_definition": "resolved",
 }]
-METRIC_TOOL_NAMES = frozenset({GET_METRIC})
+METRIC_TOOL_NAMES = frozenset({GET_METRIC, LIST_METRIC_ROWS})
 
 
-async def run_metric_tool(scope: DataScope, args: Mapping[str, Any]) -> str:
-    """The metric's figure for the scope as JSON, or {"unsupported": reason, "detail": ...}.
+@dataclass(frozen=True)
+class _Prepared:
+    """A request checked and resolved, before any source read."""
 
-    (BRI scope, fill rate, 21 Dec) -> {"value": 0.9, "source": {"key": "wms", ...}, ...} ;
-    (LON asked by a BRI person) -> {"unsupported": "not_in_scope", ...}
+    picked: resolver.Resolution
+    site: str
+    start: date
+    end: date
+    tz: ZoneInfo
+    places: tuple[tuple[str | None, str], ...]
+    reader: Callable
+
+
+async def run(tool: str, scope: DataScope, args: Mapping[str, Any]) -> str:
+    """One governed metrics tool's result as JSON, or {"unsupported": reason, "detail": ...}.
+
+    (get_metric, BRI scope, fill rate, 21 Dec) -> {"value": 0.9, "definition": {...}, ...} ;
+    (list_metric_rows, short lines) -> {"rows": [...], "total": 1, ...} ; (LON asked by a BRI
+    person) -> {"unsupported": "not_in_scope", ...}
     """
     try:
-        return json.dumps(await _serve(scope, args), default=str)
+        prepared = await _prepare(scope, args)
+        if tool == LIST_METRIC_ROWS:
+            return json.dumps(await _serve_rows(scope, prepared, args.get("limit")), default=str)
+        return json.dumps(await _serve_metric(scope, prepared), default=str)
     except resolver.Unsupported as refused:
         detail = str(refused).split(": ", 1)[1] if ": " in str(refused) else ""
         return _refusal(refused.reason, detail)
@@ -72,6 +107,11 @@ async def run_metric_tool(scope: DataScope, args: Mapping[str, Any]) -> str:
         return _refusal(reason, str(down))
 
 
+async def run_metric_tool(scope: DataScope, args: Mapping[str, Any]) -> str:
+    """The metric's figure for the scope as JSON, or a refusal (`run` of get_metric)."""
+    return await run(GET_METRIC, scope, args)
+
+
 def _refusal(reason: str, detail: str) -> str:
     """A refusal as an error result, so it never counts as a read or as evidence for a figure.
 
@@ -81,8 +121,9 @@ def _refusal(reason: str, detail: str) -> str:
                        "detail": detail})
 
 
-async def _serve(scope: DataScope, args: Mapping[str, Any]) -> dict:
-    """Resolve, run the chosen adapter, and shape the answer."""
+async def _prepare(scope: DataScope, args: Mapping[str, Any]) -> _Prepared:
+    """Check the window and the scope, and resolve the definition and its source, all before
+    any source read (acceptance test 38: a published definition grants no access)."""
     # Step 1: Read the window as whole days in order and bounded, otherwise one call could ask
     # for years of rows or a window that ends before it starts.
     start, end = _days(args.get("start")), _days(args.get("end"))
@@ -110,41 +151,85 @@ async def _serve(scope: DataScope, args: Mapping[str, Any]) -> dict:
     picked = await resolver.resolve(str(args.get("metric") or ""),
                                     customer_code=scope.customer_code, site=site,
                                     allowed_sites=allowed, start=start, end=end)
-    # Step 4: Run the chosen source over the window in the customer's time zone, reading only the
-    # scope's (company, warehouse) pairs.
-    async with async_session() as db:
-        tz = ZoneInfo(await get_customer_timezone(db, scope.customer_code))
-    begin = datetime.combine(start, time.min, tzinfo=tz)
-    finish = datetime.combine(end + timedelta(days=1), time.min, tzinfo=tz)
+    # Step 4: Take the scope's (company, warehouse) pairs, so the source reads only those.
     places = tuple((p.company, p.warehouse) for p in scope.site_places)
     if not places:
         raise resolver.Unsupported("no_site", "the scope names no warehouse to read")
+    async with async_session() as db:
+        tz = ZoneInfo(await get_customer_timezone(db, scope.customer_code))
 
     def scoped_reader():
         # the person's scoped reader: categories, company, sites and the database's row rules
         return scoped_data.open_session(reader_session_factory(async_session), scope)
 
-    result = await source_adapters.run(picked.adapter, scope.customer_code, site, places, begin,
-                                       finish, session_factory=scoped_reader)
+    return _Prepared(picked=picked, site=site, start=start, end=end, tz=tz, places=places,
+                     reader=scoped_reader)
+
+
+def _bounds(prepared: _Prepared) -> tuple[datetime, datetime]:
+    """The window as instants in the customer's time zone: [first day 00:00, last day + 1)."""
+    begin = datetime.combine(prepared.start, time.min, tzinfo=prepared.tz)
+    return begin, datetime.combine(prepared.end + timedelta(days=1), time.min,
+                                   tzinfo=prepared.tz)
+
+
+def _declared(prepared: _Prepared, result) -> dict:
+    """What every governed result names: the definition, the window and the provenance (C6)."""
+    picked = prepared.picked
+    provenance = {"source": picked.source_key, "mapping_version": picked.mapping_version,
+                  "rule": picked.rule, "adapter": result.adapter,
+                  "adapter_version": result.adapter_version,
+                  "fresh_at": result.fresh_at.isoformat() if result.fresh_at else None,
+                  "read_at": result.read_at.isoformat() if result.read_at else None}
     return {
+        "definition": {"key": picked.metric.key, "version": picked.metric.version},
         "metric": {"key": picked.metric.key, "name": picked.metric.name,
                    "version": picked.metric.version, "unit": picked.metric.unit},
-        "value": result.record.get(picked.metric.output),
-        "site": site,
-        "window": {"from": str(start), "to": str(end), "timezone": tz.key},
-        # the facts record every version they rest on (C6): the metric's above, the mapping's,
-        # and the adapter's that read the source, with the data's freshness (chunk 414)
-        "source": {"key": picked.source_key, "mapping_version": picked.mapping_version,
-                   "rule": picked.rule, "adapter": result.adapter,
-                   "adapter_version": result.adapter_version,
-                   "fresh_at": result.fresh_at.isoformat() if result.fresh_at else None,
-                   "read_at": result.read_at.isoformat() if result.read_at else None},
+        "grain": picked.metric.grain,
+        "site": prepared.site,
+        "window": {"from": str(prepared.start), "to": str(prepared.end),
+                   "timezone": prepared.tz.key},
+        "provenance": provenance,
+        # kept under its step M name for the governed answer and older readers
+        "source": {"key": picked.source_key, **{k: v for k, v in provenance.items()
+                                                 if k != "source"}},
+    }
+
+
+async def _serve_metric(scope: DataScope, prepared: _Prepared) -> dict:
+    """The figure of the resolved metric from its chosen source."""
+    begin, finish = _bounds(prepared)
+    result = await source_adapters.run(prepared.picked.adapter, scope.customer_code,
+                                       prepared.site, prepared.places, begin, finish,
+                                       session_factory=prepared.reader)
+    output = prepared.picked.metric.output
+    return {
+        **_declared(prepared, result),
+        "value": result.record.get(output),
         "is_complete": result.is_complete,
         # the supporting counts only: another metric's figure needs its own resolution (fifth
         # review of step M), so the builder's other outputs are left out
         "evidence": {k: v for k, v in result.record.items()
-                     if k not in BUILDERS.get(picked.metric.builder, ())
-                     or k == picked.metric.output},
+                     if k not in BUILDERS.get(prepared.picked.metric.builder, ())
+                     or k == output},
+    }
+
+
+async def _serve_rows(scope: DataScope, prepared: _Prepared, limit) -> dict:
+    """The rows behind the resolved metric's figure, read with it from one snapshot."""
+    begin, finish = _bounds(prepared)
+    limit = max(1, min(int(limit or 50), MAX_ROWS))
+    output = prepared.picked.metric.output
+    result = await source_adapters.run_rows(prepared.picked.adapter, output, limit,
+                                            scope.customer_code, prepared.site,
+                                            prepared.places, begin, finish,
+                                            session_factory=prepared.reader)
+    return {
+        **_declared(prepared, result),
+        "value": result.record.get(output),
+        "rows": list(result.rows),
+        "total": result.total,
+        "is_complete": result.total is not None and len(result.rows) >= result.total,
     }
 
 

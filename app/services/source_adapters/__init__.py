@@ -16,12 +16,14 @@ of its canonical fields, coverage of the window and freshness. A read that fails
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.services.source_adapters import builder, vendor_api
+from app.services.source_adapters.canonical import SUPPORTING_ROWS
 from app.services.source_adapters.contract import (
     AdapterResult,
     AdapterSpec,
@@ -31,7 +33,7 @@ from app.services.source_adapters.contract import (
 )
 
 __all__ = ["ADAPTERS", "ADAPTER_KINDS", "ADAPTER_OUTPUTS", "AdapterResult",
-           "AdapterUnavailable", "run", "run_spec", "supplies"]
+           "AdapterUnavailable", "run", "run_rows", "run_rows_spec", "run_spec", "supplies"]
 
 #: how far ahead of our clock a source's watermark may be before it is not believed
 CLOCK_TOLERANCE = timedelta(minutes=2)
@@ -76,6 +78,40 @@ async def run_spec(spec: AdapterSpec, request: SourceRequest) -> AdapterResult:
     (a read within its time, contract, coverage and freshness) -> its facts and version ;
     (a share of 1.3) -> contract_broken ; (data 2 days old, 6 hours allowed) -> stale
     """
+    facts = await _read(spec, request, lambda: spec.fetch(request))
+    _check(spec, request, facts)
+    return _result(spec, request, facts)
+
+
+async def run_rows(adapter: str, output: str, limit: int, customer_code: str, site: str,
+                   places: Places, start: datetime, end: datetime, *,
+                   session_factory: Callable, now: datetime | None = None) -> AdapterResult:
+    """The named adapter's facts and the rows supporting one figure, from one snapshot, through
+    the same gate as `run` (Gate 2 step J); a source that cannot list is unavailable."""
+    spec = ADAPTERS.get(adapter)
+    if spec is None:
+        raise AdapterUnavailable("no_adapter", f"no adapter {adapter!r} in this build")
+    request = SourceRequest(customer_code=customer_code, site=site, places=places, start=start,
+                            end=end, now=now or datetime.now(timezone.utc),
+                            session_factory=session_factory)
+    return await run_rows_spec(spec, request, output, limit)
+
+
+async def run_rows_spec(spec: AdapterSpec, request: SourceRequest, output: str,
+                        limit: int) -> AdapterResult:
+    """The rows read that passed the gate. (fill-rate builder, "short_lines", 50) -> the facts,
+    the short lines and their total ; (a source with no list) -> rows_not_supported"""
+    which = SUPPORTING_ROWS.get(output)
+    if spec.rows is None or which is None:
+        raise AdapterUnavailable("rows_not_supported",
+                                 f"{spec.name} cannot list the rows of {output}")
+    read = await _read(spec, request, lambda: spec.rows(request, which, limit))
+    _check(spec, request, read.facts)
+    return replace(_result(spec, request, read.facts), rows=read.rows, total=read.total)
+
+
+async def _read(spec: AdapterSpec, request: SourceRequest, start_read):
+    """The source's answer within its time, every failure a plain refusal."""
     # Step 1: Refuse a window that has not started before reading, because no source can hold
     # facts for it and an empty read would look like zero (first review of step N).
     if request.start >= request.now:
@@ -84,7 +120,7 @@ async def run_spec(spec: AdapterSpec, request: SourceRequest) -> AdapterResult:
     # so that a slow, broken or malformed source never escapes as an error or a number. The
     # detail names only the kind of failure: a message could carry a host or a token.
     try:
-        facts = await asyncio.wait_for(spec.fetch(request), spec.limits.timeout_seconds)
+        return await asyncio.wait_for(start_read(), spec.limits.timeout_seconds)
     except AdapterUnavailable:
         raise
     except TimeoutError:
@@ -97,7 +133,11 @@ async def run_spec(spec: AdapterSpec, request: SourceRequest) -> AdapterResult:
     except (TypeError, ValueError, KeyError, AttributeError, ArithmeticError) as malformed:
         raise AdapterUnavailable("contract_broken",
                                  f"{spec.name}: malformed ({type(malformed).__name__})") from None
-    # Step 3: Check the canonical fields, because a changed schema or response must block the
+
+
+def _check(spec: AdapterSpec, request: SourceRequest, facts) -> None:
+    """Nothing for facts that keep the contract, cover the window and are fresh enough."""
+    # Step 1: Check the canonical fields, because a changed schema or response must block the
     # mapping rather than give a wrong number.
     try:
         spec.contract.check(facts.record)
@@ -109,20 +149,23 @@ async def run_spec(spec: AdapterSpec, request: SourceRequest) -> AdapterResult:
     latest = request.now + CLOCK_TOLERANCE
     if any(at and at > latest for at in (facts.fresh_at, facts.covered_to)):
         raise AdapterUnavailable("contract_broken", f"{spec.name} reports a time in the future")
-    # Step 4: Refuse a window the source holds no history for, because a current status does
+    # Step 2: Refuse a window the source holds no history for, because a current status does
     # not establish yesterday's history. A closed window must be covered to its end; a window
     # still running (today) is served through the source's watermark, which must reach into
     # the window (a watermark from before midnight is no coverage of today, not a zero) and
-    # which step 5 holds to the freshness limit.
+    # which step 3 holds to the freshness limit.
     is_closed = request.end <= request.now
     falls_short = facts.covered_to is not None and (
         facts.covered_to < request.end if is_closed else facts.covered_to <= request.start)
     if (facts.covered_from and facts.covered_from > request.start) or falls_short:
         raise AdapterUnavailable("no_history", f"{spec.name} does not cover the whole window")
-    # Step 5: Refuse stale data rather than give it as current.
+    # Step 3: Refuse stale data rather than give it as current.
     limit = spec.limits.max_staleness
     if limit is not None and (facts.fresh_at is None or request.now - facts.fresh_at > limit):
         raise AdapterUnavailable("stale", f"{spec.name} data is older than {limit}")
+
+
+def _result(spec: AdapterSpec, request: SourceRequest, facts) -> AdapterResult:
     return AdapterResult(record=facts.record, is_complete=facts.is_complete, adapter=spec.name,
                          adapter_version=spec.version, read_at=request.now,
                          fresh_at=facts.fresh_at,

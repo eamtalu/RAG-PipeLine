@@ -209,23 +209,30 @@ async def build(
         # committed between them would pair the checked rules with rows settled under others.
         await db.connection(execution_options={"isolation_level": "REPEATABLE READ",
                                                "postgresql_readonly": True})
-        # Step 2: Check the settlement still has the approved source and rules, because the
-        # grouping below trusts its short flag.
-        row, _settlement = await settle_reads.declared(db, customer_code, SETTLEMENT)
-        check_definition(row.definition or {})
-        # Step 3: Read each place's lines grouped by the short flag, all in this snapshot, so
-        # the short, in-full and unknown counts always add up.
-        totals: dict = {}
-        for company, warehouse in places:
-            where = [f"warehouse=={warehouse}"] if warehouse else []
-            where += [f"company=={company}"] if company else []
-            out = await settle_reads.grouped(db, customer_code, SETTLEMENT,
-                                             group_by=["is_short"], start=start, end=end,
-                                             where=where, limit=3)
-            for row in out.get("rows") or []:
-                _add(totals.setdefault(_flag(row["dimensions"][0]), {}), row)
+        return await _report(db, customer_code, start=start, end=end, site_id=site_id,
+                             places=places)
+
+
+async def _report(db, customer_code: str, *, start: datetime, end: datetime,
+                  site_id: str | None, places) -> FillRateReport:
+    """The report read inside the caller's snapshot (`build` and `build_with_rows`)."""
+    # Step 1: Check the settlement still has the approved source and rules, because the
+    # grouping below trusts its short flag.
+    row, _settlement = await settle_reads.declared(db, customer_code, SETTLEMENT)
+    check_definition(row.definition or {})
+    # Step 2: Read each place's lines grouped by the short flag, all in this snapshot, so
+    # the short, in-full and unknown counts always add up.
+    totals: dict = {}
+    for company, warehouse in places:
+        where = [f"warehouse=={warehouse}"] if warehouse else []
+        where += [f"company=={company}"] if company else []
+        out = await settle_reads.grouped(db, customer_code, SETTLEMENT,
+                                         group_by=["is_short"], start=start, end=end,
+                                         where=where, limit=3)
+        for row in out.get("rows") or []:
+            _add(totals.setdefault(_flag(row["dimensions"][0]), {}), row)
     short, full, unknown = totals.get(True, {}), totals.get(False, {}), totals.get(None, {})
-    # Step 4: Judge only the lines with an expected quantity, because a missing one can be
+    # Step 3: Judge only the lines with an expected quantity, because a missing one can be
     # neither short nor fulfilled in full; units short are summed over short lines only, so an
     # over-pick never cancels a shortage.
     short_lines, full_lines = int(short.get("rows") or 0), int(full.get("rows") or 0)
@@ -239,6 +246,64 @@ async def build(
         lines_in_full=full_lines, lines_unknown=int(unknown.get("rows") or 0),
         units_expected=units_expected, units_short=units_short,
         units_over=_dec(full.get("shortfall")), fill_rate=fill, lines_in_full_rate=in_full)
+
+
+#: which rows support each figure: the short lines, or every pick line
+SUPPORTING = {"short": ["is_short==1"], "all": []}
+#: the most supporting rows one read returns; the total still counts every one
+MAX_ROWS = 200
+
+
+async def build_with_rows(
+    customer_code: str, *, start: datetime, end: datetime, site_id: str | None,
+    places: tuple[tuple[str | None, str], ...], which: str, limit: int,
+    session_factory=async_session,
+) -> tuple[FillRateReport, list[dict], int]:
+    """The report and the pick lines that support one of its figures, from one snapshot, so the
+    list always reconciles to the count at the same grain (Gate 2 step J, acceptance test 35).
+
+    (BRI 21 Dec, "short", limit 50) -> (report with short_lines 1, [the bread line 10/8], 1) ;
+    ("all", limit 1) -> (report, [one of 2 lines], 2)
+    """
+    if which not in SUPPORTING:
+        raise ValueError(f"no supporting rows {which!r}")
+    limit = max(1, min(int(limit), MAX_ROWS))
+    places = distinct_places(places)
+    async with session_factory() as db:
+        # Step 1: Fix one read-only snapshot for the check, the figures and the rows, otherwise
+        # the list could be read after a row was settled that the count never saw.
+        await db.connection(execution_options={"isolation_level": "REPEATABLE READ",
+                                               "postgresql_readonly": True})
+        report = await _report(db, customer_code, start=start, end=end, site_id=site_id,
+                               places=places)
+        # Step 2: List each place's supporting lines in the same snapshot, the total counting
+        # every one even when the list is cut at the limit.
+        rows: list[dict] = []
+        total = 0
+        for company, warehouse in places:
+            where = list(SUPPORTING[which])
+            where += [f"warehouse=={warehouse}"] if warehouse else []
+            where += [f"company=={company}"] if company else []
+            out = await settle_reads.listed(db, customer_code, SETTLEMENT, start=start, end=end,
+                                            where=where, limit=limit)
+            total += int(out.get("total") or 0)
+            rows += [_line_of(row) for row in out.get("rows") or []]
+    return report, rows[:limit], total
+
+
+def _line_of(row: dict) -> dict:
+    """One settled pick line in canonical fields: its key, time, place and quantities."""
+    values = row.get("attributes") or {}
+    return {"key": "/".join(str(part) for part in row.get("key") or []),
+            "at": row.get("event_time"), "company": row.get("company"),
+            "warehouse": row.get("warehouse"), "item": row.get("item_number"),
+            "expected": _plain(values.get("expected")), "picked": _plain(values.get("picked")),
+            "is_short": _flag(values.get("is_short"))}
+
+
+def _plain(value) -> str | None:
+    """A quantity as plain text. (Decimal('8.000')) -> '8' ; None -> None"""
+    return None if value is None else _text(_dec(value))
 
 
 def check_definition(definition: dict) -> None:

@@ -242,3 +242,27 @@ Every figure records what it rests on (C6): the metric version, the mapping vers
 
 - The answer shows "0%" only for exactly nothing: 1 unit picked of 10,000 is "<0.1%", as a millionth short is ">99.9%".
 - The contract holds 0.0 and 1.0 exactly: a record claiming 1.0 with one unit short of 10 billion, or 0.0 with one unit picked, is refused; the rounding allowance applies between the endpoints only.
+
+## Chunk 415 (Gate 2 step J, part 1): every governed tool declares its definition
+
+The owner's rule (22 Dec 2026): any tool that produces a governed business answer - a KPI, a count, a list or breakdown, or a business status - declares the dictionary definition it uses.
+The classifier proposes what the person wants; the tool resolves and enforces the published definition and refuses when it cannot serve it, with no substitute of its own; the executor checks the tenant, company and site before any source read.
+
+- A tool declares it on its spec (`ToolSpec.governed_definition`): `"resolved"` when it resolves a published key from its input, or a fixed key.
+- The executor checks every successful result of a governed tool (`app/agent/capabilities/governed.py`): it must name the definition key and exact published version, and its provenance (source and mapping version); a fixed-key tool must name its own key.
+  A result that does not is withheld as an error before the model reads it, so a governed-looking figure without a definition never reaches a person.
+- A refusal passes as it is, and a tool that interprets no governed term, such as `get_transaction` (a raw lookup by id), declares nothing and is not checked.
+
+The governed tools today:
+
+- `get_metric`: a published metric's figure.
+- `list_metric_rows`: the rows behind a published metric's figure, read with the figure in one snapshot of the same source (`source_adapters.run_rows`, through the same gate as a figure), so the list reconciles to the count at the same grain: the short pick lines behind the short-line count, every pick line behind a rate.
+  A source that cannot list is "unavailable" (`rows_not_supported`); no other source or tool is asked in its place.
+  The answer for a metric question (step M) is still written from `get_metric` alone; the list tool serves ordinary analytics questions and the weekly review's workers.
+
+Both name the same `definition`, `grain`, `site`, `window` and `provenance` (source, mapping version, adapter, adapter version, data or read time).
+
+Examples:
+
+- Brighton, 18 September: the short-line count is 1, and the list holds that one line (bread, 10 ordered, 8 picked), both naming `short_lines` v1 from the WMS source, mapping v1.
+- A person whose company holds no place at the selected site, or a tenant with no covering mapping, is refused before any source is read, although the definition is published: publishing a definition grants no access.

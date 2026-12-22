@@ -136,8 +136,9 @@ def analytics_namespace(session_factory: SessionFactory = async_session) -> Name
             if name in story_tools.STORY_TOOL_NAMES:
                 return await story_tools.run_story_tool(db, space, name, args)
             if name in metric_tools.METRIC_TOOL_NAMES:
-                # the published metrics tool (chunk 413): the resolver checks the scope's sites
-                return await metric_tools.run_metric_tool(_scope(context, request), args)
+                # the governed metrics tools (chunks 413, 415): the scope is checked before any
+                # read, and each result names its published definition
+                return await metric_tools.run(name, _scope(context, request), args)
             return await run_release_tool(name, dict(args), db, space)
 
     specs = tuple(

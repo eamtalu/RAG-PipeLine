@@ -313,6 +313,9 @@ def _served_fill_rate(value: float) -> str:
                        "window": {"from": "2026-12-21", "to": "2026-12-21",
                                   "timezone": "Europe/London"},
                        "source": {"key": "wms", "mapping_version": 1, "rule": "p1"},
+                       # a governed result names its definition and provenance (step J)
+                       "definition": {"key": "fill_rate", "version": 1},
+                       "provenance": {"source": "wms", "mapping_version": 1},
                        "is_complete": True, "evidence": {}})
 
 
@@ -322,10 +325,10 @@ async def test_review7_a_governed_answer_has_one_path_and_no_model_drawn_card(mo
     shows the structured result only, with no model-drawn card."""
     from app.services.analytics_agent import metric_tools
 
-    async def served(_scope, _args):
+    async def served(_tool, _scope, _args):
         return _served_fill_rate(0.912)
 
-    monkeypatch.setattr(metric_tools, "run_metric_tool", served)
+    monkeypatch.setattr(metric_tools, "run", served)
     calls = [{"id": "m1", "name": "get_metric",
               "args": {"metric": "fill rate", "start": "2026-12-21", "end": "2026-12-21"}},
              {"id": "k1", "name": "show_kpis",
@@ -346,10 +349,10 @@ async def test_review8_a_card_only_first_draft_is_nudged_to_read_the_metric(monk
     second draft, so the metric was never read."""
     from app.services.analytics_agent import metric_tools
 
-    async def served(_scope, _args):
+    async def served(_tool, _scope, _args):
         return _served_fill_rate(0.912)
 
-    monkeypatch.setattr(metric_tools, "run_metric_tool", served)
+    monkeypatch.setattr(metric_tools, "run", served)
     card = [{"id": "k1", "name": "show_kpis", "args": {"labels": ["Fill rate"], "values": ["99%"]}}]
     read = [{"id": "m1", "name": "get_metric",
              "args": {"metric": "fill rate", "start": "2026-12-21", "end": "2026-12-21"}}]
