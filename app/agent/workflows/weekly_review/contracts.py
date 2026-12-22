@@ -32,6 +32,11 @@ class Week:
     #: question to classify again)
     stock_metrics: tuple[str, ...] = ()
 
+    def __post_init__(self) -> None:
+        # a metric named twice would be read, retried and stated twice (eighth review of J)
+        if len(set(self.stock_metrics)) != len(self.stock_metrics):
+            raise ValueError("a week names a saved metric twice")
+
     def to_record(self) -> dict:
         return {**asdict(self), "stock_metrics": list(self.stock_metrics)}
 

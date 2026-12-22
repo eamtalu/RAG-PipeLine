@@ -73,8 +73,8 @@ Handhelds: not defined yet: handheld offline intervals are parked until their de
 ## Fifth review of step J part 2 (Codex, 22 Dec 2026)
 
 - The Stock step's retry is the orchestrator's: it stores each attempt before running it and tells the step whether it is the last (`StepRunner.run(..., is_last_attempt=...)`), so a process that stops during the retry gives no fresh budget on resume.
-  Example: fill rate read, short lines and units short timing out: the first attempt reads all three and asks for the retry; the second re-reads the two that failed and, being the last, keeps the 90% and names the two failures; five reads, two stored attempts, run `partial` (since the sixth review).
-  If the process stops during the second attempt, the resumed run does not run Stock a third time: the section is named "not available this week".
+  Example: fill rate read, short lines and units short timing out: the first attempt reads all three, names units short at once and asks for the retry of short lines; the second re-reads short lines alone and, being the last, keeps the 90% and names both failures; four reads, two stored attempts, run `partial`.
+  If the process stops during the second attempt, the resumed run does not run Stock a third time and reads nothing: the section is built from the saved progress, keeping the 90% and naming the unfinished read ("the step was interrupted"), and the run is `partial`.
 
 ## Sixth review of step J part 2 (Codex, 22 Dec 2026)
 
@@ -85,3 +85,9 @@ Handhelds: not defined yet: handheld offline intervals are parked until their de
 
 - One read is retried per step (C5, C7): when short lines and units short both time out, only short lines (the first in the plan's order) is read again, and units short is named "could not be read: the source did not respond in time"; four reads in all.
 - A step whose attempts ran out with saved progress, a crash during its last attempt included, ends from that progress (`WeeklyReviewRunner.finalize`), reading nothing again: the 90% stands, the unfinished reads are named ("could not be read: the step was interrupted"), and the run is `partial`.
+
+## Eighth review of step J part 2 (Codex, 22 Dec 2026)
+
+- A week may not name a saved metric twice (`Week` refuses it when made or loaded).
+- An ordinary error while finalizing saved progress is a step failure: Review still runs and the brief names Stock "not available this week"; a cancellation still stops the run.
+- A finalized section gives the real reason of the last attempt ("the source did not respond in time" for a timeout), keeping "the step was interrupted" for a stopped run.

@@ -592,3 +592,45 @@ async def test_r7_a_crash_during_the_last_attempt_keeps_the_saved_figures():
     assert "units_short could not be read" in stock.reason
     assert resumed.status == "partial" and "0.9" not in resumed.output.text
     assert "90%" in resumed.output.text
+
+
+# ---- Codex's eighth review of step J part 2, 22 Dec 2026 ----
+
+def test_r8_a_week_cannot_name_a_metric_twice():
+    with pytest.raises(ValueError):
+        Week(customer_code=CC, site="BRI", start=str(DAY), end=str(DAY),
+             stock_metrics=("fill_rate", "fill_rate"))
+    with pytest.raises(ValueError):
+        Week.from_record({**WEEK.to_record(), "stock_metrics": ["fill_rate", "fill_rate"]})
+
+
+async def test_r8_a_finalizer_error_is_a_step_failure_and_review_still_runs():
+    reads = []
+
+    class Breaks(WeeklyReviewRunner):
+        async def finalize(self, agent, given, *, progress, failure):
+            raise ValueError("the checkpoint could not be read")
+
+    # attempt 1: short lines times out (progress saved); attempt 2 raises an ordinary error
+    class Reader:
+        async def read(self, week, metric):
+            reads.append(metric)
+            if len(reads) == 4:
+                raise RuntimeError("the reader broke")
+            if metric == "short_lines":
+                return _figure(unsupported="source_unavailable", detail="timed_out: slow")
+            return _figure(metric)
+
+    runner = Breaks(reader_for=lambda _w: Reader(), proposer=workers.NoRelations())
+    result = await Orchestrator(AGENTS, runner, InMemoryWorkflowStore(),
+                                may_resume=_allowed).start(WEEKLY_REVIEW, WEEK3, customer_code=CC)
+    assert result.status == "partial" and [m.step for m in result.missing] == ["stock"]
+    assert "Stock: not available this week" in result.output.text
+
+
+async def test_r8_a_finalized_section_gives_the_real_reason():
+    progress = workers.StockProgress(facts=(), notes={}, pending=("short_lines",))
+    timed_out = workers.stock_from_progress(progress, failure="timeout")
+    assert "short_lines could not be read: the source did not respond in time" in timed_out.reason
+    stopped = workers.stock_from_progress(progress, failure="interrupted")
+    assert "short_lines could not be read: the step was interrupted" in stopped.reason

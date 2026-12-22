@@ -380,7 +380,12 @@ class Orchestrator:
         # nothing again, so checked figures are never dropped (seventh review of step J).
         finalize = getattr(self._runner, "finalize", None)
         if progress and finalize is not None:
-            output = await finalize(agent, given, progress=progress)
+            try:
+                output = await finalize(agent, given, progress=progress, failure=failure)
+            except Exception:  # an ordinary error fails the step; a cancellation propagates
+                output = None
+                logger.warning("workflow.finalize_failed run=%s step=%s", run.run_id, step.key,
+                               exc_info=True)
             if isinstance(output, agent.output_type):
                 await self._save(replace(record, status=DONE, output=output.to_record(),
                                          finished_at=self._clock()), token)

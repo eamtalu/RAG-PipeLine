@@ -125,16 +125,26 @@ async def stock_section(week: Week, reader: GovernedReader, *, is_last_attempt: 
     return _section(facts, notes)
 
 
-def stock_from_progress(progress: StockProgress) -> StepResult:
-    """The section an interrupted last attempt leaves: the figures already checked kept, the
-    unfinished reads named, and no source read again (seventh review of step J part 2).
+#: why a step's last attempt ended, in safe fixed words, by its approved failure code
+LAST_ATTEMPT_ENDED = {
+    "interrupted": "the step was interrupted",
+    "timeout": "the source did not respond in time",
+}
 
-    (90% kept, short lines pending) -> ok, has_failures, "short_lines could not be read: the
-    step was interrupted"
+
+def stock_from_progress(progress: StockProgress, *, failure: str) -> StepResult:
+    """The section a step leaves when its attempts ran out after saving progress: the figures
+    already checked kept, the unfinished reads named with the real reason, and no source read
+    again (seventh and eighth reviews of step J part 2).
+
+    (90% kept, short lines pending, "timeout") -> ok, has_failures, "short_lines could not be
+    read: the source did not respond in time" ; ("interrupted") -> "... the step was
+    interrupted"
     """
     notes = {key: list(progress.notes.get(key, ()))
              for key in ("undefined", "uncovered", "unreadable", "incomplete", "unassessable")}
-    notes["unreadable"] += [f"{metric} could not be read: the step was interrupted"
+    words = LAST_ATTEMPT_ENDED.get(failure, "it could not be read")
+    notes["unreadable"] += [f"{metric} could not be read: {words}"
                             for metric in progress.pending]
     facts = sorted(progress.facts, key=lambda fact: int(fact.id.rsplit("-", 1)[1]))
     return _section(list(facts), notes)
