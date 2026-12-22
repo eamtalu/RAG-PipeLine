@@ -39,6 +39,22 @@ logger = logging.getLogger(__name__)
 
 #: Runs the task's question as its owner: (task) -> {"answer": str, "blocks": [...], "withheld": bool}
 RunQuery = Callable[[TeamsTask], Awaitable[dict[str, Any]]]
+#: Runs a workflow routine (chunk 418, the weekly review) for one firing, handed over by the
+#: consumer so this service imports nothing from the agent package:
+#: (task, run_id=, company=, site_ids=, planned=, tz=) -> {"answer": str, "blocks": [...]}
+RunWorkflow = Callable[..., Awaitable[dict[str, Any]]]
+#: answer blocks that belong to the routine's owner alone and are never posted to a channel:
+#: an Approve card is bound to one person (chunk 418)
+PERSONAL_BLOCKS = frozenset({"approval"})
+
+
+def shared_blocks(blocks: list[dict]) -> list[dict]:
+    """The blocks a channel may show: all but the owner's own cards.
+
+    >>> shared_blocks([{"type": "text"}, {"type": "approval"}])
+    [{'type': 'text'}]
+    """
+    return [block for block in blocks if block.get("type") not in PERSONAL_BLOCKS]
 
 
 async def is_pointless(db: AsyncSession, task: TeamsTask) -> str | None:
@@ -173,7 +189,7 @@ def notification_for(task: TeamsTask, text: str, blocks: list[dict], *, route: R
 
 
 async def fire(db: AsyncSession, task: TeamsTask, *, now: datetime, tz: ZoneInfo, run_query: RunQuery | None,
-               enqueue, catch_up: timedelta) -> TeamsTaskRun:
+               enqueue, catch_up: timedelta, run_workflow: RunWorkflow | None = None) -> TeamsTaskRun:
     """Fire one due task: the ledger row, the skip check, the question, the delivery, the rebooking."""
     planned = task.next_fire_at or now
     run = TeamsTaskRun(id=uuid.uuid4(), task_id=task.id, customer_code=task.customer_code, planned_at=planned,
@@ -195,7 +211,14 @@ async def fire(db: AsyncSession, task: TeamsTask, *, now: datetime, tz: ZoneInfo
                 run.outcome, run.text = "skipped", f"skipped: {reason}"
             else:
                 text, blocks = task.note or "", []
-                if task.query_text and run_query is not None:
+                # Step 1b (chunk 418): a workflow routine runs its workflow on the frozen scope
+                # and delivers its brief at once; its Approve cards wait for their person
+                if (task.source or {}).get("workflow") and run_workflow is not None:
+                    answer = await run_workflow(task, run_id=str(run.id), company=run.company,
+                                                site_ids=frozen.site_ids, planned=planned, tz=tz)
+                    text = str(answer.get("answer") or "")
+                    blocks = list(answer.get("blocks") or [])
+                elif task.query_text and run_query is not None:
                     answer = await _ask(run_query, task, frozen.site_ids)
                     text = str(answer.get("answer") or "")
                     blocks = list(answer.get("blocks") or [])
@@ -204,7 +227,8 @@ async def fire(db: AsyncSession, task: TeamsTask, *, now: datetime, tz: ZoneInfo
                 # Step 1a (chunk 306c): a schedule with Post to Teams goes to its one chosen channel,
                 # after asking again whether the owner may post the run's scope there
                 if task.kind == "schedule" and task.target_channel_id is not None and enqueue is not None:
-                    await _post_to_channel(db, task, run, text, blocks, now=now, enqueue=enqueue)
+                    await _post_to_channel(db, task, run, text, shared_blocks(blocks), now=now,
+                                           enqueue=enqueue)
                 # Step 1b: A schedule aimed at a group goes to that group's channels; a group
                 # that is gone or switched off means nothing is posted (the ledger still says sent)
                 elif task.kind == "schedule" and task.target == "channel" and enqueue is not None:
@@ -217,7 +241,8 @@ async def fire(db: AsyncSession, task: TeamsTask, *, now: datetime, tz: ZoneInfo
                     if refusal:
                         await delivery.discard(db, run, task, refusal, now=now)
                     elif route.channel_ids:
-                        await enqueue(notification_for(task, text, blocks, route=route, run_id=str(run.id),
+                        await enqueue(notification_for(task, text, shared_blocks(blocks), route=route,
+                                                       run_id=str(run.id),
                                                        label=scope_label.text(
                                                            run.company, run.site_ids,
                                                            names=await scope_label.site_names(db, task.customer_code))))
@@ -393,6 +418,7 @@ async def purge_once(*, retention_days: int, session_factory=None, now: datetime
 
 
 async def tick(mirror: MirrorWriter | None, *, run_query: RunQuery | None, enqueue=None,
+               run_workflow: RunWorkflow | None = None,
                tracker: ChangeTracker | None = None,
                catch_up_hours: float = 6.0, session_factory=None, now: datetime | None = None,
                only: list[str] | None = None) -> dict[str, int]:
@@ -422,7 +448,7 @@ async def tick(mirror: MirrorWriter | None, *, run_query: RunQuery | None, enque
                 continue
             tz = ZoneInfo(await get_customer_timezone(db, task.customer_code))
             await fire(db, task, now=now, tz=tz, run_query=run_query, enqueue=enqueue,
-                       catch_up=timedelta(hours=catch_up_hours))
+                       catch_up=timedelta(hours=catch_up_hours), run_workflow=run_workflow)
             fired[task.customer_code] = fired.get(task.customer_code, 0) + 1
             touched.add((task.customer_code, task.owner_object_id))
         await db.commit()

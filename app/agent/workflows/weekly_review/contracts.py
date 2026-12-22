@@ -72,6 +72,9 @@ class Fact:
     read_at: str | None
     #: whether the source counted every line (none without an expected quantity)
     is_complete: bool = True
+    #: the one thing an observation is about, such as handheld "H-07" or route "14"; None for
+    #: a figure of a whole site (chunk 418: an action names it, so it must be a checked field)
+    entity: str | None = None
 
     def to_record(self) -> dict:
         return asdict(self)

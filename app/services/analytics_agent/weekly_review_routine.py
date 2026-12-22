@@ -1,0 +1,181 @@
+"""The weekly review as a routine (Gate 2 step L): the scheduler fires it, the workflow runs,
+the brief is delivered at once, and each proposed task goes out as an Approve card.
+
+The routine's `source` names the workflow and what it reads, never a question to classify:
+    {"workflow": "weekly_review", "stock_metrics": ["fill_rate", "short_lines"],
+     "task_tool": {"server": "tasks", "tool": "create_site_task", "title_argument": "title",
+                   "site_argument": "site_id"}}
+`run_weekly_review` is what the tasks runner calls instead of the agent's question (it is handed
+over by the Teams consumer, so the tasks service imports nothing from the agent package). The
+workflow reads only the frozen scope of the firing: one site, one company. Deliveries and
+Handhelds stay parked ("not defined yet"), so in a normal week there is no fact a task could
+rest on and no card. Nothing waits for an approval: the proposals are stored, the brief goes
+out, and an Approve press later runs the write through the executor (`mcp_approvals.py`).
+
+Example: Monday 07:00, Brighton, routine of Sam -> the week 15-21 Dec, Stock reads fill rate,
+the brief "Stock: fill rate 95.5% ..." is in Sam's Results and the channel, no card.
+"""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from datetime import date, datetime, timedelta
+from typing import Any, Callable, Mapping
+from zoneinfo import ZoneInfo
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.agent.mcp.approvals import PENDING, Approval
+from app.agent.mcp.connection import SdkMcpConnector
+from app.agent.mcp.executor import ApprovedActionExecutor
+from app.agent.mcp.rows import RowApprovalStore, RowMcpCatalog
+from app.agent.orchestration.orchestrator import Orchestrator, StepRunner
+from app.agent.orchestration.workflow_state import RowWorkflowStore
+from app.agent.workflows.weekly_review import AGENTS, WEEKLY_REVIEW, Brief, Week
+from app.agent.workflows.weekly_review import WeeklyReviewRunner
+from app.agent.workflows.weekly_review.actions import TaskTool, propose_tasks
+from app.agent.workflows.weekly_review.workers import NoRelations
+from app.services import access, scoped_data
+from app.services.agent_workflows.store import PostgresWorkflowRows
+from app.services.analytics_agent.weekly_review_reader import ScopedMetricReader
+from app.services.mcp.host import approver_access, server_token
+from app.services.mcp.rows import PostgresMcpRows
+
+logger = logging.getLogger(__name__)
+
+#: the routine source key that makes a routine a workflow routine
+WORKFLOW_KEY = "workflow"
+WEEKLY_REVIEW_NAME = "weekly_review"
+
+#: Builds the step runner for one firing from the scope it may read (tests swap in theirs).
+StepRunnerFactory = Callable[[scoped_data.DataScope], StepRunner]
+
+
+def is_weekly_review(source: Mapping[str, Any] | None) -> bool:
+    """Whether a routine's source makes it the weekly review.
+
+    >>> is_weekly_review({"workflow": "weekly_review"}), is_weekly_review({})
+    (True, False)
+    """
+    return (source or {}).get(WORKFLOW_KEY) == WEEKLY_REVIEW_NAME
+
+
+def week_before(planned: datetime, tz: ZoneInfo) -> tuple[str, str]:
+    """The full Monday-to-Sunday week before the firing, in the customer's own days.
+
+    >>> from zoneinfo import ZoneInfo
+    >>> week_before(datetime(2026, 12, 28, 7, 0, tzinfo=ZoneInfo("Europe/London")),
+    ...             ZoneInfo("Europe/London"))
+    ('2026-12-21', '2026-12-27')
+    """
+    today: date = planned.astimezone(tz).date()
+    this_monday = today - timedelta(days=today.weekday())
+    start = this_monday - timedelta(days=7)
+    return start.isoformat(), (start + timedelta(days=6)).isoformat()
+
+
+def default_step_runner(scope: scoped_data.DataScope) -> StepRunner:
+    """The weekly review's own agents, reading only this firing's scope."""
+    return WeeklyReviewRunner(reader_for=lambda _week: ScopedMetricReader(scope),
+                              proposer=NoRelations())
+
+
+class WeeklyReviewRoutine:
+    """Runs the weekly review for one firing of a routine and returns what is delivered."""
+
+    def __init__(self, session_factory: Callable[[], AsyncSession], *,
+                 step_runner_for: StepRunnerFactory = default_step_runner,
+                 connector: Any = None,
+                 clock: Callable[[], datetime] | None = None) -> None:
+        self._session_factory = session_factory
+        self._step_runner_for = step_runner_for
+        self._connector = connector or SdkMcpConnector(secret_for=server_token(session_factory))
+        self._clock = clock
+
+    async def __call__(self, task: Any, *, run_id: str, company: str | None,
+                       site_ids: tuple[str, ...] | None, planned: datetime,
+                       tz: ZoneInfo) -> dict[str, Any]:
+        """The brief and its cards for one firing: {"answer": text, "blocks": [...]}.
+
+        (Sam's Brighton routine, a normal week) -> the brief, no card ; (synthetic H-07 and
+        route 14 facts, the task tool approved) -> the brief and one Approve card, nothing
+        written ; (a routine of several sites) -> ValueError, the run is recorded as failed
+        """
+        source = dict(task.source or {})
+        if not is_weekly_review(source):
+            raise ValueError(f"no workflow routine {source.get(WORKFLOW_KEY)!r}")
+        # Step 1: Hold the review to one site of the frozen scope, because a week's facts and
+        # their relations are about one site; several sites are several routines.
+        site = _one_site(task, site_ids)
+        week_start, week_end = week_before(planned, tz)
+        week = Week(customer_code=task.customer_code, site=site, start=week_start, end=week_end,
+                    stock_metrics=tuple(source.get("stock_metrics") or ()))
+        async with self._session_factory() as db:
+            scope = await scoped_data.sites_scope(db, task.customer_code, all_sites=False,
+                                                  site_ids=(site,), company=company)
+        # Step 2: Run the workflow under this firing's own id, so a resumed firing reuses its
+        # finished steps and proposes the same operations, never a second set.
+        workflow_run_id = f"routine-{uuid.UUID(run_id).hex}"
+        orchestrator = Orchestrator(
+            AGENTS, self._step_runner_for(scope),
+            RowWorkflowStore(PostgresWorkflowRows(self._session_factory)),
+            may_resume=self._owner_still_allowed(task),
+            **({"clock": self._clock} if self._clock else {}))
+        result = await orchestrator.start(WEEKLY_REVIEW, week, customer_code=task.customer_code,
+                                          parent_run_id=run_id, run_id=workflow_run_id)
+        brief = result.output if isinstance(result.output, Brief) else None
+        if brief is None:
+            missing = ", ".join(item.step for item in result.missing) or "the review"
+            return {"answer": f"The weekly review could not be written this week ({missing} "
+                              "did not finish).", "blocks": []}
+        # Step 3: Store the proposals before anything is delivered, so every card sent finds
+        # the exact action it shows; nothing is written until its person presses Approve.
+        approvals = await propose_tasks(
+            brief, tool=TaskTool.from_config(source.get("task_tool")),
+            proposer=self._executor(), catalog=RowMcpCatalog(PostgresMcpRows(
+                self._session_factory)),
+            tenant=task.customer_code, site=site, approver=task.owner_object_id,
+            run_id=workflow_run_id,
+            run_scope={"sites": [site], "company": company})
+        return {"answer": brief.text,
+                "blocks": [approval_block(a) for a in approvals if a.status == PENDING]}
+
+    def _executor(self) -> ApprovedActionExecutor:
+        rows = PostgresMcpRows(self._session_factory)
+        return ApprovedActionExecutor(
+            store=RowApprovalStore(rows), catalog=RowMcpCatalog(rows),
+            connector=self._connector, may_approve=approver_access(self._session_factory),
+            **({"clock": self._clock} if self._clock else {}))
+
+    def _owner_still_allowed(self, task: Any):
+        async def may_resume(_run) -> bool:
+            async with self._session_factory() as db:
+                owner = await access.access_record_for(db, task.customer_code,
+                                                       task.owner_object_id)
+            return owner is not None and owner.is_active
+        return may_resume
+
+
+def _one_site(task: Any, site_ids: tuple[str, ...] | None) -> str:
+    """The one site the review is about: the routine's own, inside the frozen scope.
+
+    (routine of BRI, frozen (BRI,)) -> "BRI" ; (frozen ("BRI", "LON")) -> ValueError
+    """
+    if task.site_id and (site_ids is None or task.site_id in site_ids):
+        return task.site_id
+    if site_ids and len(site_ids) == 1:
+        return site_ids[0]
+    raise ValueError("the weekly review is about one site; this routine reads several")
+
+
+def approval_block(approval: Approval) -> dict[str, Any]:
+    """The Approve card of one pending proposal: what it does and the revision it shows.
+
+    (pending "Open a task: Check handheld H-07") -> {"type": "approval", "title": ..., ...}
+    """
+    return {"type": "approval", "approval_id": approval.approval_id,
+            "revision": approval.revision, "title": approval.summary[:120],
+            "summary": f"Nothing is done until you press Approve. Expires "
+                       f"{approval.expires_at:%d %b %H:%M} UTC.",
+            "approve_label": "Approve"}

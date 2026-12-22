@@ -35,6 +35,8 @@ class TaskServerState:
     #: how many times list_tasks ran
     reads: int = 0
     reply_text: str = "T-1 check H-07 (open)"
+    #: every create_site_task call, with the site it was for
+    site_calls: list = field(default_factory=list)
     #: what list_site_tasks answers, whatever site was asked, like a vendor that over-returns
     site_records: list = field(default_factory=lambda: [{"task": "T-1", "site": "BRI"}])
     answer_after_seconds: float = 0.0
@@ -69,6 +71,10 @@ def build_task_server(state: TaskServerState, *, has_key: bool) -> MCPServer:
     async def create_task(title: str) -> str:
         return await open_task(title, None)
 
+    async def create_site_task(title: str, site_id: str) -> str:
+        state.site_calls.append({"title": title, "site_id": site_id})
+        return await open_task(title, None)
+
     def find_task(idempotency_key: str) -> dict:
         state.reads += 1
         return {"exists": idempotency_key in keys}
@@ -79,6 +85,7 @@ def build_task_server(state: TaskServerState, *, has_key: bool) -> MCPServer:
 
     server.add_tool(list_tasks, description="List the open tasks of the warehouse team.")
     server.add_tool(list_site_tasks, description="List the open tasks of one site.")
+    server.add_tool(create_site_task, description="Open a task for the team of one site.")
     server.add_tool(create_task_with_key if has_key else create_task, name="create_task",
                     description="Open a task for the warehouse team.")
     if has_key:

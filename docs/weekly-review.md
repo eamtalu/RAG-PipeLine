@@ -113,3 +113,31 @@ Handhelds: not defined yet: handheld offline intervals are parked until their de
 ## Thirteenth review of step J part 2 (Codex, 22 Dec 2026)
 
 - A socket that could not reach the database is known by its errno (`SOCKET_FAILURES`): unreachable network or host, network or host down, refused, reset or aborted connection are `upstream_failed`, a socket timeout `timed_out`; any other `OSError` (a missing file, say) escapes.
+
+## The weekly review as a routine (Gate 2 step L, chunk 418)
+
+The weekly review runs from the scheduler as a routine whose `source` names the workflow, the saved metric ids and the one task tool it may propose through:
+
+```json
+{"workflow": "weekly_review", "stock_metrics": ["fill_rate", "short_lines"],
+ "task_tool": {"server": "tasks", "tool": "create_site_task",
+               "title_argument": "title", "site_argument": "site_id"}}
+```
+
+The tasks runner fires it like any routine: one ledger row, the owner's scope frozen, then the workflow (`app/services/analytics_agent/weekly_review_routine.py`) instead of a question.
+The review is about one site and the full Monday-to-Sunday week before the firing, in the customer's own days.
+The workflow runs under the firing's own id, so a resumed firing reuses its finished steps and proposes the same operations, never a second set.
+
+After the brief is written, a fixed rule in code (`app/agent/workflows/weekly_review/actions.py`) reads its checked relations.
+For each correlation between a handheld that was offline and a route that left late, it proposes one task, "Check handheld <device>", through the routine's task tool, for the week's site.
+The proposal is stored by the step K executor before anything is delivered, bound to the routine's owner, and sent as an Approve card.
+Deliveries and Handhelds are still parked ("not defined yet"), so in a normal week there is no fact a task could rest on and no card.
+
+- The brief goes to the owner's Results at once, with its card; nothing waits for the approval.
+- A channel post carries the brief but never the card: an Approve card belongs to one person.
+- Pressing Approve sends `mcp_approve` with the card's approval id and revision (contract 3.61); the edge queues it on `POST /api/v2/approvals/commands` after checking `run_actions`, and the backend's executor decides.
+- Two presses create one task; someone else's press, an old card, lost access or a changed tool writes nothing and says why.
+- A routine that names no task tool, or a tool the tenant does not approve as a write about the same site argument, gives no card.
+
+Not in step L: a model that proposes relations through the gateway.
+With Deliveries and Handhelds parked, there are no observations to relate in a real week, so the routine runs with no proposer (`NoRelations`); a model-backed proposer waits for those definitions.
