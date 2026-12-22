@@ -65,8 +65,10 @@ async def run_metric_tool(scope: DataScope, args: Mapping[str, Any]) -> str:
         detail = str(refused).split(": ", 1)[1] if ": " in str(refused) else ""
         return _refusal(refused.reason, detail)
     except source_adapters.AdapterUnavailable as down:
-        # a source without history for the window says so; every other reason is "unavailable"
-        reason = "source_no_history" if down.reason == "no_history" else "source_unavailable"
+        # a source without history and a period not yet started say so; every other reason is
+        # "unavailable", with the stable reason in the detail
+        reason = {"no_history": "source_no_history",
+                  "future_window": "future_window"}.get(down.reason, "source_unavailable")
         return _refusal(reason, str(down))
 
 
@@ -135,7 +137,8 @@ async def _serve(scope: DataScope, args: Mapping[str, Any]) -> dict:
         "source": {"key": picked.source_key, "mapping_version": picked.mapping_version,
                    "rule": picked.rule, "adapter": result.adapter,
                    "adapter_version": result.adapter_version,
-                   "fresh_at": result.fresh_at.isoformat() if result.fresh_at else None},
+                   "fresh_at": result.fresh_at.isoformat() if result.fresh_at else None,
+                   "read_at": result.read_at.isoformat() if result.read_at else None},
         "is_complete": result.is_complete,
         # the supporting counts only: another metric's figure needs its own resolution (fifth
         # review of step M), so the builder's other outputs are left out

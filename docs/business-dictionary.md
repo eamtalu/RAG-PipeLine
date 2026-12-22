@@ -194,3 +194,17 @@ Examples:
   There is no silent fallback to the WMS mapping; only the published precedence chooses a source.
 
 Every figure records what it rests on (C6): the metric version, the mapping version, the adapter and its version, and the time of the data.
+
+## First review of step N (Codex, 22 Dec 2026)
+
+- Every source read enforces the person's full scope, company and warehouse.
+  An approved query must bind `:warehouses` and `:companies` (the scope's pairs as parallel arrays; a NULL company reads every company) and is refused when built if it does not, because raw SQL does not inherit the scoped reader's filters.
+  The vendor is asked for the site and, when the scope holds only some companies of a warehouse, for those companies; a vendor that cannot filter by company is refused before any read (`scope_unenforceable`), and a record of another company refuses the read.
+  Example: companies 701 and 702 share warehouse code BRI; a person reading 701 never gets 702's lines in the Brighton figure.
+- All pages of one vendor read must come from one snapshot (the same `as_of` and `history_from`); pages of two snapshots refuse the read.
+- The time of a read is never shown as the data's age: the WMS builder and approved queries keep no watermark, so the answer says "read at 12:00 UTC"; only a source's own watermark is "data as of".
+- A window that has not started is refused before reading (`future_window`: "that period has not started yet"); a closed window must be covered to its end; today is served through the source's watermark, held to its freshness limit.
+- A failure of the source is a plain refusal: a connection failure is `upstream_failed` naming only the kind of failure, never its message (it could carry a host or a token), and a malformed response is `contract_broken`.
+- A record must keep the definition: a non-empty line id, a known status that agrees with the quantities (PICKED_FULL with 8 of 10 refuses), finite quantities; and each rate must be the one its counts and units give.
+- The work is bounded before it is done: an approved query runs inside an outer `LIMIT`, and every vendor record, repeats included, counts against the record limit before it is processed.
+- The WMS and the vendor give the same figure and evidence for the same lines through the same metric (tested).

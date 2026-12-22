@@ -30,9 +30,9 @@ async def _fetch(request: SourceRequest) -> SourceFacts:
                                        session_factory=request.session_factory)
     except (fill_rate.settle_reads.ReadProblem, fill_rate.settle_reads.UnknownSettlement) as no:
         raise AdapterUnavailable("refused", str(no)) from None
-    # settled WMS rows are read directly, so they are as fresh as the read itself
-    return SourceFacts(record=report.to_record(), is_complete=report.is_complete,
-                       fresh_at=request.now)
+    # the settlement keeps no ingestion watermark, so the data's age is not claimed: the gate
+    # records when the read ran, and the answer says "read at", never "data as of"
+    return SourceFacts(record=report.to_record(), is_complete=report.is_complete)
 
 
 FILL_RATE = AdapterSpec(

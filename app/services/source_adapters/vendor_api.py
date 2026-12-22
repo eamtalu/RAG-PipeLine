@@ -41,7 +41,8 @@ LIMITS = SourceLimits(timeout_seconds=20, max_pages=20, max_rows=20_000,
                       max_staleness=timedelta(hours=6))
 #: the vendor's statuses this mapping knows; any other refuses the read
 STATUSES = frozenset({"PICKED_FULL", "PICKED_SHORT", "PICKED_OVER", "AWAITING"})
-FIELDS = ("line_id", "status", "ordered_qty", "picked_qty", "site", "completed_at")
+FIELDS = ("line_id", "status", "ordered_qty", "picked_qty", "site", "company",
+          "completed_at")
 
 
 class VendorClient(Protocol):
@@ -58,6 +59,9 @@ class VendorConnection:
     client: VendorClient
     account: str
     vendor_site: str
+    #: whether the vendor filters by company; one that cannot is never read for a scope that
+    #: holds only some companies of a warehouse (first review of step N)
+    filters_by_company: bool = False
 
 
 def connection_for(customer_code: str, site_id: str) -> VendorConnection | None:
@@ -77,25 +81,39 @@ async def _fetch(request: SourceRequest) -> SourceFacts:
     if connection is None:
         raise AdapterUnavailable("no_vendor_account",
                                  f"no vendor account for {request.site}")
-    # Step 2: Follow the pages to the end within the limits, otherwise a cut read would be a
-    # smaller number.
+    # Step 2: Bind the whole scope into the read before anything is fetched: the site, and the
+    # companies when the scope holds only some of the warehouse's, because the vendor's data of
+    # another company under the same warehouse must never be counted.
+    companies = _companies(request)
+    if companies and not connection.filters_by_company:
+        raise AdapterUnavailable("scope_unenforceable",
+                                 "the vendor cannot limit the read to the scope's companies")
+    scope = {"account": connection.account, "site": connection.vendor_site,
+             "from": request.start.isoformat(), "to": request.end.isoformat(),
+             **({"companies": ",".join(sorted(companies))} if companies else {})}
+    # Step 3: Follow the pages to the end within the limits, all from one snapshot, otherwise a
+    # cut read would be a smaller number and pages of two snapshots one wrong number.
     lines: dict[str, fill_rate.PickLineFact] = {}
-    cursor, as_of, history_from = None, None, None
+    cursor, snapshot, records = None, None, 0
     for _ in range(LIMITS.max_pages):
-        params = {"account": connection.account, "from": request.start.isoformat(),
-                  "to": request.end.isoformat(), **({"cursor": cursor} if cursor else {})}
-        page = await connection.client.get(ENDPOINT, params)
+        page = await connection.client.get(ENDPOINT, {**scope,
+                                                      **({"cursor": cursor} if cursor else {})})
         as_of, history_from, items, cursor = _page(page)
-        for item in items:
-            line_id, fact = _normalise(item, connection.vendor_site, request)
-            _keep_once(lines, line_id, fact)
-        if len(lines) > LIMITS.max_rows:
+        if snapshot is not None and snapshot != (as_of, history_from):
+            raise AdapterUnavailable("contract_broken", "pages from different snapshots")
+        snapshot = (as_of, history_from)
+        # every record counts against the budget before it is processed, repeats included
+        records += len(items)
+        if records > LIMITS.max_rows:
             raise AdapterUnavailable("partial", f"more than {LIMITS.max_rows} records")
+        for item in items:
+            line_id, fact = _normalise(item, connection.vendor_site, companies, request)
+            _keep_once(lines, line_id, fact)
         if cursor is None:
             break
     else:
         raise AdapterUnavailable("partial", f"more than {LIMITS.max_pages} pages")
-    # Step 3: Apply the metric's one formula to the canonical lines.
+    # Step 4: Apply the metric's one formula to the canonical lines.
     report = fill_rate.report_from_lines(lines.values(), site_id=request.site,
                                          start=request.start, end=request.end,
                                          source="vendor_api")
@@ -118,29 +136,64 @@ def _page(page: Mapping) -> tuple[datetime, date, list, str | None]:
     return as_of, history_from, items, cursor
 
 
-def _normalise(item, vendor_site: str,
+def _companies(request: SourceRequest) -> frozenset[str]:
+    """The companies the scope limits the site to; empty when it reads every company.
+
+    (((701, BRI),)) -> {701} ; (((None, BRI), (701, BRI))) -> {} ; (((701, LON),)) -> refused
+    """
+    if not request.places or any(warehouse != request.site for _, warehouse in request.places):
+        raise AdapterUnavailable("scope_unenforceable",
+                                 "the scope's warehouses are not the selected site")
+    if any(company is None for company, _ in request.places):
+        return frozenset()
+    return frozenset(str(company) for company, _ in request.places)
+
+
+def _normalise(item, vendor_site: str, companies: frozenset[str],
                request: SourceRequest) -> tuple[str, fill_rate.PickLineFact]:
     """One vendor record as a canonical pick line, or contract_broken.
 
-    ({line L1, PICKED_SHORT, ordered 10, picked 8, V-BRI, 21 Dec 02:00}) -> ("L1", 10 / 8) ;
-    ({status AWAITING, ordered null}) -> expected None (unknown)
+    ({line L1, PICKED_SHORT, ordered 10, picked 8, V-BRI, 701, 21 Dec 02:00}) -> ("L1",
+    10 / 8) ; ({status AWAITING, ordered null}) -> expected None (unknown) ; (PICKED_FULL with
+    8 of 10) -> refused
     """
+    # Step 1: Check identity, status and scope, because a record the definition does not
+    # describe, or one outside the scope, must refuse the read rather than be counted.
     if not isinstance(item, Mapping) or any(name not in item for name in FIELDS):
         raise AdapterUnavailable("contract_broken", "a record lacks a field")
-    if item["status"] not in STATUSES:
-        raise AdapterUnavailable("contract_broken", f"unknown status {item['status']!r}")
+    if not isinstance(item["line_id"], str) or not item["line_id"]:
+        raise AdapterUnavailable("contract_broken", "a record has no line id")
+    if not isinstance(item["status"], str) or item["status"] not in STATUSES:
+        raise AdapterUnavailable("contract_broken", "a record has an unknown status")
     if item["site"] != vendor_site:
         raise AdapterUnavailable("contract_broken", "a record of another site")
+    if companies and item["company"] not in companies:
+        raise AdapterUnavailable("contract_broken", "a record of a company outside the scope")
     try:
         at = _instant(item["completed_at"])
     except (TypeError, ValueError):
         raise AdapterUnavailable("contract_broken", "a record time is not a time with a zone")
     if not request.start <= at < request.end:
         raise AdapterUnavailable("contract_broken", "a record outside the window")
+    # Step 2: Normalise the quantities and hold the status to them, so a vendor record that
+    # says "picked in full" with 8 of 10 never counts as fulfilled.
     is_unknown = item["status"] == "AWAITING" or item["ordered_qty"] is None
     expected = None if is_unknown else _quantity(item["ordered_qty"])
-    return str(item["line_id"]), fill_rate.PickLineFact(expected=expected,
-                                                        picked=_quantity(item["picked_qty"]))
+    picked = _quantity(item["picked_qty"])
+    if expected is not None and not _status_fits(item["status"], expected, picked):
+        raise AdapterUnavailable("contract_broken", "a record's status contradicts its quantities")
+    return item["line_id"], fill_rate.PickLineFact(expected=expected, picked=picked)
+
+
+def _status_fits(status: str, expected: Decimal, picked: Decimal) -> bool:
+    """Whether the vendor's status agrees with the quantities.
+
+    >>> _status_fits("PICKED_FULL", Decimal(10), Decimal(8)), _status_fits("PICKED_SHORT",
+    ...     Decimal(10), Decimal(8))
+    (False, True)
+    """
+    return {"PICKED_FULL": picked == expected, "PICKED_SHORT": picked < expected,
+            "PICKED_OVER": picked > expected}.get(status, False)
 
 
 def _keep_once(lines: dict, line_id: str, fact: fill_rate.PickLineFact) -> None:

@@ -28,6 +28,7 @@ REASONS = {
     "bad_window": "the period must be whole days, at most 92",
     "source_unavailable": "its source cannot answer right now",
     "source_no_history": "its source has no history for that period",
+    "future_window": "that period has not started yet",
     "ambiguous_precedence": "two sources claim it equally, which needs fixing by a data owner",
 }
 
@@ -101,9 +102,14 @@ def _read_by(source: dict) -> str:
     text = ""
     if source.get("adapter"):
         text += f", read by {source['adapter']} {source.get('adapter_version', '')}".rstrip()
+    # the source's own watermark is the data's age; a source without one only says when it was
+    # read, never "data as of" (first review of step N)
     if source.get("fresh_at"):
         at = datetime.fromisoformat(source["fresh_at"]).astimezone(timezone.utc)
         text += f", data as of {at:%Y-%m-%d %H:%M} UTC"
+    elif source.get("read_at"):
+        at = datetime.fromisoformat(source["read_at"]).astimezone(timezone.utc)
+        text += f", read at {at:%Y-%m-%d %H:%M} UTC"
     return text
 
 

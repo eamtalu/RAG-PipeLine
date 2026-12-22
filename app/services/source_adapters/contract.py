@@ -18,8 +18,9 @@ Places = tuple[tuple[str | None, str], ...]
 
 
 class AdapterUnavailable(RuntimeError):
-    """The source cannot answer now, with a stable reason (timed_out, contract_broken, stale,
-    no_history, partial, no_vendor_account, refused, no_adapter): no number is given."""
+    """The source cannot answer now, with a stable reason (timed_out, upstream_failed,
+    contract_broken, stale, no_history, future_window, partial, scope_unenforceable,
+    no_vendor_account, refused, no_adapter): no number is given."""
 
     def __init__(self, reason: str, detail: str = "") -> None:
         super().__init__(f"{reason}: {detail}" if detail else reason)
@@ -135,6 +136,9 @@ class AdapterResult:
     is_complete: bool
     adapter: str
     adapter_version: str
+    #: when the read ran; never shown as the data's age (first review of step N)
+    read_at: datetime | None = None
+    #: the source's own watermark: how recent its data is, when it says so
     fresh_at: datetime | None = None
     covered_from: datetime | None = None
     covered_to: datetime | None = None

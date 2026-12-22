@@ -8,7 +8,38 @@ that do not add up make the source unavailable, never a number.
 
 from __future__ import annotations
 
+from decimal import Decimal
+
 from app.services.source_adapters.contract import FactContract, FieldRule
+
+#: how far a rate may differ from the one its supporting facts give (float rounding only)
+TOLERANCE = 1e-9
+
+
+def _record_agrees(record: dict) -> str | None:
+    """Why the record disagrees with itself, or None: the line counts must add up and each rate
+    must be the one its counts and quantities give (first review of step N).
+
+    >>> good = {"pick_lines": 2, "lines_in_full": 1, "short_lines": 1, "lines_unknown": 0,
+    ...         "units_expected": "20", "units_short": "2", "fill_rate": 0.9,
+    ...         "lines_in_full_rate": 0.5}
+    >>> _record_agrees(good), _record_agrees({**good, "fill_rate": 1.0})
+    (None, 'fill_rate disagrees with its units')
+    """
+    problem = _lines_add_up(record)
+    if problem:
+        return problem
+    expected, short = Decimal(str(record["units_expected"])), Decimal(str(record["units_short"]))
+    fill = None if expected <= 0 else float(max(Decimal(0), (expected - short) / expected))
+    judged = record["pick_lines"] - record["lines_unknown"]
+    in_full = None if judged <= 0 else record["lines_in_full"] / judged
+    for name, implied in (("fill_rate", fill), ("lines_in_full_rate", in_full)):
+        given = record[name]
+        if (given is None) != (implied is None) or (
+                given is not None and abs(given - implied) > TOLERANCE):
+            unit = "units" if name == "fill_rate" else "lines"
+            return f"{name} disagrees with its {unit}"
+    return None
 
 
 def _lines_add_up(record: dict) -> str | None:
@@ -36,7 +67,7 @@ FILL_RATE_CONTRACT = FactContract(
         "units_short": FieldRule("quantity"),
         "units_over": FieldRule("quantity"),
     },
-    consistency=_lines_add_up,
+    consistency=_record_agrees,
 )
 #: the fill-rate figures a fill-rate source supplies
 FILL_RATE_OUTPUTS = ("fill_rate", "lines_in_full_rate", "units_short", "short_lines")

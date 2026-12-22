@@ -17,7 +17,10 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+from decimal import InvalidOperation
 from typing import Callable
+
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.services.source_adapters import builder, vendor_api
 from app.services.source_adapters.contract import (
@@ -71,26 +74,43 @@ async def run_spec(spec: AdapterSpec, request: SourceRequest) -> AdapterResult:
     (a read within its time, contract, coverage and freshness) -> its facts and version ;
     (a share of 1.3) -> contract_broken ; (data 2 days old, 6 hours allowed) -> stale
     """
-    # Step 1: Bound the read's time, so that a slow source cannot hold the question open.
+    # Step 1: Refuse a window that has not started before reading, because no source can hold
+    # facts for it and an empty read would look like zero (first review of step N).
+    if request.start >= request.now:
+        raise AdapterUnavailable("future_window", "the period has not started")
+    # Step 2: Bound the read's time, and turn any failure of the source into a plain refusal,
+    # so that a slow, broken or malformed source never escapes as an error or a number. The
+    # detail names only the kind of failure: a message could carry a host or a token.
     try:
         facts = await asyncio.wait_for(spec.fetch(request), spec.limits.timeout_seconds)
+    except AdapterUnavailable:
+        raise
     except TimeoutError:
         raise AdapterUnavailable(
             "timed_out", f"{spec.name} gave no answer in {spec.limits.timeout_seconds:g} s"
         ) from None
-    # Step 2: Check the canonical fields, because a changed schema or response must block the
+    except (ConnectionError, OSError, SQLAlchemyError) as failed:
+        raise AdapterUnavailable("upstream_failed",
+                                 f"{spec.name}: {type(failed).__name__}") from None
+    except (TypeError, ValueError, KeyError, AttributeError, InvalidOperation) as malformed:
+        raise AdapterUnavailable("contract_broken",
+                                 f"{spec.name}: malformed ({type(malformed).__name__})") from None
+    # Step 3: Check the canonical fields, because a changed schema or response must block the
     # mapping rather than give a wrong number.
     spec.contract.check(facts.record)
-    # Step 3: Refuse a window the source holds no history for, because a current status does
-    # not establish yesterday's history.
-    reached = min(request.end, request.now)
+    # Step 4: Refuse a window the source holds no history for, because a current status does
+    # not establish yesterday's history. A closed window must be covered to its end; a window
+    # still running (today) is served through the source's watermark, which step 5 holds to
+    # the freshness limit.
+    is_closed = request.end <= request.now
     if (facts.covered_from and facts.covered_from > request.start) or (
-            facts.covered_to and facts.covered_to < reached):
+            is_closed and facts.covered_to and facts.covered_to < request.end):
         raise AdapterUnavailable("no_history", f"{spec.name} does not cover the whole window")
-    # Step 4: Refuse stale data rather than give it as current.
+    # Step 5: Refuse stale data rather than give it as current.
     limit = spec.limits.max_staleness
     if limit is not None and (facts.fresh_at is None or request.now - facts.fresh_at > limit):
         raise AdapterUnavailable("stale", f"{spec.name} data is older than {limit}")
     return AdapterResult(record=facts.record, is_complete=facts.is_complete, adapter=spec.name,
-                         adapter_version=spec.version, fresh_at=facts.fresh_at,
+                         adapter_version=spec.version, read_at=request.now,
+                         fresh_at=facts.fresh_at,
                          covered_from=facts.covered_from, covered_to=facts.covered_to)
