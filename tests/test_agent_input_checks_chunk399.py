@@ -32,7 +32,9 @@ async def _ask(monkeypatch, mode: str, question: str):
     classifier = _scores()
     # routed ("on"): the classifier has made the topic decision, so the answer model is not
     # asked for a topic verdict first; otherwise the runtime's topic gate asks it
-    script = [AIMessage(content="Fine.")] if mode == "on" else [
+    # a planned data run reads before it answers (chunk 403)
+    read = AIMessage(content="", tool_calls=[{"id": "r1", "name": "describe_releases", "args": {}}])
+    script = [read, AIMessage(content="Fine.")] if mode == "on" else [
         AIMessage(content="in_scope"), AIMessage(content="Fine.")]
     answer = ScriptedModel(script=script, seen=[])
     built = _factory(monkeypatch, {SMALL: classifier, PRIMARY: answer})

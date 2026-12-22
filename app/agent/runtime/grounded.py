@@ -485,11 +485,13 @@ class GroundedAgent:
         # A draft that already proposed a write is not drafted again: the second pass would
         # run the tool loop, and so the proposal, a second time. Its unbacked figures are
         # still withheld below.
-        if draft["problem"] and not trace.has_proposed_write:
+        problem = draft["problem"] or (UNTRIED if _is_untried(request, draft) else None)
+        if problem and not trace.has_proposed_write:
             retries = 1
-            trace.record_event("retry", draft["problem"])
+            trace.record_event("retry", problem)
             nudge = (self.profile.ungrounded_nudge.format(figures=", ".join(draft["ungrounded"]))
-                     if draft["problem"] == "ungrounded" else self.profile.retry_nudge)
+                     if problem == "ungrounded"
+                     else UNTRIED_NUDGE if problem == UNTRIED else self.profile.retry_nudge)
             # the nudge follows the question after a blank line, as the old constants carried it
             draft = await self._draft(graph, prior + [HumanMessage(content=asked + "\n\n" + nudge)],
                                       question, max_iterations=max_iterations, tools=tools,
@@ -687,3 +689,25 @@ class GroundedAgent:
                 "problem": problem.kind if problem else None,
                 "fallback": problem.fallback if problem else None,
                 "ungrounded": list(problem.figures) if problem else []}
+
+
+#: a planned data question answered without any tool call (chunk 403)
+UNTRIED = "untried"
+UNTRIED_NUDGE = (
+    "(Your draft answered without calling any tool. This question is about the warehouse's "
+    "data and the tools to read it are offered: call the one that answers it first, then answer "
+    "only from what it returns. Say you could not get the data only if a call failed.)")
+#: the tool groups that read data; a plan holding one of them expects a data call
+DATA_GROUPS = frozenset({"analytics", "logs"})
+
+
+def _is_untried(request: AgentRequest, draft: dict) -> bool:
+    """Whether a planned data question was answered without a single tool call.
+
+    (a plan with analytics, the draft "I could not get that." and no call) -> True ;
+    (no plan, as with routing off) -> False ; (a plan that reads no data) -> False
+    """
+    plan = request.tool_plan
+    return (plan is not None and plan.command_tool is None and bool(plan.groups & DATA_GROUPS)
+            and not draft["trace"] and bool(draft["answer"].strip()))
+

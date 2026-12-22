@@ -28,6 +28,24 @@ cases:
       tools: [aggregate_releases]
       answer_contains: ["Across 4 releases"]
 
+  # Seen on dev, 22 Dec 2026, in invented wording (chunk 403): a loosely worded shorts question
+  # was answered "I could not get that." without any tool call. It must read the data.
+  - name: a_loosely_worded_shorts_question_still_reads_the_data
+    question: is the stock shorted on 18 September 2026
+    replies:
+      - tool: aggregate_releases
+        args:
+          group_by: [item_number]
+          where: ["shortfall<0"]
+          start: "2026-09-18T04:44:42+00:00"
+          end: "2026-09-18T07:44:42+00:00"
+      - text: "Yes: two items were short, 100230 by 10 units and 104568 by 1."
+    expect:
+      stop_reason: end_turn
+      tools: [aggregate_releases]
+      answer_contains: ["two items were short"]
+      answer_excludes: ["could not get"]
+
   - name: top_shorted_items_table_from_the_rows
     question: top 2 shorted items on 18 September 2026
     replies:
