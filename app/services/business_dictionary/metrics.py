@@ -234,6 +234,16 @@ async def published_metrics(*, session_factory: Callable = async_session) -> lis
         return [_metric(row) for row in rows]
 
 
+async def glossary(*, session_factory: Callable = async_session) -> dict[str, tuple[str, ...]]:
+    """The words of the published metrics, for the classifier, so a newly published metric is
+    known by name (plan C10). (fill_rate published) -> {"metrics": ("Fill rate", "fill rate", ...)}
+    """
+    words: list[str] = []
+    for metric in await published_metrics(session_factory=session_factory):
+        words += [metric.name, *metric.aliases]
+    return {"metrics": tuple(dict.fromkeys(words))} if words else {}
+
+
 async def grant_publisher(principal: str, *, scope: str, granted_by: str, now: datetime,
                           session_factory: Callable = async_session) -> None:
     """Give a person the Data Publisher role for a scope ("*" or one customer code)."""

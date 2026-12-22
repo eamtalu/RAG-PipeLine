@@ -548,7 +548,8 @@ async def run_agent_traced(job: QuestionJob, history: list[dict],
         # The rule layer names the tool of an action command this person may use; with
         # routing on, the run is then an action and is shown that tool only.
         command_tool=slash.command_tool(record, job.question),
-        resumed_choice=resumed_choice(), is_clarification_reply=is_clarification_reply(job))
+        resumed_choice=resumed_choice(), is_clarification_reply=is_clarification_reply(job),
+        glossary=await business_glossary())
     # Step 2: Name the profile; it lists its namespaces, and the registry binds their tools.
     runtime = GroundedAgent(job.customer_code, profile=load_profile("analytics"),
                             registry=REGISTRY, router=ROUTER)
@@ -636,6 +637,20 @@ async def count_direct_answer(job: QuestionJob) -> None:
         site_id=job.site_id,
         access={"role": role} if role else None, trigger=trigger_of(job))
     await count_fixed_reply(request, usage_log=USAGE_LOG)
+
+
+async def business_glossary() -> dict:
+    """The published business words for the classifier; nothing when the dictionary cannot be read.
+
+    (fill_rate published) -> {"metrics": ("Fill rate", "fill rate", ...)} ; (a read error) -> {}
+    """
+    from app.services.business_dictionary import metrics as dictionary
+
+    try:
+        return await dictionary.glossary()
+    except Exception:  # noqa: BLE001 - a missing glossary must never stop a question
+        logger.exception("ask.glossary_unavailable")
+        return {}
 
 
 async def site_mismatch_answer(job: QuestionJob) -> dict | None:

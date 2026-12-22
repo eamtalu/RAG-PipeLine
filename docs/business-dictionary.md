@@ -80,8 +80,28 @@ The same inputs always give the same source, and the choice is returned with the
 
 Sources are never combined: that needs an approved identity and deduplication rule (`identity_rule`), which no mapping uses yet (owner Q3 a).
 
-### What comes next in chunk M
+## Chunk 413: one reusable metrics tool, and the classifier's glossary
 
-- One reusable metrics tool that takes a published metric id, and the classifier's glossary read from the published dictionary.
+The Analyst is offered one tool for every published metric, `get_metric` (`app/services/analytics_agent/metric_tools.py`), never one tool per KPI (owner Q1 a).
+The model names the metric by its id or one of its words, the site (the selected one by default) and a window of whole days; it never writes a formula and never chooses a source.
+Code then:
+
+1. finds the published metric by its words (one query that joins the word to the exact published version owning it);
+2. resolves the source for the person's scope and window (chunk 412);
+3. runs the source's adapter (`app/services/source_adapters/`, here the fixed-rule fill-rate builder) over the window in the customer's time zone;
+4. returns the figure with the metric's id, name, version and unit, the site and window, the source with its mapping version and the rule that chose it, whether the result is complete, and the builder's evidence.
+
+Anything that cannot be served is a reason, never a number: `bad_window` (not whole days in order, or longer than 92 days), `no_site`, `not_in_scope`, `no_published_metric`, `no_coverage`, `ambiguous_precedence`, `source_unavailable`.
+
+- Example: "what was fill rate at Brighton yesterday?" becomes `get_metric(metric="fill rate", start=yesterday, end=yesterday)`, answered as 91.2% from the WMS (mapping v1, fill rate v1), 257 of 303 pick lines in full.
+- Example: a Brighton supervisor asks for London; the tool answers `not_in_scope` before any source is read.
+
+The classifier is shown the published metric words (`AgentRequest.glossary`, filled by the Teams channel from `metrics.glossary()`), so a newly published metric is known by name; a dictionary that cannot be read gives an empty glossary, never a failed question.
+Until a Data Publisher publishes a metric and a mapping, the glossary is empty and `get_metric` answers `no_published_metric`, so nothing a person sees changes.
+
+Known limits, for the next chunks:
+
+- The fill-rate builder filters by site (warehouse); it does not yet filter by company, so a data space with two enabled companies sharing a warehouse code is not yet kept apart. Today every data space has one enabled company.
+- The web chat endpoints do not fill the glossary yet; only the Teams channel does.
 
 Nothing in chunk 411 changes what anyone sees: no tool, page or answer reads the dictionary yet.

@@ -121,9 +121,10 @@ class ShadowClassifier:
         )
         try:
             # Step 2: Offer the earlier subjects of the conversation, so that shadow mode
-            # also measures which one a follow-up refers to. No glossary yet.
+            # also measures which one a follow-up refers to, and the published business words
+            # the channel put on the request, so a newly published metric is known by name.
             scores = await QuestionClassifier(model).score(
-                request.text, subjects=subjects, glossary={},
+                request.text, subjects=subjects, glossary=request.glossary,
                 timeout_seconds=run_settings.classifier_timeout_seconds,
             )
         except ClassifierFailure as failure:
