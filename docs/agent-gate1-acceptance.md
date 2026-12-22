@@ -45,7 +45,9 @@ Run the whole list with the command at the end of this page.
 
 ## Gate 1 status
 
-Nothing in this list blocks the dev deploy in shadow mode, and nothing blocks switching routing on after the shadow period: the one partial item is the stored-retry exception the owner accepted for Gate 1.
+Routing is switched on first on the development server, after a controlled smoke test (`docs/agent-dev-smoke-test.md`) that replaced the shadow observation period (owner, 22 December 2026).
+The smoke test checks the same release conditions over its own window: this list green, telemetry complete, and each scenario read from its trace and usage events.
+The one partial item is the stored-retry exception the owner accepted for Gate 1.
 
 ## Running the list
 
