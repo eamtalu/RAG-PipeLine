@@ -43,7 +43,8 @@ WEEK = Week(customer_code=CC, site="BRI", start=str(DAY), end=str(DAY), stock_me
 def _fact(fid, start, end, *, kind="figure", value=1, metric="m") -> Fact:
     return Fact(id=fid, kind=kind, metric=metric, metric_version=1, site="BRI", start=start,
                 end=end, value=value, unit="lines", evidence_id=f"e-{fid}", source="wms",
-                mapping_version=1, fresh_at=None, read_at=None)
+                mapping_version=1, adapter=None, adapter_version=None, fresh_at=None,
+                read_at=None)
 
 
 class SpyReader:
@@ -286,8 +287,9 @@ async def test_r1_a_timeout_is_retried_and_leaves_the_run_partial():
                 stock_metrics=("fill_rate",))
     result = await Orchestrator(AGENTS, runner, InMemoryWorkflowStore(),
                                 may_resume=allowed).start(WEEKLY_REVIEW, week, customer_code=CC)
+    # the worker tries the read once more (C5); still down, the section is failed and named
     assert SlowReader.reads == 2 and result.status == "partial"
-    assert [m.step for m in result.missing] == ["stock"]
+    assert result.outcomes["stock"].output.status == "failed"
 
 
 @pytest.mark.parametrize("answer, status, words", [
@@ -414,3 +416,49 @@ def test_r2_observation_times_survive_a_clock_change():
     outage = _fact("h1", "2025-10-26T01:30:00+01:00", "2025-10-26T01:15:00+00:00",
                    kind="observation")
     assert "2025-10-26 00:30 UTC to 2025-10-26 01:15 UTC" in workers._fact_line(outage)
+
+
+# ---- Codex's third review of step J part 2, 22 Dec 2026 ----
+
+@pytest.mark.parametrize("second_try, status, run_status", [
+    ("timeout", "ok", "partial"),          # still down: 90% kept, failure named, run partial
+    ("served", "ok", "done"),              # the retry worked: both figures, run done
+])
+async def test_r3_a_mixed_stock_failure_retries_the_failed_read_once(second_try, status,
+                                                                    run_status):
+    calls = {"short_lines": 0}
+
+    class Mixed:
+        async def read(self, week, metric):
+            if metric == "short_lines":
+                calls["short_lines"] += 1
+                if calls["short_lines"] == 1 or second_try == "timeout":
+                    return _figure(unsupported="source_unavailable", detail="timed_out: slow")
+                return _figure("short_lines", value=1)
+            return _figure()
+
+    week = Week(customer_code=CC, site="BRI", start=str(DAY), end=str(DAY),
+                stock_metrics=("fill_rate", "short_lines"))
+    runner = WeeklyReviewRunner(reader_for=lambda _w: Mixed(), proposer=workers.NoRelations())
+
+    async def allowed(_run):
+        return True
+
+    result = await Orchestrator(AGENTS, runner, InMemoryWorkflowStore(),
+                                may_resume=allowed).start(WEEKLY_REVIEW, week, customer_code=CC)
+    stock = result.outcomes["stock"].output
+    assert calls["short_lines"] == 2
+    assert stock.status == status and stock.facts[0].value == pytest.approx(0.9)
+    assert result.status == run_status
+    if second_try == "timeout":
+        assert "short_lines could not be read" in stock.reason and len(stock.facts) == 1
+
+
+def test_r3_a_fact_names_the_adapter_and_version_that_read_it():
+    result = _figure()
+    result["provenance"].update(adapter="report_builder:fill_rate", adapter_version="fill_rate.1")
+    fact = evidence.fact_of("stock", 1, result)
+    assert (fact.adapter, fact.adapter_version) == ("report_builder:fill_rate", "fill_rate.1")
+    assert Fact.from_record(json.loads(json.dumps(fact.to_record()))) == fact
+    other = fact.__class__(**{**fact.__dict__, "adapter_version": "fill_rate.2"})
+    assert evidence.fact_problem(other, result)

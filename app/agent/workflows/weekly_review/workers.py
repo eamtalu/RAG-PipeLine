@@ -58,17 +58,22 @@ async def stock_section(week: Week, reader: GovernedReader) -> StepResult:
 
     (fill rate published, 0.9 at BRI) -> ok with one fact ; (not published) -> not_defined ;
     (no source for the period, or only lines with no expected quantity) -> failed ; (nothing
-    to count) -> empty ; (the source timed out) -> raises, so the orchestrator tries once more
+    to count) -> empty ; (a read timed out twice beside a good figure) -> ok, the figure kept,
+    the failure named, and the run partial
     """
-    facts, retry = [], None
+    facts = []
     notes = {"undefined": [], "uncovered": [], "unreadable": [], "incomplete": [],
              "unassessable": []}
     for number, metric in enumerate(week.stock_metrics, start=1):
         # Step 1: Read through the governed path only, so the executor's scope check and the
         # published definition apply to every figure of the brief.
         result = await reader.read(week, metric)
+        # C5: a read that timed out or could not reach its source is tried once more, here, so
+        # a good figure already read is never thrown away by retrying the whole section
+        if _is_retryable(result):
+            result = await reader.read(week, metric)
         if "error" in result:
-            retry = _sort_refusal(metric, result, notes) or retry
+            _sort_refusal(metric, result, notes)
             continue
         # a count over no line that could be assessed is not a zero (second review)
         if _is_unassessable(result):
@@ -86,10 +91,6 @@ async def stock_section(week: Week, reader: GovernedReader) -> StepResult:
         if not fact.is_complete:
             notes["incomplete"].append(metric)
         facts.append(fact)
-    # Step 3: A source that timed out is tried once more by the orchestrator only when nothing
-    # else was read; a figure already read is kept and the failure named in the section.
-    if retry is not None and not facts:
-        raise retry
     return _section(facts, notes)
 
 
@@ -103,25 +104,29 @@ def _is_unassessable(result: Mapping[str, Any]) -> bool:
     return isinstance(lines, int) and isinstance(unknown, int) and lines > 0 and unknown >= lines
 
 
-#: a source failure worth the one retry (plan C5): the read may work a moment later
-RETRYABLE = {"timed_out": TimeoutError, "upstream_failed": ConnectionError}
+#: the source failures worth the one retry (plan C5): the read may work a moment later
+RETRYABLE = frozenset({"timed_out", "upstream_failed"})
 
 
-def _sort_refusal(metric: str, result: Mapping[str, Any], notes: dict) -> Exception | None:
-    """File a refusal under its meaning; a retryable source failure also gives the error that
-    asks the orchestrator for its one retry."""
+def _is_retryable(result: Mapping[str, Any]) -> bool:
+    """Whether a refusal is a source that timed out or could not be reached.
+
+    ({"unsupported": "source_unavailable", "detail": "timed_out: slow"}) -> True ;
+    (no_published_metric) -> False
+    """
+    detail = str(result.get("detail") or "").split(":", 1)[0]
+    return result.get("unsupported") == "source_unavailable" and detail in RETRYABLE
+
+
+def _sort_refusal(metric: str, result: Mapping[str, Any], notes: dict) -> None:
+    """File a refusal under its meaning."""
     reason = result.get("unsupported")
-    retry = RETRYABLE.get(str(result.get("detail") or "").split(":", 1)[0])
-    if reason == "source_unavailable" and retry is not None:
-        notes["unreadable"].append(metric)
-        return retry(f"{metric}: the source did not answer")
     if reason == "no_published_metric":
         notes["undefined"].append(metric)
     elif reason == "no_coverage":
         notes["uncovered"].append(metric)
     else:
         notes["unreadable"].append(metric)
-    return None
 
 
 def _section(facts: list, notes: dict) -> StepResult:
@@ -135,8 +140,12 @@ def _section(facts: list, notes: dict) -> StepResult:
                        + [f"{m}: no lines could be assessed (none had an expected quantity)"
                           for m in notes["unassessable"]])
     valued = [fact for fact in facts if fact.value is not None]
+    # a metric that could not be checked beside good figures: the figures stand, and the
+    # section says it is not whole, so the run ends partial (third review of step J part 2)
+    has_failures = bool(notes["uncovered"] or notes["unreadable"] or notes["unassessable"])
     if valued:
-        return StepResult(worker="stock", status="ok", reason=reason, facts=tuple(facts))
+        return StepResult(worker="stock", status="ok", reason=reason, facts=tuple(facts),
+                          has_failures=has_failures)
     if (notes["uncovered"] or notes["unreadable"] or notes["incomplete"]
             or notes["unassessable"]):
         return StepResult(worker="stock", status="failed", reason=reason, facts=tuple(facts))

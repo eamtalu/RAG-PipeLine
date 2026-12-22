@@ -58,6 +58,9 @@ class Fact:
     evidence_id: str
     source: str
     mapping_version: int
+    #: the connector that read the source and its version (Gate 2 step N, plan 9b)
+    adapter: str | None
+    adapter_version: str | None
     #: the source's own watermark, when it keeps one
     fresh_at: str | None
     #: when the read ran; never shown as the data's age
@@ -102,6 +105,8 @@ class StepResult:
     status: str
     reason: str
     facts: tuple[Fact, ...] = ()
+    #: a section that kept some figures while another of its reads could not be checked
+    has_failures: bool = False
 
     def __post_init__(self) -> None:
         if self.status not in STATUSES:
@@ -109,17 +114,20 @@ class StepResult:
 
     @property
     def is_failed(self) -> bool:
-        """A section that could not be checked; it makes the run partial (orchestrator)."""
-        return self.status == "failed"
+        """A section, or one of its reads, that could not be checked; it makes the run partial
+        (orchestrator), so a report never reads as complete while something was not checked."""
+        return self.status == "failed" or self.has_failures
 
     def to_record(self) -> dict:
         return {"worker": self.worker, "status": self.status, "reason": self.reason,
-                "facts": [fact.to_record() for fact in self.facts]}
+                "facts": [fact.to_record() for fact in self.facts],
+                "has_failures": self.has_failures}
 
     @classmethod
     def from_record(cls, data: dict) -> "StepResult":
         return cls(worker=data["worker"], status=data["status"], reason=data["reason"],
-                   facts=tuple(Fact.from_record(f) for f in data.get("facts") or ()))
+                   facts=tuple(Fact.from_record(f) for f in data.get("facts") or ()),
+                   has_failures=bool(data.get("has_failures")))
 
 
 @dataclass(frozen=True)

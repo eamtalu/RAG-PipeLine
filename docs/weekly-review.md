@@ -7,10 +7,10 @@ The code is in `app/agent/workflows/weekly_review/`, with the governed reader in
 ## The typed values (plan C6)
 
 - `Week`: the tenant, one site, the first and last day, and the Stock section's saved metric ids.
-- `Fact`: one checked fact with everything it rests on: kind, metric and version, site, window, value, unit, evidence id (unique to the captured read), source, mapping version, the source's watermark (`fresh_at`), when it was read (`read_at`) and whether the source counted every line (`is_complete`).
+- `Fact`: one checked fact with everything it rests on: kind, metric and version, site, window, value, unit, evidence id (unique to the captured read), source, mapping version, the connector and its version (`adapter`, `adapter_version`), the source's watermark (`fresh_at`), when it was read (`read_at`) and whether the source counted every line (`is_complete`).
 - `Relation`: observed events related by their ids, with the overlap of their windows.
 - `StepResult`: one section: `ok` (figures found), `empty` (nothing to count), `failed` (could not check) or `not_defined` (no published definition; nothing was read), with the reason in words.
-  A `failed` section makes the run `partial`, so a report never reads as complete while a section could not be checked.
+  A `failed` section, or one that kept some figures while another read could not be checked (`has_failures`), makes the run `partial`, so a report never reads as complete while something was not checked.
 - `Brief`: the sections, the relations they prove, and the text written from them.
 
 ## The workers
@@ -18,7 +18,7 @@ The code is in `app/agent/workflows/weekly_review/`, with the governed reader in
 - Stock reads each saved metric for the week being run through `ScopedMetricReader`: the reader refuses a scope of another tenant or site than that week's, then runs the executor's scope check (`metric_tools.authorize`), the governed metrics tool and the executor's check of its declared definition.
   A fact is kept only when it is the saved metric, matches its evidence and is the week asked for (`evidence.fact_problem`).
 - Stock keeps the reasons apart: a metric with no published definition is "not defined yet"; one with no covering mapping "has no source for this period"; one whose lines all lacked an expected quantity says "no lines could be assessed", never a zero; one with some such lines is "incomplete".
-- A source that times out or cannot be reached: when nothing else was read, the step is tried once more by the orchestrator (C5) and named "not available this week" if it fails again; when another figure was read, that figure is kept and the failure named in the section.
+- A read whose source timed out or could not be reached is tried once more by the worker (C5), so a good figure already read is never thrown away; if it fails again, the figures read stand, the failure is named in the section, and the section's `has_failures` makes the run `partial`.
 - Deliveries and Handhelds have no published definition yet (owner, parked 22 Dec 2026): they say "not defined yet" and read nothing.
 
 ## Review and the C6 validator
@@ -59,3 +59,8 @@ Handhelds: not defined yet: handheld offline intervals are parked until their de
 - A count over lines none of which could be judged is "no lines could be assessed", never a zero.
 - Every captured read has its own evidence id (a fingerprint of the whole result); the watermark and the read time are kept apart, and a fact's kind is checked against its evidence, so a weekly figure cannot be relabelled as an event.
 - Relations are kept once whatever the order of their facts or the notation of their times; events are shown in UTC.
+
+## Third review of step J part 2 (Codex, 22 Dec 2026)
+
+- A mixed failure (fill rate 90%, short lines timing out) retries the failed read once in the worker: if it works, both figures stand and the run is `done`; if not, the 90% stands, the failure is named, and the run is `partial`.
+- A fact records the connector and its version that read it, validated against the governed result and kept when stored.

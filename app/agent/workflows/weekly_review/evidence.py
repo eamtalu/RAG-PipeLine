@@ -40,6 +40,8 @@ def fact_of(worker: str, number: int, result: Mapping) -> Fact:
                 unit=(result.get("metric") or {}).get("unit", ""),
                 evidence_id=evidence_id_of(result), source=provenance["source"],
                 mapping_version=provenance["mapping_version"],
+                adapter=provenance.get("adapter"),
+                adapter_version=provenance.get("adapter_version"),
                 fresh_at=provenance.get("fresh_at"), read_at=provenance.get("read_at"),
                 is_complete=bool(result.get("is_complete", True)))
 
@@ -65,7 +67,8 @@ def fact_problem(fact: Fact, result: Mapping) -> str | None:
         return "the evidence is not a governed result"
     differ = [name for name in ("kind", "metric", "metric_version", "site", "start", "end",
                                 "value", "unit", "evidence_id", "source", "mapping_version",
-                                "fresh_at", "read_at", "is_complete")
+                                "adapter", "adapter_version", "fresh_at", "read_at",
+                                "is_complete")
               if getattr(fact, name) != getattr(own, name)]
     return f"the fact's {', '.join(differ)} differ from its evidence" if differ else None
 
