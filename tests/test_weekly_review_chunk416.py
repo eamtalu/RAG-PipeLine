@@ -1,0 +1,217 @@
+"""Chunk 416 (Gate 2 step J, part 2): the weekly review's workers, Review and the C6 validator.
+
+The weekly review starts from saved metric ids (plan C10), not from a question: the Stock worker
+reads each saved metric through the governed reader (the executor's scope check, then the
+governed metrics tool), and every fact it returns names its definition, version, source, mapping
+and freshness (C6). Deliveries and Handhelds have no published definition yet (owner, parked
+22 Dec 2026), so they say "not defined yet" and read nothing. Review may only relate facts by
+their ids; the C6 validator drops a relation whose windows do not overlap and downgrades a cause
+without mechanism evidence; the brief is written by code from validated facts, so no sentence
+states a figure a fact does not hold.
+"""
+
+import json
+
+import pytest
+
+from app.agent.orchestration.handoff import Handoff, Missing
+from app.agent.orchestration.orchestrator import Orchestrator
+from app.agent.orchestration.workflow import check_plan
+from app.agent.orchestration.workflow_state import InMemoryWorkflowStore
+from app.agent.workflows.weekly_review import (
+    AGENTS,
+    WEEKLY_REVIEW,
+    Brief,
+    Fact,
+    Relation,
+    StepResult,
+    Week,
+    WeeklyReviewRunner,
+    evidence,
+    workers,
+)
+from app.services.analytics_agent.weekly_review_reader import ScopedMetricReader
+from app.services.scoped_data import DataScope
+from tests import test_metric_tool_chunk413 as chunk413
+from tests.test_metric_tool_chunk413 import CC, DAY, KEY
+
+served = chunk413.served  # fill rate published and mapped to the WMS builder for CC
+BRIGHTON = DataScope(CC, site_ids=("BRI",), selected_site="BRI")
+WEEK = Week(customer_code=CC, site="BRI", start=str(DAY), end=str(DAY), stock_metrics=(KEY,))
+
+
+def _fact(fid, start, end, *, kind="figure", value=1, metric="m") -> Fact:
+    return Fact(id=fid, kind=kind, metric=metric, metric_version=1, site="BRI", start=start,
+                end=end, value=value, unit="lines", evidence_id=f"e-{fid}", source="wms",
+                mapping_version=1, freshness=None)
+
+
+class SpyReader:
+    """A governed reader that records every read and answers from a table."""
+
+    def __init__(self, answers=None):
+        self.reads, self.answers = [], answers or {}
+
+    async def read(self, metric, start, end):
+        self.reads.append(metric)
+        return self.answers[metric]
+
+
+# ---- the declarations ----
+
+def test_the_weekly_review_plan_checks_against_its_declared_agents():
+    check_plan(WEEKLY_REVIEW, AGENTS)
+    assert [[s.key for s in stage] for stage in WEEKLY_REVIEW.stages] == [
+        ["stock", "deliveries", "handhelds"], ["review"]]
+    assert not any(spec.can_write for spec in AGENTS.values())
+
+
+def test_the_records_round_trip():
+    fact = _fact("f1", "2026-09-18T00:00:00+01:00", "2026-09-19T00:00:00+01:00")
+    section = StepResult(worker="stock", status="ok", reason="", facts=(fact,))
+    assert StepResult.from_record(section.to_record()) == section
+    assert Week.from_record(WEEK.to_record()) == WEEK
+
+
+# ---- the Stock worker on the governed path ----
+
+async def test_stock_reads_its_saved_metrics_and_every_fact_names_its_definition(served):
+    section = await workers.stock_section(WEEK, ScopedMetricReader(BRIGHTON))
+    assert section.status == "ok" and len(section.facts) == 1
+    fact = section.facts[0]
+    assert (fact.metric, fact.metric_version, fact.site) == (KEY, 1, "BRI")
+    assert fact.value == pytest.approx(0.9) and fact.unit == "share"
+    assert (fact.source, fact.mapping_version) == ("wms_413", 1)
+    assert fact.evidence_id.startswith(f"{KEY}@v1:BRI:")
+
+
+async def test_stock_says_which_metric_is_not_defined_and_which_failed():
+    reader = SpyReader({
+        "fill_rate": {"error": "metric not available: no_published_metric",
+                      "unsupported": "no_published_metric", "detail": ""},
+        "short_lines": {"error": "metric not available: source_unavailable",
+                        "unsupported": "source_unavailable", "detail": "timed_out"}})
+    week = Week(customer_code=CC, site="BRI", start=str(DAY), end=str(DAY),
+                stock_metrics=("fill_rate", "short_lines"))
+    section = await workers.stock_section(week, reader)
+    # nothing could be checked for short lines: failed, never an empty "nothing happened"
+    assert section.status == "failed" and section.facts == ()
+    assert "fill_rate is not defined yet" in section.reason
+    assert "short_lines could not be read" in section.reason
+
+
+async def test_stock_reads_through_the_executors_scope_check(served):
+    all_sites = DataScope(CC, site_ids=("BRI", "LON"), selected_site="BRI")
+    section = await workers.stock_section(WEEK, ScopedMetricReader(all_sites))
+    assert section.status == "failed" and section.facts == ()
+
+
+@pytest.mark.parametrize("worker", ["deliveries", "handhelds"])
+async def test_parked_sections_are_not_defined_and_read_nothing(worker):
+    reader = SpyReader()
+    section = await workers.undefined_section(worker, WEEK, reader)
+    assert section.status == "not_defined" and section.facts == ()
+    assert "not defined yet" in section.reason and reader.reads == []
+
+
+# ---- the C6 validator ----
+
+def test_a_fact_that_differs_from_its_evidence_is_rejected():
+    result = {"definition": {"key": "m", "version": 1}, "metric": {"unit": "lines"},
+              "site": "BRI", "window": {"from": "2026-09-18", "to": "2026-09-18",
+                                        "timezone": "Europe/London"},
+              "value": 1, "provenance": {"source": "wms", "mapping_version": 1}}
+    fact = evidence.fact_of("stock", 1, result)
+    assert evidence.fact_problem(fact, result) is None
+    assert evidence.fact_problem(fact.__class__(**{**fact.__dict__, "value": 2}), result)
+    assert evidence.fact_problem(fact.__class__(**{**fact.__dict__, "site": "LON"}), result)
+    assert evidence.fact_problem(fact.__class__(**{**fact.__dict__, "evidence_id": "e9"}),
+                                 result)
+
+
+def test_relations_need_proven_overlap_and_a_cause_needs_its_mechanism():
+    h07 = _fact("f1", "2026-12-17T14:00:00+00:00", "2026-12-17T16:00:00+00:00",
+                kind="observation")
+    route = _fact("f2", "2026-12-17T14:10:00+00:00", "2026-12-17T16:10:00+00:00")
+    scans = _fact("f3", "2026-12-17T14:02:00+00:00", "2026-12-17T16:01:00+00:00",
+                  kind="observation")
+    later = _fact("f4", "2026-12-17T17:00:00+00:00", "2026-12-17T18:00:00+00:00")
+    facts = {f.id: f for f in (h07, route, scans, later)}
+    proposed = [
+        Relation(kind="correlation", fact_ids=("f1", "f2"),
+                 overlap_start="2026-12-17T14:10:00+00:00",
+                 overlap_end="2026-12-17T16:00:00+00:00"),
+        Relation(kind="cause", fact_ids=("f1", "f2"),
+                 overlap_start="2026-12-17T14:10:00+00:00",
+                 overlap_end="2026-12-17T16:00:00+00:00"),                  # no mechanism
+        Relation(kind="correlation", fact_ids=("f1", "f4"),
+                 overlap_start="2026-12-17T16:00:00+00:00",
+                 overlap_end="2026-12-17T17:00:00+00:00"),                  # no overlap
+        Relation(kind="correlation", fact_ids=("f1", "f2"),
+                 overlap_start="2026-12-17T13:00:00+00:00",
+                 overlap_end="2026-12-17T16:00:00+00:00"),                  # wrong overlap
+        Relation(kind="cause", fact_ids=("f1", "f2"),
+                 overlap_start="2026-12-17T14:10:00+00:00",
+                 overlap_end="2026-12-17T16:00:00+00:00",
+                 mechanism_evidence_ids=("f3",)),
+        Relation(kind="correlation", fact_ids=("f1", "f9"),
+                 overlap_start="2026-12-17T14:10:00+00:00",
+                 overlap_end="2026-12-17T16:00:00+00:00"),                  # unknown fact
+    ]
+    kept, notes = evidence.checked_relations(proposed, facts)
+    assert [(r.kind, r.fact_ids) for r in kept] == [
+        ("correlation", ("f1", "f2")), ("cause", ("f1", "f2"))]
+    assert len(notes) == 5 and any("downgraded" in note for note in notes)
+
+
+# ---- Review and the brief ----
+
+async def test_review_writes_the_brief_from_validated_facts_and_names_what_is_missing():
+    fact = _fact("stock-1", "2026-09-18T00:00:00+01:00", "2026-09-19T00:00:00+01:00",
+                 value=0.9, metric="fill_rate")
+    fact = fact.__class__(**{**fact.__dict__, "unit": "share"})
+    stock = StepResult(worker="stock", status="ok", reason="", facts=(fact,))
+    deliveries = StepResult(worker="deliveries", status="not_defined",
+                            reason="not defined yet: delivery performance is parked", facts=())
+    handoff = Handoff(StepResult, (stock, deliveries), ("stock", "deliveries"),
+                      (Missing("handhelds", "timeout"),))
+
+    class Claims:
+        async def propose(self, sections):
+            # a proposal that also tries to state a figure of its own
+            return [{"kind": "correlation", "fact_ids": ["stock-1", "ghost"],
+                     "overlap_start": "x", "overlap_end": "y", "text": "fill rate was 99%"}]
+
+    brief = await workers.review(handoff, Claims())
+    assert "fill_rate at BRI, 2026-09-18 to 2026-09-18: 90%" in brief.text
+    assert "Deliveries: not defined yet" in brief.text
+    assert "Handhelds: not available this week: the source did not answer in time" in brief.text
+    assert "99%" not in brief.text and brief.relations == ()
+
+
+# ---- the whole workflow through the orchestrator ----
+
+async def test_the_weekly_review_runs_end_to_end_with_one_worker_down(served):
+    class Readers:
+        def __call__(self, week):
+            return ScopedMetricReader(BRIGHTON)
+
+    class HandheldsDown(WeeklyReviewRunner):
+        async def run(self, agent, given, **kwargs):
+            if agent.name == "handhelds":
+                raise TimeoutError("the telemetry source did not answer")
+            return await super().run(agent, given, **kwargs)
+
+    runner = HandheldsDown(reader_for=Readers(), proposer=workers.NoRelations())
+
+    async def allowed(_run):
+        return True
+
+    orchestrator = Orchestrator(AGENTS, runner, InMemoryWorkflowStore(), may_resume=allowed)
+    result = await orchestrator.start(WEEKLY_REVIEW, WEEK, customer_code=CC)
+    assert result.status == "partial"
+    assert [m.step for m in result.missing] == ["handhelds"]
+    brief = result.output
+    assert isinstance(brief, Brief)
+    assert f"{KEY} at BRI" in brief.text and "Handhelds: not available" in brief.text
+    assert Brief.from_record(json.loads(json.dumps(brief.to_record()))) == brief

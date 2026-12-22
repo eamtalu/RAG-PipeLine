@@ -119,6 +119,11 @@ def _period(args: dict) -> str:
     return start if start == end else f"{start} to {end}"
 
 
+def format_value(value, unit: str) -> str:
+    """A figure as a person reads it (shared with the weekly review's brief)."""
+    return _value(value, unit)
+
+
 def _value(value, unit: str) -> str:
     """A figure as a person reads it: a share as a percentage, "100%" only when exact.
 
