@@ -13,9 +13,10 @@ from app.agent.contracts import AgentRequest, ExecutionContext
 #: Runs one tool call: the tenant is joined from the context inside, never taken from the args.
 ToolRunner = Callable[[ExecutionContext, AgentRequest, str, Mapping[str, Any]], Awaitable[str]]
 #: Checks a governed call against the caller's effective scope before it runs: None to allow,
-#: else the refusal in words (Gate 2 step J: the executor checks access, not only the tool).
+#: else the refusal's fields ("error", and the stable "unsupported" reason and "detail") (Gate 2
+#: step J: the executor checks access, not only the tool).
 Authorizer = Callable[[ExecutionContext, AgentRequest, str, Mapping[str, Any]],
-                      Awaitable["str | None"]]
+                      Awaitable["Mapping[str, Any] | None"]]
 #: Says what the records a namespace reads are, for the question frame; may refuse the context.
 Describer = Callable[[ExecutionContext, AgentRequest], "str | None"]
 

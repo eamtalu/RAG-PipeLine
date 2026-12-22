@@ -118,3 +118,25 @@ def _quantity(value) -> Decimal:
     if quantity > MAX_QUANTITY or quantity != quantity.quantize(QUANTUM):
         raise AdapterUnavailable("contract_broken", "a quantity is outside the supported range")
     return quantity
+
+
+def row_problem(which: str, row: dict) -> str | None:
+    """Why a listed row cannot support its figure, or None (second review of step J part 1):
+    a short line must have an expected and a picked quantity, picked under expected; any line
+    must have a picked quantity and an expected one or none (unknown).
+
+    >>> row_problem("short", {"expected": "10", "picked": "8"})
+    >>> row_problem("short", {"expected": "10", "picked": "10"})
+    'a listed short line was picked in full'
+    >>> row_problem("all", {"expected": None, "picked": "3"})
+    """
+    try:
+        line = pick_line(row.get("expected"), row.get("picked"))
+    except AdapterUnavailable as broken:
+        return broken.detail
+    if which == "short":
+        if line.expected is None:
+            return "a listed short line has no expected quantity"
+        if line.picked >= line.expected:
+            return "a listed short line was picked in full"
+    return None

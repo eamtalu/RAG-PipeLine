@@ -275,3 +275,11 @@ Examples:
 - The result check takes only a real published version (a whole number from 1, never `true` or "draft") for the definition and the mapping, and a refusal reaches the model with its `error`, `unsupported` and `detail` only: a figure or rows inside a refusal are dropped.
 - A list keeps two flags apart: `is_complete` is the source's own (lines with no expected quantity make it false), `is_list_complete` says whether every row is shown.
 - The gate checks the rows reconcile with their figure before success: the total is the figure's own count (short lines, or pick lines), no more rows than the total or the limit, and each row a record.
+
+## Second review of step J part 1 (Codex, 22 Dec 2026)
+
+- The executor refuses a scope not cut down to the selected site: a selected site the person does not hold (`not_in_scope`), or a scope still holding other sites with one selected (`scope_not_narrowed`), so two sites' warehouse pairs are never read under one site's label.
+  Tested through the real analytics namespace: the tool's code never runs.
+- A refusal is known by its `error` key wherever it stands in the result, and always leaves with a non-empty `error` and its `unsupported` reason and `detail` only.
+- The executor's refusal keeps its stable reason, so the answer explains it: "That figure is not available: it is asked for another site than the one selected."
+- Each listed row must fit its figure, not only the total: a short line must have both quantities and be picked under its order; any line needs a valid picked quantity.

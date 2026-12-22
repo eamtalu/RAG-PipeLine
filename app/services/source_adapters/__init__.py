@@ -23,7 +23,11 @@ from typing import Callable
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.services.source_adapters import builder, vendor_api
-from app.services.source_adapters.canonical import ROWS_RECONCILE, SUPPORTING_ROWS
+from app.services.source_adapters.canonical import (
+    ROWS_RECONCILE,
+    SUPPORTING_ROWS,
+    row_problem,
+)
 from app.services.source_adapters.contract import (
     AdapterResult,
     AdapterSpec,
@@ -126,6 +130,10 @@ def _check_rows(spec: AdapterSpec, read, which: str, limit: int) -> None:
         problems.append("more rows than the total or the limit")
     if not all(isinstance(row, dict) for row in read.rows):
         problems.append("a row is not a record")
+    else:
+        # each row must itself fit the figure, not only the total (second review of step J)
+        problems += sorted({problem for row in read.rows
+                            if (problem := row_problem(which, row))})
     if problems:
         raise AdapterUnavailable("contract_broken", f"{spec.name}: " + "; ".join(problems))
 

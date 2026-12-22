@@ -30,24 +30,26 @@ def checked_governed_result(declared: str | None, tool: str, result: str) -> str
     """
     if declared is None:
         return result
-    if result.lstrip().startswith('{"error"'):
-        return _bare_refusal(result)
-    problem = _problem(declared, result)
+    # Step 1: Read the result once; a refusal is known by its error key wherever it stands, and
+    # leaves with its reason only (second review of step J part 1).
+    try:
+        out = json.loads(result)
+    except ValueError:
+        out = None
+    if isinstance(out, dict) and "error" in out:
+        return bare_refusal(out)
+    # Step 2: A success must name its published definition and provenance, or it is withheld.
+    problem = "the result is not a JSON object" if not isinstance(out, dict) else _problem(
+        declared, out)
     if problem is None:
         return result
     return json.dumps({"error": f"{tool} gave no published definition: {problem}; "
                                 "the result is withheld"})
 
 
-def _problem(declared: str, result: str) -> str | None:
+def _problem(declared: str, out: dict) -> str | None:
     """What the result lacks, or None. ('resolved', a result naming fill_rate v1 and its
     provenance) -> None ; (a result with no definition) -> "no definition key and version" """
-    try:
-        out = json.loads(result)
-    except ValueError:
-        return "the result is not a JSON object"
-    if not isinstance(out, dict):
-        return "the result is not a JSON object"
     definition, provenance = out.get("definition"), out.get("provenance")
     if not (isinstance(definition, dict) and _is_text(definition.get("key"))
             and _is_version(definition.get("version"))):
@@ -64,19 +66,17 @@ def _problem(declared: str, result: str) -> str | None:
 REFUSAL_FIELDS = ("error", "unsupported", "detail")
 
 
-def _bare_refusal(result: str) -> str:
-    """A refusal with its data stripped (review of step J part 1).
+def bare_refusal(out: dict) -> str:
+    """A refusal with its data stripped and a non-empty error (reviews of step J part 1).
 
-    >>> _bare_refusal('{"error": "x", "unsupported": "y", "value": 0.9}')
+    >>> bare_refusal({"error": "x", "unsupported": "y", "value": 0.9})
     '{"error": "x", "unsupported": "y"}'
+    >>> bare_refusal({"error": None, "value": 0.9})
+    '{"error": "the governed tool refused"}'
     """
-    try:
-        out = json.loads(result)
-    except ValueError:
-        return json.dumps({"error": "the governed tool refused"})
-    if not isinstance(out, dict):
-        return json.dumps({"error": "the governed tool refused"})
-    return json.dumps({k: out[k] for k in REFUSAL_FIELDS if isinstance(out.get(k), str)})
+    kept = {k: out[k] for k in REFUSAL_FIELDS if _is_text(out.get(k))}
+    kept.setdefault("error", "the governed tool refused")
+    return json.dumps({k: kept[k] for k in REFUSAL_FIELDS if k in kept})
 
 
 def _is_text(value) -> bool:

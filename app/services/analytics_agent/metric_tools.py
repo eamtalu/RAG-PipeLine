@@ -121,18 +121,15 @@ def _refusal(reason: str, detail: str) -> str:
                        "detail": detail})
 
 
-def authorize(scope: DataScope, args: Mapping[str, Any]) -> str | None:
+def authorize(scope: DataScope, args: Mapping[str, Any]) -> dict | None:
     """The executor's scope check of a governed metrics call (Gate 2 step J): None to allow,
-    else the refusal as a tool error, before the tool's code runs.
+    else the refusal's fields with their stable reason, before the tool's code runs.
 
-    (Brighton selected, no site argument) -> None ; (All sites) -> a refusal ; (site "LON"
-    asked in a Brighton scope) -> a refusal
+    (Brighton selected, no site argument) -> None ; (All sites) -> {"unsupported":
+    "all_sites_not_supported", ...} ; (site "LON" asked in a Brighton scope) -> site_mismatch
     """
     refused = _scope_refusal(scope, args)
-    if refused is None:
-        return None
-    reason, detail = refused
-    return json.loads(_refusal(reason, detail))["error"] + f" ({detail})"
+    return None if refused is None else json.loads(_refusal(*refused))
 
 
 def _scope_refusal(scope: DataScope, args: Mapping[str, Any]) -> tuple[str, str] | None:
@@ -149,6 +146,13 @@ def _scope_refusal(scope: DataScope, args: Mapping[str, Any]) -> tuple[str, str]
         # All sites, even with one active site: the metric is served per selected site, and the
         # scope of All sites names no warehouse pairs to read (second review of step M)
         return "all_sites_not_supported", "this metric is served for one selected site"
+    # a selected site must be one of the person's, and the scope cut down to it: otherwise the
+    # warehouse pairs of every held site would be read under the selected site's label
+    # (second review of step J part 1)
+    if scope.selected_site and scope.selected_site not in scope.site_ids:
+        return "not_in_scope", f"{scope.selected_site} is not one of your sites"
+    if scope.selected_site and tuple(scope.site_ids) != (scope.selected_site,):
+        return "scope_not_narrowed", "the scope was not cut down to the selected site"
     site = scope.selected_site or scope.site_ids[0]
     if args.get("site") and str(args["site"]) != site:
         return "site_mismatch", f"the selected site is {site}"

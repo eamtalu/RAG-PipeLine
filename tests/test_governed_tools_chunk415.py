@@ -186,7 +186,7 @@ async def test_j1_the_executor_refuses_a_governed_call_its_namespace_does_not_au
                         governed_definition="resolved")
 
     async def deny(_context, _request, _name, _args):
-        return "that site is not one of yours"
+        return {"error": "that site is not one of yours", "unsupported": "not_in_scope"}
 
     for authorize, refusal in ((deny, "not one of yours"), (None, "no scope check")):
         registry = ToolRegistry([Namespace(name="t415", specs=(governed,), runner=runner,
@@ -248,11 +248,93 @@ async def test_j1_rows_that_do_not_reconcile_with_the_figure_are_refused():
 
     # GOOD has one short line: no rows and a total of 0, more rows than the limit, or more
     # rows than the total are all refused
-    for rows, total, limit in (((), 0, 5), (({"k": 1}, {"k": 2}), 1, 5), (({"k": 1},), 1, 0)):
+    short = {"key": "BREAD", "expected": "10", "picked": "8"}
+    for rows, total, limit in (((), 0, 5), ((short, short), 1, 5), ((short,), 1, 0)):
         with pytest.raises(AdapterUnavailable) as down:
             await source_adapters.run_rows_spec(spec_with(rows, total), request, "short_lines",
                                                 max(limit, 1) if limit else 0)
         assert down.value.reason == "contract_broken", (rows, total, limit)
-    ok = await source_adapters.run_rows_spec(spec_with(({"k": 1},), 1), request, "short_lines",
-                                             5)
+    ok = await source_adapters.run_rows_spec(spec_with((short,), 1), request, "short_lines", 5)
     assert ok.total == 1
+
+
+# ---- Codex's second review of step J part 1, 22 Dec 2026 ----
+
+@pytest.mark.parametrize("scope, reason", [
+    (DataScope(CC, site_ids=("BRI",), selected_site="LON"), "not_in_scope"),
+    (DataScope(CC, site_ids=("BRI", "LON"), selected_site="BRI"), "scope_not_narrowed"),
+])
+async def test_j2_the_real_analytics_executor_refuses_an_unnarrowed_scope(monkeypatch, scope,
+                                                                         reason):
+    from tests.agent_helpers import context_for, request_for, tool_registry
+
+    async def must_not_run(*_args, **_kwargs):
+        raise AssertionError("the governed tool ran")
+
+    monkeypatch.setattr(metric_tools, "run", must_not_run)
+    tools = tool_registry().bind(context_for(CC), request_for(CC, "q", data_scope=scope),
+                                 ("analytics",))
+    get_metric = next(t for t in tools.tools if t.name == metric_tools.GET_METRIC)
+    out = json.loads(await get_metric.ainvoke({"metric": KEY, "start": str(DAY),
+                                               "end": str(DAY)}))
+    assert out["unsupported"] == reason and set(out) <= {"error", "unsupported", "detail"}
+
+
+def test_j2_a_refusal_is_known_by_its_error_key_wherever_it_stands():
+    first = json.dumps({"definition": {"key": "k", "version": 1}, "value": 0.9,
+                        "error": "not available"})
+    assert json.loads(checked_governed_result("resolved", "t", first)) == {
+        "error": "not available"}
+    empty = json.dumps({"error": None, "value": 0.9})
+    assert json.loads(checked_governed_result("resolved", "t", empty)) == {
+        "error": "the governed tool refused"}
+
+
+async def test_j2_every_listed_row_must_fit_the_figure():
+    from datetime import datetime, timedelta, timezone
+
+    from app.services.source_adapters.canonical import FILL_RATE_CONTRACT
+    from app.services.source_adapters.contract import (
+        AdapterSpec, AdapterUnavailable, SourceFacts, SourceLimits, SourceRequest, SourceRows)
+    from tests.test_source_connectors_chunk414 import GOOD
+
+    start = datetime(2026, 12, 21, tzinfo=timezone.utc)
+    request = SourceRequest(customer_code=CC, site="BRI", places=(("701", "BRI"),), start=start,
+                            end=start + timedelta(days=1), now=start + timedelta(days=2),
+                            session_factory=async_session)
+
+    def spec_with(row):
+        async def read(_request, _which, _limit):
+            return SourceRows(facts=SourceFacts(record=GOOD, is_complete=True), rows=(row,),
+                              total=1)
+
+        async def fetch(_request):
+            raise AssertionError("not used")
+
+        return AdapterSpec(name="test:rows", version="r1", kinds=("database",),
+                           outputs=("short_lines",), contract=FILL_RATE_CONTRACT,
+                           limits=SourceLimits(timeout_seconds=1), fetch=fetch, rows=read)
+
+    for row in ({"key": "MILK", "expected": "10", "picked": "10"},     # picked in full
+                {"key": "X", "expected": "ten", "picked": "8"},        # not a quantity
+                {"key": "Y", "picked": "8"}):                          # no expected
+        with pytest.raises(AdapterUnavailable) as down:
+            await source_adapters.run_rows_spec(spec_with(row), request, "short_lines", 5)
+        assert down.value.reason == "contract_broken", row
+    ok = await source_adapters.run_rows_spec(
+        spec_with({"key": "BREAD", "expected": "10", "picked": "8"}), request, "short_lines", 5)
+    assert ok.total == 1
+
+
+async def test_j2_the_answer_explains_an_executor_refusal_by_its_reason(monkeypatch):
+    from app.agent.runtime.governed import governed_answer
+    from tests.agent_helpers import context_for, request_for, tool_registry
+
+    scope = DataScope(CC, site_ids=("BRI",), selected_site="BRI")
+    tools = tool_registry().bind(context_for(CC), request_for(CC, "q", data_scope=scope),
+                                 ("analytics",))
+    get_metric = next(t for t in tools.tools if t.name == metric_tools.GET_METRIC)
+    result = await get_metric.ainvoke({"metric": KEY, "site": "LON", "start": str(DAY),
+                                       "end": str(DAY)})
+    answer, _ = governed_answer("", [{"tool": "get_metric", "args": {}, "result": result}])
+    assert "another site than the one selected" in answer

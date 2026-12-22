@@ -8,7 +8,7 @@ import logging
 import time
 from typing import Any, Iterable, Mapping, Sequence
 
-from app.agent.capabilities.governed import checked_governed_result
+from app.agent.capabilities.governed import bare_refusal, checked_governed_result
 from app.agent.capabilities.arguments import checked_arguments
 from app.agent.capabilities.spec import Namespace, ToolSet, ToolSpec
 from app.agent.contracts import AgentRequest, ExecutionContext, ToolPlan
@@ -341,11 +341,12 @@ async def _authorized(namespace: Namespace, context: ExecutionContext, request: 
                       name: str, args: Mapping[str, Any]) -> str | None:
     """None when the governed call may run, else its refusal as a tool error.
 
-    (a namespace whose check allows) -> None ; (a check that refuses "not one of your sites")
-    -> '{"error": "not one of your sites"}' ; (no check declared) -> refusal
+    (a namespace whose check allows) -> None ; (a check that refuses with site_mismatch) ->
+    '{"error": ..., "unsupported": "site_mismatch", "detail": ...}' ; (no check) -> refusal
     """
     if namespace.authorize is None:
         return json.dumps({"error": f"{name} is governed and no scope check is declared for "
                                     f"{namespace.name}; it was not run"})
-    reason = await namespace.authorize(context, request, name, args)
-    return None if reason is None else json.dumps({"error": reason})
+    refusal = await namespace.authorize(context, request, name, args)
+    # the refusal keeps its stable reason, so the answer can say why (second review of step J)
+    return None if refusal is None else bare_refusal(dict(refusal))
