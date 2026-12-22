@@ -1,5 +1,8 @@
 """The MCP ports over plain dict rows, so the Postgres rows import nothing from this package.
 
+`save_server` is the one way to approve a server: it refuses an inconsistent set of pins
+before any row is written.
+
 `RowMcpCatalog` and `RowApprovalStore` turn the rows of `McpRows` (in Postgres:
 `app/services/mcp/rows.py`) into the records this package uses, and back. A pin whose stored
 version is not the fingerprint of its stored text is dropped: a row edited by hand is never
@@ -40,10 +43,30 @@ class McpRows(Protocol):
                           now: datetime) -> bool: ...
 
     async def finish(self, customer_code: str, approval_id: str, *, claimed_by: str,
-                     status: str, outcome: Mapping, now: datetime) -> bool: ...
+                     status: str, outcome: Mapping, now: datetime,
+                     next_check_at: datetime | None) -> bool: ...
+
+    async def due(self, customer_code: str, *, now: datetime,
+                  stale_before: datetime) -> list[str]: ...
 
     async def refuse(self, customer_code: str, approval_id: str, *, status: str,
                      outcome: Mapping, now: datetime) -> bool: ...
+
+
+async def save_server(rows: Any, approval: ServerApproval, *, secret_id: Any,
+                      approved_by: str, now: datetime) -> None:
+    """Store an approved server with exactly its pins; ValueError when they are inconsistent.
+
+    (tasks with create_task looking up with find_task, a pinned read) -> stored ;
+    (a lookup that is a write) -> ValueError, nothing stored
+    """
+    problems = approval.problems()
+    if problems:
+        raise ValueError("; ".join(problems))
+    await rows.approve_server(customer_code=approval.tenant, server=approval.server,
+                              url=approval.url, account=approval.account, secret_id=secret_id,
+                              pins=[pin_row(pin) for pin in approval.tools],
+                              approved_by=approved_by, now=now)
 
 
 class RowMcpCatalog:
@@ -88,9 +111,14 @@ class RowApprovalStore:
         return await self._rows.renew_claim(tenant, approval_id, claimed_by=claimed_by, now=now)
 
     async def finish(self, tenant: str, approval_id: str, *, claimed_by: str, status: str,
-                     outcome: Mapping[str, Any], now: datetime) -> bool:
+                     outcome: Mapping[str, Any], now: datetime,
+                     next_check_at: datetime | None = None) -> bool:
         return await self._rows.finish(tenant, approval_id, claimed_by=claimed_by,
-                                       status=status, outcome=outcome, now=now)
+                                       status=status, outcome=outcome, now=now,
+                                       next_check_at=next_check_at)
+
+    async def due(self, tenant: str, *, now: datetime, stale_before: datetime) -> list[str]:
+        return await self._rows.due(tenant, now=now, stale_before=stale_before)
 
     async def refuse(self, tenant: str, approval_id: str, *, status: str,
                      outcome: Mapping[str, Any], now: datetime) -> bool:
@@ -104,7 +132,7 @@ def pin_row(pin: PinnedTool) -> dict:
             "input_schema": dict(pin.input_schema), "effect": pin.effect,
             "idempotency_argument": pin.idempotency_argument,
             "is_deduplicating": pin.is_deduplicating, "lookup_tool": pin.lookup_tool,
-            "version": pin.version}
+            "site_argument": pin.site_argument, "version": pin.version}
 
 
 def approval_row(approval: Approval) -> dict:
@@ -130,12 +158,15 @@ def _server(row: Mapping) -> ServerApproval:
                          input_schema=pin_row_["input_schema"], effect=pin_row_["effect"],
                          idempotency_argument=pin_row_["idempotency_argument"],
                          is_deduplicating=bool(pin_row_["is_deduplicating"]),
-                         lookup_tool=pin_row_["lookup_tool"])
+                         lookup_tool=pin_row_["lookup_tool"],
+                         site_argument=pin_row_["site_argument"])
         if tool_version(pin.name, pin.description, pin.input_schema) != pin_row_["version"]:
             logger.warning("mcp.pin_mismatch tenant=%s server=%s tool=%s",
                            row["customer_code"], row["server"], pin.name)
             continue
         pins.append(pin)
+    # a row set that is not consistent (a lookup that is not a pinned read, a site argument
+    # the schema lacks) loses the pins it names, so it is never offered or run
     return ServerApproval(tenant=row["customer_code"], server=row["server"], url=row["url"],
                           secret_ref=row["secret_id"], tools=tuple(pins),
-                          account=row["account"])
+                          account=row["account"]).without_invalid_pins()

@@ -139,6 +139,9 @@ class Approval:
     #: what the destination answered, or the refusal's reason, as plain values
     outcome: Mapping[str, Any] | None = field(default=None, hash=False)
     finished_at: datetime | None = None
+    #: when a reconcile sweep should look at an unknown write again; None = only a person can
+    #: settle it, so the sweep never picks it up again
+    next_check_at: datetime | None = None
 
     @classmethod
     def of(cls, action: ProposedAction, *, now: datetime,
@@ -191,16 +194,30 @@ class ApprovalStore(Protocol):
 
     async def renew_claim(self, tenant: str, approval_id: str, *, claimed_by: str,
                           now: datetime) -> bool:
-        """Show this token still holds the claim, right before a call; False when it was
-        taken over, so a paused process never sends after another took the write."""
+        """Show this token still holds the unexpired claim, right before a call; False when it
+        was taken over or expired, so a paused process never sends after another took the
+        write, and nothing is sent past the approval's expiry."""
 
     async def finish(self, tenant: str, approval_id: str, *, claimed_by: str, status: str,
-                     outcome: Mapping[str, Any], now: datetime) -> bool:
+                     outcome: Mapping[str, Any], now: datetime,
+                     next_check_at: datetime | None = None) -> bool:
         """Record how the claimed write ended, if this token still holds the claim."""
 
     async def refuse(self, tenant: str, approval_id: str, *, status: str,
                      outcome: Mapping[str, Any], now: datetime) -> bool:
         """End a pending approval without a call (refused or expired), once."""
+
+
+class DueApprovals(Protocol):
+    """The part of a store a reconcile sweep reads."""
+
+    async def due(self, tenant: str, *, now: datetime, stale_before: datetime) -> list[str]:
+        """One batch of the tenant's writes to settle now, the longest waiting first: claims
+        older than the lease, and unknown writes whose next check is due. An unknown write
+        only a person can settle has no next check, so it never fills the batch.
+
+        ("acme", 07:00, 06:50) -> ["ap-3", "ap-9"] ; nothing due -> []
+        """
 
 
 class InMemoryApprovalStore:
@@ -243,19 +260,29 @@ class InMemoryApprovalStore:
     async def renew_claim(self, tenant: str, approval_id: str, *, claimed_by: str,
                           now: datetime) -> bool:
         row = self._rows.get((tenant, approval_id))
-        if row is None or row.status != CLAIMED or row.claimed_by != claimed_by:
+        if (row is None or row.status != CLAIMED or row.claimed_by != claimed_by
+                or row.expires_at <= now):
             return False
         self._rows[(tenant, approval_id)] = replace(row, claimed_at=now)
         return True
 
     async def finish(self, tenant: str, approval_id: str, *, claimed_by: str, status: str,
-                     outcome: Mapping[str, Any], now: datetime) -> bool:
+                     outcome: Mapping[str, Any], now: datetime,
+                     next_check_at: datetime | None = None) -> bool:
         row = self._rows.get((tenant, approval_id))
         if row is None or row.status != CLAIMED or row.claimed_by != claimed_by:
             return False
         self._rows[(tenant, approval_id)] = replace(row, status=status, outcome=dict(outcome),
-                                                    finished_at=now)
+                                                    finished_at=now, next_check_at=next_check_at)
         return True
+
+    async def due(self, tenant: str, *, now: datetime, stale_before: datetime) -> list[str]:
+        """The writes a sweep should settle now: stale claims, and unknown ones that are due."""
+        rows = [r for (t, _), r in self._rows.items() if t == tenant and (
+            (r.status == CLAIMED and r.claimed_at is not None and r.claimed_at < stale_before)
+            or (r.status == UNKNOWN and r.next_check_at is not None and r.next_check_at <= now))]
+        return [r.approval_id for r in sorted(rows, key=lambda r: r.next_check_at
+                                              or r.claimed_at)]
 
     async def refuse(self, tenant: str, approval_id: str, *, status: str,
                      outcome: Mapping[str, Any], now: datetime) -> bool:

@@ -46,7 +46,7 @@ from typing import Any, Awaitable, Callable, Mapping
 from app.agent.capabilities.arguments import checked_arguments
 from app.agent.mcp.approvals import (
     CLAIMED, DEFAULT_APPROVAL_TTL, DONE, EXPIRED, FAILED, PENDING, REFUSED, UNKNOWN, Approval,
-    ApprovalStore, ProposedAction, idempotency_key)
+    ApprovalStore, DueApprovals, ProposedAction, idempotency_key)
 from app.agent.mcp.connection import (
     McpConnection, McpConnector, McpOutcomeUnknown, McpUnavailable, ToolCallResult)
 from app.agent.mcp.pins import McpCatalog, PinnedTool, ServerApproval
@@ -62,6 +62,25 @@ ApproverAccess = Callable[[Approval, ServerApproval, PinnedTool], Awaitable[bool
 DEFAULT_CLAIM_LEASE = timedelta(minutes=10)
 #: the most characters of a destination's answer kept on the approval
 MAX_OUTCOME_TEXT = 2000
+#: unknown endings a later sweep may settle, given a lookup or de-duplication: the
+#: destination or the network may answer next time. Any other reason (access removed, a
+#: changed pin or destination) waits for a person.
+RETRYABLE_REASONS = frozenset({"no_answer", "destination_error", "server_unreachable",
+                               "lookup_unreachable", "lookup_unclear", "lookup_not_found"})
+
+
+def has_recovery(policy: str) -> bool:
+    """Whether an approval's bound policy gives a sweep any way to settle an unclear write.
+
+    >>> has_recovery("key=k;dedup=True;lookup=None@None;site=None")
+    True
+    >>> has_recovery("key=k;dedup=False;lookup=find_task@abc;site=None")
+    True
+    >>> has_recovery("key=None;dedup=False;lookup=None@None;site=None")
+    False
+    """
+    parts = dict(part.split("=", 1) for part in policy.split(";") if "=" in part)
+    return parts.get("dedup") == "True" or not parts.get("lookup", "None").startswith("None@")
 
 
 class ProposalRefused(Exception):
@@ -210,6 +229,16 @@ class ApprovedActionExecutor:
             return await self._looked_up(claimed, cleared, token)
         return await self._send(claimed, cleared, token, is_first_send=False)
 
+    async def sweep(self, tenant: str, due: DueApprovals) -> list[ExecutionResult]:
+        """Reconcile every write of the tenant that is due now, one batch.
+
+        (one stale claim with a de-duplicating destination, one manual-only unknown) ->
+        [the claim settled] ; the manual one is not in the batch
+        """
+        now = self._clock()
+        ids = await due.due(tenant, now=now, stale_before=now - self._lease)
+        return [await self.reconcile(tenant, approval_id) for approval_id in ids]
+
     async def _gate(self, approval: Approval) -> tuple[_Cleared | None, str | None]:
         """What may carry this write now, or the reason it may not run at all."""
         if approval.expires_at <= self._clock():
@@ -261,11 +290,15 @@ class ApprovedActionExecutor:
                 if reason is not None or problems:
                     return await self._finish(approval, token, not_sent(REFUSED), {
                         "reason": reason or "arguments_rejected", "sent": False})
-                # Step 3: Renew the claim, so a process paused past its lease and taken over
-                # by another never sends; then call once, and record whatever happens next.
-                if not await self._store.renew_claim(approval.tenant, approval.approval_id,
-                                                     claimed_by=token, now=self._clock()):
+                # Step 3: Renew the unexpired claim and check the deadline once that returned,
+                # so a process paused past its lease, or a renewal that waited past the expiry,
+                # never sends; then call once, and record whatever happens next.
+                stop = await self._held(approval, token)
+                if stop == "claim_lost":
                     return await self._claim_lost(approval)
+                if stop is not None:
+                    return await self._finish(approval, token, not_sent(EXPIRED),
+                                              {"reason": stop, "sent": False})
                 result = await connection.call_tool(pin.name, outbound)
         except McpUnavailable:
             return await self._finish(approval, token, not_sent(FAILED),
@@ -280,6 +313,10 @@ class ApprovedActionExecutor:
                          ) -> ExecutionResult:
         """Settle an unclear write by reading the destination with the write's key."""
         lookup = cleared.server.tool(cleared.pin.lookup_tool)
+        # a lookup that is missing or not a read is never called: it could itself be a write
+        if lookup is None or lookup.effect != "read":
+            return await self._finish(approval, token, UNKNOWN,
+                                      {"reason": "lookup_not_a_read", "sent_again": False})
         request = {cleared.pin.idempotency_argument: approval.idempotency_key}
         try:
             async with self._connector.connect(cleared.server) as connection:
@@ -293,9 +330,12 @@ class ApprovedActionExecutor:
                 if reason is not None or problems:
                     return await self._finish(approval, token, UNKNOWN, {
                         "reason": reason or "lookup_arguments_rejected", "sent_again": False})
-                if not await self._store.renew_claim(approval.tenant, approval.approval_id,
-                                                     claimed_by=token, now=self._clock()):
+                stop = await self._held(approval, token)
+                if stop == "claim_lost":
                     return await self._claim_lost(approval)
+                if stop is not None:
+                    return await self._finish(approval, token, UNKNOWN,
+                                              {"reason": stop, "sent_again": False})
                 answer = await connection.call_tool(lookup.name, request)
         except (McpUnavailable, McpOutcomeUnknown):
             return await self._finish(approval, token, UNKNOWN,
@@ -312,6 +352,19 @@ class ApprovedActionExecutor:
             "reason": "lookup_not_found" if exists is False else "lookup_unclear",
             "sent_again": False})
 
+    async def _held(self, approval: Approval, token: str) -> str | None:
+        """None when this token still holds the unexpired claim right now; else why to stop.
+
+        (claim held, before expiry) -> None ; (taken over) -> "claim_lost" ;
+        (the expiry passed, even while the renewal waited on a lock) -> "expired"
+        """
+        if await self._store.renew_claim(approval.tenant, approval.approval_id,
+                                         claimed_by=token, now=self._clock()):
+            return "expired" if approval.expires_at <= self._clock() else None
+        latest = await self._store.get(approval.tenant, approval.approval_id)
+        is_mine = latest is not None and latest.status == CLAIMED and latest.claimed_by == token
+        return "expired" if is_mine else "claim_lost"
+
     async def _claim_lost(self, approval: Approval) -> ExecutionResult:
         """Stop without a call: another process took the write over, and it decides."""
         logger.warning("mcp.claim_lost tenant=%s approval=%s", approval.tenant,
@@ -321,10 +374,16 @@ class ApprovedActionExecutor:
 
     async def _finish(self, approval: Approval, token: str, status: str,
                       outcome: Mapping[str, Any]) -> ExecutionResult:
-        """Record the ending if this token still holds the claim, and log it."""
-        recorded = await self._store.finish(approval.tenant, approval.approval_id,
-                                            claimed_by=token, status=status, outcome=outcome,
-                                            now=self._clock())
+        """Record the ending if this token still holds the claim, and log it. An unknown
+        ending a later sweep can still settle gets its next check time; one only a person
+        can settle gets none, so it never blocks the sweep's queue."""
+        now = self._clock()
+        is_retryable = (status == UNKNOWN and outcome.get("reason") in RETRYABLE_REASONS
+                        and has_recovery(approval.recovery_policy))
+        recorded = await self._store.finish(
+            approval.tenant, approval.approval_id, claimed_by=token, status=status,
+            outcome=outcome, now=now,
+            next_check_at=now + self._lease if is_retryable else None)
         logger.info("mcp.write tenant=%s approval=%s status=%s recorded=%s", approval.tenant,
                     approval.approval_id, status, recorded)
         latest = await self._store.get(approval.tenant, approval.approval_id)

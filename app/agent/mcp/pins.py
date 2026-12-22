@@ -88,6 +88,9 @@ class PinnedTool:
     #: a read tool of the same server that tells, from the key alone, whether the write
     #: exists ({"exists": true|false}); a write whose outcome is unclear is checked with it
     lookup_tool: str | None = None
+    #: the argument that names the site a call is about, as the person who pinned it said;
+    #: None = the tool is not about one site, so only a person who sees every site may use it
+    site_argument: str | None = None
 
     @property
     def version(self) -> str:
@@ -154,16 +157,31 @@ class ServerApproval:
         return hashlib.sha256(text.encode()).hexdigest()
 
     def recovery_policy(self, pin: PinnedTool) -> str:
-        """How an unclear write of this pin is settled, as approved, with the lookup tool's
-        version; bound to each approval, so a changed policy or lookup refuses it.
+        """The pin's approved policy: how an unclear write is settled (with the lookup tool's
+        version) and which argument names its site; bound to each approval, so any change
+        refuses it.
 
         >>> ServerApproval("acme", "tasks", "u").recovery_policy(
         ...     PinnedTool("t", "d", {}, "write", "key", True))
-        'key=key;dedup=True;lookup=None@None'
+        'key=key;dedup=True;lookup=None@None;site=None'
         """
         lookup = self.tool(pin.lookup_tool) if pin.lookup_tool else None
         return (f"key={pin.idempotency_argument};dedup={pin.is_deduplicating};"
-                f"lookup={pin.lookup_tool}@{lookup.version if lookup else None}")
+                f"lookup={pin.lookup_tool}@{lookup.version if lookup else None};"
+                f"site={pin.site_argument}")
+
+    def without_invalid_pins(self) -> ServerApproval:
+        """This approval without the pins its problems name, so a misconfigured row is never
+        used: a write whose lookup is not a pinned read is not offered or run at all.
+
+        (create_task looking up with a write tool) -> the approval without create_task
+        """
+        broken = {problem.split(" ", 1)[0] for problem in self.problems()}
+        if not broken:
+            return self
+        return ServerApproval(tenant=self.tenant, server=self.server, url=self.url,
+                              secret_ref=self.secret_ref, account=self.account,
+                              tools=tuple(t for t in self.tools if t.name not in broken))
 
     def problems(self) -> list[str]:
         """Why this approval is not consistent; empty when it is.
@@ -173,6 +191,12 @@ class ServerApproval:
         """
         problems = []
         for pin in self.tools:
+            if pin.site_argument is not None:
+                rule = (pin.input_schema.get("properties") or {}).get(pin.site_argument) or {}
+                if rule.get("type") != "string" or pin.site_argument not in (
+                        pin.input_schema.get("required") or ()):
+                    problems.append(f"{pin.name} names its site in {pin.site_argument}, which "
+                                    "must be a required text argument")
             if pin.lookup_tool is None:
                 continue
             lookup = self.tool(pin.lookup_tool)
@@ -180,7 +204,8 @@ class ServerApproval:
                 problems.append(f"{pin.name} looks up with {pin.lookup_tool}, which is not a "
                                 "pinned read tool")
             elif pin.idempotency_argument not in (lookup.input_schema.get("required") or ()):
-                problems.append(f"{pin.lookup_tool} must take {pin.idempotency_argument}")
+                problems.append(f"{pin.name} looks up with {pin.lookup_tool}, which must take "
+                                f"{pin.idempotency_argument}")
         return problems
 
 
@@ -281,7 +306,8 @@ def _rule_problems(name: str, rule: Any) -> list[str]:
 
 
 def pin_tool(tool: LiveTool, effect: Effect, idempotency_argument: str | None = None, *,
-             is_deduplicating: bool = False, lookup_tool: str | None = None) -> PinnedTool:
+             is_deduplicating: bool = False, lookup_tool: str | None = None,
+             site_argument: str | None = None) -> PinnedTool:
     """The pin of a listed tool, as a person approves it; ValueError when it cannot be pinned.
 
     >>> pin_tool(LiveTool("list_tasks", "List open tasks", {"type": "object", "properties": {}}),
@@ -298,4 +324,5 @@ def pin_tool(tool: LiveTool, effect: Effect, idempotency_argument: str | None = 
     return PinnedTool(name=tool.name, description=tool.description,
                       input_schema=dict(tool.input_schema), effect=effect,
                       idempotency_argument=idempotency_argument,
-                      is_deduplicating=is_deduplicating, lookup_tool=lookup_tool)
+                      is_deduplicating=is_deduplicating, lookup_tool=lookup_tool,
+                      site_argument=site_argument)

@@ -48,6 +48,7 @@ def upgrade() -> None:
         sa.Column("idempotency_argument", sa.String(64), nullable=True),
         sa.Column("is_deduplicating", sa.Boolean(), nullable=False, server_default=sa.false()),
         sa.Column("lookup_tool", sa.String(36), nullable=True),
+        sa.Column("site_argument", sa.String(64), nullable=True),
         sa.Column("version", sa.String(64), nullable=False),
         sa.Column("approved_by", sa.String(128), nullable=False),
         sa.Column("approved_at", sa.DateTime(timezone=True), nullable=False),
@@ -81,15 +82,21 @@ def upgrade() -> None:
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("finished_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("next_check_at", sa.DateTime(timezone=True), nullable=True),
         sa.UniqueConstraint("customer_code", "approval_id",
                             name="uq_mcp_action_approvals_customer_approval"),
     )
     op.create_index(
         "ix_mcp_action_approvals_customer_status_claimed", "mcp_action_approvals",
         ["customer_code", "status", "claimed_at"])
+    op.create_index(
+        "ix_mcp_action_approvals_customer_status_next_check", "mcp_action_approvals",
+        ["customer_code", "status", "next_check_at"])
 
 
 def downgrade() -> None:
+    op.drop_index("ix_mcp_action_approvals_customer_status_next_check",
+                  table_name="mcp_action_approvals")
     op.drop_index("ix_mcp_action_approvals_customer_status_claimed",
                   table_name="mcp_action_approvals")
     op.drop_table("mcp_action_approvals")

@@ -12,7 +12,7 @@ import uuid
 from datetime import datetime
 from typing import Callable, Mapping
 
-from sqlalchemy import and_, delete, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -31,9 +31,9 @@ _APPROVAL_FIELDS = (
     "approval_id", "customer_code", "server", "destination", "tool", "tool_version",
     "recovery_policy", "arguments", "payload_hash", "approver", "proposed_by", "step",
     "summary", "status", "idempotency_key", "claimed_by", "claimed_at", "outcome",
-    "created_at", "expires_at", "finished_at")
+    "created_at", "expires_at", "finished_at", "next_check_at")
 _PIN_FIELDS = ("tool_name", "description", "input_schema", "effect", "idempotency_argument",
-               "is_deduplicating", "lookup_tool", "version")
+               "is_deduplicating", "lookup_tool", "site_argument", "version")
 
 
 class PostgresMcpRows:
@@ -50,24 +50,22 @@ class PostgresMcpRows:
         """Approve a server for the tenant with exactly these pins, replacing any earlier ones.
 
         ("acme", "tasks", 2 pins) -> one server row, two pin rows ; approved again with 1 pin
-        -> the same server row, one pin row
+        -> the same server row, one pin row ; two first approvals at once -> one row, the
+        second waits for the first and replaces its pins
         """
         if len(pins) > MAX_PINS_PER_SERVER:
             raise ValueError(f"a server may have at most {MAX_PINS_PER_SERVER} pinned tools")
+        values = dict(customer_code=customer_code, server=server, url=url, account=account,
+                      secret_id=secret_id, status=APPROVED, approved_by=approved_by,
+                      approved_at=now, revoked_at=None)
+        statement = pg_insert(McpServer).values(id=uuid.uuid4(), **values)
         async with self._session_factory() as db:
-            # Step 1: Upsert the server row, so a re-approval keeps one row and clears a revoke.
-            row = (await db.execute(select(McpServer).where(
-                McpServer.customer_code == customer_code, McpServer.server == server)
-            )).scalar_one_or_none()
-            if row is None:
-                db.add(McpServer(customer_code=customer_code, server=server, url=url,
-                                 account=account, secret_id=secret_id, status=APPROVED,
-                                 approved_by=approved_by, approved_at=now))
-                await db.flush()
-            else:
-                row.url, row.account, row.secret_id = url, account, secret_id
-                row.status = APPROVED
-                row.approved_by, row.approved_at, row.revoked_at = approved_by, now, None
+            # Step 1: Upsert the server row in one statement, which also locks it until the
+            # commit, so two approvals at once never race on the unique key or on the pins.
+            await db.execute(statement.on_conflict_do_update(
+                index_elements=[McpServer.customer_code, McpServer.server],
+                set_={k: statement.excluded[k] for k in values
+                      if k not in ("customer_code", "server")}))
             # Step 2: Replace the pins in the same transaction, so a reader never sees the new
             # server with the old pins.
             await db.execute(delete(McpPinnedTool).where(
@@ -91,35 +89,37 @@ class PostgresMcpRows:
 
     async def approved_servers(self, customer_code: str) -> list[dict]:
         """The tenant's approved servers, each with its pins. ("acme") -> [{"server": ...}]"""
-        async with self._session_factory() as db:
-            servers = (await db.execute(
-                select(McpServer)
-                .where(McpServer.customer_code == customer_code, McpServer.status == APPROVED)
-                .order_by(McpServer.server).limit(MAX_SERVERS_PER_TENANT))).scalars().all()
-            pins = (await db.execute(
-                select(McpPinnedTool)
-                .where(McpPinnedTool.customer_code == customer_code,
-                       McpPinnedTool.server.in_([s.server for s in servers]))
-                .order_by(McpPinnedTool.server, McpPinnedTool.tool_name)
-                .limit(MAX_SERVERS_PER_TENANT * MAX_PINS_PER_SERVER))).scalars().all()
-        return [_server_row(s, [p for p in pins if p.server == s.server]) for s in servers]
+        return await self._servers_with_pins(customer_code, None)
 
     async def approved_server(self, customer_code: str, server: str) -> dict | None:
         """One approved server of the tenant with its pins; None when revoked or unknown."""
+        found = await self._servers_with_pins(customer_code, server)
+        return found[0] if found else None
+
+    async def _servers_with_pins(self, customer_code: str, server: str | None) -> list[dict]:
+        """Approved servers joined with their pins in ONE statement, so a server row and its
+        pins always come from the same committed approval, never a mix of two."""
+        conditions = [McpServer.customer_code == customer_code, McpServer.status == APPROVED]
+        if server is not None:
+            conditions.append(McpServer.server == server)
+        statement = (
+            select(McpServer, McpPinnedTool)
+            .outerjoin(McpPinnedTool, and_(McpPinnedTool.customer_code == McpServer.customer_code,
+                                           McpPinnedTool.server == McpServer.server))
+            .where(*conditions)
+            .order_by(McpServer.server, McpPinnedTool.tool_name)
+            .limit(MAX_SERVERS_PER_TENANT * (MAX_PINS_PER_SERVER + 1)))
         async with self._session_factory() as db:
-            row = (await db.execute(
-                select(McpServer).where(McpServer.customer_code == customer_code,
-                                        McpServer.server == server,
-                                        McpServer.status == APPROVED))).scalar_one_or_none()
-            if row is None:
-                return None
-            pins = (await db.execute(
-                select(McpPinnedTool)
-                .where(McpPinnedTool.customer_code == customer_code,
-                       McpPinnedTool.server == server)
-                .order_by(McpPinnedTool.tool_name)
-                .limit(MAX_PINS_PER_SERVER))).scalars().all()
-        return _server_row(row, pins)
+            pairs = (await db.execute(statement)).all()
+        servers: dict[str, McpServer] = {}
+        pins: dict[str, list[McpPinnedTool]] = {}
+        for row, pin in pairs:
+            servers.setdefault(row.server, row)
+            pins.setdefault(row.server, [])
+            if pin is not None:
+                pins[row.server].append(pin)
+        return [_server_row(servers[name], pins[name])
+                for name in sorted(servers)[:MAX_SERVERS_PER_TENANT]]
 
     # ---- approvals ---------------------------------------------------------------------
 
@@ -164,21 +164,24 @@ class PostgresMcpRows:
 
     async def renew_claim(self, customer_code: str, approval_id: str, *, claimed_by: str,
                           now: datetime) -> bool:
-        """Move this token's claim on; False when it no longer holds it."""
+        """Move this token's unexpired claim on; False when it no longer holds it or the
+        approval expired."""
         return await self._update(
             (McpActionApproval.customer_code == customer_code,
              McpActionApproval.approval_id == approval_id,
-             McpActionApproval.status == CLAIMED, McpActionApproval.claimed_by == claimed_by),
+             McpActionApproval.status == CLAIMED, McpActionApproval.claimed_by == claimed_by,
+             McpActionApproval.expires_at > now),
             claimed_at=now)
 
     async def finish(self, customer_code: str, approval_id: str, *, claimed_by: str,
-                     status: str, outcome: Mapping, now: datetime) -> bool:
+                     status: str, outcome: Mapping, now: datetime,
+                     next_check_at: datetime | None = None) -> bool:
         """Record the ending only while this token holds the claim."""
         return await self._update(
             (McpActionApproval.customer_code == customer_code,
              McpActionApproval.approval_id == approval_id,
              McpActionApproval.status == CLAIMED, McpActionApproval.claimed_by == claimed_by),
-            status=status, outcome=dict(outcome), finished_at=now)
+            status=status, outcome=dict(outcome), finished_at=now, next_check_at=next_check_at)
 
     async def refuse(self, customer_code: str, approval_id: str, *, status: str,
                      outcome: Mapping, now: datetime) -> bool:
@@ -189,20 +192,25 @@ class PostgresMcpRows:
              McpActionApproval.status == PENDING),
             status=status, outcome=dict(outcome), finished_at=now)
 
-    async def unsettled(self, customer_code: str, *, stale_before: datetime) -> list[str]:
-        """The tenant's writes a reconcile sweep should look at: claims older than the lease,
-        and unknown outcomes, oldest claim first, one batch.
+    async def due(self, customer_code: str, *, now: datetime,
+                  stale_before: datetime) -> list[str]:
+        """The tenant's writes a sweep should settle now, one batch, the longest waiting first:
+        claims older than the lease, and unknown writes whose next check is due. An unknown
+        write only a person can settle has no next check, so it never fills the batch.
 
-        ("acme", 06:50) -> ["ap-3", "ap-9"] ; nothing unclear -> []
+        ("acme", 07:00, 06:50) -> ["ap-3", "ap-9"] ; nothing due -> []
         """
+        waiting_since = func.coalesce(McpActionApproval.next_check_at,
+                                      McpActionApproval.claimed_at)
         async with self._session_factory() as db:
             ids = (await db.execute(
                 select(McpActionApproval.approval_id)
                 .where(McpActionApproval.customer_code == customer_code,
                        or_(and_(McpActionApproval.status == CLAIMED,
                                 McpActionApproval.claimed_at < stale_before),
-                           McpActionApproval.status == UNKNOWN))
-                .order_by(McpActionApproval.claimed_at).limit(SWEEP_BATCH))).scalars().all()
+                           and_(McpActionApproval.status == UNKNOWN,
+                                McpActionApproval.next_check_at <= now)))
+                .order_by(waiting_since).limit(SWEEP_BATCH))).scalars().all()
         return list(ids)
 
     async def _update(self, conditions: tuple, **values) -> bool:

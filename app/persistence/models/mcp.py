@@ -83,6 +83,9 @@ class McpPinnedTool(Base):
     is_deduplicating: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     # a pinned read tool of the same server that tells from the key whether the write exists
     lookup_tool: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    # the argument that names the site a call is about; NULL = the tool is not about one site,
+    # so only a person who sees every site may use it
+    site_argument: Mapped[str | None] = mapped_column(String(64), nullable=True)
     # sha256 of name, description and input schema, checked against the row on every read
     version: Mapped[str] = mapped_column(String(64), nullable=False)
     approved_by: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -94,9 +97,12 @@ class McpActionApproval(Base):
     __table_args__ = (
         UniqueConstraint("customer_code", "approval_id",
                          name="uq_mcp_action_approvals_customer_approval"),
-        # the reconcile sweep: "this tenant's claimed or unknown writes, oldest claim first"
+        # the reconcile sweep: "this tenant's stale claims, oldest claim first"
         Index("ix_mcp_action_approvals_customer_status_claimed",
               "customer_code", "status", "claimed_at"),
+        # the reconcile sweep: "this tenant's unknown writes whose next check is due"
+        Index("ix_mcp_action_approvals_customer_status_next_check",
+              "customer_code", "status", "next_check_at"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -129,3 +135,7 @@ class McpActionApproval(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # when the reconcile sweep should look at an unknown write again; NULL = only a person can
+    # settle it, so it never fills the sweep's batch
+    next_check_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True),
+                                                           nullable=True)

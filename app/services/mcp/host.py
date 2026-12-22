@@ -1,63 +1,114 @@
-"""What the host answers for the MCP executor: who may approve a write now, and a server token.
+"""What the host answers for the MCP code: who may read or approve now, and a server's token.
 
-Both are plain async callables built over a session factory, so the agent package receives them
-without importing the database. They read fresh at every call: an approver who lost access
-since the card was sent is refused at the press (plan test 11).
+Each is a plain async callable built over a session factory, so the agent package receives it
+without importing the database. They read fresh at every call: a person who lost access since
+a card was sent is refused at the press (plan test 11), and a read is checked at the call.
+
+The site a call is about comes only from the argument the person who pinned the tool named
+(`site_argument`), never guessed from argument names. A tool pinned without one is not about
+one site, so only a person who sees every site may use it.
+
+Example: Sam is a supervisor of Brighton with run_actions.
+    a task tool pinned with site_argument "site_id", a task for BRI -> allowed
+    the same tool, a task for LON                                   -> refused
+    a tool pinned with no site argument                              -> refused: Sam does not
+                                                                         see every site
 """
 
 from __future__ import annotations
 
 import uuid
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Mapping
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.persistence.models.tenant_secret import TenantSecret
 from app.services import access
 from app.services.secrets.secret_store import reveal
 
 #: the capability a person needs to approve a write to an outside system
 APPROVE_WRITE_CAPABILITY = "run_actions"
+#: the capability a person needs to read through an outside system's tool
+READ_CAPABILITY = "ask"
+#: the kind of tenant secret that holds an MCP server's token; its owner is mcp_server:<name>
+MCP_TOKEN_KIND = "mcp_token"
 
 
-#: the arguments that name the site an action is for, when it is for one
-SITE_ARGUMENTS = ("site_id", "site")
+def token_owner(server: str) -> str:
+    """The tenant secret owner of a server's token.
+
+    >>> token_owner("tasks")
+    'mcp_server:tasks'
+    """
+    return f"mcp_server:{server}"
+
+
+def _site(pin: Any, arguments: Mapping[str, Any]) -> str:
+    """The site a call is about: the pin's declared argument, or every site when none.
+
+    (pin with site_argument "site_id", {"site_id": "BRI"}) -> "BRI" ; (no site argument) -> "all"
+    """
+    if pin.site_argument and arguments.get(pin.site_argument):
+        return str(arguments[pin.site_argument])
+    return access.ALL_SITES
 
 
 def approver_access(session_factory: Callable[[], AsyncSession]
                     ) -> Callable[[Any, Any, Any], Awaitable[bool]]:
     """The executor's check that the bound approver may have this exact action carried out
-    now, from their current access record and the action's own site, if it names one.
+    now: run_actions at the action's declared site, from their current access record.
 
-    (an active supervisor allowed run_actions at Brighton, a task for site BRI) -> True ;
-    (the same task for LON, or deactivated, or no user row, or no run_actions) -> False
+    (a supervisor of Brighton with run_actions, a task for BRI) -> True ; (a task for LON, a
+    tool with no site argument, deactivated, no user row, or no run_actions) -> False
     """
 
-    async def may_approve(approval: Any, _server: Any, _pin: Any) -> bool:
-        site = next((str(approval.arguments[name]) for name in SITE_ARGUMENTS
-                     if approval.arguments.get(name)), None)
+    async def may_approve(approval: Any, _server: Any, pin: Any) -> bool:
         async with session_factory() as db:
             record = await access.access_record_for(db, approval.tenant, approval.approver)
-        return access.decide(record, APPROVE_WRITE_CAPABILITY, site).is_allowed
+        return access.decide(record, APPROVE_WRITE_CAPABILITY,
+                             _site(pin, approval.arguments)).is_allowed
 
     return may_approve
 
 
-def server_token(session_factory: Callable[[], AsyncSession]
-                 ) -> Callable[[str, str], Awaitable[str | None]]:
-    """The connector's lookup of a server's token by its secret id, for that tenant only.
+def reader_access(session_factory: Callable[[], AsyncSession]
+                  ) -> Callable[[str, str, Any, Mapping[str, Any]], Awaitable[bool]]:
+    """The check before a read through an MCP tool: ask at the call's declared site.
 
-    (tenant, the id of its own secret) -> the token ; (another tenant's id, or no such id) -> None
+    (Sam, list tasks for BRI) -> True ; (Sam, a tool with no site argument) -> False
     """
 
-    async def token_for(tenant: str, secret_ref: str) -> str | None:
+    async def may_read(tenant: str, object_id: str, pin: Any,
+                       arguments: Mapping[str, Any]) -> bool:
+        async with session_factory() as db:
+            record = await access.access_record_for(db, tenant, object_id)
+        return access.decide(record, READ_CAPABILITY, _site(pin, arguments)).is_allowed
+
+    return may_read
+
+
+def server_token(session_factory: Callable[[], AsyncSession]
+                 ) -> Callable[[str, str, str], Awaitable[str | None]]:
+    """The connector's lookup of a server's token: only the tenant's MCP token of exactly
+    that server is revealed, never another integration's secret chosen by mistake.
+
+    (tenant, "tasks", the id of its mcp_token for tasks) -> the token ; (a webhook URL's id,
+    another server's token, another tenant's id, or no such id) -> None
+    """
+
+    async def token_for(tenant: str, server: str, secret_ref: str) -> str | None:
         try:
             secret_id = uuid.UUID(secret_ref)
         except ValueError:
             return None
         async with session_factory() as db:
-            try:
-                return await reveal(db, secret_id, customer_code=tenant)
-            except LookupError:
+            row = (await db.execute(select(TenantSecret.id).where(
+                TenantSecret.id == secret_id, TenantSecret.customer_code == tenant,
+                TenantSecret.kind == MCP_TOKEN_KIND,
+                TenantSecret.owner == token_owner(server)))).scalar_one_or_none()
+            if row is None:
                 return None
+            return await reveal(db, secret_id, customer_code=tenant)
 
     return token_for

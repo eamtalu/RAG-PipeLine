@@ -2564,13 +2564,15 @@ erDiagram
 ## Subsystem 12: MCP servers and approved writes (Gate 2 step K)
 
 These tables hold which outside MCP servers a tenant approved, the tools pinned on each, and every write the agent proposed (`app/persistence/models/mcp.py`, `app/services/mcp/rows.py`; the logic is `app/agent/mcp/`, described in `docs/mcp-tools.md`).
-`mcp_servers` has one row per tenant and server: the Streamable HTTP address, the tenant secret that holds its token (`secret_id`, a soft reference to `tenant_secrets.id`, revealed for the same tenant only) and whether it is approved or revoked.
+`mcp_servers` has one row per tenant and server: the Streamable HTTP address, the account or project writes land in, the tenant secret that holds its token (`secret_id`, a soft reference to `tenant_secrets.id`, revealed only when it is the same tenant's `mcp_token` owned by `mcp_server:<name>`) and whether it is approved or revoked.
 A revoked server keeps its row so the approvals that name it keep their history, but none of its tools is offered or run.
 `mcp_pinned_tools` holds each tool pinned to the exact name, description and input schema that were reviewed; `version` is the sha256 of those three, and a row whose text no longer has its version is not used.
-`effect` (read or write) is decided by the person who pins the tool, never by the server, and the write's recovery policy (`idempotency_argument`, `is_deduplicating`, `lookup_tool`) says how an unclear write may be settled.
+`effect` (read or write) is decided by the person who pins the tool, never by the server; the write's recovery policy (`idempotency_argument`, `is_deduplicating`, `lookup_tool`) says how an unclear write may be settled, and `site_argument` names the argument that says which site a call is about (none means only a person who sees every site may use the tool).
+A set of pins that is not consistent (a lookup that is not a pinned read) is refused before it is saved, and a pin a stored row set makes inconsistent is not used.
 Its foreign key is `(customer_code, server)`, so a pin can only belong to a server of its own tenant, and it goes with its server.
 `mcp_action_approvals` has one row per proposed write, stored before its Approve card is sent; `payload_hash` binds the destination, the tool version, the recovery policy and the exact arguments, and `approval_id` comes from the proposing run, step and that hash, so a resumed workflow finds the same row.
-The executor claims a row in one conditional UPDATE that also stores the idempotency key (the intent), then records `done`, `failed` or `unknown`; a pending row can end `refused` or `expired` without any call.
+The executor claims a row in one conditional UPDATE that also stores the idempotency key (the intent), renews the unexpired claim right before the call, then records `done`, `failed` or `unknown`; a pending row can end `refused` or `expired` without any call.
+An `unknown` row a later sweep can settle has a `next_check_at`; one only a person can settle has none, so it never fills the sweep's batch.
 `server` is a soft reference, so an approval outlives a revoked server, and a tenant purge deletes all three tables' rows.
 
 ```mermaid
@@ -2584,7 +2586,8 @@ erDiagram
         string customer_code "soft tenant key; unique with server"
         string server "the name in mcp.<server>"
         string url "Streamable HTTP address"
-        uuid secret_id "nullable; soft link to tenant_secrets.id"
+        string account "the account or project writes land in"
+        uuid secret_id "nullable; soft link to tenant_secrets.id, kind mcp_token"
         string status "approved or revoked"
         string approved_by
         datetime approved_at
@@ -2602,6 +2605,7 @@ erDiagram
         string idempotency_argument "nullable; where the key is sent"
         bool is_deduplicating "the destination keeps one write per key"
         string lookup_tool "nullable; a pinned read that finds a write by key"
+        string site_argument "nullable; the argument naming the call's site"
         string version "sha256 of name, description and schema"
         string approved_by
         datetime approved_at
@@ -2610,7 +2614,7 @@ erDiagram
     mcp_action_approvals {
         uuid id PK
         string approval_id "unique with customer_code"
-        string customer_code "soft tenant key; indexed with status and claimed_at"
+        string customer_code "soft tenant key; indexed with status and claimed_at, and with status and next_check_at"
         string server "soft link to mcp_servers.server"
         string destination "sha256 of address and token reference"
         string tool
@@ -2630,6 +2634,7 @@ erDiagram
         datetime created_at
         datetime expires_at
         datetime finished_at "nullable"
+        datetime next_check_at "nullable; when the sweep looks again, NULL = a person settles it"
     }
 
     customers ||..o{ mcp_servers : "tenant of"

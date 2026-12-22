@@ -90,10 +90,20 @@ async def _world(served, *, recovery: str = "none", timeout: float = 20.0):
     return catalog, store, clock, access, executor
 
 
-async def _bound(catalog, executor, tenant=ACME):
+class Readers:
+    """Who may read through MCP tools now, as the host would answer."""
+
+    def __init__(self) -> None:
+        self.allowed = {(ACME, SAM)}
+
+    async def __call__(self, tenant, object_id, _pin, _args) -> bool:
+        return (tenant, object_id) in self.allowed
+
+
+async def _bound(catalog, executor, tenant=ACME, readers=None):
     """The tools a run of the tenant is offered, through the real registry and executor."""
     extra = await mcp_namespaces(tenant, catalog=catalog, connector=SdkMcpConnector(),
-                                 proposer=executor)
+                                 may_read=readers or Readers(), proposer=executor)
     registry = ToolRegistry().with_namespaces(extra)
     tools = registry.bind(context_for(tenant), request_for(tenant, "q"),
                           registry.namespaces())
@@ -116,9 +126,14 @@ async def test_17_a_server_approved_for_one_tenant_offers_nothing_to_another(ser
     assert sorted(await _bound(catalog, executor)) == ["mcp_tasks_create_task",
                                                        "mcp_tasks_list_tasks"]
     assert await _bound(catalog, executor, GLOBEX) == {}
-    # without a place to keep proposals, a run is offered the read tool only
-    reads = await mcp_namespaces(ACME, catalog=catalog, connector=SdkMcpConnector())
+    # without a place to keep proposals, a run is offered the read tool only; without a
+    # reader check, no read tool at all
+    reads = await mcp_namespaces(ACME, catalog=catalog, connector=SdkMcpConnector(),
+                                 may_read=Readers())
     assert [spec.name for spec in reads[0].specs] == ["mcp_tasks_list_tasks"]
+    writes = await mcp_namespaces(ACME, catalog=catalog, connector=SdkMcpConnector(),
+                                  proposer=executor)
+    assert [spec.name for spec in writes[0].specs] == ["mcp_tasks_create_task"]
 
 
 async def test_17_a_read_tool_whose_server_changed_it_is_refused_and_not_called(served):
@@ -533,7 +548,7 @@ async def test_a_server_approved_with_a_token_is_never_reached_without_it(served
         async with SdkMcpConnector().connect(with_token):
             pass
 
-    async def no_token(_tenant, _ref):
+    async def no_token(_tenant, _server, _ref):
         return None
 
     with pytest.raises(McpUnavailable, match="no token"):
@@ -635,3 +650,79 @@ async def test_a_changed_lookup_tool_keeps_an_unclear_write_unknown():
         settled = await restarted.reconcile(ACME, approval_id)
         assert (settled.status, settled.reason) == (UNKNOWN, "policy_changed")
         assert served.state.reads == 0 and len(served.state.calls) == 1
+
+
+async def test_a_person_who_may_not_read_gets_no_call(served):
+    catalog, *_rest, executor = await _world(served)
+    readers = Readers()
+    readers.allowed.clear()
+    out = json.loads(await (await _bound(catalog, executor, readers=readers))
+                     ["mcp_tasks_list_tasks"].ainvoke({}))
+    assert "you may not read" in out["error"] and served.state.reads == 0
+
+
+async def test_a_lookup_that_is_a_write_is_never_called():
+    async with RunningTaskServer(has_key=True) as served:
+        approval_id, store, clock, restarted, _ = await _crashed_after_the_call(
+            served, recovery="lookup")
+        # a row set where find_task became a write: the catalog drops create_task with it
+        approval = await restarted._catalog.approved_server(ACME, "tasks")
+        from dataclasses import replace
+        broken = replace(approval, tools=tuple(
+            replace(pin, effect="write") if pin.name == "find_task" else pin
+            for pin in approval.tools))
+        assert [pin.name for pin in broken.without_invalid_pins().tools] == [
+            "list_tasks", "find_task"]
+        # and the executor itself never calls a lookup that is not a read
+        from app.agent.mcp.executor import _Cleared
+        claimed = await store.get(ACME, approval_id)
+        token = claimed.claimed_by
+        result = await restarted._looked_up(claimed, _Cleared(broken, broken.tool("create_task")),
+                                            token)
+        assert (result.status, result.reason) == (UNKNOWN, "lookup_not_a_read")
+        assert served.state.reads == 0
+
+
+async def test_a_renewal_that_returns_after_the_expiry_sends_nothing(served):
+    catalog, store, clock, access, executor = await _world(served)
+    approval_id = await _proposal(catalog, executor)
+    seen = (await store.get(ACME, approval_id)).payload_hash
+    renew = store.renew_claim
+
+    async def slow_renewal(*args, **kwargs):
+        renewed = await renew(*args, **kwargs)
+        clock.now = NOW + timedelta(hours=25)  # the renewal waited on a lock past the expiry
+        return renewed
+
+    store.renew_claim = slow_renewal
+    result = await executor.approve(ACME, approval_id, approver=SAM, seen_payload_hash=seen)
+    assert (result.status, result.reason) == (EXPIRED, "expired")
+    assert served.state.calls == []
+
+
+async def test_the_sweep_settles_due_writes_and_skips_those_only_a_person_can_settle():
+    async with RunningTaskServer(has_key=True) as served:
+        # a write with no answer to a de-duplicating destination: unknown, due again later
+        catalog, store, clock, access, executor = await _world(served, recovery="dedup",
+                                                              timeout=0.5)
+        served.state.answer_after_seconds = 3.0
+        approval_id = await _proposal(catalog, executor)
+        seen = (await store.get(ACME, approval_id)).payload_hash
+        result = await executor.approve(ACME, approval_id, approver=SAM, seen_payload_hash=seen)
+        assert result.status == UNKNOWN and result.approval.next_check_at is not None
+        assert await store.due(ACME, now=clock.now, stale_before=clock.now) == []
+        clock.now = NOW + timedelta(minutes=11)
+        served.state.answer_after_seconds = 0.0
+        settled = await executor.sweep(ACME, store)
+        assert [r.status for r in settled] == [DONE]
+        assert list(served.state.tasks.values()) == ["check H-07"]
+    async with RunningTaskServer() as served:
+        # no way to settle it automatically: unknown with no next check, never in a batch
+        catalog, store, clock, access, executor = await _world(served, timeout=0.5)
+        served.state.answer_after_seconds = 3.0
+        approval_id = await _proposal(catalog, executor)
+        seen = (await store.get(ACME, approval_id)).payload_hash
+        result = await executor.approve(ACME, approval_id, approver=SAM, seen_payload_hash=seen)
+        assert result.status == UNKNOWN and result.approval.next_check_at is None
+        clock.now = NOW + timedelta(days=1)
+        assert await executor.sweep(ACME, store) == [] and len(served.state.calls) == 1

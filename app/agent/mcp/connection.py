@@ -32,8 +32,9 @@ MAX_LIST_PAGES = 10
 #: JSON-RPC errors a server returns before running any tool: the call was not carried out
 REJECTED_BEFORE_RUNNING = frozenset({-32700, -32600, -32601, -32602})
 
-#: Gives the token for a server from its secret reference: (tenant, secret_ref) -> token.
-SecretLookup = Callable[[str, str], Awaitable["str | None"]]
+#: Gives the token for a server from its secret reference: (tenant, server, secret_ref) ->
+#: token, or None unless the secret is the tenant's MCP token for exactly this server.
+SecretLookup = Callable[[str, str, str], Awaitable["str | None"]]
 
 
 class McpUnavailable(Exception):
@@ -100,7 +101,8 @@ class SdkMcpConnector:
         auth = None
         if approval.secret_ref:
             # a server approved with a token is never reached without it
-            token = (await self._secret_for(approval.tenant, approval.secret_ref)
+            token = (await self._secret_for(approval.tenant, approval.server,
+                                            approval.secret_ref)
                      if self._secret_for is not None else None)
             if not token:
                 raise McpUnavailable(f"no token is stored for {approval.server}")
