@@ -55,6 +55,17 @@ def _scope(context: ExecutionContext, request: AgentRequest) -> scoped_data.Data
                                 is_service=request.principal.kind == "service")
 
 
+def _space(context: ExecutionContext, request: AgentRequest) -> str:
+    """The data space a run's tools read: the one its scope names (chunk 405).
+
+    In Test view the scope is the linked test space while the request still belongs to the live
+    customer, for quotas, usage and traces; the tools must read where the scope reads, otherwise
+    a table limited to the scope's space is asked for the live space's rows and returns nothing.
+    (a live question) -> "acme" ; (the same person in Test view) -> "acme-test"
+    """
+    return _scope(context, request).customer_code
+
+
 @asynccontextmanager
 async def _scoped(session_factory: SessionFactory, context: ExecutionContext,
                   request: AgentRequest) -> AsyncIterator[AsyncSession]:
@@ -83,7 +94,7 @@ def logs_namespace(session_factory: SessionFactory = async_session) -> Namespace
         context: ExecutionContext, request: AgentRequest, name: str, args: Mapping[str, Any]
     ) -> str:
         async with _scoped(session_factory, context, request) as db:
-            return await log_tools.execute_tool(name, dict(args), db, context.tenant)
+            return await log_tools.execute_tool(name, dict(args), db, _space(context, request))
 
     return Namespace(
         name="logs", specs=tuple(ToolSpec.from_dict("logs", s) for s in log_tools.TOOLS), runner=run
@@ -101,13 +112,15 @@ def analytics_namespace(session_factory: SessionFactory = async_session) -> Name
     async def run(
         context: ExecutionContext, request: AgentRequest, name: str, args: Mapping[str, Any]
     ) -> str:
+        # the data space the scope reads: the live one, or the test space in Test view
+        space = _space(context, request)
         async with _scoped(session_factory, context, request) as db:
             if name in _AT_RISK_NAMES:
-                return await at_risk_tools.run_at_risk_tool(name, dict(args), db, context.tenant)
+                return await at_risk_tools.run_at_risk_tool(name, dict(args), db, space)
             if name in advisory_tools.ADVISORY_TOOL_NAMES:
-                return await advisory_tools.run_advisory_tool(db, context.tenant, name, args)
+                return await advisory_tools.run_advisory_tool(db, space, name, args)
             if name in forecast_tools.FORECAST_TOOL_NAMES:
-                return await forecast_tools.run_forecast_tool(db, context.tenant, name, args)
+                return await forecast_tools.run_forecast_tool(db, space, name, args)
             if name in usage_tools.USAGE_TOOL_NAMES:
                 # the usage figures name people, so the asker's own record decides
                 # and a look at names is audited in a session of its own, because this one
@@ -118,10 +131,10 @@ def analytics_namespace(session_factory: SessionFactory = async_session) -> Name
                     # the person's own words, never the text with the backend's notes added
                     asked_text=request.asked_text)
             if name in activity_tools.ACTIVITY_TOOL_NAMES:
-                return await activity_tools.run_activity_tool(db, context.tenant, name, args)
+                return await activity_tools.run_activity_tool(db, space, name, args)
             if name in story_tools.STORY_TOOL_NAMES:
-                return await story_tools.run_story_tool(db, context.tenant, name, args)
-            return await run_release_tool(name, dict(args), db, context.tenant)
+                return await story_tools.run_story_tool(db, space, name, args)
+            return await run_release_tool(name, dict(args), db, space)
 
     specs = tuple(
         ToolSpec.from_dict("analytics", s)
