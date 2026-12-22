@@ -20,6 +20,14 @@ One grouped read per window (by `is_short`), so the counts come from one snapsho
 add up: short lines, lines in full, and unknown lines, whose expected quantity never arrived.
 An unknown line is never counted as fulfilled in full: it is left out of both figures, counted
 in `lines_unknown`, and makes the report incomplete (review, 22 Dec 2026).
+
+The settlement's rules are editable, and the grouping trusts its `is_short` flag, so before
+reading, the rules for `expected`, `picked`, `shortfall` and `is_short` are checked against the
+approved definition (`APPROVED_RULES`); an edited rule refuses the report (`DefinitionChanged`)
+rather than let "shortfall < -5" turn an 8-of-10 pick into 100% (second review).
+
+The rates are returned unrounded, so one unit short in 25,000 is 0.99996, never 1.0; the page
+keeps "100%" for exact fulfilment.
 """
 
 from __future__ import annotations
@@ -33,6 +41,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.services.analytics import settle_reads
 
 SETTLEMENT = "pick_release"
+
+#: the rules the two figures rest on; any other rule for these values refuses the report
+APPROVED_RULES = {
+    "expected": {"rule": "first", "field": "attr:ExpectedQuantity"},
+    "picked": {"rule": "sum", "field": "attr:QuantityPicked"},
+    "shortfall": {"rule": "difference", "left": "picked", "right": "expected"},
+    "is_short": {"rule": "flag", "left": "shortfall", "op": "<", "right_value": "0"},
+}
+
+
+class DefinitionChanged(settle_reads.ReadProblem):
+    """The settlement's rules for the figures are not the approved ones, so no report is given."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,8 +105,8 @@ def figures(
     """
     fill = None
     if units_expected > 0:
-        fill = float(round(max(Decimal(0), (units_expected - units_short) / units_expected), 4))
-    in_full = None if lines <= 0 else round((lines - short_lines) / lines, 4)
+        fill = float(max(Decimal(0), (units_expected - units_short) / units_expected))
+    in_full = None if lines <= 0 else (lines - short_lines) / lines
     return fill, in_full
 
 
@@ -100,14 +120,18 @@ async def build(
     full 0.5, units short 2, units over 2 ; (a line with no expected quantity) -> unknown,
     in neither figure, report incomplete ; (a window with no picks) -> every figure None
     """
-    # Step 1: Read the lines grouped by the short flag in one query, so the short, in-full and
+    # Step 1: Check the settlement still has the approved rules, because the grouping below
+    # trusts its short flag and an edited rule would make short lines read as in full.
+    row, _settlement = await settle_reads.declared(db, customer_code, SETTLEMENT)
+    check_rules((row.definition or {}).get("values") or [])
+    # Step 2: Read the lines grouped by the short flag in one query, so the short, in-full and
     # unknown counts come from one snapshot and always add up.
     where = [f"warehouse=={site_id}"] if site_id else []
     out = await settle_reads.grouped(db, customer_code, SETTLEMENT, group_by=["is_short"],
                                      start=start, end=end, where=where, limit=3)
     groups = {_flag(row["dimensions"][0]): row for row in out.get("rows") or []}
     short, full, unknown = groups.get(True, {}), groups.get(False, {}), groups.get(None, {})
-    # Step 2: Judge only the lines with an expected quantity, because a missing one can be
+    # Step 3: Judge only the lines with an expected quantity, because a missing one can be
     # neither short nor fulfilled in full; units short are summed over short lines only, so an
     # over-pick never cancels a shortage.
     short_lines, full_lines = int(short.get("rows") or 0), int(full.get("rows") or 0)
@@ -121,6 +145,24 @@ async def build(
         lines_in_full=full_lines, lines_unknown=int(unknown.get("rows") or 0),
         units_expected=units_expected, units_short=units_short,
         units_over=_dec(full.get("shortfall")), fill_rate=fill, lines_in_full_rate=in_full)
+
+
+def check_rules(values: list[dict]) -> None:
+    """Nothing when the settlement's rules for the figures are the approved ones; else refuse.
+
+    >>> approved = [{"name": n, **r} for n, r in APPROVED_RULES.items()]
+    >>> check_rules(approved)
+    >>> check_rules(approved[:3] + [{**approved[3], "right_value": "-5"}])
+    Traceback (most recent call last):
+    ...
+    app.services.report_builders.fill_rate.DefinitionChanged: is_short is not the approved rule
+    """
+    by_name = {value.get("name"): value for value in values}
+    changed = [name for name, rule in APPROVED_RULES.items()
+               if name not in by_name
+               or any(str(by_name[name].get(key)) != str(want) for key, want in rule.items())]
+    if changed:
+        raise DefinitionChanged([f"{name} is not the approved rule" for name in changed])
 
 
 def _flag(value) -> bool | None:

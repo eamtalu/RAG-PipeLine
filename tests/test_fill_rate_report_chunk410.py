@@ -14,6 +14,8 @@ a later pull request.
 """
 
 from datetime import timedelta
+
+import pytest
 from decimal import Decimal
 
 from app.config.database import async_session
@@ -179,3 +181,49 @@ async def test_review_the_counts_come_from_one_read_so_they_always_reconcile(mon
     assert len(reads) == 1
     assert report.lines_in_full + (report.pick_lines - report.lines_in_full) == report.pick_lines
     await wipe_analytics(CC)
+
+
+# ---- second review, 22 Dec 2026 ----
+
+def _with_value(name: str, **changes) -> dict:
+    values = [({**v, **changes} if v["name"] == name else v) for v in SETTLEMENT["values"]]
+    return {**SETTLEMENT, "values": values}
+
+
+async def _plant_body(body: dict, lines: list[tuple[str, int, int]]) -> None:
+    await wipe_analytics(CC)
+    await register_analytics_tenant(CC)
+    async with async_session() as db:
+        for at, (rep, expected, picked) in enumerate(lines):
+            db.add(fact(CC, at, expected, picked, rep=rep, item=f"item-{rep}"))
+        await db.commit()
+        await api.create_settlement(body=body, backfill=True, customer=CC, db=db)
+
+
+async def test_review2_a_settlement_whose_short_rule_was_edited_is_refused_not_trusted():
+    """Someone edits is_short to "shortfall < -5": an 8-of-10 pick would read as in full."""
+    from app.services.report_builders.fill_rate import DefinitionChanged
+
+    await _plant_body(_with_value("is_short", right_value="-5"), [("BREAD", 10, 8)])
+    async with async_session() as db:
+        with pytest.raises(DefinitionChanged, match="is_short"):
+            await build(db, CC, start=T0 - timedelta(hours=1), end=T0 + timedelta(hours=1))
+    await wipe_analytics(CC)
+
+
+async def test_review2_the_stock_page_shows_no_band_rather_than_a_wrong_one_after_an_edit():
+    from app.services.teams import stock_page
+    from app.services.teams.sites import Site
+
+    await _plant_body(_with_value("shortfall", left="expected", right="picked"), [("BREAD", 10, 8)])
+    async with async_session() as db:
+        row = await stock_page.compute(db, CC, Site("BRI", "Brighton"), now=T0 + timedelta(hours=1))
+    assert row["windows"]["today"]["fill"] is None
+    await wipe_analytics(CC)
+
+
+def test_review2_one_unit_short_in_25000_is_not_rounded_up_to_100_percent():
+    fill, in_full = figures(units_expected=Decimal(25000), units_short=Decimal(1), lines=25000,
+                            short_lines=1)
+    assert fill < 1 and in_full < 1
+    assert fill == pytest.approx(0.99996) and in_full == pytest.approx(0.99996)
