@@ -70,8 +70,10 @@ jobs:
         run: pytest -q -p no:cacheprovider
 
   # The migration round trip for a pull request that touches the schema (a file under
-  # alembic/versions or app/persistence/models): upgrade, downgrade one, upgrade. Its result is
-  # part of "tests", so a migration that cannot go back blocks the merge (chunk 409 review).
+  # alembic/versions or app/persistence/models): upgrade to the pull request's head, downgrade to
+  # the base branch's head, upgrade again, so every migration the pull request adds is rolled
+  # back, not only the newest. Its result is part of "tests", so a migration that cannot go back
+  # blocks the merge (chunk 409 review).
   migration-check:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
@@ -110,9 +112,19 @@ jobs:
       - name: Install the app
         if: steps.pick.outputs.migration == 'true'
         run: pip install -r requirements.txt
-      - name: Upgrade, downgrade the newest migration, upgrade again
+      - name: Find the base branch's migration head
+        id: base
         if: steps.pick.outputs.migration == 'true'
-        run: alembic upgrade head && alembic downgrade -1 && alembic upgrade head
+        run: |
+          git worktree add -q ../base "origin/${{ github.base_ref }}"
+          heads="$(cd ../base && alembic heads | awk '{print $1}')"
+          test "$(echo "$heads" | grep -c .)" = "1" || { echo "base has heads: $heads"; exit 1; }
+          echo "head=$heads" >> "$GITHUB_OUTPUT"
+      - name: Upgrade, downgrade to the base branch's head, upgrade again
+        if: steps.pick.outputs.migration == 'true'
+        env:
+          BASE_HEAD: ${{ steps.base.outputs.head }}
+        run: alembic upgrade head && alembic downgrade "$BASE_HEAD" && alembic upgrade head
       - name: No schema change
         if: steps.pick.outputs.migration != 'true'
         run: echo "nothing under alembic/versions or app/persistence/models changed"

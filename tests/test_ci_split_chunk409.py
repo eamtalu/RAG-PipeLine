@@ -104,3 +104,8 @@ def test_review_a_change_too_wide_for_the_fast_check_still_runs_the_agent_layout
     picked = select_tests(["app/agent/contracts.py"], {**many, **SOURCES}, limit=60)
     assert picked.too_wide
     assert picked.tests == ["tests/test_agent_layout_chunk153.py"]
+
+
+def test_review_a_change_to_the_ci_itself_runs_the_migration_check_so_it_is_exercised():
+    for path in (".github/workflows/tests.yml", "scripts/ci_fast_tests.py"):
+        assert select_tests([path], SOURCES).needs_migration_check

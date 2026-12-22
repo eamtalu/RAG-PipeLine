@@ -6,8 +6,8 @@ Reads the changed paths (one per line on stdin, from `git diff --name-only`) and
   selects the tests that mention `app.agent.orchestration`);
 - the agent layout tests for any change under `app/agent/`, because they guard its boundaries;
 - a changed test file itself;
-- the migration round trip (upgrade, downgrade one, upgrade) when a migration or a model
-  changed.
+- the migration round trip (upgrade, downgrade to the base branch's head, upgrade) when a
+  migration or a model changed, or the CI workflow or this script, so the check is exercised.
 
 A changed file imported by more than `limit` test files is left to the full suite, which runs on
 the same push in parallel jobs; the rest of the change is still checked. In GitHub Actions the
@@ -28,6 +28,8 @@ from typing import Iterable, Mapping
 FAST_LIMIT = 60
 LAYOUT_TESTS_PREFIX = "tests/test_agent_layout_"
 MIGRATION_PATHS = ("alembic/versions/", "app/persistence/models/")
+#: a change to the checks themselves runs the migration check too, so it is exercised
+CI_PATHS = (".github/workflows/tests.yml", "scripts/ci_fast_tests.py")
 
 
 @dataclass
@@ -55,7 +57,7 @@ def select_tests(
             if path in sources:
                 own_tests.add(path)
             continue
-        if path.startswith(MIGRATION_PATHS):
+        if path.startswith(MIGRATION_PATHS) or path in CI_PATHS:
             selection.needs_migration_check = True
         if not (path.startswith("app/") and path.endswith(".py")):
             continue
