@@ -51,7 +51,7 @@ class RunSpec:
 
 def plan_run(
     intent: IntentResult, *, is_presentation_on: bool, command_tool: str | None = None,
-    agents: AgentRegistry = ASK_AGENTS,
+    agents: AgentRegistry = ASK_AGENTS, names_published_metric: bool = False,
 ) -> RunSpec:
     """The plan for a classified message.
 
@@ -71,8 +71,11 @@ def plan_run(
     assert intent.scope == IN_SCOPE, intent.scope
     # Step 2: Say "cannot do that yet" before asking anything, otherwise a person would be
     # asked which subject they mean for a request that no tool can serve either way.
-    # A command the person is allowed to use names its own tool, so it is never refused here.
-    if intent.is_unsupported_candidate and intent.work_override is None:
+    # A command the person is allowed to use names its own tool, so it is never refused here,
+    # and neither is a question naming a published business metric: the dictionary serves it,
+    # whatever the classifier voted (plan C10, review of step M).
+    if (intent.is_unsupported_candidate and intent.work_override is None
+            and not names_published_metric):
         return RunSpec(outcome=CANNOT_YET)
     if intent.needs_clarification:
         return RunSpec(outcome=ASK, clarify_options=intent.clarify_options)

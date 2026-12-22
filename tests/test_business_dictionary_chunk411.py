@@ -172,7 +172,7 @@ def test_the_seeded_definitions_name_builders_and_outputs_the_code_has():
 
     for draft in SEED:
         _check_draft(draft)
-    assert {d.key for d in SEED} == {"fill_rate", "lines_in_full"}
+    assert {d.key for d in SEED} == {"fill_rate", "lines_in_full", "short_lines", "units_short"}
 
 
 async def test_seeding_writes_drafts_once_and_serves_nothing(monkeypatch):

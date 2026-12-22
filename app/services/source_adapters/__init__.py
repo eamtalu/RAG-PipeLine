@@ -27,14 +27,19 @@ class AdapterResult:
     is_complete: bool
 
 
-Adapter = Callable[[str, str, datetime, datetime], Awaitable[AdapterResult]]
+Places = tuple[tuple[str | None, str], ...]
+Adapter = Callable[[str, str, Places, datetime, datetime], Awaitable[AdapterResult]]
 
 
-async def _fill_rate_builder(customer_code: str, site: str, start: datetime,
+async def _fill_rate_builder(customer_code: str, site: str, places: Places, start: datetime,
                              end: datetime) -> AdapterResult:
-    """The WMS fill-rate builder as an adapter. (tmp-live, BRI, 21 Dec) -> fill 0.9, ..."""
+    """The WMS fill-rate builder as an adapter, read by the scope's (company, warehouse) pairs.
+
+    (tmp-live, BRI, ((701, BRI),), 21 Dec) -> fill 0.9 of company 701's Brighton lines only
+    """
     try:
-        report = await fill_rate.build(customer_code, start=start, end=end, site_id=site)
+        report = await fill_rate.build(customer_code, start=start, end=end, site_id=site,
+                                       places=places)
     except fill_rate.settle_reads.ReadProblem as problem:
         raise AdapterUnavailable(str(problem)) from None
     except fill_rate.settle_reads.UnknownSettlement as missing:
@@ -45,12 +50,26 @@ async def _fill_rate_builder(customer_code: str, site: str, start: datetime,
 ADAPTERS: dict[str, Adapter] = {
     "report_builder:fill_rate": _fill_rate_builder,
 }
+#: the canonical outputs each adapter supplies; a mapping is published only to an adapter that
+#: supplies its metric's output (review of step M)
+ADAPTER_OUTPUTS: dict[str, tuple[str, ...]] = {
+    "report_builder:fill_rate": ("fill_rate", "lines_in_full_rate", "units_short", "short_lines"),
+}
 
 
-async def run(adapter: str, customer_code: str, site: str, start: datetime,
+def supplies(adapter: str, output: str) -> bool:
+    """Whether this build has the adapter and it supplies the output.
+
+    >>> supplies("report_builder:fill_rate", "fill_rate"), supplies("mock_api:x", "fill_rate")
+    (True, False)
+    """
+    return adapter in ADAPTERS and output in ADAPTER_OUTPUTS.get(adapter, ())
+
+
+async def run(adapter: str, customer_code: str, site: str, places: Places, start: datetime,
               end: datetime) -> AdapterResult:
     """Run the named adapter; an adapter the code does not have is unavailable, never guessed."""
     runner = ADAPTERS.get(adapter)
     if runner is None:
         raise AdapterUnavailable(f"no adapter {adapter!r} in this build")
-    return await runner(customer_code, site, start, end)
+    return await runner(customer_code, site, places, start, end)

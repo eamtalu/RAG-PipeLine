@@ -31,6 +31,7 @@ from app.agent.gateway.usage_log import CLARIFIED, FIXED_REPLY
 from app.agent.intent.scores import STANDALONE
 from app.agent.intent.decision import IntentResult
 from app.agent.profiles.version import code_version
+from app.agent.intent.glossary import names_a_published_word
 from app.agent.orchestration.agents import ASK_AGENTS
 from app.agent.orchestration.run_plan import (
     ANSWER,
@@ -100,6 +101,9 @@ async def route(
         intent,
         is_presentation_on=DRAWING_GROUP in runtime.profile.namespaces,
         command_tool=request.command_tool,
+        # only metric words skip "I can't do that yet": an entity word ("site") serves nothing
+        names_published_metric=names_a_published_word(
+            request.text, {"metrics": request.glossary.get("metrics", ())}),
     )
     if spec.outcome == ASK:
         _record_plan(trace, spec)

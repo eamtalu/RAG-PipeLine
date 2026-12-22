@@ -108,7 +108,8 @@ async def test_the_model_may_name_the_metric_by_one_of_its_words(served):
 async def test_the_site_defaults_to_the_one_selected_and_another_site_is_refused(served):
     assert (await _ask(BRIGHTON, metric=KEY, start=str(DAY), end=str(DAY)))["site"] == "BRI"
     out = await _ask(BRIGHTON, metric=KEY, site="LON", start=str(DAY), end=str(DAY))
-    assert out == {"unsupported": "not_in_scope", "detail": "LON is not one of the person's sites"}
+    # the site comes from the trusted context; a different one from the model is refused
+    assert (out["unsupported"], out["detail"]) == ("site_mismatch", "the selected site is BRI")
 
 
 async def test_an_unknown_or_unpublished_metric_gives_a_reason_never_a_number(served):
@@ -152,3 +153,55 @@ def test_the_classifier_is_shown_the_requests_glossary_not_an_empty_one():
 
     text = open(shadow.__file__).read()
     assert "glossary=request.glossary" in text and "glossary={}" not in text
+
+
+# ---- Codex review of step M, 22 Dec 2026 ----
+
+async def test_review_the_read_keeps_the_scopes_company_not_just_the_warehouse(served):
+    """Company 702's history shares Brighton's warehouse code; a 701 person must not count it."""
+    from sqlalchemy import update
+
+    from app.persistence.models.analytics_fact import AnalyticsFact
+    from app.persistence.models.analytics_settlement import AnalyticsSettledRow, AnalyticsSettlement
+
+    async with async_session() as db:
+        await db.execute(update(AnalyticsFact).where(AnalyticsFact.customer_code == CC)
+                         .values(company="701"))
+        other = fact(CC, 5, 10, 0, rep="OTHER", item="item-o")  # 702's line: nothing picked
+        other.company = "702"
+        db.add(other)
+        # settle again over the changed facts
+        await db.execute(delete(AnalyticsSettledRow).where(AnalyticsSettledRow.customer_code == CC))
+        await db.execute(delete(AnalyticsSettlement).where(AnalyticsSettlement.customer_code == CC))
+        await db.commit()
+        await api.create_settlement(body=SETTLEMENT, backfill=True, customer=CC, db=db)
+    scope_701 = DataScope(CC, site_ids=("BRI",), selected_site="BRI", company="701")
+    out = await _ask(scope_701, metric=KEY, start=str(DAY), end=str(DAY))
+    assert out["value"] == pytest.approx(0.9) and out["evidence"]["pick_lines"] == 2
+
+
+async def test_review_a_closed_scope_reads_nothing():
+    closed = DataScope(CC, site_ids=("BRI",), selected_site="BRI", closed_reason="no company")
+    out = await _ask(closed, metric=KEY, start=str(DAY), end=str(DAY))
+    assert out["unsupported"] == "closed_scope"
+
+
+async def test_review_a_refusal_is_an_error_result_never_evidence(served):
+    from app.agent.runtime.grounded import has_own_data
+
+    raw = await metric_tools.run_metric_tool(BRIGHTON, {"metric": "weather", "start": "2026-12-21",
+                                                         "end": "2026-12-21"})
+    assert raw.lstrip().startswith('{"error"')
+    assert not has_own_data([{"tool": metric_tools.GET_METRIC, "result": raw}], frozenset())
+
+
+async def test_review_the_model_cannot_narrow_all_sites_to_one_site(served):
+    all_sites = DataScope(CC, all_sites=True)
+    out = await _ask(all_sites, metric=KEY, start=str(DAY), end=str(DAY))
+    assert out["unsupported"] == "all_sites_not_supported"
+    out = await _ask(all_sites, metric=KEY, site="BRI", start=str(DAY), end=str(DAY))
+    assert out["unsupported"] == "all_sites_not_supported"
+    out = await _ask(BRIGHTON, metric=KEY, site="LON", start=str(DAY), end=str(DAY))
+    assert out["unsupported"] == "site_mismatch"
+    schema = metric_tools.METRIC_TOOLS[0]["input_schema"]["properties"]
+    assert "site" not in schema

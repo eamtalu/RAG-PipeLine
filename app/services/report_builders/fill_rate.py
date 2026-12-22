@@ -98,6 +98,7 @@ class FillRateReport:
             "fill_rate": self.fill_rate, "lines_in_full_rate": self.lines_in_full_rate,
             "pick_lines": self.pick_lines, "lines_in_full": self.lines_in_full,
             "lines_unknown": self.lines_unknown, "is_complete": self.is_complete,
+            "short_lines": self.pick_lines - self.lines_in_full - self.lines_unknown,
             "units_expected": _text(self.units_expected), "units_short": _text(self.units_short),
             "units_over": _text(self.units_over),
         }
@@ -122,14 +123,21 @@ def figures(
 
 async def build(
     customer_code: str, *, start: datetime, end: datetime, site_id: str | None = None,
+    places: tuple[tuple[str | None, str], ...] | None = None,
     session_factory=async_session,
 ) -> FillRateReport:
     """The fill-rate report of one site (or every site) for the window [start, end).
+
+    `places` are the (company, warehouse) pairs a person's scope reads (`DataScope.site_places`);
+    given, only those rows count, so another company's history under the same warehouse code
+    never does (review of step M). Without them, `site_id` is read as one warehouse.
 
     (BRI, 21 Dec: milk 10 ordered 12 picked, bread 10 ordered 8 picked) -> fill 0.9, lines in
     full 0.5, units short 2, units over 2 ; (a line with no expected quantity) -> unknown,
     in neither figure, report incomplete ; (edited rules) -> DefinitionChanged
     """
+    if places is None:
+        places = ((None, site_id),) if site_id else ((None, None),)
     async with session_factory() as db:
         # Step 1: Fix one read-only snapshot for the check and the read, otherwise an edit
         # committed between them would pair the checked rules with rows settled under others.
@@ -139,13 +147,18 @@ async def build(
         # grouping below trusts its short flag.
         row, _settlement = await settle_reads.declared(db, customer_code, SETTLEMENT)
         check_definition(row.definition or {})
-        # Step 3: Read the lines grouped by the short flag in one query, so the short, in-full
-        # and unknown counts always add up.
-        where = [f"warehouse=={site_id}"] if site_id else []
-        out = await settle_reads.grouped(db, customer_code, SETTLEMENT, group_by=["is_short"],
-                                         start=start, end=end, where=where, limit=3)
-    groups = {_flag(row["dimensions"][0]): row for row in out.get("rows") or []}
-    short, full, unknown = groups.get(True, {}), groups.get(False, {}), groups.get(None, {})
+        # Step 3: Read each place's lines grouped by the short flag, all in this snapshot, so
+        # the short, in-full and unknown counts always add up.
+        totals: dict = {}
+        for company, warehouse in places:
+            where = [f"warehouse=={warehouse}"] if warehouse else []
+            where += [f"company=={company}"] if company else []
+            out = await settle_reads.grouped(db, customer_code, SETTLEMENT,
+                                             group_by=["is_short"], start=start, end=end,
+                                             where=where, limit=3)
+            for row in out.get("rows") or []:
+                _add(totals.setdefault(_flag(row["dimensions"][0]), {}), row)
+    short, full, unknown = totals.get(True, {}), totals.get(False, {}), totals.get(None, {})
     # Step 4: Judge only the lines with an expected quantity, because a missing one can be
     # neither short nor fulfilled in full; units short are summed over short lines only, so an
     # over-pick never cancels a shortage.
@@ -224,6 +237,14 @@ def _flag(value) -> bool | None:
     if value is None:
         return None
     return str(value).strip().lower() in ("1", "true", "t")
+
+
+def _add(into: dict, row: dict) -> None:
+    """Add one place's summed group into the total of its group."""
+    into["rows"] = int(into.get("rows") or 0) + int(row.get("rows") or 0)
+    for name in ("expected", "shortfall"):
+        if row.get(name) is not None:
+            into[name] = _dec(into.get(name)) + _dec(row.get(name))
 
 
 def _dec(value) -> Decimal:

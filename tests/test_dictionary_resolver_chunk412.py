@@ -105,7 +105,7 @@ async def published_metric():
     await dictionary.publish(KEY, 1, by=OWNER, now=NOW)
     await mappings.add_source("wms_412", kind="builder", adapter="report_builder:fill_rate",
                               description="the WMS pick confirmations", by=OWNER, now=NOW)
-    await mappings.add_source("vendor_412", kind="api", adapter="mock_api:fill_rate",
+    await mappings.add_source("vendor_412", kind="api", adapter="report_builder:fill_rate",
                               description="a read-only vendor API", by=OWNER, now=NOW)
     yield
     await _wipe()
@@ -187,3 +187,50 @@ async def test_a_published_mapping_never_changes_and_a_new_version_retires_it(pu
                                      .where(DictionaryMapping.customer_code == CC)
                                      .order_by(DictionaryMapping.version))).all()
     assert [tuple(row) for row in statuses] == [(1, "retired"), (2, "published")]
+
+
+# ---- Codex review of step M, 22 Dec 2026 ----
+
+async def test_review_a_mapping_serves_only_its_approved_metric_version(published_metric):
+    await _publish_mapping("wms_412", 1)
+    second = MetricDraft(**{**METRIC.__dict__, "counts": "a changed meaning"})
+    await dictionary.create_draft(second, by=OWNER, now=NOW)
+    await dictionary.approve(KEY, 2, by=OWNER, now=NOW)
+    await dictionary.publish(KEY, 2, by=OWNER, now=NOW)
+    with pytest.raises(resolver.Unsupported, match="no_coverage"):
+        await resolver.resolve(KEY, customer_code=CC, site="BRI", allowed_sites=("BRI",),
+                               start=DAY, end=DAY)
+    await _publish_mapping("wms_412", 1)  # re-mapped after a compatibility review
+    picked = await resolver.resolve(KEY, customer_code=CC, site="BRI", allowed_sites=("BRI",),
+                                    start=DAY, end=DAY)
+    assert (picked.metric.version, picked.mapping_version) == (2, 2)
+
+
+async def test_review_resolve_by_a_word_uses_the_version_that_owns_it(published_metric):
+    await _publish_mapping("wms_412", 1)
+    picked = await resolver.resolve("Fill-Rate 412", customer_code=CC, site="BRI",
+                                    allowed_sites=("BRI",), start=DAY, end=DAY)
+    assert (picked.metric.key, picked.metric.version) == (KEY, 1)
+
+
+async def test_review_coverage_and_precedence_are_applied_before_any_cutoff(published_metric):
+    for i in range(3, 106):
+        await mappings.add_source(f"far_412_{i}", kind="builder",
+                                  adapter="report_builder:fill_rate", description="elsewhere",
+                                  by=OWNER, now=NOW)
+        await _publish_mapping(f"far_412_{i}", i, sites=("LON",))
+    await _publish_mapping("wms_412", 200, sites=("BRI",))
+    picked = await resolver.resolve(KEY, customer_code=CC, site="BRI", allowed_sites=("BRI",),
+                                    start=DAY, end=DAY)
+    assert picked.source_key == "wms_412"
+    async with async_session() as db:
+        await db.execute(delete(DictionaryMapping).where(DictionaryMapping.customer_code == CC))
+        far = DictionarySource.source_key.like("far_412_%")
+        await db.execute(delete(DictionarySource).where(far))
+        await db.commit()
+
+
+async def test_review_a_source_without_a_working_adapter_is_refused(published_metric):
+    with pytest.raises(DictionaryError, match="adapter"):
+        await mappings.add_source("ghost_412", kind="api", adapter="mock_api:nothing",
+                                  description="no code", by=OWNER, now=NOW)

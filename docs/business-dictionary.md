@@ -99,9 +99,17 @@ Anything that cannot be served is a reason, never a number: `bad_window` (not wh
 The classifier is shown the published metric words (`AgentRequest.glossary`, filled by the Teams channel from `metrics.glossary()`), so a newly published metric is known by name; a dictionary that cannot be read gives an empty glossary, never a failed question.
 Until a Data Publisher publishes a metric and a mapping, the glossary is empty and `get_metric` answers `no_published_metric`, so nothing a person sees changes.
 
-Known limits, for the next chunks:
+## Review of step M (Codex, 22 Dec 2026)
 
-- The fill-rate builder filters by site (warehouse); it does not yet filter by company, so a data space with two enabled companies sharing a warehouse code is not yet kept apart. Today every data space has one enabled company.
-- The web chat endpoints do not fill the glossary yet; only the Teams channel does.
+- The tool reads only the scope's (company, warehouse) pairs (`DataScope.site_places`), so another company's history under the same warehouse code never counts, and a closed scope reads nothing.
+- Every refusal is an error result (`{"error": ...}`), so it never counts as a read or as evidence for a figure the model writes.
+- The site comes from the trusted context only (the selected site, or the person's one site); with All sites the tool says `all_sites_not_supported`, and a different site from the model is `site_mismatch`.
+- The resolver reads the words, the exact published version and its mappings in one read-only snapshot, with coverage and precedence in SQL before any limit; a mapping serves only the metric version it was approved for.
+- A source needs an adapter this build has, and a mapping is published only to an adapter that supplies the metric's figure.
+- "I can't do that yet" is given only when the question names no published metric word: a classifier vote alone no longer refuses a metric the dictionary serves.
+- Entities and typed relationships, and two more drafts bound to the fill-rate builder: `short_lines` ("short releases") and `units_short`.
+  The delivery-performance and handheld-offline metrics wait for the owner's parked KPI decisions.
+
+Known limit: the web chat endpoints do not fill the glossary yet; only the Teams channel does.
 
 Nothing in chunk 411 changes what anyone sees: no tool, page or answer reads the dictionary yet.

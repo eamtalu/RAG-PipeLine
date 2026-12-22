@@ -239,3 +239,17 @@ def test_an_allowed_action_command_names_its_own_tool():
     assert slash.command_tool(picker, "/brief") is None             # a report needs no model
     assert slash.command_tool(picker, "remind me at 5") is None     # not a command at all
     assert slash.command_tool(None, "/remind-me at 5") is None
+
+
+async def test_review_a_published_metric_is_answered_although_the_classifier_voted_unsupported(
+        monkeypatch):
+    """Review of Gate 2 step M: "I can't do that yet" only after the dictionary has no published
+    metric for it. The classifier votes the fill-rate question unsupported; the request's glossary
+    holds "fill rate", so the run goes to the answer model."""
+    nothing = {"analytics": 0.02, "logs": 0.03, "tasks": 0.04}
+    result, asked, row = await _ask(monkeypatch, _scores(capabilities=nothing, unsupported=0.95),
+                                    question="what was fill rate at Brighton today?",
+                                    glossary={"metrics": ("Fill rate", "fill rate")})
+    assert result.answer != replies.CANNOT_YET
+    assert asked[0] == SMALL and len(asked) > 1
+    assert row["outcome"] == "answered"

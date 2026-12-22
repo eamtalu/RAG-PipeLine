@@ -22,7 +22,6 @@ from zoneinfo import ZoneInfo
 from app.config.database import async_session
 from app.persistence.repositories.customer_repository import get_customer_timezone
 from app.services import source_adapters
-from app.services.business_dictionary import metrics as dictionary
 from app.services.business_dictionary import resolver
 from app.services.scoped_data import DataScope
 from app.services.teams.sites import list_sites
@@ -34,15 +33,14 @@ MAX_WINDOW_DAYS = 92
 METRIC_TOOLS = [{
     "name": GET_METRIC,
     "description": (
-        "A published business metric (for example fill rate) for one site over a window of whole "
-        "days, from the source the business dictionary chooses. Name the metric by its id or its "
-        "usual words; never compute it yourself. Returns the figure with its source, versions, "
-        "window and evidence, or `unsupported` with the reason."),
+        "A published business metric (for example fill rate) for the site the person has "
+        "selected, over a window of whole days, from the source the business dictionary chooses. "
+        "Name the metric by its id or its usual words; never compute it yourself. Returns the "
+        "figure with its source, versions, window and evidence, or an error with the reason."),
     "input_schema": {
         "type": "object",
         "properties": {
             "metric": {"type": "string", "description": "the metric's id or its usual words"},
-            "site": {"type": "string", "description": "site id; defaults to the selected site"},
             "start": {"type": "string", "description": "first day, YYYY-MM-DD"},
             "end": {"type": "string", "description": "last day, YYYY-MM-DD, inclusive"},
         },
@@ -62,9 +60,18 @@ async def run_metric_tool(scope: DataScope, args: Mapping[str, Any]) -> str:
         return json.dumps(await _serve(scope, args), default=str)
     except resolver.Unsupported as refused:
         detail = str(refused).split(": ", 1)[1] if ": " in str(refused) else ""
-        return json.dumps({"unsupported": refused.reason, "detail": detail})
+        return _refusal(refused.reason, detail)
     except source_adapters.AdapterUnavailable as down:
-        return json.dumps({"unsupported": "source_unavailable", "detail": str(down)})
+        return _refusal("source_unavailable", str(down))
+
+
+def _refusal(reason: str, detail: str) -> str:
+    """A refusal as an error result, so it never counts as a read or as evidence for a figure.
+
+    ("no_coverage", "...") -> '{"error": "metric not available: no_coverage", "unsupported": ...}'
+    """
+    return json.dumps({"error": f"metric not available: {reason}", "unsupported": reason,
+                       "detail": detail})
 
 
 async def _serve(scope: DataScope, args: Mapping[str, Any]) -> dict:
@@ -74,22 +81,31 @@ async def _serve(scope: DataScope, args: Mapping[str, Any]) -> dict:
     start, end = _days(args.get("start")), _days(args.get("end"))
     if start is None or end is None or end < start or (end - start).days >= MAX_WINDOW_DAYS:
         raise resolver.Unsupported("bad_window", f"whole days in order, at most {MAX_WINDOW_DAYS}")
-    # Step 2: Name the metric by id or words, and the site by the person's choice, defaulting to
-    # the one selected; the resolver refuses a site outside their scope.
-    metric = await dictionary.find_by_term(str(args.get("metric") or ""))
-    key = metric.key if metric else str(args.get("metric") or "")
+    # Step 2: Refuse a closed scope before anything is read, and take the site from the trusted
+    # context only: the selected site, or the person's one site. A model never narrows "All
+    # sites" to a site of its choosing (review of step M).
+    if scope.is_closed:
+        raise resolver.Unsupported("closed_scope", scope.closed_reason)
     allowed = await _allowed_sites(scope)
-    site = str(args.get("site") or scope.selected_site or (allowed[0] if len(allowed) == 1 else ""))
-    if not site:
-        raise resolver.Unsupported("no_site", "name the site; the person sees several")
-    picked = await resolver.resolve(key, customer_code=scope.customer_code, site=site,
+    site = scope.selected_site or (allowed[0] if len(allowed) == 1 else None)
+    if site is None:
+        raise resolver.Unsupported("all_sites_not_supported",
+                                   "this metric is served for one selected site")
+    if args.get("site") and str(args["site"]) != site:
+        raise resolver.Unsupported("site_mismatch", f"the selected site is {site}")
+    # Step 3: Resolve the metric by id or words and its source, in one snapshot.
+    picked = await resolver.resolve(str(args.get("metric") or ""),
+                                    customer_code=scope.customer_code, site=site,
                                     allowed_sites=allowed, start=start, end=end)
-    # Step 3: Run the chosen source over the window in the customer's time zone.
+    # Step 4: Run the chosen source over the window in the customer's time zone, reading only the
+    # scope's (company, warehouse) pairs.
     async with async_session() as db:
         tz = ZoneInfo(await get_customer_timezone(db, scope.customer_code))
     begin = datetime.combine(start, time.min, tzinfo=tz)
     finish = datetime.combine(end + timedelta(days=1), time.min, tzinfo=tz)
-    result = await source_adapters.run(picked.adapter, scope.customer_code, site, begin, finish)
+    places = tuple((p.company, p.warehouse) for p in scope.site_places)
+    result = await source_adapters.run(picked.adapter, scope.customer_code, site, places, begin,
+                                       finish)
     return {
         "metric": {"key": picked.metric.key, "name": picked.metric.name,
                    "version": picked.metric.version, "unit": picked.metric.unit},

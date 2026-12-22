@@ -21,9 +21,18 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Callable
 
+from sqlalchemy import func, or_, select
+
 from app.config.database import async_session
+from app.persistence.models.business_dictionary import (
+    DictionaryMapping,
+    DictionaryMetric,
+    DictionarySource,
+    DictionaryTerm,
+)
 from app.services.business_dictionary import mappings
-from app.services.business_dictionary.metrics import Metric, published
+from app.services.business_dictionary import metrics
+from app.services.business_dictionary.metrics import Metric
 
 
 class Unsupported(LookupError):
@@ -64,29 +73,72 @@ def choose(views: list[mappings.MappingView], *, site: str, start: date,
     return best[0]
 
 
-async def resolve(metric_key: str, *, customer_code: str, site: str,
+async def resolve(metric: str, *, customer_code: str, site: str,
                   allowed_sites: tuple[str, ...], start: date, end: date,
                   session_factory: Callable = async_session) -> Resolution:
-    """The published definition and source for a metric at a site the person may see.
+    """The published definition and source for a metric, named by id or words, at a site the
+    person may see.
 
     (fill_rate, tmp-live, BRI in scope, 21 Dec) -> Resolution(fill_rate v1, wms, mapping v1) ;
-    (LON not in scope) -> Unsupported not_in_scope
+    ("Fill-Rate") -> the published version that owns those words ; (LON not in scope) ->
+    Unsupported not_in_scope
     """
     # Step 1: Check the site first, so a site the person may not see never reaches a source.
     if site not in allowed_sites:
         raise Unsupported("not_in_scope", f"{site} is not one of the person's sites")
-    # Step 2: The served definition; a draft, retired or blocked one serves nothing.
-    metric = await published(metric_key, session_factory=session_factory)
-    if metric is None:
-        raise Unsupported("no_published_metric", metric_key)
-    # Step 3: Choose among the customer's published mappings by precedence.
-    views = await mappings.published_views(customer_code, metric_key,
-                                           session_factory=session_factory)
-    chosen = choose(views, site=site, start=start, end=end)
-    covering = sum(1 for v in views if _covers(v, site, start, end))
-    return Resolution(metric=metric, source_key=chosen.source_key, adapter=chosen.adapter,
+    async with session_factory() as db:
+        # Step 2: One read-only snapshot for the words, the version and the mappings, so a
+        # publication in between can never pair one version's words with another's mappings
+        # (review of step M).
+        await db.connection(execution_options={"isolation_level": "REPEATABLE READ",
+                                               "postgresql_readonly": True})
+        row = await _published_metric(db, metric)
+        if row is None:
+            raise Unsupported("no_published_metric", metric)
+        # Step 3: Keep the mappings approved for this very version that cover the site and the
+        # whole window, ordered by precedence in SQL, so no cutoff can drop the winner.
+        covering = _covering(customer_code, row.metric_key, row.version, site, start, end)
+        count = await db.scalar(select(func.count()).select_from(covering.subquery()))
+        best = (await db.execute(covering.order_by(DictionaryMapping.precedence,
+                                                   DictionaryMapping.source_key)
+                                 .limit(2))).all()
+    if not best:
+        raise Unsupported("no_coverage", f"no published mapping covers {site} {start}..{end}")
+    if len(best) == 2 and best[0][0].precedence == best[1][0].precedence:
+        raise Unsupported("ambiguous_precedence",
+                          f"{[m.source_key for m, _ in best]} share precedence "
+                          f"{best[0][0].precedence}")
+    chosen, adapter = best[0]
+    return Resolution(metric=metrics._metric(row), source_key=chosen.source_key, adapter=adapter,
                       mapping_version=chosen.version,
-                      rule=f"precedence {chosen.precedence} of {covering} covering mappings")
+                      rule=f"precedence {chosen.precedence} of {count} covering mappings")
+
+
+async def _published_metric(db, metric: str) -> DictionaryMetric | None:
+    """The published version named by its key, else by one of its words, in this snapshot."""
+    row = await db.scalar(select(DictionaryMetric).where(
+        DictionaryMetric.metric_key == metric, DictionaryMetric.status == metrics.PUBLISHED))
+    if row is not None:
+        return row
+    return await db.scalar(
+        select(DictionaryMetric)
+        .join(DictionaryTerm, (DictionaryTerm.metric_key == DictionaryMetric.metric_key)
+              & (DictionaryTerm.version == DictionaryMetric.version))
+        .where(DictionaryTerm.term == metrics.normalise(metric),
+               DictionaryMetric.status == metrics.PUBLISHED))
+
+
+def _covering(customer_code: str, metric_key: str, version: int, site: str, start: date,
+              end: date):
+    """The published mappings of this metric version covering the site and the whole window."""
+    m = DictionaryMapping
+    return (select(m, DictionarySource.adapter)
+            .join(DictionarySource, DictionarySource.source_key == m.source_key)
+            .where(m.customer_code == customer_code, m.metric_key == metric_key,
+                   m.metric_version == version, m.status == metrics.PUBLISHED,
+                   or_(m.sites.is_(None), m.sites.contains([site])),
+                   or_(m.covers_from.is_(None), m.covers_from <= start),
+                   or_(m.covers_to.is_(None), m.covers_to >= end)))
 
 
 def _covers(view: mappings.MappingView, site: str, start: date, end: date) -> bool:
