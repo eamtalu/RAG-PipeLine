@@ -95,7 +95,7 @@ async def test_the_tool_returns_the_figure_with_its_source_versions_window_and_e
     assert out["site"] == "BRI"
     assert out["source"] == {"key": "wms_413", "mapping_version": 1,
                              "rule": "precedence 1 of 1 covering mappings"}
-    assert out["evidence"]["units_short"] == "2" and out["evidence"]["pick_lines"] == 2
+    assert out["evidence"]["units_expected"] == "20" and out["evidence"]["pick_lines"] == 2
     assert out["is_complete"] is True
     assert out["window"]["from"] == str(DAY) and out["window"]["to"] == str(DAY)
 
@@ -257,8 +257,35 @@ async def test_review3_two_entries_for_one_warehouse_count_its_lines_once(served
     doubled = DataScope(CC, site_ids=("BRI",), selected_site="BRI", company="701",
                         places=(Place(None, "BRI"), Place("701", "BRI")))
     out = await _ask(doubled, metric=KEY, start=str(DAY), end=str(DAY))
-    assert out["evidence"]["pick_lines"] == 2 and out["evidence"]["short_lines"] == 1
+    assert out["evidence"]["pick_lines"] == 2 and out["evidence"]["lines_in_full"] == 1
 
 
 async def test_review3_the_glossary_holds_the_metric_ids_the_resolver_accepts(served):
     assert KEY in (await dictionary.glossary(customer_code=CC, sites=("BRI",)))["metrics"]
+
+
+# ---- Codex's fifth review of step M, 22 Dec 2026 ----
+
+async def test_review5_the_evidence_holds_no_other_metrics_figure(served):
+    out = await _ask(BRIGHTON, metric=KEY, start=str(DAY), end=str(DAY))
+    assert not {"units_short", "short_lines", "lines_in_full_rate"} & set(out["evidence"])
+    assert out["evidence"]["pick_lines"] == 2
+
+
+async def test_review5_an_unaccented_spelling_finds_the_accented_alias(served):
+    from app.services.business_dictionary.metrics import MetricDraft as Draft
+
+    await dictionary.create_draft(Draft(
+        key=KEY, name="Fill rate 413", counts="units picked of units expected", grain="pick line",
+        window="event time", missing_data="left out", unit="share", builder="fill_rate",
+        output="fill_rate", aliases=("fill rate 413", "taux de conformité 413")),
+        by=OWNER, now=NOW)
+    await dictionary.approve(KEY, 2, by=OWNER, now=NOW)
+    await dictionary.publish(KEY, 2, by=OWNER, now=NOW)
+    version = await mappings.create_draft(MappingDraft(metric_key=KEY, source_key="wms_413",
+                                                       customer_code=CC, precedence=1),
+                                          by=OWNER, now=NOW)
+    await mappings.approve(CC, KEY, "wms_413", version, by=OWNER, now=NOW)
+    await mappings.publish(CC, KEY, "wms_413", version, by=OWNER, now=NOW)
+    out = await _ask(BRIGHTON, metric="taux de conformite 413", start=str(DAY), end=str(DAY))
+    assert out["metric"]["key"] == KEY and out["value"] == pytest.approx(0.9)

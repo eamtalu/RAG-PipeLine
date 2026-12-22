@@ -101,9 +101,7 @@ async def route(
         intent,
         is_presentation_on=DRAWING_GROUP in runtime.profile.namespaces,
         command_tool=request.command_tool,
-        # only metric words skip "I can't do that yet": an entity word ("site") serves nothing
-        names_published_metric=names_a_published_word(
-            request.text, {"metrics": request.glossary.get("metrics", ())}),
+        names_published_metric=_names_metric(request),
     )
     if spec.outcome == ASK:
         _record_plan(trace, spec)
@@ -168,6 +166,13 @@ def _record_plan(
     }, sort_keys=True))
 
 
+def _names_metric(request: AgentRequest) -> bool:
+    """Whether the question names a published metric covered at the person's site; only metric
+    words count, an entity word ("site") serves nothing. Used on a fresh question and on both
+    resume paths of a clarification card (fifth review of Gate 2 step M)."""
+    return names_a_published_word(request.text, {"metrics": request.glossary.get("metrics", ())})
+
+
 async def _resumed(
     runtime: AgentRuntime, context: ExecutionContext, request: AgentRequest,
     run_settings: RunSettings, trace: RunTrace, subject_store: SubjectStore | None,
@@ -184,7 +189,8 @@ async def _resumed(
     if chosen_id == STANDALONE:
         spec = plan_run(intent_from(decision, STANDALONE),
                         is_presentation_on=DRAWING_GROUP in runtime.profile.namespaces,
-                        command_tool=decision.get("command_tool"))
+                        command_tool=decision.get("command_tool"),
+                        names_published_metric=_names_metric(request))
         return _planned(spec, None, runtime, context, request, run_settings, trace,
                         chosen_by=CLARIFICATION_ANSWER)
     # Step 1: Read the subject again under today's access, because the card was shown
@@ -201,6 +207,7 @@ async def _resumed(
         intent_from(decision, chosen_id),
         is_presentation_on=DRAWING_GROUP in runtime.profile.namespaces,
         command_tool=decision.get("command_tool"),
+        names_published_metric=_names_metric(request),
     )
     return _planned(spec, chosen, runtime, context, request, run_settings, trace,
                     chosen_by=CLARIFICATION_ANSWER)

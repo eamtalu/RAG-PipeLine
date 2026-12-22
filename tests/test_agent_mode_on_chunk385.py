@@ -260,3 +260,19 @@ async def test_review_a_published_metric_is_answered_although_the_classifier_vot
     data_tools = {getattr(t, "name", None) for call in answer.bound for t in call["tools"]}
     assert "get_metric" in data_tools
     assert not data_tools & {"aggregate_releases", "describe_releases", "list_transactions"}
+
+
+async def test_review5_a_refused_metric_never_reaches_the_person_as_a_percentage(monkeypatch):
+    """Codex's fifth review of Gate 2 step M: get_metric refuses, the model still writes "Fill
+    rate was 91.2%"; percentages skip the usual grounding, so the governed run shows the tool's
+    refusal instead of the figure."""
+    calls = [{"id": "m1", "name": "get_metric",
+              "args": {"metric": "fill rate", "start": "2026-12-21", "end": "2026-12-21"}}]
+    answer = CapturingModel(script=[AIMessage(content="", tool_calls=calls),
+                                    AIMessage(content="Fill rate was 91.2%.")],
+                            seen=[], messages=[], bound=[])
+    result, _asked, _row = await _ask(monkeypatch, _scores(), answer=answer,
+                                      question="what was fill rate at Brighton yesterday?",
+                                      glossary={"metrics": ("fill rate",)})
+    assert "91.2" not in result.answer
+    assert result.answer.startswith("That figure is not available")

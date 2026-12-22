@@ -135,6 +135,13 @@ Until a Data Publisher publishes a metric and a mapping, the glossary is empty a
 - Words are matched with accents removed and case folded on both the question and the glossary entry ("taux de conformité").
 - The ER diagram marks the unique adapter column.
 
+## Fifth review of step M (Codex, 22 Dec 2026)
+
+- In a metric run, a figure is shown only when a `get_metric` call succeeded; otherwise the person is shown the tool's refusal in plain words ("That figure is not available: no published source covers that site and period."), because percentages skip the ordinary grounding check (`app/agent/runtime/governed.py`).
+- Both resume paths of a clarification card (the new-question button and a subject button) plan the metrics tool alone for a question naming a covered metric.
+- The tool's evidence holds the supporting counts only; another metric's figure (units short, short lines) needs its own resolution.
+- One word-matching rule everywhere: `metrics.normalise` and the routing's `_plain` remove accents and fold case the same way, and a test keeps them equal.
+
 The migrations of step M were changed in place while no server had run them; an upgrade from the last deployed revision (`e5a7c9b1d3f6`) to the head runs both cleanly.
 
 Known limit: the web chat endpoints do not fill the glossary yet; only the Teams channel does.

@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo
 from app.config.database import async_session, reader_session_factory
 from app.persistence.repositories.customer_repository import get_customer_timezone
 from app.services import scoped_data, source_adapters
+from app.services.report_builders import BUILDERS
 from app.services.business_dictionary import resolver
 from app.services.scoped_data import DataScope
 from app.services.teams.sites import list_sites
@@ -130,7 +131,11 @@ async def _serve(scope: DataScope, args: Mapping[str, Any]) -> dict:
         "source": {"key": picked.source_key, "mapping_version": picked.mapping_version,
                    "rule": picked.rule},
         "is_complete": result.is_complete,
-        "evidence": result.record,
+        # the supporting counts only: another metric's figure needs its own resolution (fifth
+        # review of step M), so the builder's other outputs are left out
+        "evidence": {k: v for k, v in result.record.items()
+                     if k not in BUILDERS.get(picked.metric.builder, ())
+                     or k == picked.metric.output},
     }
 
 

@@ -74,3 +74,26 @@ def test_review4_accented_words_match_on_both_sides():
     glossary = {"metrics": ("taux de conformité",)}
     assert names_a_published_word("Quel est le taux de conformité à Brighton ?", glossary)
     assert names_a_published_word("quel est le TAUX DE CONFORMITE", glossary)
+
+
+# ---- Codex's fifth review of step M, 22 Dec 2026 ----
+
+def test_review5_a_governed_answer_without_a_successful_metric_shows_the_refusal():
+    from app.agent.runtime.governed import governed_answer
+
+    refused = [{"tool": "get_metric", "result": '{"error": "metric not available: no_coverage",'
+                ' "unsupported": "no_coverage", "detail": "no published mapping covers BRI"}'}]
+    answer, is_withheld = governed_answer("Fill rate was 91.2%.", refused)
+    assert is_withheld and "91.2" not in answer
+    assert answer.startswith("That figure is not available")
+    served = [{"tool": "get_metric", "result": '{"value": 0.912, "metric": {"key": "fill_rate"}}'}]
+    assert governed_answer("Fill rate was 91.2%.", served) == ("Fill rate was 91.2%.", False)
+    assert governed_answer("I could not find it.", refused) == ("I could not find it.", False)
+
+
+def test_review5_the_two_normalisations_agree():
+    from app.agent.intent.glossary import _plain
+    from app.services.business_dictionary.metrics import normalise
+
+    for words in ("Taux de Conformité", "fill-rate", "kpi_042", "  Units   short "):
+        assert normalise(words) == _plain(words)

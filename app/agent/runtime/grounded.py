@@ -33,6 +33,7 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMe
 from langgraph.errors import GraphRecursionError
 
 from app.agent.orchestration.run_plan import METRICS_TOOL
+from app.agent.runtime.governed import governed_answer
 from app.agent.contracts import (AgentRequest, AgentResult, ExecutionContext, ModelSettings,
                                  ToolCall)
 from app.agent.presentation import presentation_for
@@ -521,6 +522,14 @@ class GroundedAgent:
                                self.customer_code, withheld_figures, answer[:200])
                 answer = ("I could not verify these figures against the data, so I am not giving them: "
                           + ", ".join(withheld_figures) + ". Ask again more narrowly, or ask me to show the rows.")
+                stop_reason = "withheld"
+        # A governed figure needs a successful metrics-tool result; otherwise the person is shown
+        # the tool's refusal (fifth review of Gate 2 step M).
+        plan = request.tool_plan
+        if plan is not None and plan.command_tool == METRICS_TOOL and stop_reason != "withheld":
+            answer, is_withheld = governed_answer(answer, calls)
+            if is_withheld:
+                trace.record_event("governed_withheld", answer)
                 stop_reason = "withheld"
         blocks: list[dict] = []
         if draft["problem"] != "fabricated":

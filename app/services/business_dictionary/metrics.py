@@ -22,6 +22,7 @@ retires version 1.
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Callable
@@ -90,12 +91,16 @@ class Metric:
 
 
 def normalise(words: str) -> str:
-    """Words as the dictionary matches them: lower case, hyphens as spaces, single spaces.
+    """Words as the dictionary matches them, the same rule as the Ask routing's
+    (`app/agent/intent/glossary._plain`): accents removed, case folded, hyphens and underscores
+    as spaces, single spaces (fifth review of step M).
 
-    >>> normalise("  Fill-Rate "), normalise("units   short")
-    ('fill rate', 'units short')
+    >>> normalise("  Fill-Rate "), normalise("Taux de Conformité"), normalise("kpi_042")
+    ('fill rate', 'taux de conformite', 'kpi 042')
     """
-    return re.sub(r"\s+", " ", words.replace("-", " ").replace("_", " ")).strip().lower()
+    without_accents = "".join(c for c in unicodedata.normalize("NFKD", words)
+                              if not unicodedata.combining(c))
+    return re.sub(r"\s+", " ", re.sub(r"[-_]", " ", without_accents)).strip().casefold()
 
 
 async def create_draft(draft: MetricDraft, *, by: str, now: datetime,

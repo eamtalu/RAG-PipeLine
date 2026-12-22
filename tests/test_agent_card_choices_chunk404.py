@@ -81,3 +81,23 @@ async def test_pressing_a_new_question_answers_it_on_its_own(monkeypatch):
     assert result.answer == "No van ran." and row["outcome"] == "answered"
     assert "route=BRI14" not in "\n".join(str(m.content) for m in answer.messages)
     assert not [e for e in result.trace.events if e["kind"] == "context"]
+
+
+async def test_review5_a_resumed_question_naming_a_covered_metric_keeps_the_metric_only_plan(
+        monkeypatch):
+    """Codex's fifth review of Gate 2 step M: a button press rebuilt the plan without the
+    published-metric check, so the legacy release tools came back. Both resume paths now plan
+    the metrics tool alone for a question naming a covered metric."""
+    import json
+
+    for chosen in ("standalone", "s1"):
+        answer = _answer("Done.")
+        result, _asked, _row = await _ask(
+            monkeypatch, answer=answer, choices=MemoryChoices(),
+            subjects=_store(_subject(1, **ROUTE)),
+            resumed_choice={"subject_id": chosen, "decision": DECISION},
+            question="how many short releases yesterday?",
+            glossary={"metrics": ("short releases",)})
+        plan = next(json.loads(e["detail"]) for e in result.trace.events if e["kind"] == "plan")
+        assert plan["command_tool"] == "get_metric", chosen
+        assert "aggregate_releases" not in plan["tools_shown"], chosen
