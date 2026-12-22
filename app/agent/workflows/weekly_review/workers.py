@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Mapping, Protocol, Sequence
 
@@ -64,13 +65,17 @@ async def stock_section(week: Week, reader: GovernedReader) -> StepResult:
     facts = []
     notes = {"undefined": [], "uncovered": [], "unreadable": [], "incomplete": [],
              "unassessable": []}
+    # the step's one retry, shared by all its reads (C5, C7), so a week of timeouts costs one
+    # extra read, never one per metric (fourth review of step J part 2)
+    retries_left = STEP_RETRIES
     for number, metric in enumerate(week.stock_metrics, start=1):
         # Step 1: Read through the governed path only, so the executor's scope check and the
         # published definition apply to every figure of the brief.
         result = await reader.read(week, metric)
         # C5: a read that timed out or could not reach its source is tried once more, here, so
         # a good figure already read is never thrown away by retrying the whole section
-        if _is_retryable(result):
+        if _is_retryable(result) and retries_left > 0:
+            retries_left -= 1
             result = await reader.read(week, metric)
         if "error" in result:
             _sort_refusal(metric, result, notes)
@@ -86,12 +91,26 @@ async def stock_section(week: Week, reader: GovernedReader) -> StepResult:
         if (fact.metric != metric or evidence.fact_problem(fact, result)
                 or fact.site != week.site
                 or (window.get("from"), window.get("to")) != (week.start, week.end)):
-            notes["unreadable"].append(metric)
+            notes["unreadable"].append(f"{metric} could not be read: the result did not match "
+                                       "what was asked")
             continue
         if not fact.is_complete:
             notes["incomplete"].append(metric)
         facts.append(fact)
-    return _section(facts, notes)
+    return replace(_section(facts, notes), retries_used=STEP_RETRIES - retries_left)
+
+
+#: how many reads of one Stock step may be tried a second time, in all
+STEP_RETRIES = 1
+#: why a source failed, in safe fixed words; a raw message could carry a host or a token
+READ_FAILURES = {
+    "timed_out": "the source did not respond in time",
+    "upstream_failed": "the source could not be reached",
+    "contract_broken": "the source sent data that failed its checks",
+    "partial": "the source's answer was cut short",
+    "stale": "the source's data is too old",
+    "no_history": "the source has no history for this period",
+}
 
 
 def _is_unassessable(result: Mapping[str, Any]) -> bool:
@@ -126,7 +145,10 @@ def _sort_refusal(metric: str, result: Mapping[str, Any], notes: dict) -> None:
     elif reason == "no_coverage":
         notes["uncovered"].append(metric)
     else:
-        notes["unreadable"].append(metric)
+        # the stable reason in fixed words, never the refusal's own detail text
+        kind = str(result.get("detail") or "").split(":", 1)[0]
+        words = READ_FAILURES.get(kind, "it could not be read")
+        notes["unreadable"].append(f"{metric} could not be read: {words}")
 
 
 def _section(facts: list, notes: dict) -> StepResult:
@@ -134,7 +156,7 @@ def _section(facts: list, notes: dict) -> StepResult:
     kept apart (review of step J part 2)."""
     reason = "; ".join([f"{m} is not defined yet" for m in notes["undefined"]]
                        + [f"{m} has no source for this period" for m in notes["uncovered"]]
-                       + [f"{m} could not be read" for m in notes["unreadable"]]
+                       + list(notes["unreadable"])
                        + [f"{m} is incomplete: some lines had no expected quantity"
                           for m in notes["incomplete"]]
                        + [f"{m}: no lines could be assessed (none had an expected quantity)"
@@ -202,7 +224,8 @@ def _section_lines(name: str, section: StepResult | None, missing) -> str:
     if section.status == "not_defined":
         return f"{title}: {section.reason}"
     if section.status == "failed":
-        return f"{title}: could not be checked: {section.reason}"
+        # C5: a section with no figure reads "not available this week", with its safe reason
+        return f"{title}: not available this week: {section.reason}"
     if section.status == "empty":
         return f"{title}: nothing to count this week" + (
             f" ({section.reason})" if section.reason else "")

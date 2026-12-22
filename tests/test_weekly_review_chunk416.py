@@ -462,3 +462,38 @@ def test_r3_a_fact_names_the_adapter_and_version_that_read_it():
     assert Fact.from_record(json.loads(json.dumps(fact.to_record()))) == fact
     other = fact.__class__(**{**fact.__dict__, "adapter_version": "fill_rate.2"})
     assert evidence.fact_problem(other, result)
+
+
+# ---- Codex's fourth review of step J part 2, 22 Dec 2026 ----
+
+async def test_r4_the_stock_step_has_one_retry_in_all():
+    reads = {"short_lines": 0, "units_short": 0}
+
+    class TwoDown:
+        async def read(self, week, metric):
+            if metric in reads:
+                reads[metric] += 1
+                return _figure(unsupported="source_unavailable", detail="timed_out: slow")
+            return _figure()
+
+    week = Week(customer_code=CC, site="BRI", start=str(DAY), end=str(DAY),
+                stock_metrics=("fill_rate", "short_lines", "units_short"))
+    section = await workers.stock_section(week, TwoDown())
+    assert sum(reads.values()) == 3 and section.retries_used == 1
+    assert section.status == "ok" and section.has_failures
+
+
+@pytest.mark.parametrize("detail, words", [
+    ("timed_out: wms slow", "the source did not respond in time"),
+    ("upstream_failed: ConnectionError", "the source could not be reached"),
+    ("contract_broken: bad field", "the source sent data that failed its checks"),
+])
+async def test_r4_the_brief_says_why_a_read_failed_without_raw_detail(detail, words):
+    week = Week(customer_code=CC, site="BRI", start=str(DAY), end=str(DAY),
+                stock_metrics=("fill_rate",))
+    answer = _figure(unsupported="source_unavailable", detail=detail)
+    section = await workers.stock_section(week, SpyReader({"fill_rate": answer}))
+    brief = await workers.review(Handoff(StepResult, (section,), ("stock",), ()),
+                                 workers.NoRelations())
+    assert f"Stock: not available this week: fill_rate could not be read: {words}" in brief.text
+    assert "wms slow" not in brief.text and "bad field" not in brief.text

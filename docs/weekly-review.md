@@ -64,3 +64,8 @@ Handhelds: not defined yet: handheld offline intervals are parked until their de
 
 - A mixed failure (fill rate 90%, short lines timing out) retries the failed read once in the worker: if it works, both figures stand and the run is `done`; if not, the 90% stands, the failure is named, and the run is `partial`.
 - A fact records the connector and its version that read it, validated against the governed result and kept when stored.
+
+## Fourth review of step J part 2 (Codex, 22 Dec 2026)
+
+- The Stock step has one retry in all (C5, C7), shared by its reads and recorded (`retries_used`): fill rate read, short lines and units short both timing out cost three reads, not four.
+- A failed read says why in fixed words ("the source did not respond in time", "the source could not be reached", "the source sent data that failed its checks"), never the source's own message; a Stock section with no figure reads "Stock: not available this week: ...", as C5 says.
