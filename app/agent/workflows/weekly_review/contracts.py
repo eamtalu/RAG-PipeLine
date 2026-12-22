@@ -107,8 +107,6 @@ class StepResult:
     facts: tuple[Fact, ...] = ()
     #: a section that kept some figures while another of its reads could not be checked
     has_failures: bool = False
-    #: the reads tried a second time; the step has one retry in all (C5, C7)
-    retries_used: int = 0
 
     def __post_init__(self) -> None:
         if self.status not in STATUSES:
@@ -123,14 +121,13 @@ class StepResult:
     def to_record(self) -> dict:
         return {"worker": self.worker, "status": self.status, "reason": self.reason,
                 "facts": [fact.to_record() for fact in self.facts],
-                "has_failures": self.has_failures, "retries_used": self.retries_used}
+                "has_failures": self.has_failures}
 
     @classmethod
     def from_record(cls, data: dict) -> "StepResult":
         return cls(worker=data["worker"], status=data["status"], reason=data["reason"],
                    facts=tuple(Fact.from_record(f) for f in data.get("facts") or ()),
-                   has_failures=bool(data.get("has_failures")),
-                   retries_used=int(data.get("retries_used") or 0))
+                   has_failures=bool(data.get("has_failures")))
 
 
 @dataclass(frozen=True)

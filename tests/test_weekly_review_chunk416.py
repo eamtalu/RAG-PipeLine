@@ -10,6 +10,7 @@ without mechanism evidence; the brief is written by code from validated facts, s
 states a figure a fact does not hold.
 """
 
+import asyncio
 import json
 
 import pytest
@@ -466,20 +467,20 @@ def test_r3_a_fact_names_the_adapter_and_version_that_read_it():
 
 # ---- Codex's fourth review of step J part 2, 22 Dec 2026 ----
 
-async def test_r4_the_stock_step_has_one_retry_in_all():
-    reads = {"short_lines": 0, "units_short": 0}
+async def test_r4_a_last_attempt_reads_each_metric_once_and_names_the_failures():
+    reads = []
 
     class TwoDown:
         async def read(self, week, metric):
-            if metric in reads:
-                reads[metric] += 1
+            reads.append(metric)
+            if metric in ("short_lines", "units_short"):
                 return _figure(unsupported="source_unavailable", detail="timed_out: slow")
             return _figure()
 
     week = Week(customer_code=CC, site="BRI", start=str(DAY), end=str(DAY),
                 stock_metrics=("fill_rate", "short_lines", "units_short"))
-    section = await workers.stock_section(week, TwoDown())
-    assert sum(reads.values()) == 3 and section.retries_used == 1
+    section = await workers.stock_section(week, TwoDown(), is_last_attempt=True)
+    assert reads == ["fill_rate", "short_lines", "units_short"]
     assert section.status == "ok" and section.has_failures
 
 
@@ -497,3 +498,56 @@ async def test_r4_the_brief_says_why_a_read_failed_without_raw_detail(detail, wo
                                  workers.NoRelations())
     assert f"Stock: not available this week: fill_rate could not be read: {words}" in brief.text
     assert "wms slow" not in brief.text and "bad field" not in brief.text
+
+
+# ---- Codex's fifth review of step J part 2, 22 Dec 2026 ----
+
+def _sequence_reader(reads, down=("short_lines", "units_short"), dies_on=None):
+    class Reader:
+        async def read(self, week, metric):
+            reads.append(metric)
+            if dies_on is not None and len(reads) == dies_on:
+                raise asyncio.CancelledError()          # the process stops mid-read
+            if metric in down:
+                return _figure(unsupported="source_unavailable", detail="timed_out: slow")
+            return _figure()
+
+    return Reader()
+
+
+WEEK3 = Week(customer_code=CC, site="BRI", start=str(DAY), end=str(DAY),
+             stock_metrics=("fill_rate", "short_lines", "units_short"))
+
+
+async def _allowed(_run):
+    return True
+
+
+async def test_r5_the_step_retry_is_the_orchestrators_stored_one():
+    reads = []
+    runner = WeeklyReviewRunner(reader_for=lambda _w: _sequence_reader(reads),
+                                proposer=workers.NoRelations())
+    result = await Orchestrator(AGENTS, runner, InMemoryWorkflowStore(),
+                                may_resume=_allowed).start(WEEKLY_REVIEW, WEEK3, customer_code=CC)
+    # one retry of the whole step, counted and stored by the orchestrator
+    assert reads == ["fill_rate", "short_lines", "units_short"] * 2
+    assert result.outcomes["stock"].attempts == 2 and result.status == "partial"
+    assert result.outcomes["stock"].output.facts[0].value == pytest.approx(0.9)
+
+
+async def test_r5_a_crash_during_the_retry_gives_no_fresh_budget_on_resume():
+    from datetime import datetime, timedelta, timezone
+
+    reads, store = [], InMemoryWorkflowStore()
+    start = datetime(2026, 12, 28, 7, 0, tzinfo=timezone.utc)
+    runner = WeeklyReviewRunner(reader_for=lambda _w: _sequence_reader(reads, dies_on=5),
+                                proposer=workers.NoRelations())
+    first = Orchestrator(AGENTS, runner, store, may_resume=_allowed, clock=lambda: start)
+    with pytest.raises(asyncio.CancelledError):
+        await first.start(WEEKLY_REVIEW, WEEK3, customer_code=CC, run_id="run-r5")
+    assert len(reads) == 5                               # attempt 2 died on its second read
+    later = Orchestrator(AGENTS, runner, store, may_resume=_allowed,
+                         clock=lambda: start + timedelta(hours=1))
+    resumed = await later.resume(WEEKLY_REVIEW, customer_code=CC, run_id="run-r5")
+    assert len(reads) == 5                               # Stock is not run a third time
+    assert [m.step for m in resumed.missing] == ["stock"] and resumed.status == "partial"

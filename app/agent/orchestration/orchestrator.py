@@ -71,8 +71,11 @@ CLAIM_LEASE = timedelta(minutes=10)
 class StepRunner(Protocol):
     """Runs one declared agent on what it is given and returns its typed result."""
 
-    async def run(self, agent: AgentSpec, given: Any, *, customer_code: str, run_id: str) -> Any:
-        """The agent's result. (stock worker, Week 21 Dec) -> Section ; a failure raises"""
+    async def run(self, agent: AgentSpec, given: Any, *, customer_code: str, run_id: str,
+                  is_last_attempt: bool = True) -> Any:
+        """The agent's result. (stock worker, Week 21 Dec) -> Section ; a failure raises.
+        `is_last_attempt` says no retry follows, from the stored attempt count, so a step can
+        keep what it read instead of failing (weekly review, review of step J part 2)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -324,8 +327,9 @@ class Orchestrator:
             record = replace(record, attempts=attempt)
             await self._save(record, token)
             try:
-                output = await self._runner.run(agent, given, customer_code=run.customer_code,
-                                                run_id=run.run_id)
+                output = await self._runner.run(
+                    agent, given, customer_code=run.customer_code, run_id=run.run_id,
+                    is_last_attempt=attempt >= self._attempt_limit)
             except TimeoutError:
                 failure = "timeout"
                 continue

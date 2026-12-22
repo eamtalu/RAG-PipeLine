@@ -18,7 +18,7 @@ The code is in `app/agent/workflows/weekly_review/`, with the governed reader in
 - Stock reads each saved metric for the week being run through `ScopedMetricReader`: the reader refuses a scope of another tenant or site than that week's, then runs the executor's scope check (`metric_tools.authorize`), the governed metrics tool and the executor's check of its declared definition.
   A fact is kept only when it is the saved metric, matches its evidence and is the week asked for (`evidence.fact_problem`).
 - Stock keeps the reasons apart: a metric with no published definition is "not defined yet"; one with no covering mapping "has no source for this period"; one whose lines all lacked an expected quantity says "no lines could be assessed", never a zero; one with some such lines is "incomplete".
-- A read whose source timed out or could not be reached is tried once more by the worker (C5), so a good figure already read is never thrown away; if it fails again, the figures read stand, the failure is named in the section, and the section's `has_failures` makes the run `partial`.
+- A read whose source timed out or could not be reached is the Stock step's one retry (C5, C7), counted and stored by the orchestrator, so a restart never gives a fresh budget: before its last attempt the step asks to be tried again, and the orchestrator runs it once more; on the last attempt (`is_last_attempt`) the figures read stand, the failure is named in the section, and the section's `has_failures` makes the run `partial`.
 - Deliveries and Handhelds have no published definition yet (owner, parked 22 Dec 2026): they say "not defined yet" and read nothing.
 
 ## Review and the C6 validator
@@ -67,5 +67,11 @@ Handhelds: not defined yet: handheld offline intervals are parked until their de
 
 ## Fourth review of step J part 2 (Codex, 22 Dec 2026)
 
-- The Stock step has one retry in all (C5, C7), shared by its reads and recorded (`retries_used`): fill rate read, short lines and units short both timing out cost three reads, not four.
+- The Stock step has one retry in all (C5, C7); the fifth review moved it to the orchestrator's stored attempt count (below).
 - A failed read says why in fixed words ("the source did not respond in time", "the source could not be reached", "the source sent data that failed its checks"), never the source's own message; a Stock section with no figure reads "Stock: not available this week: ...", as C5 says.
+
+## Fifth review of step J part 2 (Codex, 22 Dec 2026)
+
+- The Stock step's retry is the orchestrator's: it stores each attempt before running it and tells the step whether it is the last (`StepRunner.run(..., is_last_attempt=...)`), so a process that stops during the retry gives no fresh budget on resume.
+  Example: fill rate read, short lines and units short timing out: the first attempt reads all three and asks for the retry; the second reads all three again and, being the last, keeps the 90% and names the two failures; six reads, two stored attempts, run `partial`.
+  If the process stops during the second attempt, the resumed run does not run Stock a third time: the section is named "not available this week".

@@ -12,7 +12,6 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Mapping, Protocol, Sequence
 
@@ -54,29 +53,25 @@ class NoRelations:
         return ()
 
 
-async def stock_section(week: Week, reader: GovernedReader) -> StepResult:
+async def stock_section(week: Week, reader: GovernedReader, *,
+                        is_last_attempt: bool = True) -> StepResult:
     """The Stock section: one checked fact per saved metric that could be read.
 
     (fill rate published, 0.9 at BRI) -> ok with one fact ; (not published) -> not_defined ;
     (no source for the period, or only lines with no expected quantity) -> failed ; (nothing
-    to count) -> empty ; (a read timed out twice beside a good figure) -> ok, the figure kept,
-    the failure named, and the run partial
+    to count) -> empty ; (a read timed out, a retry still to come) -> raises, so the
+    orchestrator retries the step from its stored attempt count ; (timed out on the last
+    attempt beside a good figure) -> ok, the figure kept, the failure named, the run partial
     """
     facts = []
     notes = {"undefined": [], "uncovered": [], "unreadable": [], "incomplete": [],
              "unassessable": []}
-    # the step's one retry, shared by all its reads (C5, C7), so a week of timeouts costs one
-    # extra read, never one per metric (fourth review of step J part 2)
-    retries_left = STEP_RETRIES
+    is_retry_wanted = False
     for number, metric in enumerate(week.stock_metrics, start=1):
         # Step 1: Read through the governed path only, so the executor's scope check and the
         # published definition apply to every figure of the brief.
         result = await reader.read(week, metric)
-        # C5: a read that timed out or could not reach its source is tried once more, here, so
-        # a good figure already read is never thrown away by retrying the whole section
-        if _is_retryable(result) and retries_left > 0:
-            retries_left -= 1
-            result = await reader.read(week, metric)
+        is_retry_wanted = is_retry_wanted or _is_retryable(result)
         if "error" in result:
             _sort_refusal(metric, result, notes)
             continue
@@ -97,11 +92,13 @@ async def stock_section(week: Week, reader: GovernedReader) -> StepResult:
         if not fact.is_complete:
             notes["incomplete"].append(metric)
         facts.append(fact)
-    return replace(_section(facts, notes), retries_used=STEP_RETRIES - retries_left)
+    # Step 3: A source that timed out or could not be reached is the step's one retry (C5,
+    # C7), counted and stored by the orchestrator, so a restart never gives a fresh budget;
+    # on the last attempt the figures read stand and the failure is named.
+    if is_retry_wanted and not is_last_attempt:
+        raise TimeoutError("a Stock source did not answer; the step is tried once more")
+    return _section(facts, notes)
 
-
-#: how many reads of one Stock step may be tried a second time, in all
-STEP_RETRIES = 1
 #: why a source failed, in safe fixed words; a raw message could carry a host or a token
 READ_FAILURES = {
     "timed_out": "the source did not respond in time",
