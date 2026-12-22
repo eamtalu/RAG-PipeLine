@@ -121,7 +121,8 @@ class DictionarySource(Base):
     source_key: Mapped[str] = mapped_column(String(64), primary_key=True)
     # builder | database | api
     kind: Mapped[str] = mapped_column(String(16), nullable=False)
-    adapter: Mapped[str] = mapped_column(String(128), nullable=False)
+    # one source per adapter: two source records on one adapter would be one read, two labels
+    adapter: Mapped[str] = mapped_column(String(128), nullable=False, unique=True)
     description: Mapped[str] = mapped_column(Text, nullable=False)
     created_by: Mapped[str] = mapped_column(String(128), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

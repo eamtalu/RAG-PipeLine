@@ -106,3 +106,26 @@ async def test_review2_a_metric_relationship_is_served_only_while_its_version_is
     assert [r.object_key for r in await entities.relations_of("metric", KEY)] == ["pick_line_ent2"]
     await dictionary.block(KEY, 1, reason="rules changed", by=OWNER, now=NOW)
     assert await entities.relations_of("metric", KEY) == []
+
+
+
+async def test_review3_a_metric_blocked_while_relating_is_refused(publisher, monkeypatch):
+    await entities.add_entity("pick_line_ent3", kind="pick_line", name="Pick line ent3",
+                              by=OWNER, now=NOW)
+    real = entities._require_publisher
+
+    async def block_first(db, by):
+        await dictionary.block(KEY, 1, reason="changed meanwhile", by=OWNER, now=NOW)
+        await real(db, by)
+
+    monkeypatch.setattr(entities, "_require_publisher", block_first)
+    with pytest.raises(DictionaryError, match="published"):
+        await entities.relate("metric", KEY, "counts", "entity", "pick_line_ent3", by=OWNER,
+                              now=NOW)
+    monkeypatch.setattr(entities, "_require_publisher", real)
+    async with async_session() as db:
+        from sqlalchemy import select
+
+        edges = (await db.execute(select(DictionaryRelationship).where(
+            DictionaryRelationship.object_key == "pick_line_ent3"))).all()
+    assert edges == []

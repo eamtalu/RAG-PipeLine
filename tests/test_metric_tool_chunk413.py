@@ -213,8 +213,11 @@ async def test_review2_a_scope_without_operations_reads_no_pick_rows(served):
     """The metric runs through the scoped reader: a scope whose categories exclude operations
     gets no operational row, so no figure."""
     no_operations = DataScope(CC, site_ids=("BRI",), selected_site="BRI", categories=())
-    out = await _ask(no_operations, metric=KEY, start=str(DAY), end=str(DAY))
-    assert out.get("value") is None
+    raw = await metric_tools.run_metric_tool(no_operations, {"metric": KEY, "start": str(DAY),
+                                                             "end": str(DAY)})
+    # a denied category is refused before any read, as an error: never a grounded zero
+    assert raw.lstrip().startswith('{"error"')
+    assert json.loads(raw)["unsupported"] == "category_closed"
 
 
 async def test_review2_all_sites_is_refused_even_when_one_site_is_active(served):
@@ -231,3 +234,31 @@ async def test_review2_the_glossary_holds_only_metrics_mapped_for_the_persons_si
     assert "Fill rate 413" in covered["metrics"]
     assert await dictionary.glossary(customer_code="nobody-413", sites=("BRI",)) == {}
     assert await dictionary.glossary(customer_code=CC, sites=()) == {}  # All sites: none
+
+
+
+# ---- Codex's third review of step M, 22 Dec 2026 ----
+
+async def test_review3_two_entries_for_one_warehouse_count_its_lines_once(served):
+    from app.persistence.models.analytics_fact import AnalyticsFact
+    from app.services.scoped_data.scope import Place
+    from sqlalchemy import update
+
+    from app.persistence.models.analytics_settlement import AnalyticsSettledRow, AnalyticsSettlement
+
+    async with async_session() as db:
+        await db.execute(update(AnalyticsFact).where(AnalyticsFact.customer_code == CC)
+                         .values(company="701"))
+        await db.execute(delete(AnalyticsSettledRow).where(AnalyticsSettledRow.customer_code == CC))
+        await db.execute(delete(AnalyticsSettlement).where(AnalyticsSettlement.customer_code == CC))
+        await db.commit()
+        await api.create_settlement(body=SETTLEMENT, backfill=True, customer=CC, db=db)
+    # "any company / BRI" and "701 / BRI" both resolve to 701 / BRI for a 701 person
+    doubled = DataScope(CC, site_ids=("BRI",), selected_site="BRI", company="701",
+                        places=(Place(None, "BRI"), Place("701", "BRI")))
+    out = await _ask(doubled, metric=KEY, start=str(DAY), end=str(DAY))
+    assert out["evidence"]["pick_lines"] == 2 and out["evidence"]["short_lines"] == 1
+
+
+async def test_review3_the_glossary_holds_the_metric_ids_the_resolver_accepts(served):
+    assert KEY in (await dictionary.glossary(customer_code=CC, sites=("BRI",)))["metrics"]

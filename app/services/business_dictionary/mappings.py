@@ -87,6 +87,12 @@ async def add_source(source_key: str, *, kind: str, adapter: str, description: s
     if kind not in source_adapters.ADAPTER_KINDS.get(adapter, ()):
         raise DictionaryError(f"adapter {adapter!r} cannot back a source of kind {kind!r}")
     async with session_factory() as db:
+        # one source per adapter, so the source a mapping names is the read that runs, never a
+        # second label on the same read (third review of step M)
+        owner = await db.scalar(select(DictionarySource.source_key).where(
+            DictionarySource.adapter == adapter, DictionarySource.source_key != source_key))
+        if owner is not None:
+            raise DictionaryError(f"adapter {adapter!r} already backs source {owner!r}")
         if await db.get(DictionarySource, source_key) is None:
             db.add(DictionarySource(source_key=source_key, kind=kind, adapter=adapter,
                                     description=description, created_by=by, created_at=now))

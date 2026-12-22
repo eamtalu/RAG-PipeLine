@@ -96,6 +96,21 @@ async def _wipe():
         await db.commit()
 
 
+@pytest.fixture(autouse=True)
+def test_adapters(monkeypatch):
+    """One adapter per source (a source must have its own adapter): test adapters that stand in
+    for the WMS builder, so precedence can be tested between several sources."""
+    from app.services import source_adapters
+
+    names = ["test:vendor"] + [f"test:far_{i}" for i in range(3, 106)]
+    monkeypatch.setattr(source_adapters, "ADAPTERS", {**source_adapters.ADAPTERS,
+                        **{n: source_adapters.ADAPTERS["report_builder:fill_rate"] for n in names}})
+    monkeypatch.setattr(source_adapters, "ADAPTER_KINDS", {**source_adapters.ADAPTER_KINDS,
+                        **{n: ("builder", "database") for n in names}})
+    monkeypatch.setattr(source_adapters, "ADAPTER_OUTPUTS", {**source_adapters.ADAPTER_OUTPUTS,
+                        **{n: ("fill_rate",) for n in names}})
+
+
 @pytest.fixture
 async def published_metric():
     await _wipe()
@@ -105,7 +120,7 @@ async def published_metric():
     await dictionary.publish(KEY, 1, by=OWNER, now=NOW)
     await mappings.add_source("wms_412", kind="builder", adapter="report_builder:fill_rate",
                               description="the WMS pick confirmations", by=OWNER, now=NOW)
-    await mappings.add_source("vendor_412", kind="database", adapter="report_builder:fill_rate",
+    await mappings.add_source("vendor_412", kind="database", adapter="test:vendor",
                               description="a read-only vendor API", by=OWNER, now=NOW)
     yield
     await _wipe()
@@ -216,7 +231,7 @@ async def test_review_resolve_by_a_word_uses_the_version_that_owns_it(published_
 async def test_review_coverage_and_precedence_are_applied_before_any_cutoff(published_metric):
     for i in range(3, 106):
         await mappings.add_source(f"far_412_{i}", kind="builder",
-                                  adapter="report_builder:fill_rate", description="elsewhere",
+                                  adapter=f"test:far_{i}", description="elsewhere",
                                   by=OWNER, now=NOW)
         await _publish_mapping(f"far_412_{i}", i, sites=("LON",))
     await _publish_mapping("wms_412", 200, sites=("BRI",))
@@ -313,3 +328,14 @@ async def test_review2_an_api_source_cannot_run_the_wms_builder(published_metric
     with pytest.raises(DictionaryError, match="kind"):
         await mappings.add_source("fake_api_412", kind="api", adapter="report_builder:fill_rate",
                                   description="labelled vendor, reads WMS", by=OWNER, now=NOW)
+
+
+
+# ---- Codex's third review of step M, 22 Dec 2026 ----
+
+async def test_review3_two_sources_can_never_share_one_adapter(published_metric):
+    """Two source records on one adapter would run the same read under two labels."""
+    with pytest.raises(DictionaryError, match="already backs"):
+        await mappings.add_source("wms_copy_412", kind="builder",
+                                  adapter="report_builder:fill_rate", description="same read",
+                                  by=OWNER, now=NOW)

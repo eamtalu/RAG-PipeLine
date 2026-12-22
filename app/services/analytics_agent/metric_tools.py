@@ -86,6 +86,10 @@ async def _serve(scope: DataScope, args: Mapping[str, Any]) -> dict:
     # sites" to a site of its choosing (review of step M).
     if scope.is_closed:
         raise resolver.Unsupported("closed_scope", scope.closed_reason)
+    # the pick figures are operations data: a scope without it is refused before any read, so an
+    # empty read can never become a grounded zero (third review of step M)
+    if scope.category_is_closed("operations"):
+        raise resolver.Unsupported("category_closed", "operations data is not in this scope")
     if scope.all_sites or not (scope.selected_site or len(scope.site_ids) == 1):
         # All sites, even with one active site: the metric is served per selected site, and the
         # scope of All sites names no warehouse pairs to read (second review of step M)

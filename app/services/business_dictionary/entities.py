@@ -23,12 +23,15 @@ from typing import Callable
 from sqlalchemy import select
 
 from app.config.database import async_session
-from app.persistence.models.business_dictionary import DictionaryEntity, DictionaryRelationship
+from app.persistence.models.business_dictionary import (
+    DictionaryEntity,
+    DictionaryMetric,
+    DictionaryRelationship,
+)
 from app.services.business_dictionary.metrics import (
     PUBLISHED,
     DictionaryError,
     _require_publisher,
-    published,
 )
 
 ENTITY_KINDS = ("site", "pick_line", "item", "route", "handheld", "delivery", "location")
@@ -76,15 +79,13 @@ async def relate(subject_kind: str, subject_key: str, relation: str, object_kind
         raise DictionaryError(f"relation {relation!r} is not one of {sorted(RELATIONS)}")
     if (subject_kind, object_kind) != kinds:
         raise DictionaryError(f"{relation} joins a {kinds[0]} to a {kinds[1]}")
-    # Step 2: Both ends must exist; a metric end must be published, and the relationship
-    # records the version it was checked against.
-    for kind, key in ((subject_kind, subject_key), (object_kind, object_key)):
-        await _require_end(kind, key, session_factory)
-    subject_version = None
-    if subject_kind == "metric":
-        subject_version = (await published(subject_key, session_factory=session_factory)).version
     async with session_factory() as db:
         await _require_publisher(db, by)
+        # Step 2: Check both ends and bind the exact published version in this transaction,
+        # locking the metric version row so it cannot be blocked or replaced meanwhile (third
+        # review of step M).
+        subject_version = await _locked_end(db, subject_kind, subject_key)
+        await _locked_end(db, object_kind, object_key)
         exists = await db.scalar(select(DictionaryRelationship.id).where(
             DictionaryRelationship.subject_kind == subject_kind,
             DictionaryRelationship.subject_key == subject_key,
@@ -98,7 +99,7 @@ async def relate(subject_kind: str, subject_key: str, relation: str, object_kind
                 subject_version=subject_version, relation=relation,
                 object_kind=object_kind, object_key=object_key, status=PUBLISHED,
                 created_by=by, created_at=now))
-            await db.commit()
+        await db.commit()
 
 
 async def relations_of(subject_kind: str, subject_key: str, *,
@@ -108,33 +109,34 @@ async def relations_of(subject_kind: str, subject_key: str, *,
 
     (fill_rate v1 published) -> its v1 relationships ; (fill_rate blocked) -> []
     """
-    version = None
+    rel = DictionaryRelationship
+    query = (select(rel)
+             .join(DictionaryEntity, DictionaryEntity.entity_key == rel.object_key)
+             .where(rel.subject_kind == subject_kind, rel.subject_key == subject_key,
+                    rel.status == PUBLISHED, DictionaryEntity.status == PUBLISHED))
     if subject_kind == "metric":
-        served = await published(subject_key, session_factory=session_factory)
-        if served is None:
-            return []
-        version = served.version
+        # one query joins the exact published version, so a block or a replacement between two
+        # reads can never serve another version's edges (third review of step M)
+        query = query.join(DictionaryMetric, (DictionaryMetric.metric_key == rel.subject_key)
+                           & (DictionaryMetric.version == rel.subject_version)
+                           & (DictionaryMetric.status == PUBLISHED))
     async with session_factory() as db:
-        rows = (await db.execute(
-            select(DictionaryRelationship)
-            .join(DictionaryEntity,
-                  DictionaryEntity.entity_key == DictionaryRelationship.object_key)
-            .where(DictionaryRelationship.subject_kind == subject_kind,
-                   DictionaryRelationship.subject_key == subject_key,
-                   DictionaryRelationship.subject_version.is_not_distinct_from(version),
-                   DictionaryRelationship.status == PUBLISHED,
-                   DictionaryEntity.status == PUBLISHED).limit(200))).scalars()
+        rows = (await db.execute(query.limit(200))).scalars()
         return [Relationship(r.subject_kind, r.subject_key, r.relation, r.object_kind,
                              r.object_key) for r in rows]
 
 
-async def _require_end(kind: str, key: str, session_factory: Callable) -> None:
-    """Refuse an end that does not exist: a metric must be published, an entity recorded."""
+async def _locked_end(db, kind: str, key: str) -> int | None:
+    """Lock and check one end; a metric end returns its published version, an entity None."""
     if kind == "metric":
-        if await published(key, session_factory=session_factory) is None:
+        row = await db.scalar(select(DictionaryMetric).where(
+            DictionaryMetric.metric_key == key, DictionaryMetric.status == PUBLISHED)
+            .with_for_update(read=True))
+        if row is None:
             raise DictionaryError(f"{key!r} is not a published metric")
-        return
-    async with session_factory() as db:
-        entity = await db.get(DictionaryEntity, key)
+        return row.version
+    entity = await db.scalar(select(DictionaryEntity).where(DictionaryEntity.entity_key == key)
+                             .with_for_update(read=True))
     if entity is None or entity.status != PUBLISHED:
         raise DictionaryError(f"no entity {key!r}")
+    return None

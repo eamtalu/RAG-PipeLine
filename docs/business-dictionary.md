@@ -121,6 +121,16 @@ Until a Data Publisher publishes a metric and a mapping, the glossary is empty a
 - Metric relationships are bound to the reviewed version and served only while both ends are published.
 - The at-risk delivery figures and the two other chunk I builders moved out of chunk M in the plan: they wait for the owner's parked KPI decisions.
 
+## Third review of step M (Codex, 22 Dec 2026)
+
+- Two scope entries for one warehouse ("any company / BRI" and "701 / BRI") are read once: a warehouse read for every company replaces its company-specific entries, and duplicates are dropped (`fill_rate.distinct_places`).
+- A scope without operations data is refused before any read (`category_closed`), so an empty read can never become a grounded zero.
+- The glossary holds each covered metric's id as well as its words, as the resolver accepts them.
+- A relationship binds the exact published metric version in one transaction, locking the metric version and the entity, and is read with the published version joined in one query.
+- One source per adapter (a unique adapter column), so the source a mapping names is the read that runs, never a second label on the same read.
+
+The migrations of step M were changed in place while no server had run them; an upgrade from the last deployed revision (`e5a7c9b1d3f6`) to the head runs both cleanly.
+
 Known limit: the web chat endpoints do not fill the glossary yet; only the Teams channel does.
 
 Nothing in chunk 411 changes what anyone sees: no tool, page or answer reads the dictionary yet.

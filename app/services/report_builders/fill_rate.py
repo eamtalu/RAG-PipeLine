@@ -138,6 +138,7 @@ async def build(
     """
     if places is None:
         places = ((None, site_id),) if site_id else ((None, None),)
+    places = distinct_places(places)
     async with session_factory() as db:
         # Step 1: Fix one read-only snapshot for the check and the read, otherwise an edit
         # committed between them would pair the checked rules with rows settled under others.
@@ -237,6 +238,19 @@ def _flag(value) -> bool | None:
     if value is None:
         return None
     return str(value).strip().lower() in ("1", "true", "t")
+
+
+def distinct_places(places) -> tuple[tuple[str | None, str | None], ...]:
+    """The places with no row counted twice: one entry per (company, warehouse), and a warehouse
+    read for every company replaces its company-specific entries (third review of step M).
+
+    >>> distinct_places((("701", "BRI"), ("701", "BRI"), (None, "LON"), ("701", "LON")))
+    (('701', 'BRI'), (None, 'LON'))
+    """
+    every_company = {warehouse for company, warehouse in places if company is None}
+    kept = [(None if warehouse in every_company else company, warehouse)
+            for company, warehouse in places]
+    return tuple(dict.fromkeys(kept))
 
 
 def _add(into: dict, row: dict) -> None:

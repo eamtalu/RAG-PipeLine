@@ -28,3 +28,8 @@ def test_published_words_are_matched_as_whole_words_in_the_question():
     assert names_a_published_word("What was the FILL-RATE at Brighton?", glossary)
     assert not names_a_published_word("refill rates of the printers", glossary)
     assert not names_a_published_word("fill rate?", {})
+
+
+def test_review3_a_metric_id_in_the_question_counts_as_its_published_word():
+    assert names_a_published_word("show kpi_042 for Brighton", {"metrics": ("kpi_042",)})
+    assert names_a_published_word("show KPI-042 for Brighton", {"metrics": ("kpi_042",)})

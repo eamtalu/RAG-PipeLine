@@ -27,7 +27,7 @@ def upgrade() -> None:
         "dictionary_sources",
         sa.Column("source_key", sa.String(64), primary_key=True),
         sa.Column("kind", sa.String(16), nullable=False),
-        sa.Column("adapter", sa.String(128), nullable=False),
+        sa.Column("adapter", sa.String(128), nullable=False, unique=True),
         sa.Column("description", sa.Text(), nullable=False),
         sa.Column("created_by", sa.String(128), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),

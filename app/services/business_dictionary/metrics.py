@@ -259,7 +259,8 @@ async def glossary(*, customer_code: str, sites: tuple[str, ...],
             .order_by(DictionaryMetric.metric_key).limit(1000))).scalars().all()
     words: list[str] = []
     for row in rows:
-        words += [row.name, *(row.aliases or ())]
+        # the id too, as the resolver accepts it (third review of step M)
+        words += [row.metric_key, row.name, *(row.aliases or ())]
     return {"metrics": tuple(dict.fromkeys(words))} if words else {}
 
 
