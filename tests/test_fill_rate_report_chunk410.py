@@ -66,7 +66,7 @@ async def test_the_report_reads_the_settled_picks_with_its_window_and_evidence()
     await _plant([("MILK", 10, 12), ("BREAD", 10, 8)])
     start, end = T0 - timedelta(hours=1), T0 + timedelta(hours=1)
     async with async_session() as db:
-        report = await build(db, CC, start=start, end=end, site_id="BRI")
+        report = await build(CC, start=start, end=end, site_id="BRI")
 
     assert isinstance(report, FillRateReport)
     assert (report.fill_rate, report.lines_in_full_rate) == (0.9, 0.5)
@@ -83,9 +83,9 @@ async def test_the_report_reads_the_settled_picks_with_its_window_and_evidence()
 async def test_another_site_or_an_empty_window_reads_no_figures():
     await _plant([("MILK", 10, 12), ("BREAD", 10, 8)])
     async with async_session() as db:
-        london = await build(db, CC, start=T0 - timedelta(hours=1), end=T0 + timedelta(hours=1),
+        london = await build(CC, start=T0 - timedelta(hours=1), end=T0 + timedelta(hours=1),
                              site_id="LON")
-        before = await build(db, CC, start=T0 - timedelta(days=2), end=T0 - timedelta(days=1))
+        before = await build(CC, start=T0 - timedelta(days=2), end=T0 - timedelta(days=1))
     for report in (london, before):
         figures_read = (report.pick_lines, report.fill_rate, report.lines_in_full_rate)
         assert figures_read == (0, None, None)
@@ -140,7 +140,7 @@ async def _plant_with_unknown() -> None:
 async def test_review_a_line_without_an_expected_quantity_is_unknown_not_fulfilled_in_full():
     await _plant_with_unknown()
     async with async_session() as db:
-        report = await build(db, CC, start=T0 - timedelta(hours=1), end=T0 + timedelta(hours=1))
+        report = await build(CC, start=T0 - timedelta(hours=1), end=T0 + timedelta(hours=1))
     assert (report.pick_lines, report.lines_in_full, report.lines_unknown) == (2, 0, 1)
     assert report.is_complete is False
     # the figures are over the lines that can be judged: the bread line alone
@@ -159,7 +159,7 @@ async def test_review_only_unknown_lines_give_no_figures_rather_than_100_percent
         db.add(unknown)
         await db.commit()
         await api.create_settlement(body=SETTLEMENT, backfill=True, customer=CC, db=db)
-        report = await build(db, CC, start=T0 - timedelta(hours=1), end=T0 + timedelta(hours=1))
+        report = await build(CC, start=T0 - timedelta(hours=1), end=T0 + timedelta(hours=1))
     assert (report.fill_rate, report.lines_in_full_rate, report.is_complete) == (None, None, False)
     await wipe_analytics(CC)
 
@@ -177,7 +177,7 @@ async def test_review_the_counts_come_from_one_read_so_they_always_reconcile(mon
     monkeypatch.setattr(module.settle_reads, "grouped", counting)
     await _plant([("MILK", 10, 12), ("BREAD", 10, 8)])
     async with async_session() as db:
-        report = await build(db, CC, start=T0 - timedelta(hours=1), end=T0 + timedelta(hours=1))
+        report = await build(CC, start=T0 - timedelta(hours=1), end=T0 + timedelta(hours=1))
     assert len(reads) == 1
     assert report.lines_in_full + (report.pick_lines - report.lines_in_full) == report.pick_lines
     await wipe_analytics(CC)
@@ -207,7 +207,7 @@ async def test_review2_a_settlement_whose_short_rule_was_edited_is_refused_not_t
     await _plant_body(_with_value("is_short", right_value="-5"), [("BREAD", 10, 8)])
     async with async_session() as db:
         with pytest.raises(DefinitionChanged, match="is_short"):
-            await build(db, CC, start=T0 - timedelta(hours=1), end=T0 + timedelta(hours=1))
+            await build(CC, start=T0 - timedelta(hours=1), end=T0 + timedelta(hours=1))
     await wipe_analytics(CC)
 
 
@@ -227,3 +227,70 @@ def test_review2_one_unit_short_in_25000_is_not_rounded_up_to_100_percent():
                             short_lines=1)
     assert fill < 1 and in_full < 1
     assert fill == pytest.approx(0.99996) and in_full == pytest.approx(0.99996)
+
+
+# ---- third review, 22 Dec 2026 ----
+
+async def _plant_with_a_failed_attempt(body: dict) -> None:
+    """Bread: 10 expected, 8 picked on a successful call and 2 on a refused one."""
+    await wipe_analytics(CC)
+    await register_analytics_tenant(CC)
+    async with async_session() as db:
+        db.add(fact(CC, 0, 10, 8, rep="BREAD", item="item-b"))
+        db.add(fact(CC, 1, 10, 2, rep="BREAD", item="item-b", status="error"))
+        await db.commit()
+        await api.create_settlement(body=body, backfill=True, customer=CC, db=db)
+
+
+async def test_review3_only_successful_picks_count_and_a_dropped_filter_is_refused():
+    from app.services.report_builders.fill_rate import DefinitionChanged
+
+    await _plant_with_a_failed_attempt(SETTLEMENT)
+    report = await build(CC, start=T0 - timedelta(hours=1), end=T0 + timedelta(hours=1))
+    assert report.fill_rate == pytest.approx(0.8)
+
+    await _plant_with_a_failed_attempt(_with_value("picked", statuses=[]))
+    with pytest.raises(DefinitionChanged, match="picked"):
+        await build(CC, start=T0 - timedelta(hours=1), end=T0 + timedelta(hours=1))
+    await wipe_analytics(CC)
+
+
+async def test_review3_another_source_method_or_key_is_refused():
+    from app.services.report_builders.fill_rate import DefinitionChanged
+
+    for body in ({**SETTLEMENT, "key": ["delivery_number"]},):
+        await _plant_body(body, [("BREAD", 10, 8)])
+        with pytest.raises(DefinitionChanged, match="key"):
+            await build(CC, start=T0 - timedelta(hours=1), end=T0 + timedelta(hours=1))
+    await wipe_analytics(CC)
+
+
+async def test_review3_an_edit_between_the_check_and_the_read_is_not_mixed_in(monkeypatch):
+    """The rules are checked, then someone rewrites the rule and rebuilds the rows (bread now
+    in full) before the rows are read: the report must still read the rows of the rules it
+    checked, from one snapshot."""
+    from sqlalchemy import select, update
+
+    from app.persistence.models.analytics_settlement import AnalyticsSettledRow, AnalyticsSettlement
+    from app.services.report_builders import fill_rate as module
+
+    await _plant([("BREAD", 10, 8)])
+    real = module.settle_reads.grouped
+
+    async def edit_then_read(*args, **kwargs):
+        async with async_session() as other:
+            row = (await other.execute(select(AnalyticsSettledRow).where(
+                AnalyticsSettledRow.customer_code == CC))).scalar_one()
+            await other.execute(update(AnalyticsSettledRow).where(
+                AnalyticsSettledRow.id == row.id).values(attributes={
+                    **row.attributes, "picked": "10", "shortfall": "0", "is_short": "0"}))
+            await other.execute(update(AnalyticsSettlement).where(
+                AnalyticsSettlement.customer_code == CC).values(
+                    definition=_with_value("picked", statuses=[])))
+            await other.commit()
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(module.settle_reads, "grouped", edit_then_read)
+    report = await build(CC, start=T0 - timedelta(hours=1), end=T0 + timedelta(hours=1))
+    assert (report.fill_rate, report.lines_in_full) == (pytest.approx(0.8), 0)
+    await wipe_analytics(CC)

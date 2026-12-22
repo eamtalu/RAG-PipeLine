@@ -22,9 +22,15 @@ An unknown line is never counted as fulfilled in full: it is left out of both fi
 in `lines_unknown`, and makes the report incomplete (review, 22 Dec 2026).
 
 The settlement's rules are editable, and the grouping trusts its `is_short` flag, so before
-reading, the rules for `expected`, `picked`, `shortfall` and `is_short` are checked against the
-approved definition (`APPROVED_RULES`); an edited rule refuses the report (`DefinitionChanged`)
-rather than let "shortfall < -5" turn an 8-of-10 pick into 100% (second review).
+reading, every input of the calculation is checked against the approved definition: the source
+method and the key (`APPROVED_SOURCE`), and every part of the rules for `expected`, `picked`,
+`shortfall` and `is_short` (`APPROVED_RULES`), the success-only filter on `picked` included. An
+edit refuses the report (`DefinitionChanged`) rather than let "shortfall < -5", or a `picked`
+that also sums refused calls, turn an 8-of-10 pick into 100% (second and third reviews).
+
+The check and the read run in one short read-only session at REPEATABLE READ, so they see one
+database snapshot: an edit that rewrites the rules and rebuilds the rows while the report runs
+can never pair the checked rules with rows settled under other ones (third review).
 
 The rates are returned unrounded, so one unit short in 25,000 is 0.99996, never 1.0; the page
 keeps "100%" for exact fulfilment.
@@ -38,14 +44,18 @@ from decimal import Decimal
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config.database import async_session
 from app.services.analytics import settle_reads
 
 SETTLEMENT = "pick_release"
 
-#: the rules the two figures rest on; any other rule for these values refuses the report
+#: what the settlement reads and how it keys a row: one row per confirmed pick line
+APPROVED_SOURCE = {"reads": ["ConfirmPickLine"], "key": ["attr:ReportingNumber"]}
+#: every part of the rules the two figures rest on; anything else refuses the report
+RULE_PARTS = ("rule", "field", "left", "right", "op", "right_value", "statuses", "only")
 APPROVED_RULES = {
     "expected": {"rule": "first", "field": "attr:ExpectedQuantity"},
-    "picked": {"rule": "sum", "field": "attr:QuantityPicked"},
+    "picked": {"rule": "sum", "field": "attr:QuantityPicked", "statuses": ["success"]},
     "shortfall": {"rule": "difference", "left": "picked", "right": "expected"},
     "is_short": {"rule": "flag", "left": "shortfall", "op": "<", "right_value": "0"},
 }
@@ -111,27 +121,32 @@ def figures(
 
 
 async def build(
-    db: AsyncSession, customer_code: str, *, start: datetime, end: datetime,
-    site_id: str | None = None,
+    customer_code: str, *, start: datetime, end: datetime, site_id: str | None = None,
+    session_factory=async_session,
 ) -> FillRateReport:
     """The fill-rate report of one site (or every site) for the window [start, end).
 
     (BRI, 21 Dec: milk 10 ordered 12 picked, bread 10 ordered 8 picked) -> fill 0.9, lines in
     full 0.5, units short 2, units over 2 ; (a line with no expected quantity) -> unknown,
-    in neither figure, report incomplete ; (a window with no picks) -> every figure None
+    in neither figure, report incomplete ; (edited rules) -> DefinitionChanged
     """
-    # Step 1: Check the settlement still has the approved rules, because the grouping below
-    # trusts its short flag and an edited rule would make short lines read as in full.
-    row, _settlement = await settle_reads.declared(db, customer_code, SETTLEMENT)
-    check_rules((row.definition or {}).get("values") or [])
-    # Step 2: Read the lines grouped by the short flag in one query, so the short, in-full and
-    # unknown counts come from one snapshot and always add up.
-    where = [f"warehouse=={site_id}"] if site_id else []
-    out = await settle_reads.grouped(db, customer_code, SETTLEMENT, group_by=["is_short"],
-                                     start=start, end=end, where=where, limit=3)
+    async with session_factory() as db:
+        # Step 1: Fix one read-only snapshot for the check and the read, otherwise an edit
+        # committed between them would pair the checked rules with rows settled under others.
+        await db.connection(execution_options={"isolation_level": "REPEATABLE READ",
+                                               "postgresql_readonly": True})
+        # Step 2: Check the settlement still has the approved source and rules, because the
+        # grouping below trusts its short flag.
+        row, _settlement = await settle_reads.declared(db, customer_code, SETTLEMENT)
+        check_definition(row.definition or {})
+        # Step 3: Read the lines grouped by the short flag in one query, so the short, in-full
+        # and unknown counts always add up.
+        where = [f"warehouse=={site_id}"] if site_id else []
+        out = await settle_reads.grouped(db, customer_code, SETTLEMENT, group_by=["is_short"],
+                                         start=start, end=end, where=where, limit=3)
     groups = {_flag(row["dimensions"][0]): row for row in out.get("rows") or []}
     short, full, unknown = groups.get(True, {}), groups.get(False, {}), groups.get(None, {})
-    # Step 3: Judge only the lines with an expected quantity, because a missing one can be
+    # Step 4: Judge only the lines with an expected quantity, because a missing one can be
     # neither short nor fulfilled in full; units short are summed over short lines only, so an
     # over-pick never cancels a shortage.
     short_lines, full_lines = int(short.get("rows") or 0), int(full.get("rows") or 0)
@@ -147,6 +162,27 @@ async def build(
         units_over=_dec(full.get("shortfall")), fill_rate=fill, lines_in_full_rate=in_full)
 
 
+def check_definition(definition: dict) -> None:
+    """Nothing when the settlement reads, keys and settles as approved; else DefinitionChanged.
+
+    >>> rules = [{"name": n, **r} for n, r in APPROVED_RULES.items()]
+    >>> approved = {**APPROVED_SOURCE, "values": rules}
+    >>> check_definition(approved)
+    >>> check_definition({**approved, "key": ["delivery_number"]})
+    Traceback (most recent call last):
+    ...
+    app.services.report_builders.fill_rate.DefinitionChanged: key is not the approved one
+    """
+    problems = [f"{part} is not the approved one" for part, want in APPROVED_SOURCE.items()
+                if _norm(definition.get(part)) != _norm(want)]
+    try:
+        check_rules(definition.get("values") or [])
+    except DefinitionChanged as error:
+        problems += error.problems
+    if problems:
+        raise DefinitionChanged(problems)
+
+
 def check_rules(values: list[dict]) -> None:
     """Nothing when the settlement's rules for the figures are the approved ones; else refuse.
 
@@ -160,9 +196,23 @@ def check_rules(values: list[dict]) -> None:
     by_name = {value.get("name"): value for value in values}
     changed = [name for name, rule in APPROVED_RULES.items()
                if name not in by_name
-               or any(str(by_name[name].get(key)) != str(want) for key, want in rule.items())]
+               or any(_norm(by_name[name].get(part)) != _norm(rule.get(part))
+                      for part in RULE_PARTS)]
     if changed:
         raise DefinitionChanged([f"{name} is not the approved rule" for name in changed])
+
+
+def _norm(value):
+    """A rule part compared as written: nothing, empty and null are the same; lists in order.
+
+    >>> _norm(None) == _norm([]) == _norm(""), _norm(["success"]), _norm(0)
+    (True, ['success'], '0')
+    """
+    if value in (None, "", []):
+        return None
+    if isinstance(value, list):
+        return [str(item) for item in value]
+    return str(value)
 
 
 def _flag(value) -> bool | None:

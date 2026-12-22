@@ -26,8 +26,10 @@ Neither figure proves stock was missing: a line can be short for another reason,
 Both figures are over the pick lines the handhelds confirmed (`ConfirmPickLine`, one settled row per pick line), not every order line: a line nobody confirmed is not in the data, so the page says "pick lines" (review, 22 Dec 2026).
 A line whose expected quantity never arrived is unknown: it is left out of both figures, counted in `lines_unknown`, and makes the report incomplete (`is_complete` false), so a missing quantity can never read as fulfilled in full.
 The short, in-full and unknown counts come from one read grouped by the settlement's `is_short` flag, so they come from one snapshot and always add up.
-Settlement rules are editable, so before reading, the rules for `expected`, `picked`, `shortfall` and `is_short` are checked against the approved definition (`APPROVED_RULES`); an edited rule refuses the report and the Stock page shows no band, rather than a figure built on, say, "shortfall < -5", which would turn an 8-of-10 pick into 100%.
-On 22 Dec 2026 both tmp-live and tmp-test on dev matched the approved rules.
+Settlement rules are editable, so before reading, every input of the calculation is checked against the approved definition: the source method and key (`ConfirmPickLine`, one row per `ReportingNumber`), and every part of the rules for `expected`, `picked` (successful calls only), `shortfall` and `is_short`.
+An edit refuses the report and the Stock page shows no band, rather than a figure built on, say, "shortfall < -5", or a `picked` that also sums refused calls, either of which turns an 8-of-10 pick into 100%.
+The check and the read run in one read-only REPEATABLE READ snapshot, so an edit that rewrites the rules and rebuilds the rows during the report can never be half seen.
+On 22 Dec 2026 both tmp-live and tmp-test on dev passed the full check.
 The rates are returned unrounded (one unit short in 25,000 is 0.99996), and the page keeps "100%" for exact fulfilment.
 
 The evidence returned with the figures: the window, the site, the source settlement, pick lines, lines fulfilled in full, unknown lines, units expected on the judged lines, units short, and units picked over the order (shown, never netted).

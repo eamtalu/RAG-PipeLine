@@ -450,7 +450,7 @@ async def _fill(db: AsyncSession, customer_code: str, site: Site | None, start: 
     (BRI, today) -> {"fill_rate": 0.9, "lines_in_full_rate": 0.5, ...} ; (no pick_release) -> None
     """
     try:
-        report = await fill_rate.build(db, customer_code, start=start, end=end,
+        report = await fill_rate.build(customer_code, start=start, end=end,
                                        site_id=site.site_id if site else None)
     except (UnknownSettlement, ReadProblem):
         return None
