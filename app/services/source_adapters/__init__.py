@@ -23,11 +23,7 @@ from typing import Callable
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.services.source_adapters import builder, vendor_api
-from app.services.source_adapters.canonical import (
-    ROWS_RECONCILE,
-    SUPPORTING_ROWS,
-    row_problem,
-)
+from app.services.source_adapters.canonical import SUPPORTING_ROWS, rows_problems
 from app.services.source_adapters.contract import (
     AdapterResult,
     AdapterSpec,
@@ -111,29 +107,22 @@ async def run_rows_spec(spec: AdapterSpec, request: SourceRequest, output: str,
                                  f"{spec.name} cannot list the rows of {output}")
     read = await _read(spec, request, lambda: spec.rows(request, which, limit))
     _check(spec, request, read.facts)
-    _check_rows(spec, read, which, limit)
+    _check_rows(spec, request, read, which, limit)
     return replace(_result(spec, request, read.facts), rows=read.rows, total=read.total)
 
 
-def _check_rows(spec: AdapterSpec, read, which: str, limit: int) -> None:
-    """Nothing when the rows reconcile with the figure they support, else contract_broken: the
-    total is the figure's own count, no more rows than the total or the limit, each a record
-    (review of step J part 1).
+def _check_rows(spec: AdapterSpec, request: SourceRequest, read, which: str,
+                limit: int) -> None:
+    """Nothing when the rows can support their figure, else contract_broken (reviews of step J
+    part 1): a collection of records, each one line of the scope inside the window, no line
+    twice, the total the figure's own count, no more rows than the total or the limit, and a
+    complete list giving the same figure by the one approved formula.
 
-    (short count 1, total 1, one row) -> None ; (short count 1, total 0) -> refused
+    (short count 1, one bread line 10/8 on 21 Dec) -> None ; (total 0) -> refused ; (the same
+    line twice) -> refused ; (two lines in full for a 90% fill) -> refused
     """
-    expected = read.facts.record.get(ROWS_RECONCILE[which])
-    problems = []
-    if not isinstance(read.total, int) or isinstance(read.total, bool) or read.total != expected:
-        problems.append(f"the rows' total {read.total!r} is not the count {expected!r}")
-    if len(read.rows) > min(read.total if isinstance(read.total, int) else 0, limit):
-        problems.append("more rows than the total or the limit")
-    if not all(isinstance(row, dict) for row in read.rows):
-        problems.append("a row is not a record")
-    else:
-        # each row must itself fit the figure, not only the total (second review of step J)
-        problems += sorted({problem for row in read.rows
-                            if (problem := row_problem(which, row))})
+    problems = rows_problems(read.rows, read.total, read.facts.record, which, limit,
+                             places=request.places, start=request.start, end=request.end)
     if problems:
         raise AdapterUnavailable("contract_broken", f"{spec.name}: " + "; ".join(problems))
 

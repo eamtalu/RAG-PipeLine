@@ -283,3 +283,10 @@ Examples:
 - A refusal is known by its `error` key wherever it stands in the result, and always leaves with a non-empty `error` and its `unsupported` reason and `detail` only.
 - The executor's refusal keeps its stable reason, so the answer explains it: "That figure is not available: it is asked for another site than the one selected."
 - Each listed row must fit its figure, not only the total: a short line must have both quantities and be picked under its order; any line needs a valid picked quantity.
+
+## Third review of step J part 1 (Codex, 22 Dec 2026)
+
+- A complete list must give its figure by the one approved formula (`canonical.rows_problems`): the rows are run through `fill_rate.report_from_lines` and must give the record's short lines and units short (short rows), or every count, quantity and rate (all rows).
+  Example: a 90% fill rate beside a complete list of two lines picked in full is refused, and so is a two-unit shortage beside a list showing one unit short.
+- Each row is one line of the scope inside the window: unique by (company, warehouse, key), its company and warehouse a pair of the scope, its time with a zone in [start, end).
+- A missing row collection is `contract_broken`, never an error that escapes.

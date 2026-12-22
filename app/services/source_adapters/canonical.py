@@ -8,6 +8,7 @@ that do not add up make the source unavailable, never a number.
 
 from __future__ import annotations
 
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
 from app.services.report_builders import fill_rate
@@ -140,3 +141,83 @@ def row_problem(which: str, row: dict) -> str | None:
         if line.picked >= line.expected:
             return "a listed short line was picked in full"
     return None
+
+
+def rows_problems(rows, total, record: dict, which: str, limit: int, *, places, start,
+                  end) -> list[str]:
+    """Why the listed rows cannot support the record's figure; empty when they can.
+
+    (one bread line 10/8 for one short line) -> [] ; (the bread line twice) -> ["a line is
+    listed twice"] ; (a complete list of two lines in full for a 90% fill) -> ["the complete
+    list gives ..."]
+    """
+    # Step 1: Check the collection and each row on its own, because a row of another place or
+    # time, or one listed twice, would make a list that only looks like the figure's.
+    if not isinstance(rows, (tuple, list)) or not all(isinstance(row, dict) for row in rows):
+        return ["the rows are not a list of records"]
+    problems: list[str] = []
+    seen: set = set()
+    for row in rows:
+        identity = (row.get("company"), row.get("warehouse"), row.get("key"))
+        if not row.get("key"):
+            problems.append("a row has no key")
+        elif identity in seen:
+            problems.append("a line is listed twice")
+        seen.add(identity)
+        if not _in_places(row, places):
+            problems.append("a row is outside the scope's places")
+        if not _in_window(row.get("at"), start, end):
+            problems.append("a row is outside the window")
+        problem = row_problem(which, row)
+        if problem:
+            problems.append(problem)
+    # Step 2: Hold the total to the figure's own count, and the rows to the total and limit.
+    expected = record.get(ROWS_RECONCILE[which])
+    if not isinstance(total, int) or isinstance(total, bool) or total != expected:
+        problems.append(f"the rows' total {total!r} is not the count {expected!r}")
+    if len(rows) > min(total if isinstance(total, int) else 0, limit):
+        problems.append("more rows than the total or the limit")
+    # Step 3: A complete list must give the same figure by the one approved formula, otherwise
+    # it contradicts the figure it is shown beside.
+    if not problems and len(rows) == total:
+        problems += _recomputed(rows, record, which, start, end)
+    return sorted(set(problems))
+
+
+def _recomputed(rows, record: dict, which: str, start, end) -> list[str]:
+    """Why a complete list's own figures differ from the record's; empty when they agree."""
+    lines = [pick_line(row.get("expected"), row.get("picked")) for row in rows]
+    own = fill_rate.report_from_lines(lines, site_id=None, start=start, end=end).to_record()
+    fields = (("short_lines", "units_short") if which == "short" else
+              ("pick_lines", "lines_in_full", "lines_unknown", "units_expected", "units_short",
+               "units_over", "fill_rate", "lines_in_full_rate"))
+    differ = [name for name in fields if not _same(own[name], record.get(name))]
+    return [f"the complete list gives other {', '.join(differ)}"] if differ else []
+
+
+def _same(own, given) -> bool:
+    """Whether two figures agree: quantities as decimals, rates exactly or within rounding."""
+    if isinstance(own, str) or isinstance(given, str):
+        try:
+            return Decimal(str(own)) == Decimal(str(given))
+        except InvalidOperation:
+            return False
+    if isinstance(own, float) and isinstance(given, (int, float)):
+        return abs(own - given) <= TOLERANCE
+    return own == given
+
+
+def _in_places(row: dict, places) -> bool:
+    """Whether the row's company and warehouse are a pair of the scope (no company: any)."""
+    return any(row.get("warehouse") == warehouse
+               and (company is None or row.get("company") == company)
+               for company, warehouse in places)
+
+
+def _in_window(at, start, end) -> bool:
+    """Whether a row's time with a zone is in [start, end)."""
+    try:
+        instant = datetime.fromisoformat(str(at))
+    except ValueError:
+        return False
+    return instant.tzinfo is not None and start <= instant < end

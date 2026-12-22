@@ -248,7 +248,7 @@ async def test_j1_rows_that_do_not_reconcile_with_the_figure_are_refused():
 
     # GOOD has one short line: no rows and a total of 0, more rows than the limit, or more
     # rows than the total are all refused
-    short = {"key": "BREAD", "expected": "10", "picked": "8"}
+    short = _row("BREAD", "10", "8")
     for rows, total, limit in (((), 0, 5), ((short, short), 1, 5), ((short,), 1, 0)):
         with pytest.raises(AdapterUnavailable) as down:
             await source_adapters.run_rows_spec(spec_with(rows, total), request, "short_lines",
@@ -315,14 +315,14 @@ async def test_j2_every_listed_row_must_fit_the_figure():
                            outputs=("short_lines",), contract=FILL_RATE_CONTRACT,
                            limits=SourceLimits(timeout_seconds=1), fetch=fetch, rows=read)
 
-    for row in ({"key": "MILK", "expected": "10", "picked": "10"},     # picked in full
-                {"key": "X", "expected": "ten", "picked": "8"},        # not a quantity
-                {"key": "Y", "picked": "8"}):                          # no expected
+    for row in (_row("MILK", "10", "10"),                              # picked in full
+                _row("X", "ten", "8"),                                 # not a quantity
+                {**_row("Y", None, "8")}):                             # no expected
         with pytest.raises(AdapterUnavailable) as down:
             await source_adapters.run_rows_spec(spec_with(row), request, "short_lines", 5)
         assert down.value.reason == "contract_broken", row
     ok = await source_adapters.run_rows_spec(
-        spec_with({"key": "BREAD", "expected": "10", "picked": "8"}), request, "short_lines", 5)
+        spec_with(_row("BREAD", "10", "8")), request, "short_lines", 5)
     assert ok.total == 1
 
 
@@ -338,3 +338,98 @@ async def test_j2_the_answer_explains_an_executor_refusal_by_its_reason(monkeypa
                                        "end": str(DAY)})
     answer, _ = governed_answer("", [{"tool": "get_metric", "args": {}, "result": result}])
     assert "another site than the one selected" in answer
+
+
+# ---- Codex's third review of step J part 1, 22 Dec 2026 ----
+
+def _rows_gate(rows, total, record=None):
+    """The rows gate over a stub source: the request is 21 Dec, place (701, BRI)."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.services.source_adapters.canonical import FILL_RATE_CONTRACT
+    from app.services.source_adapters.contract import (
+        AdapterSpec, SourceFacts, SourceLimits, SourceRequest, SourceRows)
+    from tests.test_source_connectors_chunk414 import GOOD
+
+    start = datetime(2026, 12, 21, tzinfo=timezone.utc)
+    request = SourceRequest(customer_code=CC, site="BRI", places=(("701", "BRI"),), start=start,
+                            end=start + timedelta(days=1), now=start + timedelta(days=2),
+                            session_factory=async_session)
+
+    async def read(_request, _which, _limit):
+        return SourceRows(facts=SourceFacts(record=record or GOOD, is_complete=True),
+                          rows=rows, total=total)
+
+    async def fetch(_request):
+        raise AssertionError("not used")
+
+    spec = AdapterSpec(name="test:rows", version="r1", kinds=("database",),
+                       outputs=("short_lines", "fill_rate"), contract=FILL_RATE_CONTRACT,
+                       limits=SourceLimits(timeout_seconds=1), fetch=fetch, rows=read)
+    return spec, request
+
+
+def _row(key, expected, picked, *, at="2026-12-21T09:00:00+00:00", company="701",
+         warehouse="BRI"):
+    return {"key": key, "expected": expected, "picked": picked, "at": at, "company": company,
+            "warehouse": warehouse}
+
+
+@pytest.mark.parametrize("output, rows, total", [
+    # GOOD is 90% fill (bread 10/8, milk 10/12); two lines picked in full contradict it
+    ("fill_rate", (_row("A", "10", "10"), _row("B", "10", "12")), 2),
+    # one short line but the list shows one unit short where the figure has two
+    ("short_lines", (_row("A", "10", "9"),), 1),
+])
+async def test_j3_a_complete_list_must_give_the_same_figure(output, rows, total):
+    from app.services.source_adapters.contract import AdapterUnavailable
+
+    spec, request = _rows_gate(rows, total)
+    with pytest.raises(AdapterUnavailable) as down:
+        await source_adapters.run_rows_spec(spec, request, output, 5)
+    assert down.value.reason == "contract_broken"
+
+
+async def test_j3_one_line_listed_twice_is_refused():
+    from datetime import datetime
+    from decimal import Decimal
+
+    from app.services.report_builders import fill_rate
+    from app.services.source_adapters.contract import AdapterUnavailable
+
+    # a record with two short lines (10/8 each), and a list naming the same line twice
+    two_short = fill_rate.report_from_lines(
+        [fill_rate.PickLineFact(Decimal(10), Decimal(8))] * 2, site_id="BRI",
+        start=datetime(2026, 12, 21), end=datetime(2026, 12, 22)).to_record()
+    spec, request = _rows_gate((_row("A", "10", "8"), _row("A", "10", "8")), 2, two_short)
+    with pytest.raises(AdapterUnavailable) as down:
+        await source_adapters.run_rows_spec(spec, request, "short_lines", 5)
+    assert "twice" in str(down.value)
+
+
+@pytest.mark.parametrize("rows", [
+    (_row("A", "10", "8", at="2026-12-22T00:00:00+00:00"),),              # at the excluded end
+    (_row("A", "10", "8", company="702"),),                               # another company
+    (_row("A", "10", "8", warehouse="LON"),),                             # another warehouse
+])
+async def test_j3_rows_are_unique_in_scope_and_in_the_window(rows):
+    from app.services.source_adapters.contract import AdapterUnavailable
+
+    spec, request = _rows_gate(rows, len(rows))
+    with pytest.raises(AdapterUnavailable) as down:
+        await source_adapters.run_rows_spec(spec, request, "short_lines", 5)
+    assert down.value.reason == "contract_broken"
+
+
+async def test_j3_a_missing_row_collection_is_a_refusal():
+    from app.services.source_adapters.contract import AdapterUnavailable
+
+    spec, request = _rows_gate(None, 1)
+    with pytest.raises(AdapterUnavailable) as down:
+        await source_adapters.run_rows_spec(spec, request, "short_lines", 5)
+    assert down.value.reason == "contract_broken"
+
+
+async def test_j3_a_complete_matching_list_passes():
+    spec, request = _rows_gate((_row("BREAD", "10", "8"),), 1)
+    assert (await source_adapters.run_rows_spec(spec, request, "short_lines", 5)).total == 1
