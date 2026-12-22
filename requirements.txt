@@ -47,6 +47,12 @@ asyncssh>=2.14  # pulls in `cryptography` (Fernet used to encrypt stored key mat
 # --- Notifications: async HTTP client for posting alerts to Teams/Slack webhooks ---
 httpx>=0.27
 
+# --- MCP client for approved outside tool servers (Gate 2 step K, app/agent/mcp) ---
+# Pinned exactly: a new SDK release is taken on purpose, after its tests pass here.
+# It brings httpx2, sse-starlette, jsonschema and PyJWT; checked with pydantic 2.13 and
+# starlette 1.3 (22 Dec 2026).
+mcp==2.4.0
+
 # --- Microsoft Teams bot consumer: SQS receive + DynamoDB binding mirror to the AWS edge ---
 boto3>=1.40
 

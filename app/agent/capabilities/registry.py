@@ -89,6 +89,17 @@ class ToolRegistry:
             raise ValueError(f"namespace {namespace.name!r} is already registered")
         self._namespaces[namespace.name] = namespace
 
+    def with_namespaces(self, extra: Iterable[Namespace]) -> ToolRegistry:
+        """A copy holding these namespaces too, for one run; this registry is unchanged.
+
+        (registry of logs and analytics, the tenant's mcp.tasks) -> a registry of all three ;
+        (mcp.tasks named like a registered namespace) -> ValueError
+        """
+        copy = ToolRegistry(self._namespaces.values())
+        for namespace in extra:
+            copy.register(namespace)
+        return copy
+
     def namespaces(self) -> tuple[str, ...]:
         """The registered names in order: (logs, then analytics) -> ("logs", "analytics")."""
         return tuple(self._namespaces)
