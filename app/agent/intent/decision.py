@@ -9,8 +9,10 @@ tier will answer), an uncertain capability stays offered, an unclear subject bec
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Mapping
+from typing import Sequence, Mapping
 
+from app.agent.intent.classifier import SubjectOption
+from app.agent.intent.topic_switch import is_new_topic
 from app.agent.intent.scores import STANDALONE, WORK_KINDS, ClassifierScores
 
 IN_SCOPE, META, OUT_OF_SCOPE = "in_scope", "meta", "out_of_scope"
@@ -58,14 +60,17 @@ class IntentResult:
 
 
 def decide(
-    scores: ClassifierScores, thresholds: Thresholds, *, work_override: str | None = None
+    scores: ClassifierScores, thresholds: Thresholds, *, work_override: str | None = None,
+    question: str = "", subjects: Sequence[SubjectOption] = (),
 ) -> IntentResult:
     """The result for one scored message.
 
     (lookup 0.82, analytics 0.95, logs 0.06, subject s1 0.91) -> lookup, {analytics}, focus s1 ;
     (analysis 0.46, diagnosis 0.44) -> work "unknown" ;
     (two subjects at 0.48 and 0.44) -> focus "ambiguous", both offered ;
-    (work_override "action") -> work "action" whatever the model scored
+    (work_override "action") -> work "action" whatever the model scored ;
+    (a carried subject, the question does not point back and names a thing the subject does not
+    hold: `question` and `subjects` given) -> focus "standalone"
     """
     capabilities = frozenset(
         name for name, score in scores.capabilities.items()
@@ -80,6 +85,12 @@ def decide(
         and not capabilities
     )
     focus, clarify_options = _focus(scores, thresholds)
+    # Step 2: A question that does not point back and names something new in its own words is a
+    # new topic, whatever the model scored for an earlier subject (chunk 403).
+    summaries = {subject.id: subject.summary for subject in subjects}
+    if (focus in summaries and scores.has_reference < thresholds.has_reference
+            and is_new_topic(question, summaries[focus])):
+        focus, clarify_options = STANDALONE, ()
     return IntentResult(
         scope=_scope(scores, thresholds),
         work=work_override or _work(scores, thresholds),

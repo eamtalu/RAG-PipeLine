@@ -48,7 +48,10 @@ def _scores(**over) -> CapturingModel:
 
 
 def _answer(text: str = "Fine.") -> CapturingModel:
-    return CapturingModel(script=[AIMessage(content=text)], seen=[], messages=[], bound=[])
+    """The answer model of a planned data run: it reads, then answers (chunk 403: a planned
+    data question answered without any tool call is drafted once more)."""
+    read = AIMessage(content="", tool_calls=[{"id": "r1", "name": "describe_releases", "args": {}}])
+    return CapturingModel(script=[read, AIMessage(content=text)], seen=[], messages=[], bound=[])
 
 
 def _work(kind: str) -> dict:
@@ -75,7 +78,8 @@ async def test_a_question_is_classified_first_and_then_answered_without_a_second
     answer = _answer()
     result, asked, row = await _ask(monkeypatch, _scores(), answer)
     assert result.answer == "Fine." and asked == [SMALL, PRIMARY]
-    assert len(answer.seen) == 1  # the answer call only: the classifier already judged the topic
+    # the read and the answer, and no topic-gate call: the classifier already judged the topic
+    assert len(answer.seen) == 2
     (event,) = _events(result, "intent")
     assert json.loads(event["detail"])["mode"] == "on"
     assert row["outcome"] == "answered" and row["tier"] == "fast"

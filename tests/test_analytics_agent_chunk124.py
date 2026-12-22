@@ -227,7 +227,9 @@ def _model_named(name: str):
     """The snapshot's model settings with another provider string: what the gateway hands a run."""
     import dataclasses
     from app.agent.gateway import snapshot_settings
-    return dataclasses.replace(snapshot_settings().model, name=name)
+    # never the key or workspace of the machine the tests run on: a failing assert would print it
+    return dataclasses.replace(snapshot_settings().model, name=name, anthropic_api_key="",
+                               anthropic_workspace_id="")
 
 
 def test_an_ollama_model_gets_the_base_url_thinking_off_and_a_wide_context(monkeypatch):

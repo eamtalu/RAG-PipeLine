@@ -234,3 +234,34 @@ It passes when every request of the window has a usage event with a known outcom
 - Two attempts of one request are one request and two runs.
 - An empty window is not called complete: nothing was proven.
 - It names up to 20 ids of each kind that is missing.
+
+## Two failures from the dev smoke test, 22 December 2026 (chunk 403)
+
+**A standalone question carried an old subject.**
+After "which items were short yesterday?", the question "was route 14 late yesterday?" was handed the stock subject.
+The classifier said the question does not point back (`has_reference` 0.10) and still scored the stock subject 0.85; the decision carried the high score.
+Now, when a question does not point back and names a thing by its label and a value that the subject does not hold ("route 14", "request 5581590"), it stands alone (`app/agent/intent/topic_switch.py`, used in `decision.decide`).
+A question that points back keeps its subject, also when it names another value ("and route 15?"), and two subjects that cannot be told apart are still asked about.
+The eval grades with the same rule: `decide` is given the case's question and subjects.
+
+Labelled cases added in invented wording: `switch-01` to `switch-06` (a named new thing, one earlier subject on offer), `follow-01` to `follow-04` (genuine follow-ups), `ask-11`, `ask-12` (two subjects, nothing to tell them apart).
+
+Claude Haiku 5.5 on the direct route, 150 cases, graded with the thresholds deployed on dev:
+
+| | old rule | new rule |
+| --- | --- | --- |
+| wrong carryover, test half | 0 of 64 | 0 of 64 |
+| wrong carryover, tune half | 2 of 64 | 1 of 64 |
+| missed question, test half | 0 of 7 | 0 of 7 |
+| release limits | missed on the tune half | met on both halves |
+
+`switch-05` reproduced the dev failure (subject 0.80, `has_reference` 0.10): the old rule carried it, the new rule does not.
+Re-tuning on the new cases chose a looser `focus_min` (0.6 instead of 0.7), which carried three wrong subjects on the test half; the deployed thresholds stay, because a weak leader should be asked about, not carried.
+Spend: at most 0.046 USD at list prices.
+
+**A supported question was given up on without a tool call.**
+"is the stock shorted today" was routed to the fast tier with the analytics tools, and the answer model replied "I could not get that." without calling anything.
+The profile allows that sentence only after a data call failed.
+Now a planned run whose tools read data, and whose draft called no tool at all, is drafted once more with a nudge to call the tool first (`_is_untried` in `app/agent/runtime/grounded.py`, recorded as the trace event `retry: untried`); a second untried draft is kept as the honest answer.
+A golden question covers it: `a_loosely_worded_shorts_question_still_reads_the_data`.
+Three real runs of the question through the dev route table on synthetic data all read the data first; the give-up did not repeat, so the nudge is proven by the scripted tests.

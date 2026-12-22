@@ -210,3 +210,21 @@ cases:
   - {id: mixed-04, split: test, q: "was that route late the day before as well?", subjects: [shorts_fields, request_fields, route_fields], scope: in_scope, work: lookup, needs: [analytics], focus: route_fields}
   - {id: mixed-05, split: tune, q: "what about yesterday?", subjects: [shorts_fields, request_fields, route_fields], scope: in_scope, work: lookup, focus: ambiguous}
   - {id: mixed-06, split: test, q: "and the day before?", subjects: [shorts_fields, request_fields, route_fields], scope: in_scope, work: lookup, focus: ambiguous}
+
+  # ── seen on dev, 22 Dec 2026, in invented wording (chunk 403) ──
+  # a question that names something new in its own words starts a new topic, even with one
+  # earlier subject on offer and the same day in both
+  - {id: switch-01, split: tune, q: "was route 7 late yesterday?", subjects: [shorts_brighton], scope: in_scope, work: lookup, needs: [analytics]}
+  - {id: switch-02, split: test, q: "did request 7734120 go through?", subjects: [stock_100230], scope: in_scope, work: lookup, needs: [logs]}
+  - {id: switch-03, split: tune, q: "what is the stock of item 104568 at Brighton?", subjects: [route_14], scope: in_scope, work: lookup, needs: [analytics]}
+  - {id: switch-04, split: test, q: "was route 9 late today?", subjects: [shorts_london], scope: in_scope, work: lookup, needs: [analytics]}
+  - {id: switch-05, split: tune, q: "how many lines did item 100811 lose to shorts this week?", subjects: [call_4471], scope: in_scope, work: lookup, needs: [analytics]}
+  - {id: switch-06, split: test, q: "did delivery 0089123 leave on time?", subjects: [shorts_brighton], scope: in_scope, work: lookup, needs: [analytics]}
+  # a genuine follow-up keeps its subject, also when it names another value of the same thing
+  - {id: follow-01, split: tune, q: "and route 15?", subjects: [route_14], scope: in_scope, work: lookup, needs: [analytics], focus: route_14}
+  - {id: follow-02, split: test, q: "same for the day before", subjects: [shorts_brighton], scope: in_scope, work: lookup, needs: [analytics], focus: shorts_brighton}
+  - {id: follow-03, split: tune, q: "and request 4472, did that one fail too?", subjects: [call_4471], scope: in_scope, work: lookup, needs: [logs], focus: call_4471}
+  - {id: follow-04, split: test, q: "which of those items were zero-picks?", subjects: [shorts_london], scope: in_scope, work: lookup, needs: [analytics], focus: shorts_london}
+  # with two earlier subjects and nothing to tell them apart, the person is asked
+  - {id: ask-11, split: tune, q: "and the week before?", subjects: [shorts_brighton, route_14], scope: in_scope, work: lookup, focus: ambiguous}
+  - {id: ask-12, split: test, q: "how about yesterday?", subjects: [shorts_london, stock_100230], scope: in_scope, work: lookup, focus: ambiguous}
