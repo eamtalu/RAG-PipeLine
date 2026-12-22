@@ -38,6 +38,7 @@ keeps "100%" for exact fulfilment.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -116,9 +117,26 @@ def figures(
     """
     fill = None
     if units_expected > 0:
-        fill = float(max(Decimal(0), (units_expected - units_short) / units_expected))
-    in_full = None if lines <= 0 else (lines - short_lines) / lines
+        fill = _strict(max(Decimal(0), (units_expected - units_short) / units_expected))
+    in_full = None if lines <= 0 else _strict(Decimal(lines - short_lines) / lines)
     return fill, in_full
+
+
+def _strict(share: Decimal) -> float:
+    """The share as a float that is 1.0 or 0.0 only when it is exactly so: a float would round
+    a millionth short of a trillion units to 1.0, shown as 100% (fifth review of step N).
+
+    >>> _strict(Decimal("0.9999999999999999999")) < 1.0, _strict(Decimal(1)), _strict(Decimal(0))
+    (True, 1.0, 0.0)
+    >>> _strict(Decimal("1E-30")) > 0.0
+    True
+    """
+    value = float(share)
+    if value == 1.0 and share < 1:
+        return math.nextafter(1.0, 0.0)
+    if value == 0.0 and share > 0:
+        return math.nextafter(0.0, 1.0)
+    return value
 
 
 @dataclass(frozen=True, slots=True)

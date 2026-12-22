@@ -714,3 +714,50 @@ async def test_n4_the_same_line_id_in_two_warehouses_is_two_lines(monkeypatch):
                                        now=END + timedelta(hours=1),
                                        session_factory=async_session)
     assert result.record["pick_lines"] == 2
+
+
+# ---- Codex's fifth review of step N, 22 Dec 2026 ----
+
+def test_n5_a_rate_is_one_only_when_nothing_was_short():
+    fill, in_full = fill_rate.figures(units_expected=Decimal("999999999999.999999"),
+                                      units_short=Decimal("0.000001"), lines=1, short_lines=1)
+    assert fill < 1.0 and in_full == 0.0
+    nearly_none, _ = fill_rate.figures(units_expected=Decimal("999999999999.999999"),
+                                       units_short=Decimal("999999999999.999998"), lines=1,
+                                       short_lines=1)
+    assert nearly_none > 0.0
+    assert fill_rate.figures(units_expected=Decimal(10), units_short=Decimal(0), lines=1,
+                             short_lines=0) == (1.0, 1.0)
+
+
+async def test_n5_the_ask_reply_never_says_100_percent_after_a_shortage(monkeypatch,
+                                                                       vendor_bound):
+    from app.agent.runtime.governed import governed_answer
+
+    await _publish_vendor_binding(precedence=0)
+    noon = datetime.combine(DAY, datetime.min.time(), UTC) + timedelta(hours=10)
+
+    class Raw(FakeVendor):
+        async def get(self, endpoint, params, *, max_bytes):
+            self.asked.append((endpoint, dict(params)))
+            body = json.dumps({**self.body(0),
+                               "items": [_line(1, "PICKED_SHORT", 0, 0, at=noon)]})
+            return body.replace('"ordered_qty": 0', '"ordered_qty": 999999999999.999999').replace(
+                '"picked_qty": 0', '"picked_qty": 999999999999.999998').encode()
+
+    _connect(monkeypatch, Raw([[]], as_of=_recent()))
+    from app.services.analytics_agent import metric_tools
+
+    result = await metric_tools.run_metric_tool(BRIGHTON, {"metric": KEY, "start": str(DAY),
+                                                           "end": str(DAY)})
+    answer, _ = governed_answer("", [{"tool": "get_metric", "args": {}, "result": result}])
+    assert ">99.9%" in answer and "100%" not in answer
+
+
+async def test_n5_a_repeat_with_another_completion_time_refuses(monkeypatch):
+    first = _line(1, "PICKED_SHORT", 10, 8, at=START + timedelta(hours=8))
+    again = _line(1, "PICKED_SHORT", 10, 8, at=START + timedelta(hours=9))
+    _connect(monkeypatch, FakeVendor([[first], [again]]))
+    with pytest.raises(AdapterUnavailable) as down:
+        await _vendor()
+    assert down.value.reason == "contract_broken"

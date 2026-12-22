@@ -38,9 +38,10 @@ def _record_agrees(record: dict) -> str | None:
     expected, short = Decimal(str(record["units_expected"])), Decimal(str(record["units_short"]))
     if short > expected:
         return "more units short than units expected"
-    fill = None if expected <= 0 else float(max(Decimal(0), (expected - short) / expected))
     judged = record["pick_lines"] - record["lines_unknown"]
-    in_full = None if judged <= 0 else record["lines_in_full"] / judged
+    # the builder's own figures, so the check and the formula can never drift apart
+    fill, in_full = fill_rate.figures(units_expected=expected, units_short=short, lines=judged,
+                                      short_lines=judged - record["lines_in_full"])
     for name, implied in (("fill_rate", fill), ("lines_in_full_rate", in_full)):
         given = record[name]
         if (given is None) != (implied is None) or (

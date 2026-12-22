@@ -232,3 +232,8 @@ Every figure records what it rests on (C6): the metric version, the mapping vers
 - The vendor's pair filter is a JSON list of `[company, warehouse]` (null for every company), so a warehouse code such as "North, Annex" keeps its meaning.
 - Vendor JSON numbers are read as exact decimals, so a millionth shortage on a large line is never rounded away.
 - A vendor line is identified by (company, warehouse, line id): line ids are unique within a warehouse only, so L1 at BRX and L1 at BRY are two lines.
+
+## Fifth review of step N (Codex, 22 Dec 2026)
+
+- A share is 1.0 only when nothing was short and 0.0 only when nothing was fulfilled (`fill_rate._strict`): a millionth short of a trillion units is the float just below 1.0, which the answer shows as ">99.9%", never "100%". The contract checks rates with the builder's own `figures`, so the check and the formula cannot drift apart.
+- A vendor record is one version of (company, warehouse, line id) with its completion time: a repeat at another time refuses the read.

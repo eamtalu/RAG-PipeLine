@@ -123,7 +123,8 @@ async def _fetch(request: SourceRequest) -> SourceFacts:
     else:
         raise AdapterUnavailable("partial", f"more than {LIMITS.max_pages} pages")
     # Step 4: Apply the metric's one formula to the canonical lines.
-    report = fill_rate.report_from_lines(lines.values(), site_id=request.site,
+    report = fill_rate.report_from_lines([fact for fact, _ in lines.values()],
+                                         site_id=request.site,
                                          start=request.start, end=request.end,
                                          source="vendor_api")
     return SourceFacts(record=report.to_record(), is_complete=report.is_complete,
@@ -200,7 +201,7 @@ def _in_scope(pairs, company, warehouse) -> bool:
 
 
 def _normalise(item, vendor_site: str, pairs: frozenset, request: SourceRequest,
-               as_of: datetime) -> tuple[tuple, fill_rate.PickLineFact]:
+               as_of: datetime) -> tuple[tuple, tuple[fill_rate.PickLineFact, datetime]]:
     """One vendor record as a canonical pick line, or contract_broken.
 
     ({line L1, PICKED_SHORT, ordered 10, picked 8, V-BRI, 701, 21 Dec 02:00}) -> ("L1",
@@ -235,7 +236,8 @@ def _normalise(item, vendor_site: str, pairs: frozenset, request: SourceRequest,
     if fact.expected is not None and not _status_fits(item["status"], fact.expected,
                                                       fact.picked):
         raise AdapterUnavailable("contract_broken", "a record's status contradicts its quantities")
-    return (item["company"], item["warehouse"], item["line_id"]), fact
+    # the completion time is part of the record: a repeat at another time is another version
+    return (item["company"], item["warehouse"], item["line_id"]), (fact, at)
 
 
 def _status_fits(status: str, expected: Decimal, picked: Decimal) -> bool:
@@ -249,7 +251,7 @@ def _status_fits(status: str, expected: Decimal, picked: Decimal) -> bool:
             "PICKED_OVER": picked > expected}.get(status, False)
 
 
-def _keep_once(lines: dict, key: tuple, fact: fill_rate.PickLineFact) -> None:
+def _keep_once(lines: dict, key: tuple, fact: tuple) -> None:
     """Keep one record per (company, warehouse, line id), the vendor's identity rule: line ids
     are unique within a warehouse only; a differing repeat refuses (fourth review of step N)."""
     if lines.setdefault(key, fact) != fact:
