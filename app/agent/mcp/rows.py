@@ -1,0 +1,141 @@
+"""The MCP ports over plain dict rows, so the Postgres rows import nothing from this package.
+
+`RowMcpCatalog` and `RowApprovalStore` turn the rows of `McpRows` (in Postgres:
+`app/services/mcp/rows.py`) into the records this package uses, and back. A pin whose stored
+version is not the fingerprint of its stored text is dropped: a row edited by hand is never
+taken for the reviewed tool.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import asdict
+from datetime import datetime
+from typing import Any, Mapping, Protocol
+
+from app.agent.mcp.approvals import Approval
+from app.agent.mcp.pins import PinnedTool, ServerApproval, tool_version
+
+logger = logging.getLogger(__name__)
+
+
+class McpRows(Protocol):
+    """Approved servers, pins and approvals as plain dict rows."""
+
+    async def approved_servers(self, customer_code: str) -> list[dict]: ...
+
+    async def approved_server(self, customer_code: str, server: str) -> dict | None: ...
+
+    async def create(self, approval: Mapping) -> bool: ...
+
+    async def get(self, customer_code: str, approval_id: str) -> dict | None: ...
+
+    async def try_claim(self, customer_code: str, approval_id: str, *, claimed_by: str,
+                        idempotency_key: str, now: datetime) -> bool: ...
+
+    async def try_reclaim(self, customer_code: str, approval_id: str, *, claimed_by: str,
+                          now: datetime, stale_before: datetime) -> bool: ...
+
+    async def renew_claim(self, customer_code: str, approval_id: str, *, claimed_by: str,
+                          now: datetime) -> bool: ...
+
+    async def finish(self, customer_code: str, approval_id: str, *, claimed_by: str,
+                     status: str, outcome: Mapping, now: datetime) -> bool: ...
+
+    async def refuse(self, customer_code: str, approval_id: str, *, status: str,
+                     outcome: Mapping, now: datetime) -> bool: ...
+
+
+class RowMcpCatalog:
+    """`McpCatalog` over `McpRows`, read fresh at every check."""
+
+    def __init__(self, rows: McpRows) -> None:
+        self._rows = rows
+
+    async def approved_servers(self, tenant: str) -> tuple[ServerApproval, ...]:
+        return tuple(_server(row) for row in await self._rows.approved_servers(tenant))
+
+    async def approved_server(self, tenant: str, server: str) -> ServerApproval | None:
+        row = await self._rows.approved_server(tenant, server)
+        return None if row is None else _server(row)
+
+
+class RowApprovalStore:
+    """`ApprovalStore` over `McpRows`; every change is the rows' own conditional update."""
+
+    def __init__(self, rows: McpRows) -> None:
+        self._rows = rows
+
+    async def create(self, approval: Approval) -> bool:
+        return await self._rows.create(approval_row(approval))
+
+    async def get(self, tenant: str, approval_id: str) -> Approval | None:
+        row = await self._rows.get(tenant, approval_id)
+        return None if row is None else _approval(row)
+
+    async def try_claim(self, tenant: str, approval_id: str, *, claimed_by: str,
+                        idempotency_key: str, now: datetime) -> bool:
+        return await self._rows.try_claim(tenant, approval_id, claimed_by=claimed_by,
+                                          idempotency_key=idempotency_key, now=now)
+
+    async def try_reclaim(self, tenant: str, approval_id: str, *, claimed_by: str,
+                          now: datetime, stale_before: datetime) -> bool:
+        return await self._rows.try_reclaim(tenant, approval_id, claimed_by=claimed_by,
+                                            now=now, stale_before=stale_before)
+
+    async def renew_claim(self, tenant: str, approval_id: str, *, claimed_by: str,
+                          now: datetime) -> bool:
+        return await self._rows.renew_claim(tenant, approval_id, claimed_by=claimed_by, now=now)
+
+    async def finish(self, tenant: str, approval_id: str, *, claimed_by: str, status: str,
+                     outcome: Mapping[str, Any], now: datetime) -> bool:
+        return await self._rows.finish(tenant, approval_id, claimed_by=claimed_by,
+                                       status=status, outcome=outcome, now=now)
+
+    async def refuse(self, tenant: str, approval_id: str, *, status: str,
+                     outcome: Mapping[str, Any], now: datetime) -> bool:
+        return await self._rows.refuse(tenant, approval_id, status=status, outcome=outcome,
+                                       now=now)
+
+
+def pin_row(pin: PinnedTool) -> dict:
+    """A pin as the row `approve_server` stores, its version computed here."""
+    return {"tool_name": pin.name, "description": pin.description,
+            "input_schema": dict(pin.input_schema), "effect": pin.effect,
+            "idempotency_argument": pin.idempotency_argument,
+            "is_deduplicating": pin.is_deduplicating, "lookup_tool": pin.lookup_tool,
+            "version": pin.version}
+
+
+def approval_row(approval: Approval) -> dict:
+    """An approval as a row: the record's fields, the tenant named customer_code."""
+    row = asdict(approval)
+    row["customer_code"] = row.pop("tenant")
+    row["arguments"] = dict(approval.arguments)
+    row["outcome"] = None if approval.outcome is None else dict(approval.outcome)
+    return row
+
+
+def _approval(row: Mapping) -> Approval:
+    values = dict(row)
+    values["tenant"] = values.pop("customer_code")
+    return Approval(**values)
+
+
+def _server(row: Mapping) -> ServerApproval:
+    """The approval of a server row, without any pin whose text no longer has its version."""
+    pins = []
+    for pin_row_ in row["tools"]:
+        pin = PinnedTool(name=pin_row_["tool_name"], description=pin_row_["description"],
+                         input_schema=pin_row_["input_schema"], effect=pin_row_["effect"],
+                         idempotency_argument=pin_row_["idempotency_argument"],
+                         is_deduplicating=bool(pin_row_["is_deduplicating"]),
+                         lookup_tool=pin_row_["lookup_tool"])
+        if tool_version(pin.name, pin.description, pin.input_schema) != pin_row_["version"]:
+            logger.warning("mcp.pin_mismatch tenant=%s server=%s tool=%s",
+                           row["customer_code"], row["server"], pin.name)
+            continue
+        pins.append(pin)
+    return ServerApproval(tenant=row["customer_code"], server=row["server"], url=row["url"],
+                          secret_ref=row["secret_id"], tools=tuple(pins),
+                          account=row["account"])
