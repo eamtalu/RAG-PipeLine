@@ -1,0 +1,189 @@
+"""Chunk 412 (Gate 2 chunk M, second part): sources, mappings and the resolver.
+
+A source is where facts can come from (a fixed-rule builder, an approved database view, a read-only
+API). A mapping binds a published metric to a source for one customer, for some or all of its
+sites, over a covered period, with an explicit precedence. The resolver is code, not a model: for
+a metric, a site and a window it picks the one published mapping that covers them, by the lowest
+precedence number; the same inputs always give the same source (owner, 22 Dec 2026, Q1 a, Q3 a).
+
+Example: fill rate at Brighton for 21 Dec is mapped to the WMS builder (precedence 1) and to a
+vendor API (precedence 2); the resolver picks the WMS. A site outside the person's scope, a
+window no mapping covers, or two mappings with equal precedence give a reason, never a number.
+"""
+
+from datetime import date, datetime, timezone
+
+import pytest
+from sqlalchemy import delete
+
+from app.config.database import async_session
+from app.persistence.models.business_dictionary import (
+    DictionaryMapping,
+    DictionaryMetric,
+    DictionaryRoleGrant,
+    DictionarySource,
+    DictionaryTerm,
+)
+from app.services.business_dictionary import mappings, resolver
+from app.services.business_dictionary import metrics as dictionary
+from app.services.business_dictionary.mappings import MappingDraft, MappingView
+from app.services.business_dictionary.metrics import DictionaryError, MetricDraft, NotAPublisher
+
+KEY, CC = "test_fill_412", "dict412"
+OWNER, DATA_OWNER = "owner-412", "data-owner-412"
+NOW = datetime(2026, 12, 22, 16, 0, tzinfo=timezone.utc)
+DAY = date(2026, 12, 21)
+
+METRIC = MetricDraft(key=KEY, name="Fill rate 412", counts="units picked of units expected",
+                     grain="pick line", window="event time", missing_data="left out",
+                     unit="share", builder="fill_rate", output="fill_rate",
+                     aliases=("fill rate 412",))
+
+
+def _view(source: str, precedence: int, *, sites=None, covers_from=None, covers_to=None,
+          version: int = 1) -> MappingView:
+    return MappingView(metric_key=KEY, source_key=source, customer_code=CC, sites=sites,
+                       covers_from=covers_from, covers_to=covers_to, precedence=precedence,
+                       version=version, adapter="report_builder:fill_rate")
+
+
+# ---- the choice itself: pure, so the rules are pinned without a database ----
+
+def test_the_lowest_precedence_covering_mapping_wins():
+    chosen = resolver.choose([_view("vendor_api", 2), _view("wms", 1)], site="BRI",
+                             start=DAY, end=DAY)
+    assert chosen.source_key == "wms"
+
+
+def test_a_mapping_for_other_sites_or_another_period_does_not_cover():
+    views = [_view("wms", 1, sites=("LON",)), _view("vendor_api", 2, covers_from=date(2027, 1, 1))]
+    with pytest.raises(resolver.Unsupported) as refused:
+        resolver.choose(views, site="BRI", start=DAY, end=DAY)
+    assert refused.value.reason == "no_coverage"
+
+
+def test_a_mapping_must_cover_the_whole_window_not_part_of_it():
+    views = [_view("wms", 1, covers_from=date(2026, 12, 20), covers_to=date(2026, 12, 21))]
+    assert resolver.choose(views, site="BRI", start=date(2026, 12, 20), end=DAY).source_key == "wms"
+    with pytest.raises(resolver.Unsupported, match="no_coverage"):
+        resolver.choose(views, site="BRI", start=date(2026, 12, 19), end=DAY)
+
+
+def test_two_covering_mappings_with_equal_precedence_are_refused_never_guessed():
+    with pytest.raises(resolver.Unsupported) as refused:
+        resolver.choose([_view("wms", 1), _view("vendor_api", 1)], site="BRI", start=DAY, end=DAY)
+    assert refused.value.reason == "ambiguous_precedence"
+
+
+def test_the_same_inputs_always_give_the_same_source():
+    views = [_view("vendor_api", 2), _view("wms", 1), _view("other", 3)]
+    picks = {resolver.choose(list(order), site="BRI", start=DAY, end=DAY).source_key
+             for order in (views, views[::-1], views[1:] + views[:1])}
+    assert picks == {"wms"}
+
+
+# ---- the stored lifecycle and the resolve call ----
+
+async def _wipe():
+    async with async_session() as db:
+        await db.execute(delete(DictionaryMapping).where(DictionaryMapping.customer_code == CC))
+        await db.execute(delete(DictionarySource).where(DictionarySource.source_key.in_(
+            ["wms_412", "vendor_412"])))
+        await db.execute(delete(DictionaryTerm).where(DictionaryTerm.metric_key == KEY))
+        await db.execute(delete(DictionaryMetric).where(DictionaryMetric.metric_key == KEY))
+        await db.execute(delete(DictionaryRoleGrant).where(
+            DictionaryRoleGrant.principal.in_([OWNER, DATA_OWNER])))
+        await db.commit()
+
+
+@pytest.fixture
+async def published_metric():
+    await _wipe()
+    await dictionary.grant_publisher(OWNER, scope="*", granted_by="server operator", now=NOW)
+    await dictionary.create_draft(METRIC, by=OWNER, now=NOW)
+    await dictionary.approve(KEY, 1, by=OWNER, now=NOW)
+    await dictionary.publish(KEY, 1, by=OWNER, now=NOW)
+    await mappings.add_source("wms_412", kind="builder", adapter="report_builder:fill_rate",
+                              description="the WMS pick confirmations", by=OWNER, now=NOW)
+    await mappings.add_source("vendor_412", kind="api", adapter="mock_api:fill_rate",
+                              description="a read-only vendor API", by=OWNER, now=NOW)
+    yield
+    await _wipe()
+
+
+async def _publish_mapping(source: str, precedence: int, by: str = OWNER, **over) -> int:
+    draft = MappingDraft(metric_key=KEY, source_key=source, customer_code=CC,
+                         precedence=precedence, **over)
+    version = await mappings.create_draft(draft, by=by, now=NOW)
+    await mappings.approve(CC, KEY, source, version, by=by, now=NOW)
+    await mappings.publish(CC, KEY, source, version, by=by, now=NOW)
+    return version
+
+
+async def test_resolve_picks_the_published_mapping_by_precedence_and_records_why(published_metric):
+    await _publish_mapping("vendor_412", 2)
+    await _publish_mapping("wms_412", 1)
+    picked = await resolver.resolve(KEY, customer_code=CC, site="BRI", allowed_sites=("BRI",),
+                                    start=DAY, end=DAY)
+    assert (picked.metric.key, picked.metric.version) == (KEY, 1)
+    assert (picked.source_key, picked.adapter, picked.mapping_version) == (
+        "wms_412", "report_builder:fill_rate", 1)
+    assert picked.rule == "precedence 1 of 2 covering mappings"
+
+
+async def test_a_site_outside_the_persons_scope_is_refused_before_any_source(published_metric):
+    await _publish_mapping("wms_412", 1)
+    with pytest.raises(resolver.Unsupported) as refused:
+        await resolver.resolve(KEY, customer_code=CC, site="LON", allowed_sites=("BRI",),
+                               start=DAY, end=DAY)
+    assert refused.value.reason == "not_in_scope"
+
+
+async def test_no_published_metric_or_no_published_mapping_gives_a_reason(published_metric):
+    with pytest.raises(resolver.Unsupported, match="no_published_metric"):
+        await resolver.resolve("no_such_metric", customer_code=CC, site="BRI",
+                               allowed_sites=("BRI",), start=DAY, end=DAY)
+    draft = MappingDraft(metric_key=KEY, source_key="wms_412", customer_code=CC, precedence=1)
+    await mappings.create_draft(draft, by=OWNER, now=NOW)  # a draft is not served
+    with pytest.raises(resolver.Unsupported, match="no_coverage"):
+        await resolver.resolve(KEY, customer_code=CC, site="BRI", allowed_sites=("BRI",),
+                               start=DAY, end=DAY)
+
+
+async def test_a_customer_data_owner_publishes_that_customers_mapping_only(published_metric):
+    await dictionary.grant_publisher(DATA_OWNER, scope=CC, granted_by="server operator", now=NOW)
+    assert await _publish_mapping("wms_412", 1, by=DATA_OWNER) == 1
+    other = MappingDraft(metric_key=KEY, source_key="wms_412", customer_code="another-412",
+                         precedence=1)
+    version = await mappings.create_draft(other, by=DATA_OWNER, now=NOW)
+    with pytest.raises(NotAPublisher):
+        await mappings.approve("another-412", KEY, "wms_412", version, by=DATA_OWNER, now=NOW)
+    async with async_session() as db:
+        await db.execute(delete(DictionaryMapping).where(
+            DictionaryMapping.customer_code == "another-412"))
+        await db.commit()
+
+
+async def test_a_mapping_must_name_a_known_source_and_a_published_metric(published_metric):
+    with pytest.raises(DictionaryError, match="source"):
+        await mappings.create_draft(MappingDraft(metric_key=KEY, source_key="nowhere",
+                                                 customer_code=CC, precedence=1), by=OWNER, now=NOW)
+    with pytest.raises(DictionaryError, match="metric"):
+        await mappings.create_draft(MappingDraft(metric_key="no_such_metric",
+                                                 source_key="wms_412", customer_code=CC,
+                                                 precedence=1), by=OWNER, now=NOW)
+
+
+async def test_a_published_mapping_never_changes_and_a_new_version_retires_it(published_metric):
+    await _publish_mapping("wms_412", 1)
+    await _publish_mapping("wms_412", 3)
+    picked = await resolver.resolve(KEY, customer_code=CC, site="BRI", allowed_sites=("BRI",),
+                                    start=DAY, end=DAY)
+    assert picked.mapping_version == 2
+    async with async_session() as db:
+        from sqlalchemy import select
+
+        statuses = (await db.execute(select(DictionaryMapping.version, DictionaryMapping.status)
+                                     .where(DictionaryMapping.customer_code == CC)
+                                     .order_by(DictionaryMapping.version))).all()
+    assert [tuple(row) for row in statuses] == [(1, "retired"), (2, "published")]

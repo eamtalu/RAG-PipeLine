@@ -59,9 +59,29 @@ PYTHONPATH=. venv/bin/python scripts/business_dictionary.py publish fill_rate 1 
 `app/services/business_dictionary/seed.py` holds two drafts, `fill_rate` and `lines_in_full`, both computed by the fill-rate builder (chunk 410).
 They stay drafts: whether fill rate may add units of different kinds (EA, KG, CS) is the owner's open question, parked on 22 Dec 2026.
 
+## Chunk 412: sources, mappings and the resolver
+
+A source is where facts can come from: a fixed-rule builder, an approved database view or a read-only API, with the adapter code that reaches it (`dictionary_sources`).
+A mapping binds a published metric to a source for one customer, for some or all of its sites, over a covered period, with an explicit precedence (`dictionary_mappings`); it is versioned and published like a metric definition, with the same row locks.
+Approving, publishing and blocking a mapping need a Data Publisher grant for `*` or for that very customer, so a customer's data owner can map their own sources but never another customer's (owner Q2 a).
+
+The resolver (`app/services/business_dictionary/resolver.py`) is code, not a model.
+For a published metric, a site and a window it:
+
+1. refuses a site the person may not see (`not_in_scope`), before any source is looked at;
+2. refuses a metric with no published definition (`no_published_metric`);
+3. keeps the published mappings that cover the site and the whole window, and picks the one with the lowest precedence; none is `no_coverage`, a tie is `ambiguous_precedence`, never a guess.
+
+The same inputs always give the same source, and the choice is returned with the mapping version and the rule ("precedence 1 of 2 covering mappings") so it can be recorded on every fact (C6).
+
+- Example: tmp-live maps fill rate to the WMS builder for every site (precedence 1) and to a vendor API for Brighton (precedence 2); fill rate at Brighton for 21 Dec comes from the WMS.
+- Example: the WMS mapping is blocked after a failed contract check; the same question now comes from the vendor API, and the trace says so.
+- Example: a mapping covers only from 1 Jan 2027; a question about 21 Dec gets "no_coverage", never a number.
+
+Sources are never combined: that needs an approved identity and deduplication rule (`identity_rule`), which no mapping uses yet (owner Q3 a).
+
 ### What comes next in chunk M
 
-- Sources, mappings, coverage and explicit precedence, and the resolver that picks one source per site and window.
 - One reusable metrics tool that takes a published metric id, and the classifier's glossary read from the published dictionary.
 
 Nothing in chunk 411 changes what anyone sees: no tool, page or answer reads the dictionary yet.

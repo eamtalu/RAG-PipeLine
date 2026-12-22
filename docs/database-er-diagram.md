@@ -2438,6 +2438,8 @@ The business dictionary says what the business means by its words, kept apart fr
 A version moves draft, approved, published; a published version never changes, a newer published version retires it, and any version can be blocked with a reason; at most one version of a metric is published (a partial unique index).
 Definitions are shared by every customer, so the table has no `customer_code`; customer-specific source mappings come in a later part of chunk M.
 `dictionary_terms` holds the words of the published versions, keyed by the normalised word, so two published metrics can never answer to one word even when two publications race; publishing writes them in the same transaction, and retiring or blocking the version removes them.
+`dictionary_sources` (chunk 412) records where facts can come from (a fixed-rule builder, an approved database view, a read-only API) and the adapter code that reaches it; credentials stay in the adapter, never here.
+`dictionary_mappings` binds a published metric to a source for one customer (`customer_code`, the soft tenant key), for some or all of its sites over a covered period, with an explicit precedence; versioned like a metric, one published version per customer, metric and source; the resolver picks the covering published mapping with the lowest precedence and refuses a tie.
 `dictionary_role_grants` holds who may approve, publish and block: the Data Publisher role as a grant with a scope (`*` for shared definitions, or one customer code), never a hard-coded person; a revoked grant keeps its row with `revoked_at`.
 
 ```mermaid
@@ -2475,6 +2477,42 @@ erDiagram
     }
 
     dictionary_metrics ||..o{ dictionary_terms : "words of the published version"
+
+    dictionary_sources {
+        string source_key PK
+        string kind "builder, database or api"
+        string adapter "the code that reaches it, e.g. report_builder:fill_rate"
+        text description
+        string created_by
+        datetime created_at
+    }
+
+    dictionary_mappings {
+        uuid id PK
+        string customer_code "soft tenant key; indexed with metric_key and status"
+        string metric_key "soft link to dictionary_metrics.metric_key"
+        string source_key FK "dictionary_sources.source_key"
+        int version "unique with customer, metric and source"
+        string status "draft, approved, published, retired or blocked; one published per binding"
+        jsonb sites "nullable; NULL covers every site"
+        date covers_from "nullable"
+        date covers_to "nullable"
+        int precedence "lower wins; a tie is refused"
+        text identity_rule "nullable; how one record is recognised in two sources"
+        string created_by
+        datetime created_at
+        string approved_by "nullable"
+        datetime approved_at "nullable"
+        string published_by "nullable"
+        datetime published_at "nullable"
+        datetime retired_at "nullable"
+        string blocked_by "nullable"
+        datetime blocked_at "nullable"
+        text blocked_reason "nullable"
+    }
+
+    dictionary_sources ||--o{ dictionary_mappings : "serves"
+    dictionary_metrics ||..o{ dictionary_mappings : "mapped for a customer"
 
     dictionary_role_grants {
         uuid id PK
@@ -2593,6 +2631,7 @@ No table or column changed.
 | `notification_events.id` | `notification_deliveries.event_id` | CASCADE |
 | `customer_notification_channels.id` | `notification_deliveries.channel_id` | SET NULL |
 | `workflow_runs.(customer_code, run_id)` | `workflow_steps.(customer_code, run_id)` | CASCADE |
+| `dictionary_sources.source_key` | `dictionary_mappings.source_key` | NO ACTION (a source with mappings is not deleted) |
 
 The nine `analytics_*` tables add **no rows to this table**. They have no enforced foreign keys of any kind, including to `jobs`, so nothing cascades on their behalf and a tenant purge must delete from each of them explicitly.
 
@@ -2600,7 +2639,7 @@ The nine `analytics_*` tables add **no rows to this table**. They have no enforc
 
 | Logical parent | Referencing column | Meaning |
 | --- | --- | --- |
-| `customers.customer_code` | `customer_code` on jobs, log_entries, log_transactions, log_regroup_pending, log_regroup_runs, log_ssh_sources, log_ssh_file_checkpoints, log_ssh_fetch_runs, log_source_objects, handheld_events, handheld_sessions, handheld_devices, source_rejected_lines, saved_views, idempotency_keys, teams_conversation_turns, agent_runs, agent_traces, quota_windows, agent_in_flight, usage_daily, agent_usage_events, agent_focus_subjects, agent_pending_choices, workflow_runs, workflow_steps, tenant_secrets, the notification tables, and every `analytics_*` table including the ML and forecast ones | tenant partition key |
+| `customers.customer_code` | `customer_code` on jobs, log_entries, log_transactions, log_regroup_pending, log_regroup_runs, log_ssh_sources, log_ssh_file_checkpoints, log_ssh_fetch_runs, log_source_objects, handheld_events, handheld_sessions, handheld_devices, source_rejected_lines, saved_views, idempotency_keys, teams_conversation_turns, agent_runs, agent_traces, quota_windows, agent_in_flight, usage_daily, agent_usage_events, agent_focus_subjects, agent_pending_choices, workflow_runs, workflow_steps, dictionary_mappings, tenant_secrets, the notification tables, and every `analytics_*` table including the ML and forecast ones | tenant partition key |
 | `teams_users.object_id` | `dictionary_role_grants.principal`, `dictionary_metrics.created_by`, `approved_by`, `published_by`, `blocked_by` | who holds or used the Data Publisher role (no tenant key: definitions are shared) |
 | `log_source_objects.id` | `source_object_id` on handheld_events, source_rejected_lines | the queued byte range a row came from; no FK, the row must outlive the queue row |
 | `handheld_sessions (customer_code, session_id)` | `handheld_events (customer_code, session_id)` | the session an event belongs to; no FK, the session row is recomputed from the events |
