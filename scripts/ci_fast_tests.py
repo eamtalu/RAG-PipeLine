@@ -63,14 +63,16 @@ def select_tests(
         # the ones most likely to break; the full suite covers what they import indirectly.
         needle = _package_of(path)
         found = {test for test, text in sources.items() if needle in text}
-        # Step 3: Leave a file imported almost everywhere to the full suite, but only that
+        # Step 3: Always run the layout tests for agent code, before any limit, because they
+        # guard the agent package's boundaries and take a second.
+        if path.startswith("app/agent/"):
+            importers.update(test for test in sources if test.startswith(LAYOUT_TESTS_PREFIX))
+        # Step 4: Leave a file imported almost everywhere to the full suite, but only that
         # file, because a fast check that runs most of the suite is no longer fast.
         if len(found) > limit:
             selection.too_wide = True
             continue
         importers.update(found)
-        if path.startswith("app/agent/"):
-            importers.update(test for test in sources if test.startswith(LAYOUT_TESTS_PREFIX))
     selection.tests = sorted(own_tests | importers)
     return selection
 

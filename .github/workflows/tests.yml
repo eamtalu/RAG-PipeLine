@@ -69,18 +69,69 @@ jobs:
       - name: Run this shard of the suite
         run: pytest -q -p no:cacheprovider
 
-  # One check named "tests", as before: it passes only when every shard passed.
+  # The migration round trip for a pull request that touches the schema (a file under
+  # alembic/versions or app/persistence/models): upgrade, downgrade one, upgrade. Its result is
+  # part of "tests", so a migration that cannot go back blocks the merge (chunk 409 review).
+  migration-check:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: rag
+          POSTGRES_PASSWORD: rag
+          POSTGRES_DB: rag
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U rag -d rag"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Does the change touch the schema
+        id: pick
+        run: >-
+          git diff --name-only "origin/${{ github.base_ref }}...HEAD"
+          | python3 scripts/ci_fast_tests.py
+      - uses: actions/setup-python@v5
+        if: steps.pick.outputs.migration == 'true'
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+      - name: Install the app
+        if: steps.pick.outputs.migration == 'true'
+        run: pip install -r requirements.txt
+      - name: Upgrade, downgrade the newest migration, upgrade again
+        if: steps.pick.outputs.migration == 'true'
+        run: alembic upgrade head && alembic downgrade -1 && alembic upgrade head
+      - name: No schema change
+        if: steps.pick.outputs.migration != 'true'
+        run: echo "nothing under alembic/versions or app/persistence/models changed"
+
+  # One check named "tests", as before: it passes only when every shard passed and, on a pull
+  # request, the migration round trip passed (it is skipped on a push to main).
   tests:
     if: always() && github.event_name != 'schedule'
-    needs: suite
+    needs: [suite, migration-check]
     runs-on: ubuntu-latest
     steps:
-      - name: Every shard passed
-        run: test "${{ needs.suite.result }}" = "success"
+      - name: Every shard and the migration check passed
+        run: >-
+          test "${{ needs.suite.result }}" = "success"
+          && case "${{ needs.migration-check.result }}" in success|skipped) true;; *) false;; esac
 
   # A fast signal on every pull-request push (chunk 409): only the tests that import the changed
-  # code, and the migration round trip when a migration or a model changed
-  # (scripts/ci_fast_tests.py). It does not replace the full suite above.
+  # code (scripts/ci_fast_tests.py). Early feedback only: the full suite and the migration check
+  # above decide "tests".
   fast-check:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
@@ -119,9 +170,6 @@ jobs:
           | python scripts/ci_fast_tests.py
       - name: Apply the migrations
         run: alembic upgrade head
-      - name: Check the newest migration goes down and up again
-        if: steps.pick.outputs.migration == 'true'
-        run: alembic downgrade -1 && alembic upgrade head
       - name: Run the picked tests
         if: steps.pick.outputs.tests != ''
         env:

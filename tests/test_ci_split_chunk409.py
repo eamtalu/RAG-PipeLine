@@ -94,3 +94,13 @@ def test_one_widely_imported_file_does_not_drop_the_tests_of_the_rest_of_the_cha
     assert picked.too_wide
     assert "tests/test_workflow_orchestrator_chunk408.py" in picked.tests
     assert "tests/test_0.py" not in picked.tests
+
+
+def test_review_a_change_too_wide_for_the_fast_check_still_runs_the_agent_layout_tests():
+    """Codex, 22 Dec 2026: app/agent/contracts.py is named by more than 60 tests, and the layout
+    tests that guard the agent's boundaries were skipped with the rest."""
+    many = {f"tests/test_{i}.py": "from app.agent.contracts import AgentRequest\n"
+            for i in range(80)}
+    picked = select_tests(["app/agent/contracts.py"], {**many, **SOURCES}, limit=60)
+    assert picked.too_wide
+    assert picked.tests == ["tests/test_agent_layout_chunk153.py"]
