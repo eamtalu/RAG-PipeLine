@@ -60,6 +60,8 @@ class Fact:
     mapping_version: int
     #: the data's watermark, or when it was read when the source keeps none
     freshness: str | None
+    #: whether the source counted every line (none without an expected quantity)
+    is_complete: bool = True
 
     def to_record(self) -> dict:
         return asdict(self)

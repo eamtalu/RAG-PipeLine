@@ -12,7 +12,7 @@
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Mapping, Protocol, Sequence
 
 from app.agent.orchestration.handoff import Handoff
@@ -55,38 +55,69 @@ class NoRelations:
 async def stock_section(week: Week, reader: GovernedReader) -> StepResult:
     """The Stock section: one checked fact per saved metric that could be read.
 
-    (fill rate published, 0.9 at BRI) -> ok with one fact ; (one metric not published, one
-    source down) -> failed, the reason naming both ; (nothing to count) -> empty
+    (fill rate published, 0.9 at BRI) -> ok with one fact ; (not published) -> not_defined ;
+    (no source for the period, or only lines with no expected quantity) -> failed ; (nothing
+    to count) -> empty ; (the source timed out) -> raises, so the orchestrator tries once more
     """
-    facts, undefined, unreadable = [], [], []
+    facts, notes = [], {"undefined": [], "uncovered": [], "unreadable": [], "incomplete": []}
     for number, metric in enumerate(week.stock_metrics, start=1):
         # Step 1: Read through the governed path only, so the executor's scope check and the
         # published definition apply to every figure of the brief.
         result = await reader.read(metric, week.start, week.end)
         if "error" in result:
-            bucket = undefined if result.get("unsupported") in NOT_DEFINED_REASONS else unreadable
-            bucket.append(metric)
+            _sort_refusal(metric, result, notes)
             continue
-        # Step 2: Keep the fact only when it matches its evidence and the week asked for,
-        # otherwise the brief could state a figure for another site or window.
+        # Step 2: Keep the fact only when it is the saved metric, matches its evidence and is
+        # the week asked for, otherwise the brief could state another metric, site or window.
         fact = evidence.fact_of("stock", number, result)
         window = result.get("window") or {}
-        if (evidence.fact_problem(fact, result) or fact.site != week.site
+        if (fact.metric != metric or evidence.fact_problem(fact, result)
+                or fact.site != week.site
                 or (window.get("from"), window.get("to")) != (week.start, week.end)):
-            unreadable.append(metric)
+            notes["unreadable"].append(metric)
             continue
+        if not fact.is_complete:
+            notes["incomplete"].append(metric)
         facts.append(fact)
-    # Step 3: Say what happened, keeping "nothing to count" apart from "could not check".
-    reason = "; ".join([f"{m} is not defined yet" for m in undefined]
-                       + [f"{m} could not be read" for m in unreadable])
-    if facts:
-        has_value = any(fact.value is not None for fact in facts)
-        return StepResult(worker="stock", status="ok" if has_value else "empty",
-                          reason=reason, facts=tuple(facts))
-    if unreadable:
-        return StepResult(worker="stock", status="failed", reason=reason)
-    if undefined:
+    return _section(facts, notes)
+
+
+#: a source failure worth the one retry (plan C5): the read may work a moment later
+RETRYABLE = {"timed_out": TimeoutError, "upstream_failed": ConnectionError}
+
+
+def _sort_refusal(metric: str, result: Mapping[str, Any], notes: dict) -> None:
+    """File a refusal under its meaning; a retryable source failure raises, so the step is
+    tried again by the orchestrator and named as missing if it still fails."""
+    reason = result.get("unsupported")
+    retry = RETRYABLE.get(str(result.get("detail") or "").split(":", 1)[0])
+    if reason == "source_unavailable" and retry is not None:
+        raise retry(f"{metric}: the source did not answer")
+    if reason == "no_published_metric":
+        notes["undefined"].append(metric)
+    elif reason == "no_coverage":
+        notes["uncovered"].append(metric)
+    else:
+        notes["unreadable"].append(metric)
+
+
+def _section(facts: list, notes: dict) -> StepResult:
+    """The section's status and reason: no figure, nothing to count and could not check are
+    kept apart (review of step J part 2)."""
+    reason = "; ".join([f"{m} is not defined yet" for m in notes["undefined"]]
+                       + [f"{m} has no source for this period" for m in notes["uncovered"]]
+                       + [f"{m} could not be read" for m in notes["unreadable"]]
+                       + [f"{m} is incomplete: some lines had no expected quantity"
+                          for m in notes["incomplete"]])
+    valued = [fact for fact in facts if fact.value is not None]
+    if valued:
+        return StepResult(worker="stock", status="ok", reason=reason, facts=tuple(facts))
+    if notes["uncovered"] or notes["unreadable"] or notes["incomplete"]:
+        return StepResult(worker="stock", status="failed", reason=reason, facts=tuple(facts))
+    if notes["undefined"]:
         return StepResult(worker="stock", status="not_defined", reason=reason)
+    if facts:
+        return StepResult(worker="stock", status="empty", reason=reason, facts=tuple(facts))
     return StepResult(worker="stock", status="empty", reason="no metrics are saved for Stock")
 
 
@@ -106,7 +137,7 @@ async def review(handoff: Handoff, proposer: RelationProposer) -> Brief:
     sections = tuple(s for s in handoff.outputs if isinstance(s, StepResult))
     facts = {fact.id: fact for section in sections for fact in section.facts}
     # Step 1: Keep only the relations the facts prove; the proposal's own words are dropped.
-    proposed = [_relation(item) for item in await proposer.propose(sections)]
+    proposed = [_relation(item) for item in await _proposals(proposer, sections)]
     relations, _notes = evidence.checked_relations([r for r in proposed if r], facts)
     # Step 2: Write every sentence from the facts and relations, so no figure appears that a
     # validated fact does not hold.
@@ -115,6 +146,16 @@ async def review(handoff: Handoff, proposer: RelationProposer) -> Brief:
     lines = [_section_lines(name, by_worker.get(name), missing.get(name)) for name in SECTIONS]
     lines += [_relation_line(relation) for relation in relations]
     return Brief(text="\n".join(lines), sections=sections, relations=relations)
+
+
+async def _proposals(proposer: RelationProposer, sections) -> list:
+    """The proposer's suggestions; none when it fails, because relations are optional and the
+    checked sections stand on their own (review of step J part 2)."""
+    try:
+        proposed = await proposer.propose(sections)
+        return list(proposed) if isinstance(proposed, (list, tuple)) else []
+    except Exception:  # noqa: BLE001 - an optional step: the brief is kept without relations
+        return []
 
 
 def _section_lines(name: str, section: StepResult | None, missing) -> str:
@@ -136,12 +177,23 @@ def _section_lines(name: str, section: StepResult | None, missing) -> str:
 
 
 def _fact_line(fact) -> str:
-    """A fact in words: the metric, site, days and value, with its definition and source."""
-    first = fact.start[:10]
-    last = (date.fromisoformat(fact.end[:10]) - timedelta(days=1)).isoformat()
-    return (f"{fact.metric} at {fact.site}, {first} to {last}: "
+    """A fact in words: the metric, site, period and value, with its definition and source."""
+    return (f"{fact.metric} at {fact.site}, {_period(fact)}: "
             f"{format_value(fact.value, fact.unit)} (definition {fact.metric} "
             f"v{fact.metric_version}, source {fact.source}, mapping v{fact.mapping_version})")
+
+
+def _period(fact) -> str:
+    """A figure's whole days, or an observation's own times (review of step J part 2).
+
+    (figure 18 Sep 00:00 to 19 Sep 00:00) -> "2026-09-18 to 2026-09-18" ; (observation 17 Dec
+    14:00 to 16:00) -> "2026-12-17 14:00 to 2026-12-17 16:00"
+    """
+    if fact.kind == "observation":
+        start, end = datetime.fromisoformat(fact.start), datetime.fromisoformat(fact.end)
+        return f"{start:%Y-%m-%d %H:%M} to {end:%Y-%m-%d %H:%M}"
+    last = (date.fromisoformat(fact.end[:10]) - timedelta(days=1)).isoformat()
+    return f"{fact.start[:10]} to {last}"
 
 
 def _relation_line(relation: Relation) -> str:

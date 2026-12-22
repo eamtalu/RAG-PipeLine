@@ -35,3 +35,14 @@ Stock:
 Deliveries: not defined yet: delivery performance is parked until its definition is decided
 Handhelds: not defined yet: handheld offline intervals are parked until their definition is decided
 ```
+
+## Review of step J part 2 (Codex, 22 Dec 2026)
+
+- The reader is bound to its week: a scope of another tenant or site, or days other than the week's, is refused (`scope_mismatch`) before anything is read.
+- Only observed events can be related: totals over one reporting window are not events "at the same time".
+  No cause stands yet: mechanism evidence must be typed to link the very device, route and events in order, and none exists until the handheld definitions are published, so every proposed cause is kept as a correlation only.
+- A source timeout or connection failure is retried once by the orchestrator (C5); if it fails again the Stock section is missing and the run ends `partial`, so the brief says "not available this week".
+- Stock keeps apart: not defined yet (no published definition), no source for this period (no covering mapping), incomplete (lines with no expected quantity; the fact keeps `is_complete`), and nothing to count.
+- A fact must be the saved metric it was read for, and its evidence id names that very read, with the time of its data; a fact whose freshness or completeness differs from its evidence is rejected.
+- A proposer that fails or answers with something else is ignored: the brief keeps its checked sections, without relations.
+- An observation shows its own times ("2026-12-17 14:00 to 2026-12-17 16:00"); only a figure's whole days are shown as days.

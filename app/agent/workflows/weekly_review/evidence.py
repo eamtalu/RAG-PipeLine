@@ -3,14 +3,15 @@
 - A fact is made from a governed tool's result (`fact_of`) and checked against that very result
   (`fact_problem`): metric and version, site, window, value, unit, source, mapping version and
   evidence id. A fact that differs is rejected, never shown.
-- A relation cites fact ids only (`checked_relations`). "At the same time" (correlation) needs
-  the facts' windows to overlap, and the stated overlap to be exactly that intersection; "caused"
-  (cause) also needs mechanism evidence: observation facts showing how. A cause without it is
-  downgraded to a correlation; a relation whose windows do not overlap is dropped.
+- A relation cites fact ids only (`checked_relations`), and only observed events can be related:
+  totals over one reporting window are not events. "At the same time" (correlation) needs the
+  events' windows to overlap, and the stated overlap to be exactly that intersection. "Caused"
+  needs typed mechanism evidence linking the very device, route and events in order; none
+  exists yet, so every cause is kept as a correlation only (review of step J part 2).
 
 Example (plan C6): f1 "H-07 offline 14:00-16:00 Thu", f2 "route 14 planned 14:10, left 16:10
-Thu" -> correlation with overlap 14:10-16:00 ; a cause only with f3 "route 14's load scans queued
-on H-07 from 14:02, sent 16:01".
+Thu" -> correlation with overlap 14:10-16:00 ; a cause later, once typed evidence such as f3
+"route 14's load scans queued on H-07 from 14:02, sent 16:01" exists.
 """
 
 from __future__ import annotations
@@ -37,15 +38,19 @@ def fact_of(worker: str, number: int, result: Mapping) -> Fact:
                 unit=(result.get("metric") or {}).get("unit", ""),
                 evidence_id=evidence_id_of(result), source=provenance["source"],
                 mapping_version=provenance["mapping_version"],
-                freshness=provenance.get("fresh_at") or provenance.get("read_at"))
+                freshness=provenance.get("fresh_at") or provenance.get("read_at"),
+                is_complete=bool(result.get("is_complete", True)))
 
 
 def evidence_id_of(result: Mapping) -> str:
-    """The id that names a governed result: definition, site, window, source and mapping."""
+    """The id of one read: its definition, site, window, source, mapping and the time of its
+    data, so two reads of the same period that differ never share an id (review of step J
+    part 2)."""
     definition, provenance, window = result["definition"], result["provenance"], result["window"]
+    read = provenance.get("fresh_at") or provenance.get("read_at") or "unknown"
     return (f"{definition['key']}@v{definition['version']}:{result['site']}:"
             f"{window['from']}..{window['to']}:{provenance['source']}:"
-            f"m{provenance['mapping_version']}")
+            f"m{provenance['mapping_version']}:{read}")
 
 
 def fact_problem(fact: Fact, result: Mapping) -> str | None:
@@ -55,7 +60,8 @@ def fact_problem(fact: Fact, result: Mapping) -> str | None:
     except (KeyError, TypeError, ValueError, IndexError):
         return "the evidence is not a governed result"
     differ = [name for name in ("metric", "metric_version", "site", "start", "end", "value",
-                                "unit", "evidence_id", "source", "mapping_version")
+                                "unit", "evidence_id", "source", "mapping_version",
+                                "freshness", "is_complete")
               if getattr(fact, name) != getattr(own, name)]
     return f"the fact's {', '.join(differ)} differ from its evidence" if differ else None
 
@@ -86,6 +92,10 @@ def _checked(relation: Relation, facts: Mapping[str, Fact]) -> tuple[Relation | 
     ids = tuple(dict.fromkeys(relation.fact_ids))
     if len(ids) < 2 or any(fid not in facts for fid in ids):
         return None, f"dropped a relation citing unknown or too few facts {list(ids)}"
+    # only events can happen at the same time: totals over one reporting window are not
+    # events, so they are never related (review of step J part 2)
+    if any(facts[fid].kind != "observation" for fid in ids):
+        return None, f"dropped a relation of {list(ids)}: only observed events can be related"
     if relation.kind not in ("correlation", "cause"):
         return None, f"dropped a relation of unknown kind {relation.kind!r}"
     # Step 2: Prove "at the same time" from the windows themselves, and hold the stated overlap
@@ -100,16 +110,13 @@ def _checked(relation: Relation, facts: Mapping[str, Fact]) -> tuple[Relation | 
         return None, f"dropped a relation of {list(ids)}: its overlap is not a time"
     if stated != (start, end):
         return None, f"dropped a relation of {list(ids)}: its overlap is not their windows'"
-    # Step 3: A cause needs mechanism evidence, observations other than the related facts;
-    # without it the relation stays a correlation.
+    # Step 3: No cause stands yet: mechanism evidence must be typed to link the very device,
+    # route and events in order, and no such evidence exists until the handheld definitions
+    # are published; until then a cause is kept as a correlation only (review of step J).
     if relation.kind == "cause":
-        mechanism = [fid for fid in relation.mechanism_evidence_ids
-                     if fid in facts and fid not in ids and facts[fid].kind == "observation"]
-        if not mechanism:
-            return (replace(relation, kind="correlation", fact_ids=ids,
-                            mechanism_evidence_ids=()),
-                    f"downgraded a cause of {list(ids)} to a correlation: no mechanism evidence")
-        return replace(relation, fact_ids=ids, mechanism_evidence_ids=tuple(mechanism)), ""
+        return (replace(relation, kind="correlation", fact_ids=ids, mechanism_evidence_ids=()),
+                f"downgraded a cause of {list(ids)} to a correlation: no typed mechanism "
+                "evidence exists yet")
     return replace(relation, fact_ids=ids, mechanism_evidence_ids=()), ""
 
 
