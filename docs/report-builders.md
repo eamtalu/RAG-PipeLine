@@ -13,7 +13,7 @@ Code: `app/services/report_builders/`.
 | Figure | Rule |
 | --- | --- |
 | Fill rate | (units expected - units short) / units expected; units short are summed over short lines only |
-| Lines fulfilled in full | lines picked in full / lines ordered; a line picked over its order counts as in full, a partial pick does not |
+| Pick lines fulfilled in full | pick lines picked in full / pick lines that can be judged; a line picked over its order counts as in full, a partial pick does not |
 
 The owner chose these rules on 22 Dec 2026.
 
@@ -23,7 +23,11 @@ The owner chose these rules on 22 Dec 2026.
 
 Neither figure proves stock was missing: a line can be short for another reason, so the report says what happened, not why.
 
-The evidence returned with the figures: the window, the site, the source settlement, lines ordered, lines fulfilled in full, units expected, units short, and units picked over the order (shown, never netted).
+Both figures are over the pick lines the handhelds confirmed (`ConfirmPickLine`, one settled row per pick line), not every order line: a line nobody confirmed is not in the data, so the page says "pick lines" (review, 22 Dec 2026).
+A line whose expected quantity never arrived is unknown: it is left out of both figures, counted in `lines_unknown`, and makes the report incomplete (`is_complete` false), so a missing quantity can never read as fulfilled in full.
+The short, in-full and unknown counts come from one read grouped by the settlement's `is_short` flag, so they come from one snapshot and always add up.
+
+The evidence returned with the figures: the window, the site, the source settlement, pick lines, lines fulfilled in full, unknown lines, units expected on the judged lines, units short, and units picked over the order (shown, never netted).
 
 Where it is read:
 

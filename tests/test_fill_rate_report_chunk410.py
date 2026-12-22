@@ -68,7 +68,7 @@ async def test_the_report_reads_the_settled_picks_with_its_window_and_evidence()
 
     assert isinstance(report, FillRateReport)
     assert (report.fill_rate, report.lines_in_full_rate) == (0.9, 0.5)
-    assert (report.lines_ordered, report.lines_in_full) == (2, 1)
+    assert (report.pick_lines, report.lines_in_full, report.lines_unknown) == (2, 1, 0)
     assert (report.units_expected, report.units_short, report.units_over) == (
         Decimal(20), Decimal(2), Decimal(2))
     record = report.to_record()
@@ -85,7 +85,7 @@ async def test_another_site_or_an_empty_window_reads_no_figures():
                              site_id="LON")
         before = await build(db, CC, start=T0 - timedelta(days=2), end=T0 - timedelta(days=1))
     for report in (london, before):
-        figures_read = (report.lines_ordered, report.fill_rate, report.lines_in_full_rate)
+        figures_read = (report.pick_lines, report.fill_rate, report.lines_in_full_rate)
         assert figures_read == (0, None, None)
     await wipe_analytics(CC)
 
@@ -116,4 +116,66 @@ async def test_a_data_space_without_the_pick_settlement_shows_no_fill_report():
         row = await stock_page.compute(db, CC, Site("BRI", "Brighton"),
                                        now=T0 + timedelta(hours=1))
     assert row["windows"]["today"]["fill"] is None
+    await wipe_analytics(CC)
+
+
+# ---- review, 22 Dec 2026 ----
+
+async def _plant_with_unknown() -> None:
+    """Bread short, and one line whose expected quantity never arrived (picked 0)."""
+    await wipe_analytics(CC)
+    await register_analytics_tenant(CC)
+    async with async_session() as db:
+        unknown = fact(CC, 0, 0, 0, rep="NOEXP", item="item-x")
+        unknown.attributes = {k: v for k, v in unknown.attributes.items()
+                              if k != "ExpectedQuantity"}
+        db.add(unknown)
+        db.add(fact(CC, 1, 10, 8, rep="BREAD", item="item-b"))
+        await db.commit()
+        await api.create_settlement(body=SETTLEMENT, backfill=True, customer=CC, db=db)
+
+
+async def test_review_a_line_without_an_expected_quantity_is_unknown_not_fulfilled_in_full():
+    await _plant_with_unknown()
+    async with async_session() as db:
+        report = await build(db, CC, start=T0 - timedelta(hours=1), end=T0 + timedelta(hours=1))
+    assert (report.pick_lines, report.lines_in_full, report.lines_unknown) == (2, 0, 1)
+    assert report.is_complete is False
+    # the figures are over the lines that can be judged: the bread line alone
+    assert (report.fill_rate, report.lines_in_full_rate) == (0.8, 0.0)
+    assert report.to_record()["is_complete"] is False
+    await wipe_analytics(CC)
+
+
+async def test_review_only_unknown_lines_give_no_figures_rather_than_100_percent():
+    await wipe_analytics(CC)
+    await register_analytics_tenant(CC)
+    async with async_session() as db:
+        unknown = fact(CC, 0, 0, 0, rep="NOEXP", item="item-x")
+        unknown.attributes = {k: v for k, v in unknown.attributes.items()
+                              if k != "ExpectedQuantity"}
+        db.add(unknown)
+        await db.commit()
+        await api.create_settlement(body=SETTLEMENT, backfill=True, customer=CC, db=db)
+        report = await build(db, CC, start=T0 - timedelta(hours=1), end=T0 + timedelta(hours=1))
+    assert (report.fill_rate, report.lines_in_full_rate, report.is_complete) == (None, None, False)
+    await wipe_analytics(CC)
+
+
+async def test_review_the_counts_come_from_one_read_so_they_always_reconcile(monkeypatch):
+    from app.services.report_builders import fill_rate as module
+
+    reads = []
+    real = module.settle_reads.grouped
+
+    async def counting(*args, **kwargs):
+        reads.append(kwargs.get("group_by"))
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(module.settle_reads, "grouped", counting)
+    await _plant([("MILK", 10, 12), ("BREAD", 10, 8)])
+    async with async_session() as db:
+        report = await build(db, CC, start=T0 - timedelta(hours=1), end=T0 + timedelta(hours=1))
+    assert len(reads) == 1
+    assert report.lines_in_full + (report.pick_lines - report.lines_in_full) == report.pick_lines
     await wipe_analytics(CC)

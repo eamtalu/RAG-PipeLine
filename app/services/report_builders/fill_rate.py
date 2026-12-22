@@ -11,9 +11,15 @@ The rules (owner, 22 Dec 2026):
 Neither figure proves stock was missing: a line can be short for another reason, so the report
 says what happened, not why. A window with no orders has no figures (None), never 100%.
 
-The figures come from the `pick_release` settlement: one row per release with `expected` and
-`shortfall` (picked minus expected, negative when short). Two bounded reads per window: every
-row, and the short rows.
+The figures come from the `pick_release` settlement: one row per pick line a handheld confirmed,
+with `expected`, `shortfall` (picked minus expected, negative when short) and the `is_short` flag.
+A line nobody confirmed is not in it, so both figures are over the pick lines the handhelds
+confirmed, not every order line.
+
+One grouped read per window (by `is_short`), so the counts come from one snapshot and always
+add up: short lines, lines in full, and unknown lines, whose expected quantity never arrived.
+An unknown line is never counted as fulfilled in full: it is left out of both figures, counted
+in `lines_unknown`, and makes the report incomplete (review, 22 Dec 2026).
 """
 
 from __future__ import annotations
@@ -36,8 +42,12 @@ class FillRateReport:
     site_id: str | None
     window_start: datetime
     window_end: datetime
-    lines_ordered: int
+    #: pick lines the handhelds confirmed in the window, unknown ones included
+    pick_lines: int
     lines_in_full: int
+    #: lines whose expected quantity never arrived; in neither figure
+    lines_unknown: int
+    #: units expected on the lines that can be judged
     units_expected: Decimal
     units_short: Decimal
     #: units picked over the order; shown as evidence, never netted against units short
@@ -46,13 +56,18 @@ class FillRateReport:
     lines_in_full_rate: float | None
     source: str = SETTLEMENT
 
+    @property
+    def is_complete(self) -> bool:
+        return self.lines_unknown == 0
+
     def to_record(self) -> dict:
         """The report as plain JSON data, for a page row or a stored workflow step."""
         return {
             "site_id": self.site_id, "source": self.source,
             "window": {"start": self.window_start.isoformat(), "end": self.window_end.isoformat()},
             "fill_rate": self.fill_rate, "lines_in_full_rate": self.lines_in_full_rate,
-            "lines_ordered": self.lines_ordered, "lines_in_full": self.lines_in_full,
+            "pick_lines": self.pick_lines, "lines_in_full": self.lines_in_full,
+            "lines_unknown": self.lines_unknown, "is_complete": self.is_complete,
             "units_expected": _text(self.units_expected), "units_short": _text(self.units_short),
             "units_over": _text(self.units_over),
         }
@@ -82,33 +97,41 @@ async def build(
     """The fill-rate report of one site (or every site) for the window [start, end).
 
     (BRI, 21 Dec: milk 10 ordered 12 picked, bread 10 ordered 8 picked) -> fill 0.9, lines in
-    full 0.5, units short 2, units over 2 ; (a window with no picks) -> every figure None
+    full 0.5, units short 2, units over 2 ; (a line with no expected quantity) -> unknown,
+    in neither figure, report incomplete ; (a window with no picks) -> every figure None
     """
-    # Step 1: Read every release and then the short ones, because units short must be summed
-    # over short lines only, otherwise an over-pick elsewhere would hide a shortage.
+    # Step 1: Read the lines grouped by the short flag in one query, so the short, in-full and
+    # unknown counts come from one snapshot and always add up.
     where = [f"warehouse=={site_id}"] if site_id else []
-    every = await _total(db, customer_code, start, end, where)
-    short = await _total(db, customer_code, start, end, [*where, "shortfall<0"])
-    # Step 2: Turn the sums into the evidence and the two figures.
-    lines, short_lines = int(every.get("rows") or 0), int(short.get("rows") or 0)
-    units_expected = _dec(every.get("expected"))
+    out = await settle_reads.grouped(db, customer_code, SETTLEMENT, group_by=["is_short"],
+                                     start=start, end=end, where=where, limit=3)
+    groups = {_flag(row["dimensions"][0]): row for row in out.get("rows") or []}
+    short, full, unknown = groups.get(True, {}), groups.get(False, {}), groups.get(None, {})
+    # Step 2: Judge only the lines with an expected quantity, because a missing one can be
+    # neither short nor fulfilled in full; units short are summed over short lines only, so an
+    # over-pick never cancels a shortage.
+    short_lines, full_lines = int(short.get("rows") or 0), int(full.get("rows") or 0)
+    units_expected = _dec(short.get("expected")) + _dec(full.get("expected"))
     units_short = -_dec(short.get("shortfall"))
-    units_over = _dec(every.get("shortfall")) + units_short
-    fill, in_full = figures(units_expected=units_expected, units_short=units_short, lines=lines,
-                            short_lines=short_lines)
+    fill, in_full = figures(units_expected=units_expected, units_short=units_short,
+                            lines=short_lines + full_lines, short_lines=short_lines)
     return FillRateReport(
-        site_id=site_id, window_start=start, window_end=end, lines_ordered=lines,
-        lines_in_full=lines - short_lines, units_expected=units_expected,
-        units_short=units_short, units_over=units_over, fill_rate=fill,
-        lines_in_full_rate=in_full)
+        site_id=site_id, window_start=start, window_end=end,
+        pick_lines=short_lines + full_lines + int(unknown.get("rows") or 0),
+        lines_in_full=full_lines, lines_unknown=int(unknown.get("rows") or 0),
+        units_expected=units_expected, units_short=units_short,
+        units_over=_dec(full.get("shortfall")), fill_rate=fill, lines_in_full_rate=in_full)
 
 
-async def _total(db: AsyncSession, customer_code: str, start: datetime, end: datetime,
-                 where: list[str]) -> dict:
-    """The one summed row of the settlement over the window and filters; {} when none."""
-    out = await settle_reads.grouped(db, customer_code, SETTLEMENT, group_by=[], start=start,
-                                     end=end, where=where, limit=1)
-    return (out.get("rows") or [{}])[0]
+def _flag(value) -> bool | None:
+    """The settled short flag as a truth value; None when it could not be worked out.
+
+    >>> _flag("1"), _flag("0"), _flag(None)
+    (True, False, None)
+    """
+    if value is None:
+        return None
+    return str(value).strip().lower() in ("1", "true", "t")
 
 
 def _dec(value) -> Decimal:
