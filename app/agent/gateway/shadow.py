@@ -136,8 +136,11 @@ class ShadowClassifier:
         thresholds = run_settings.classifier_thresholds.get(name) or self._thresholds
         # Step 4: A command the rule layer allowed makes the work an action whatever the
         # model scored; the model's scores still decide the subject and what is read.
+        # The person's own words decide whether they named something new (chunk 403), never
+        # the text with the backend's notes added.
         intent = decide(
-            scores, thresholds, work_override="action" if request.command_tool else None
+            scores, thresholds, work_override="action" if request.command_tool else None,
+            question=request.asked_text or request.text, subjects=subjects,
         )
         decision = self._decision(intent, scores, name, mode)
         return intent, INTENT, json.dumps(decision, sort_keys=True)

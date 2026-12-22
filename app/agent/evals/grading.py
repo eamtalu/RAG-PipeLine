@@ -107,7 +107,8 @@ def grades_for(
     ([(case, scores), (case, None)], Thresholds()) -> [Grade(...), Grade(is_failure=True)]
     """
     return [
-        grade(case, None if scores is None else decide(scores, thresholds))
+        grade(case, None if scores is None else decide(
+            scores, thresholds, question=case.question, subjects=case.subjects))
         for case, scores in scored
     ]
 
