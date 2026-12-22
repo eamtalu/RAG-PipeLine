@@ -17,19 +17,18 @@ from dataclasses import dataclass
 
 from app.agent.contracts import TIERS, ToolPlan
 from app.agent.intent.decision import IN_SCOPE, META, OUT_OF_SCOPE, STANDALONE, IntentResult
+from app.agent.orchestration.agents import ACTIONS, ANALYST, ASK_AGENTS, AgentRegistry, AgentSpec
 from app.agent.orchestration.tiers import tier_for_work, tier_rank
 
 #: what is done with the message
 ANSWER, DECLINE, SHORT_REPLY, ASK, CANNOT_YET = "answer", "decline", "short_reply", "ask", "cannot_yet"
-#: the two agents of the Ask path
-ANALYST, ACTIONS = "analyst", "actions"
+__all__ = ["ACTIONS", "ANALYST", "ANSWER", "ASK", "CANNOT_YET", "DECLINE", "DRAWING_GROUP",
+           "READ_GROUPS", "RunSpec", "SHORT_REPLY", "WRITE_GROUP", "plan_run", "tool_plan_of"]
 
 #: capability -> the tool group (registry namespace) that serves it
 READ_GROUPS = {"analytics": "analytics", "logs": "logs"}
 WRITE_GROUP = "actions"  # reminders, schedules, watches: the capability "tasks"
 DRAWING_GROUP = "presentation"
-#: the least tier each agent runs on; a plan is raised to it, never lowered
-MINIMUM_TIER = {ANALYST: "fast", ACTIONS: "standard"}
 SHORT_REPLY_TIER = "small"
 
 
@@ -51,7 +50,8 @@ class RunSpec:
 
 
 def plan_run(
-    intent: IntentResult, *, is_presentation_on: bool, command_tool: str | None = None
+    intent: IntentResult, *, is_presentation_on: bool, command_tool: str | None = None,
+    agents: AgentRegistry = ASK_AGENTS,
 ) -> RunSpec:
     """The plan for a classified message.
 
@@ -60,7 +60,7 @@ def plan_run(
     (two subjects too close) -> ask, offering both ;
     (work "action" with tasks) -> answer by the Actions agent, its write tools offered ;
     (an allowed /remind-me, command_tool "propose_reminder") -> the Actions agent with that
-    one tool of the write group
+    one tool of the write group ; (a registry that gives diagnosis its own agent) -> that agent
     """
     # Step 1: Stop first for what is not a warehouse question, because nothing after this
     # point should run for a message that is off topic or only a greeting.
@@ -76,12 +76,13 @@ def plan_run(
         return RunSpec(outcome=CANNOT_YET)
     if intent.needs_clarification:
         return RunSpec(outcome=ASK, clarify_options=intent.clarify_options)
-    # Step 3: Pick the agent from the work alone. Only work that is an action gets the agent
-    # that may write; unknown work goes to the Analyst, which can only read.
-    agent = ACTIONS if intent.work == "action" else ANALYST
+    # Step 3: Pick the agent from the work alone, as the registry declares it. The registry
+    # was checked when built: only action work reaches an agent that writes, and unknown work
+    # goes to one that only reads (chunk 407).
+    agent = agents.for_work(intent.work)
     return RunSpec(
         outcome=ANSWER,
-        agent=agent,
+        agent=agent.name,
         tier=_tier(intent.work, agent),
         tool_groups=_tool_groups(intent, agent, is_presentation_on=is_presentation_on),
         focus=None if intent.focus == STANDALONE else intent.focus,
@@ -100,29 +101,32 @@ def tool_plan_of(spec: RunSpec) -> ToolPlan:
     return ToolPlan(groups=spec.tool_groups, command_tool=spec.command_tool)
 
 
-def _tier(work: str, agent: str) -> str:
-    """The tier the work needs, raised to the agent's minimum.
+def _tier(work: str, agent: AgentSpec) -> str:
+    """The tier the work needs, raised to the agent's declared minimum.
 
-    ("lookup", "analyst") -> "fast" ; ("unknown", "analyst") -> "strong" ;
-    ("action", "actions") -> "standard"
+    ("lookup", analyst) -> "fast" ; ("unknown", analyst) -> "strong" ;
+    ("action", actions) -> "standard"
     """
-    return TIERS[max(tier_rank(tier_for_work(work)), tier_rank(MINIMUM_TIER[agent]))]
+    return TIERS[max(tier_rank(tier_for_work(work)), tier_rank(agent.minimum_tier))]
 
 
-def _tool_groups(intent: IntentResult, agent: str, *, is_presentation_on: bool) -> frozenset[str]:
-    """The groups of tools the agent is offered.
+def _tool_groups(
+    intent: IntentResult, agent: AgentSpec, *, is_presentation_on: bool
+) -> frozenset[str]:
+    """The groups of tools the agent is offered, never beyond what it declares.
 
-    (analyst, {analytics, logs}) -> both ; (analyst, nothing clearly wanted) -> every read
-    group ; (analyst, {tasks}) -> every read group, no write group ;
+    (analyst, {analytics, logs}) -> both ; (analyst, nothing clearly wanted) -> every group it
+    reads ; (analyst, {tasks}) -> every group it reads, no write group ;
     (actions, {analytics, tasks}) -> analytics and actions ; drawing on -> plus presentation
     """
-    wanted = {group for capability, group in READ_GROUPS.items() if capability in intent.capabilities}
-    if agent == ACTIONS:
+    wanted = {group for capability, group in READ_GROUPS.items()
+              if capability in intent.capabilities} & agent.read_groups
+    if agent.can_write:
         # an action keeps its own tools whatever the model scored; it reads only what it asked for
-        groups = wanted | {WRITE_GROUP}
+        groups = wanted | agent.write_groups
     else:
         # Doubt widens reading: when no read group is clearly wanted, all of them stay offered.
-        groups = wanted or set(READ_GROUPS.values())
+        groups = wanted or set(agent.read_groups)
     # Drawing needs data to draw, so it rides only with at least one group that reads.
     if is_presentation_on and groups & set(READ_GROUPS.values()):
         groups.add(DRAWING_GROUP)

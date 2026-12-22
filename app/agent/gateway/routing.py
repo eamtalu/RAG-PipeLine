@@ -31,15 +31,14 @@ from app.agent.gateway.usage_log import CLARIFIED, FIXED_REPLY
 from app.agent.intent.scores import STANDALONE
 from app.agent.intent.decision import IntentResult
 from app.agent.profiles.version import code_version
+from app.agent.orchestration.agents import ASK_AGENTS
 from app.agent.orchestration.run_plan import (
-    ACTIONS,
     ANSWER,
     ASK,
     CANNOT_YET,
     DECLINE,
     DRAWING_GROUP,
     SHORT_REPLY,
-    WRITE_GROUP,
     RunSpec,
     plan_run,
     tool_plan_of,
@@ -237,9 +236,10 @@ def _is_refused(spec: RunSpec, shown: Sequence[Any], withheld: Sequence[str]) ->
     """
     if spec.command_tool is not None:
         return spec.command_tool in withheld
-    if spec.agent != ACTIONS:
+    agent = ASK_AGENTS.get(spec.agent)
+    if not agent.can_write:
         return False
-    return bool(withheld) and not any(tool.namespace == WRITE_GROUP for tool in shown)
+    return bool(withheld) and not any(tool.namespace in agent.write_groups for tool in shown)
 
 
 def _fixed_for(
