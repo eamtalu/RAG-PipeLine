@@ -248,7 +248,11 @@ class Orchestrator:
         # Step 3: Store the ending, only while still the owner: done when every step worked,
         # failed when the last stage produced nothing, otherwise partial.
         last = [outcomes.get(step.key) for step in plan.stages[-1]]
-        if None not in last and all(o.is_done for o in outcomes.values()):
+        # a step that ran but reports its own section failed (`is_failed`) makes the run partial,
+        # so a report never reads as complete while a section could not be checked
+        reports_failure = any(getattr(o.output, "is_failed", False) is True
+                              for o in outcomes.values() if o is not None and o.is_done)
+        if None not in last and all(o.is_done for o in outcomes.values()) and not reports_failure:
             status = DONE
         elif not any(o is not None and o.is_done for o in last):
             status = FAILED

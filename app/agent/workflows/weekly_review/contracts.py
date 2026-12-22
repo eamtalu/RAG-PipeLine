@@ -58,8 +58,10 @@ class Fact:
     evidence_id: str
     source: str
     mapping_version: int
-    #: the data's watermark, or when it was read when the source keeps none
-    freshness: str | None
+    #: the source's own watermark, when it keeps one
+    fresh_at: str | None
+    #: when the read ran; never shown as the data's age
+    read_at: str | None
     #: whether the source counted every line (none without an expected quantity)
     is_complete: bool = True
 
@@ -104,6 +106,11 @@ class StepResult:
     def __post_init__(self) -> None:
         if self.status not in STATUSES:
             raise ValueError(f"unknown section status {self.status!r}")
+
+    @property
+    def is_failed(self) -> bool:
+        """A section that could not be checked; it makes the run partial (orchestrator)."""
+        return self.status == "failed"
 
     def to_record(self) -> dict:
         return {"worker": self.worker, "status": self.status, "reason": self.reason,

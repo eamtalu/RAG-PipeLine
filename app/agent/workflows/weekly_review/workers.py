@@ -12,7 +12,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Mapping, Protocol, Sequence
 
 from app.agent.orchestration.handoff import Handoff
@@ -32,10 +32,11 @@ SECTIONS = ("stock", "deliveries", "handhelds")
 
 
 class GovernedReader(Protocol):
-    """Reads one published metric for the week's site and days, through the executor."""
+    """Reads one published metric for a week's site and days, through the executor."""
 
-    async def read(self, metric: str, start: str, end: str) -> Mapping[str, Any]:
-        """The governed tool's result: a figure naming its definition, or a refusal."""
+    async def read(self, week: Week, metric: str) -> Mapping[str, Any]:
+        """The governed tool's result for this very week: a figure naming its definition, or a
+        refusal; a reader whose scope is not the week's refuses before reading."""
 
 
 class RelationProposer(Protocol):
@@ -59,13 +60,19 @@ async def stock_section(week: Week, reader: GovernedReader) -> StepResult:
     (no source for the period, or only lines with no expected quantity) -> failed ; (nothing
     to count) -> empty ; (the source timed out) -> raises, so the orchestrator tries once more
     """
-    facts, notes = [], {"undefined": [], "uncovered": [], "unreadable": [], "incomplete": []}
+    facts, retry = [], None
+    notes = {"undefined": [], "uncovered": [], "unreadable": [], "incomplete": [],
+             "unassessable": []}
     for number, metric in enumerate(week.stock_metrics, start=1):
         # Step 1: Read through the governed path only, so the executor's scope check and the
         # published definition apply to every figure of the brief.
-        result = await reader.read(metric, week.start, week.end)
+        result = await reader.read(week, metric)
         if "error" in result:
-            _sort_refusal(metric, result, notes)
+            retry = _sort_refusal(metric, result, notes) or retry
+            continue
+        # a count over no line that could be assessed is not a zero (second review)
+        if _is_unassessable(result):
+            notes["unassessable"].append(metric)
             continue
         # Step 2: Keep the fact only when it is the saved metric, matches its evidence and is
         # the week asked for, otherwise the brief could state another metric, site or window.
@@ -79,26 +86,42 @@ async def stock_section(week: Week, reader: GovernedReader) -> StepResult:
         if not fact.is_complete:
             notes["incomplete"].append(metric)
         facts.append(fact)
+    # Step 3: A source that timed out is tried once more by the orchestrator only when nothing
+    # else was read; a figure already read is kept and the failure named in the section.
+    if retry is not None and not facts:
+        raise retry
     return _section(facts, notes)
+
+
+def _is_unassessable(result: Mapping[str, Any]) -> bool:
+    """Whether the figure rests on pick lines none of which could be judged.
+
+    ({"evidence": {"pick_lines": 3, "lines_unknown": 3}}) -> True ; (2 of 3 known) -> False
+    """
+    counts = result.get("evidence") or {}
+    lines, unknown = counts.get("pick_lines"), counts.get("lines_unknown")
+    return isinstance(lines, int) and isinstance(unknown, int) and lines > 0 and unknown >= lines
 
 
 #: a source failure worth the one retry (plan C5): the read may work a moment later
 RETRYABLE = {"timed_out": TimeoutError, "upstream_failed": ConnectionError}
 
 
-def _sort_refusal(metric: str, result: Mapping[str, Any], notes: dict) -> None:
-    """File a refusal under its meaning; a retryable source failure raises, so the step is
-    tried again by the orchestrator and named as missing if it still fails."""
+def _sort_refusal(metric: str, result: Mapping[str, Any], notes: dict) -> Exception | None:
+    """File a refusal under its meaning; a retryable source failure also gives the error that
+    asks the orchestrator for its one retry."""
     reason = result.get("unsupported")
     retry = RETRYABLE.get(str(result.get("detail") or "").split(":", 1)[0])
     if reason == "source_unavailable" and retry is not None:
-        raise retry(f"{metric}: the source did not answer")
+        notes["unreadable"].append(metric)
+        return retry(f"{metric}: the source did not answer")
     if reason == "no_published_metric":
         notes["undefined"].append(metric)
     elif reason == "no_coverage":
         notes["uncovered"].append(metric)
     else:
         notes["unreadable"].append(metric)
+    return None
 
 
 def _section(facts: list, notes: dict) -> StepResult:
@@ -108,11 +131,14 @@ def _section(facts: list, notes: dict) -> StepResult:
                        + [f"{m} has no source for this period" for m in notes["uncovered"]]
                        + [f"{m} could not be read" for m in notes["unreadable"]]
                        + [f"{m} is incomplete: some lines had no expected quantity"
-                          for m in notes["incomplete"]])
+                          for m in notes["incomplete"]]
+                       + [f"{m}: no lines could be assessed (none had an expected quantity)"
+                          for m in notes["unassessable"]])
     valued = [fact for fact in facts if fact.value is not None]
     if valued:
         return StepResult(worker="stock", status="ok", reason=reason, facts=tuple(facts))
-    if notes["uncovered"] or notes["unreadable"] or notes["incomplete"]:
+    if (notes["uncovered"] or notes["unreadable"] or notes["incomplete"]
+            or notes["unassessable"]):
         return StepResult(worker="stock", status="failed", reason=reason, facts=tuple(facts))
     if notes["undefined"]:
         return StepResult(worker="stock", status="not_defined", reason=reason)
@@ -187,11 +213,13 @@ def _period(fact) -> str:
     """A figure's whole days, or an observation's own times (review of step J part 2).
 
     (figure 18 Sep 00:00 to 19 Sep 00:00) -> "2026-09-18 to 2026-09-18" ; (observation 17 Dec
-    14:00 to 16:00) -> "2026-12-17 14:00 to 2026-12-17 16:00"
+    14:00Z to 16:00Z) -> "2026-12-17 14:00 UTC to 2026-12-17 16:00 UTC"
     """
     if fact.kind == "observation":
-        start, end = datetime.fromisoformat(fact.start), datetime.fromisoformat(fact.end)
-        return f"{start:%Y-%m-%d %H:%M} to {end:%Y-%m-%d %H:%M}"
+        # both ends in UTC, so an event across a clock change never reads backwards
+        start = datetime.fromisoformat(fact.start).astimezone(timezone.utc)
+        end = datetime.fromisoformat(fact.end).astimezone(timezone.utc)
+        return f"{start:%Y-%m-%d %H:%M} UTC to {end:%Y-%m-%d %H:%M} UTC"
     last = (date.fromisoformat(fact.end[:10]) - timedelta(days=1)).isoformat()
     return f"{fact.start[:10]} to {last}"
 

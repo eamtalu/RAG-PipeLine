@@ -17,7 +17,9 @@ Thu" -> correlation with overlap 14:10-16:00 ; a cause later, once typed evidenc
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import date, datetime, time, timedelta
+import hashlib
+import json
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Iterable, Mapping
 from zoneinfo import ZoneInfo
 
@@ -38,7 +40,7 @@ def fact_of(worker: str, number: int, result: Mapping) -> Fact:
                 unit=(result.get("metric") or {}).get("unit", ""),
                 evidence_id=evidence_id_of(result), source=provenance["source"],
                 mapping_version=provenance["mapping_version"],
-                freshness=provenance.get("fresh_at") or provenance.get("read_at"),
+                fresh_at=provenance.get("fresh_at"), read_at=provenance.get("read_at"),
                 is_complete=bool(result.get("is_complete", True)))
 
 
@@ -47,10 +49,12 @@ def evidence_id_of(result: Mapping) -> str:
     data, so two reads of the same period that differ never share an id (review of step J
     part 2)."""
     definition, provenance, window = result["definition"], result["provenance"], result["window"]
-    read = provenance.get("fresh_at") or provenance.get("read_at") or "unknown"
+    # a fingerprint of the whole captured result: two reads that differ in anything, the value
+    # included, never share an id (second review of step J part 2)
+    captured = hashlib.sha256(json.dumps(result, sort_keys=True, default=str).encode())
     return (f"{definition['key']}@v{definition['version']}:{result['site']}:"
             f"{window['from']}..{window['to']}:{provenance['source']}:"
-            f"m{provenance['mapping_version']}:{read}")
+            f"m{provenance['mapping_version']}:{captured.hexdigest()[:16]}")
 
 
 def fact_problem(fact: Fact, result: Mapping) -> str | None:
@@ -59,9 +63,9 @@ def fact_problem(fact: Fact, result: Mapping) -> str | None:
         own = fact_of(fact.id.rsplit("-", 1)[0], int(fact.id.rsplit("-", 1)[1]), result)
     except (KeyError, TypeError, ValueError, IndexError):
         return "the evidence is not a governed result"
-    differ = [name for name in ("metric", "metric_version", "site", "start", "end", "value",
-                                "unit", "evidence_id", "source", "mapping_version",
-                                "freshness", "is_complete")
+    differ = [name for name in ("kind", "metric", "metric_version", "site", "start", "end",
+                                "value", "unit", "evidence_id", "source", "mapping_version",
+                                "fresh_at", "read_at", "is_complete")
               if getattr(fact, name) != getattr(own, name)]
     return f"the fact's {', '.join(differ)} differ from its evidence" if differ else None
 
@@ -89,7 +93,8 @@ def _checked(relation: Relation, facts: Mapping[str, Fact]) -> tuple[Relation | 
     """One relation as the facts allow it, with a note when it was dropped or changed."""
     # Step 1: Cite known facts only, at least two different ones, because a relation stands on
     # its facts and nothing else.
-    ids = tuple(dict.fromkeys(relation.fact_ids))
+    # the facts in a fixed order, so one relation said in any order is one relation
+    ids = tuple(sorted(dict.fromkeys(relation.fact_ids)))
     if len(ids) < 2 or any(fid not in facts for fid in ids):
         return None, f"dropped a relation citing unknown or too few facts {list(ids)}"
     # only events can happen at the same time: totals over one reporting window are not
@@ -110,6 +115,9 @@ def _checked(relation: Relation, facts: Mapping[str, Fact]) -> tuple[Relation | 
         return None, f"dropped a relation of {list(ids)}: its overlap is not a time"
     if stated != (start, end):
         return None, f"dropped a relation of {list(ids)}: its overlap is not their windows'"
+    # the overlap in one notation (UTC), so equal instants written differently are one relation
+    relation = replace(relation, overlap_start=start.astimezone(timezone.utc).isoformat(),
+                       overlap_end=end.astimezone(timezone.utc).isoformat())
     # Step 3: No cause stands yet: mechanism evidence must be typed to link the very device,
     # route and events in order, and no such evidence exists until the handheld definitions
     # are published; until then a cause is kept as a correlation only (review of step J).

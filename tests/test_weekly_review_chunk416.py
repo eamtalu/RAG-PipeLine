@@ -43,7 +43,7 @@ WEEK = Week(customer_code=CC, site="BRI", start=str(DAY), end=str(DAY), stock_me
 def _fact(fid, start, end, *, kind="figure", value=1, metric="m") -> Fact:
     return Fact(id=fid, kind=kind, metric=metric, metric_version=1, site="BRI", start=start,
                 end=end, value=value, unit="lines", evidence_id=f"e-{fid}", source="wms",
-                mapping_version=1, freshness=None)
+                mapping_version=1, fresh_at=None, read_at=None)
 
 
 class SpyReader:
@@ -52,7 +52,7 @@ class SpyReader:
     def __init__(self, answers=None):
         self.reads, self.answers = [], answers or {}
 
-    async def read(self, metric, start, end):
+    async def read(self, week, metric):
         self.reads.append(metric)
         return self.answers[metric]
 
@@ -76,7 +76,7 @@ def test_the_records_round_trip():
 # ---- the Stock worker on the governed path ----
 
 async def test_stock_reads_its_saved_metrics_and_every_fact_names_its_definition(served):
-    section = await workers.stock_section(WEEK, ScopedMetricReader(BRIGHTON, WEEK))
+    section = await workers.stock_section(WEEK, ScopedMetricReader(BRIGHTON))
     assert section.status == "ok" and len(section.facts) == 1
     fact = section.facts[0]
     assert (fact.metric, fact.metric_version, fact.site) == (KEY, 1, "BRI")
@@ -103,7 +103,7 @@ async def test_stock_says_which_metric_is_not_defined_and_which_failed():
 
 async def test_stock_reads_through_the_executors_scope_check(served):
     all_sites = DataScope(CC, site_ids=("BRI", "LON"), selected_site="BRI")
-    section = await workers.stock_section(WEEK, ScopedMetricReader(all_sites, WEEK))
+    section = await workers.stock_section(WEEK, ScopedMetricReader(all_sites))
     assert section.status == "failed" and section.facts == ()
 
 
@@ -199,7 +199,7 @@ async def test_review_writes_the_brief_from_validated_facts_and_names_what_is_mi
 async def test_the_weekly_review_runs_end_to_end_with_one_worker_down(served):
     class Readers:
         def __call__(self, week):
-            return ScopedMetricReader(BRIGHTON, week)
+            return ScopedMetricReader(BRIGHTON)
 
     class HandheldsDown(WeeklyReviewRunner):
         async def run(self, agent, given, **kwargs):
@@ -242,8 +242,8 @@ def _figure(metric="fill_rate", *, value=0.9, read_at="2026-12-22T07:00:00+00:00
     DataScope("other-tenant", site_ids=("BRI",), selected_site="BRI"),  # another tenant
 ])
 async def test_r1_the_reader_refuses_a_scope_that_is_not_the_runs(served, scope):
-    reader = ScopedMetricReader(scope, WEEK)
-    out = await reader.read(KEY, WEEK.start, WEEK.end)
+    reader = ScopedMetricReader(scope)
+    out = await reader.read(WEEK, KEY)
     assert out["unsupported"] == "scope_mismatch" and "value" not in out
 
 
@@ -272,7 +272,7 @@ async def test_r1_a_timeout_is_retried_and_leaves_the_run_partial():
     class SlowReader:
         reads = 0
 
-        async def read(self, metric, start, end):
+        async def read(self, week, metric):
             SlowReader.reads += 1
             return _figure(unsupported="source_unavailable", detail="timed_out: wms slow")
 
@@ -314,7 +314,7 @@ async def test_r1_a_fact_is_the_saved_metric_and_names_its_exact_read():
         {"fill_rate": _figure(value=0.8, read_at="2026-12-22T08:00:00+00:00")}))
     assert first.facts[0].evidence_id != again.facts[0].evidence_id
     fact, result = first.facts[0], _figure()
-    altered = fact.__class__(**{**fact.__dict__, "freshness": "2026-12-22T09:00:00+00:00"})
+    altered = fact.__class__(**{**fact.__dict__, "fresh_at": "2026-12-22T09:00:00+00:00"})
     assert evidence.fact_problem(altered, result)
 
 
@@ -334,4 +334,83 @@ def test_r1_an_observation_shows_its_own_times():
     outage = _fact("h1", "2026-12-17T14:00:00+00:00", "2026-12-17T16:00:00+00:00",
                    kind="observation")
     line = workers._fact_line(outage)
-    assert "2026-12-17 14:00 to 2026-12-17 16:00" in line and "2026-12-16" not in line
+    assert "2026-12-17 14:00 UTC to 2026-12-17 16:00 UTC" in line and "2026-12-16" not in line
+
+
+# ---- Codex's second review of step J part 2, 22 Dec 2026 ----
+
+async def test_r2_the_reader_checks_the_week_it_is_asked_for_not_its_own(served):
+    other = Week(customer_code="other-tenant", site="BRI", start=str(DAY), end=str(DAY),
+                 stock_metrics=(KEY,))
+    reader = ScopedMetricReader(BRIGHTON)          # a Brighton scope of tenant CC
+    out = await reader.read(other, KEY)
+    assert out["unsupported"] == "scope_mismatch"
+
+
+async def test_r2_a_sibling_timeout_keeps_the_good_figure_and_marks_the_run_partial():
+    class Mixed:
+        async def read(self, week, metric):
+            if metric == "short_lines":
+                return _figure(unsupported="source_unavailable", detail="timed_out: slow")
+            return _figure()
+
+    week = Week(customer_code=CC, site="BRI", start=str(DAY), end=str(DAY),
+                stock_metrics=("fill_rate", "short_lines"))
+    section = await workers.stock_section(week, Mixed())
+    assert section.status == "ok" and len(section.facts) == 1
+    assert "short_lines could not be read" in section.reason
+
+    class Uncovered:
+        async def read(self, week, metric):
+            return _figure(unsupported="no_coverage")
+
+    async def allowed(_run):
+        return True
+
+    runner = WeeklyReviewRunner(reader_for=lambda _w: Uncovered(),
+                                proposer=workers.NoRelations())
+    result = await Orchestrator(AGENTS, runner, InMemoryWorkflowStore(),
+                                may_resume=allowed).start(WEEKLY_REVIEW, week, customer_code=CC)
+    assert result.status == "partial"
+
+
+async def test_r2_no_assessable_line_is_never_a_successful_zero():
+    unknown = {**_figure("short_lines", value=0, complete=False),
+               "evidence": {"pick_lines": 3, "lines_unknown": 3, "short_lines": 0}}
+    week = Week(customer_code=CC, site="BRI", start=str(DAY), end=str(DAY),
+                stock_metrics=("short_lines",))
+    section = await workers.stock_section(week, SpyReader({"short_lines": unknown}))
+    assert section.status == "failed" and "no lines could be assessed" in section.reason
+
+
+def test_r2_every_read_has_its_own_evidence_and_its_kind_is_checked():
+    one = _figure(value=0.9)
+    two = _figure(value=0.8)                     # same watermark and read time, other value
+    assert evidence.evidence_id_of(one) != evidence.evidence_id_of(two)
+    fact = evidence.fact_of("stock", 1, one)
+    assert fact.read_at == "2026-12-22T07:00:00+00:00" and fact.fresh_at is None
+    relabelled = fact.__class__(**{**fact.__dict__, "kind": "observation"})
+    assert evidence.fact_problem(relabelled, one)
+
+
+def test_r2_one_relation_said_three_ways_is_kept_once():
+    a = _fact("f1", "2026-12-17T14:00:00+00:00", "2026-12-17T16:00:00+00:00",
+              kind="observation")
+    b = _fact("f2", "2026-12-17T14:10:00+00:00", "2026-12-17T16:10:00+00:00",
+              kind="observation")
+    facts = {"f1": a, "f2": b}
+    said = [Relation(kind="correlation", fact_ids=ids, overlap_start=s, overlap_end=e)
+            for ids, s, e in ((("f1", "f2"), "2026-12-17T14:10:00+00:00",
+                               "2026-12-17T16:00:00+00:00"),
+                              (("f2", "f1"), "2026-12-17T14:10:00Z", "2026-12-17T16:00:00Z"),
+                              (("f1", "f2"), "2026-12-17T15:10:00+01:00",
+                               "2026-12-17T17:00:00+01:00"))]
+    kept, _notes = evidence.checked_relations(said, facts)
+    assert len(kept) == 1
+
+
+def test_r2_observation_times_survive_a_clock_change():
+    # 26 Oct 2025, 01:30 BST to 01:15 GMT is a 45-minute outage across the change
+    outage = _fact("h1", "2025-10-26T01:30:00+01:00", "2025-10-26T01:15:00+00:00",
+                   kind="observation")
+    assert "2025-10-26 00:30 UTC to 2025-10-26 01:15 UTC" in workers._fact_line(outage)
