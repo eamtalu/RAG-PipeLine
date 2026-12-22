@@ -163,14 +163,14 @@ class ApprovedActionExecutor:
         # the operation keeps its one write and the old binding.
         if (not was_new and existing is not None and existing.status == PENDING
                 and existing.payload_hash != approval.payload_hash):
-            await self._store.replace_pending(approval, was_payload_hash=existing.payload_hash)
+            await self._store.replace_pending(approval, was_revision=existing.revision)
             existing = await self._store.get(action.tenant, approval.approval_id)
         logger.info("mcp.proposed tenant=%s approval=%s server=%s tool=%s new=%s",
                     action.tenant, approval.approval_id, action.server, action.tool, was_new)
         return existing
 
     async def approve(self, tenant: str, approval_id: str, *, approver: str,
-                      seen_payload_hash: str) -> ExecutionResult:
+                      seen_revision: str) -> ExecutionResult:
         """Run the approved write once, or say why not.
 
         (Sam presses Approve on Sam's pending task) -> done, one task written ;
@@ -188,7 +188,7 @@ class ApprovedActionExecutor:
         # Step 2: Run the gate before the claim, so that a refused approval never shows as
         # attempted. A card for another revision of the action is refused without touching
         # the row, so a stale card can neither claim nor spoil the newer proposal.
-        if seen_payload_hash != approval.payload_hash:
+        if seen_revision != approval.revision:
             return ExecutionResult(REFUSED, "action_changed", approval)
         cleared, reason = await self._gate(approval)
         if reason is not None:
@@ -201,7 +201,7 @@ class ApprovedActionExecutor:
         key = idempotency_key(tenant, approval_id)
         if not await self._store.try_claim(tenant, approval_id, claimed_by=token,
                                            idempotency_key=key, now=self._clock(),
-                                           payload_hash=approval.payload_hash,
+                                           revision=approval.revision,
                                            approver=approver):
             latest = await self._store.get(tenant, approval_id)
             return ExecutionResult("already_handled", latest.status if latest else None, latest)
@@ -446,7 +446,7 @@ class ApprovedActionExecutor:
         """End a pending approval without any call, and say why."""
         await self._store.refuse(approval.tenant, approval.approval_id, status=status,
                                  outcome={"reason": reason, "sent": False}, now=self._clock(),
-                                 payload_hash=approval.payload_hash)
+                                 revision=approval.revision)
         logger.info("mcp.refused tenant=%s approval=%s reason=%s", approval.tenant,
                     approval.approval_id, reason)
         latest = await self._store.get(approval.tenant, approval.approval_id)

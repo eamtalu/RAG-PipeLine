@@ -222,11 +222,14 @@ def scoped_records(pin: PinnedTool, args: Mapping[str, Any], structured: Any
 
     A tool about one site or company must answer with records (a list, or {"records": [...]},
     maybe under the SDK's {"result": ...}) whose declared fields hold exactly what was asked;
-    only those records are kept, nothing else of the answer.
+    only the pinned result fields of those records are kept, each a plain value, nothing else.
     >>> pin = PinnedTool("list_tasks", "d", {}, "read", site_argument="site_id",
-    ...                  result_site_field="site")
-    >>> scoped_records(pin, {"site_id": "BRI"}, {"records": [{"site": "BRI"}], "note": "x"})
-    ([{'site': 'BRI'}], None)
+    ...                  result_site_field="site", result_fields=("task", "site"))
+    >>> scoped_records(pin, {"site_id": "BRI"}, {"records": [
+    ...     {"task": "T-1", "site": "BRI", "incident": {"site": "LON"}}], "note": "x"})
+    ([{'task': 'T-1', 'site': 'BRI'}], None)
+    >>> scoped_records(pin, {"site_id": "BRI"}, [{"task": {"site": "LON"}, "site": "BRI"}])
+    (None, 'a field that is not a plain value')
     >>> scoped_records(pin, {"site_id": "BRI"}, [{"site": "LON"}])
     (None, 'a record for another site')
     >>> scoped_records(pin, {"site_id": "BRI"}, None)
@@ -250,7 +253,14 @@ def scoped_records(pin: PinnedTool, args: Mapping[str, Any], structured: Any
         for field_, want, kind in expected:
             if str(record.get(field_)) != want:
                 return None, f"a record for another {kind}"
-    return list(value), None
+    # only the pinned fields go on, and only plain values: nested data inside an accepted
+    # record has no scope that was checked
+    kept = [{name: record.get(name) for name in pin.result_fields if name in record}
+            for record in value]
+    if any(not isinstance(v, (str, int, float, bool, type(None)))
+           for record in kept for v in record.values()):
+        return None, "a field that is not a plain value"
+    return kept, None
 
 
 def _summary(tool: str, args: Mapping[str, Any]) -> str:

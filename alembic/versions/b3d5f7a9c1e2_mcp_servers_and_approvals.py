@@ -52,6 +52,8 @@ def upgrade() -> None:
         sa.Column("company_argument", sa.String(64), nullable=True),
         sa.Column("result_site_field", sa.String(64), nullable=True),
         sa.Column("result_company_field", sa.String(64), nullable=True),
+        sa.Column("result_fields", postgresql.JSONB(), nullable=False,
+                  server_default=sa.text("'[]'::jsonb")),
         sa.Column("is_company_neutral", sa.Boolean(), nullable=False,
                   server_default=sa.false()),
         sa.Column("version", sa.String(64), nullable=False),
@@ -90,6 +92,7 @@ def upgrade() -> None:
         sa.Column("finished_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("next_check_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("check_failures", sa.Integer(), nullable=False, server_default="0"),
+        sa.Column("revision", sa.String(32), nullable=False),
         sa.UniqueConstraint("customer_code", "approval_id",
                             name="uq_mcp_action_approvals_customer_approval"),
     )

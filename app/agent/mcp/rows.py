@@ -34,7 +34,7 @@ class McpRows(Protocol):
     async def get(self, customer_code: str, approval_id: str) -> dict | None: ...
 
     async def try_claim(self, customer_code: str, approval_id: str, *, claimed_by: str,
-                        idempotency_key: str, now: datetime, payload_hash: str,
+                        idempotency_key: str, now: datetime, revision: str,
                         approver: str) -> bool: ...
 
     async def try_reclaim(self, customer_code: str, approval_id: str, *, claimed_by: str,
@@ -50,14 +50,14 @@ class McpRows(Protocol):
     async def due(self, customer_code: str, *, now: datetime,
                   stale_before: datetime) -> list[str]: ...
 
-    async def replace_pending(self, approval: Mapping, *, was_payload_hash: str) -> bool: ...
+    async def replace_pending(self, approval: Mapping, *, was_revision: str) -> bool: ...
 
     async def postpone(self, customer_code: str, approval_id: str, *, now: datetime,
                        stale_before: datetime, retry_at: datetime,
                        max_failures: int) -> bool: ...
 
     async def refuse(self, customer_code: str, approval_id: str, *, status: str,
-                     outcome: Mapping, now: datetime, payload_hash: str) -> bool: ...
+                     outcome: Mapping, now: datetime, revision: str) -> bool: ...
 
     async def release_failed(self, customer_code: str, approval_id: str, *, claimed_by: str,
                              now: datetime, retry_at: datetime,
@@ -108,11 +108,11 @@ class RowApprovalStore:
         return None if row is None else _approval(row)
 
     async def try_claim(self, tenant: str, approval_id: str, *, claimed_by: str,
-                        idempotency_key: str, now: datetime, payload_hash: str,
+                        idempotency_key: str, now: datetime, revision: str,
                         approver: str) -> bool:
         return await self._rows.try_claim(tenant, approval_id, claimed_by=claimed_by,
                                           idempotency_key=idempotency_key, now=now,
-                                          payload_hash=payload_hash, approver=approver)
+                                          revision=revision, approver=approver)
 
     async def try_reclaim(self, tenant: str, approval_id: str, *, claimed_by: str,
                           now: datetime, stale_before: datetime) -> bool:
@@ -133,9 +133,9 @@ class RowApprovalStore:
     async def due(self, tenant: str, *, now: datetime, stale_before: datetime) -> list[str]:
         return await self._rows.due(tenant, now=now, stale_before=stale_before)
 
-    async def replace_pending(self, approval: Approval, *, was_payload_hash: str) -> bool:
+    async def replace_pending(self, approval: Approval, *, was_revision: str) -> bool:
         return await self._rows.replace_pending(approval_row(approval),
-                                                was_payload_hash=was_payload_hash)
+                                                was_revision=was_revision)
 
     async def postpone(self, tenant: str, approval_id: str, *, now: datetime,
                        stale_before: datetime, retry_at: datetime, max_failures: int) -> bool:
@@ -144,9 +144,9 @@ class RowApprovalStore:
                                          max_failures=max_failures)
 
     async def refuse(self, tenant: str, approval_id: str, *, status: str,
-                     outcome: Mapping[str, Any], now: datetime, payload_hash: str) -> bool:
+                     outcome: Mapping[str, Any], now: datetime, revision: str) -> bool:
         return await self._rows.refuse(tenant, approval_id, status=status, outcome=outcome,
-                                       now=now, payload_hash=payload_hash)
+                                       now=now, revision=revision)
 
     async def release_failed(self, tenant: str, approval_id: str, *, claimed_by: str,
                              now: datetime, retry_at: datetime, max_failures: int) -> bool:
@@ -164,7 +164,8 @@ def pin_row(pin: PinnedTool) -> dict:
             "site_argument": pin.site_argument, "company_argument": pin.company_argument,
             "result_site_field": pin.result_site_field,
             "result_company_field": pin.result_company_field,
-            "is_company_neutral": pin.is_company_neutral, "version": pin.version}
+            "is_company_neutral": pin.is_company_neutral,
+            "result_fields": list(pin.result_fields), "version": pin.version}
 
 
 def approval_row(approval: Approval) -> dict:
@@ -197,7 +198,8 @@ def _server(row: Mapping) -> ServerApproval:
                          company_argument=pin_row_["company_argument"],
                          result_site_field=pin_row_["result_site_field"],
                          result_company_field=pin_row_["result_company_field"],
-                         is_company_neutral=bool(pin_row_["is_company_neutral"]))
+                         is_company_neutral=bool(pin_row_["is_company_neutral"]),
+                         result_fields=tuple(pin_row_["result_fields"] or ()))
         if tool_version(pin.name, pin.description, pin.input_schema) != pin_row_["version"]:
             logger.warning("mcp.pin_mismatch tenant=%s server=%s tool=%s",
                            row["customer_code"], row["server"], pin.name)

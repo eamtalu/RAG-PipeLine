@@ -98,20 +98,31 @@ async def _is_allowed(db: AsyncSession, tenant: str, object_id: str, capability:
                       pin: Any, arguments: Mapping[str, Any],
                       saved_scope: Mapping[str, Any]) -> bool:
     """Whether the person may use the capability for this call now: inside the scope the run
-    was limited to, inside the scope the tenant's current policy gives them (its enabled
-    company today, their sites today), and allowed by their record at the call's site.
+    was limited to, inside the tenant's current policy (the run's company still enabled, or
+    the space's own company today), and allowed by their record at the call's site today.
 
     (Sam, a task for 701 at BRI, run of 701, 701 still enabled) -> True ; (701 disabled by an
-    admin since the proposal) -> False
+    admin since the proposal) -> False ; (a space with 701 and 702 enabled, run of 701) -> True
     """
     record = await access.access_record_for(db, tenant, object_id)
-    if record is None:
+    if record is None or not _is_within(saved_scope, pin, arguments):
         return False
-    # the current policy is read fresh: a company disabled or a site removed since the run
-    # started narrows every later read, approval and recovery
-    current = run_scope(await scoped_data.scope_for(db, record, customer_code=tenant))
-    return (_is_within(saved_scope, pin, arguments) and _is_within(current, pin, arguments)
-            and access.decide(record, capability, _site(pin, arguments)).is_allowed)
+    # Step 1: Read the company policy fresh: a company the run selected must still be
+    # enabled; a run with no company follows the space's own scope today, so a company
+    # disabled since the proposal blocks every later read, approval and recovery.
+    company = saved_scope.get("company")
+    if company is not None:
+        enabled, _recorded = await access.company_census(db, tenant)
+        if company not in enabled:
+            return False
+    else:
+        current = run_scope(await scoped_data.scope_for(db, record, customer_code=tenant))
+        if not current["sites"] or not _is_within(
+                {"sites": [access.ALL_SITES], "company": current["company"]}, pin, arguments):
+            return False
+    # Step 2: The person's record decides at the call's site today, so a site removed since
+    # the run started is refused too.
+    return access.decide(record, capability, _site(pin, arguments)).is_allowed
 
 
 def approver_access(session_factory: Callable[[], AsyncSession]

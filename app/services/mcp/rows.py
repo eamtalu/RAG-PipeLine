@@ -32,10 +32,11 @@ _APPROVAL_FIELDS = (
     "recovery_policy", "arguments", "payload_hash", "approver", "proposed_by", "step",
     "summary", "status", "idempotency_key", "claimed_by", "claimed_at", "outcome",
     "created_at", "expires_at", "finished_at", "next_check_at", "run_scope",
-    "check_failures")
+    "check_failures", "revision")
 _PIN_FIELDS = ("tool_name", "description", "input_schema", "effect", "idempotency_argument",
                "is_deduplicating", "lookup_tool", "site_argument", "company_argument",
-               "result_site_field", "result_company_field", "is_company_neutral", "version")
+               "result_site_field", "result_company_field", "is_company_neutral",
+               "result_fields", "version")
 
 
 class PostgresMcpRows:
@@ -144,7 +145,7 @@ class PostgresMcpRows:
         return None if row is None else {k: getattr(row, k) for k in _APPROVAL_FIELDS}
 
     async def try_claim(self, customer_code: str, approval_id: str, *, claimed_by: str,
-                        idempotency_key: str, now: datetime, payload_hash: str,
+                        idempotency_key: str, now: datetime, revision: str,
                         approver: str) -> bool:
         """Pending, unexpired, exactly this revision and approver -> claimed with the key, in
         one UPDATE; False when lost or replaced."""
@@ -152,7 +153,7 @@ class PostgresMcpRows:
             (McpActionApproval.customer_code == customer_code,
              McpActionApproval.approval_id == approval_id,
              McpActionApproval.status == PENDING, McpActionApproval.expires_at > now,
-             McpActionApproval.payload_hash == payload_hash,
+             McpActionApproval.revision == revision,
              McpActionApproval.approver == approver),
             status=CLAIMED, claimed_by=claimed_by, claimed_at=now,
             idempotency_key=idempotency_key)
@@ -167,11 +168,10 @@ class PostgresMcpRows:
              or_(and_(McpActionApproval.status == CLAIMED,
                       McpActionApproval.claimed_at < stale_before),
                  and_(McpActionApproval.status == UNKNOWN,
-                      or_(McpActionApproval.next_check_at.is_(None),
-                          McpActionApproval.next_check_at <= now)))),
+                      McpActionApproval.next_check_at <= now))),
             status=CLAIMED, claimed_by=claimed_by, claimed_at=now)
 
-    async def replace_pending(self, approval: Mapping, *, was_payload_hash: str) -> bool:
+    async def replace_pending(self, approval: Mapping, *, was_revision: str) -> bool:
         """Replace a pending approval of the same operation with its newer proposal, in one
         conditional UPDATE; False once it is claimed, ended or already changed."""
         values = {k: approval[k] for k in _APPROVAL_FIELDS
@@ -180,7 +180,7 @@ class PostgresMcpRows:
             (McpActionApproval.customer_code == approval["customer_code"],
              McpActionApproval.approval_id == approval["approval_id"],
              McpActionApproval.status == PENDING,
-             McpActionApproval.payload_hash == was_payload_hash),
+             McpActionApproval.revision == was_revision),
             **values)
 
     async def postpone(self, customer_code: str, approval_id: str, *, now: datetime,
@@ -216,13 +216,13 @@ class PostgresMcpRows:
             status=status, outcome=dict(outcome), finished_at=now, next_check_at=next_check_at)
 
     async def refuse(self, customer_code: str, approval_id: str, *, status: str,
-                     outcome: Mapping, now: datetime, payload_hash: str) -> bool:
+                     outcome: Mapping, now: datetime, revision: str) -> bool:
         """End a pending approval of exactly this revision without a call."""
         return await self._update(
             (McpActionApproval.customer_code == customer_code,
              McpActionApproval.approval_id == approval_id,
              McpActionApproval.status == PENDING,
-             McpActionApproval.payload_hash == payload_hash),
+             McpActionApproval.revision == revision),
             status=status, outcome=dict(outcome), finished_at=now)
 
     async def release_failed(self, customer_code: str, approval_id: str, *, claimed_by: str,

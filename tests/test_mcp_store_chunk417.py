@@ -118,10 +118,10 @@ async def test_two_presses_at_once_write_once_through_postgres(tenant, served):
     rows = PostgresMcpRows(async_session)
     await _approved(rows, served.url)
     approval_id = await _proposed(rows)
-    seen = (await RowApprovalStore(rows).get(CC, approval_id)).payload_hash
+    seen = (await RowApprovalStore(rows).get(CC, approval_id)).revision
     # two processes, each with its own executor, as two consumers would be
     results = await asyncio.gather(*(
-        _executor(rows).approve(CC, approval_id, approver=SAM, seen_payload_hash=seen)
+        _executor(rows).approve(CC, approval_id, approver=SAM, seen_revision=seen)
         for _ in range(2)))
     assert sorted(r.status for r in results) == ["already_handled", DONE]
     assert len(served.state.calls) == 1
@@ -156,10 +156,10 @@ async def test_an_approval_id_never_reaches_another_tenant(tenant, served):
     rows = PostgresMcpRows(async_session)
     await _approved(rows, served.url)
     approval_id = await _proposed(rows)
-    seen = (await RowApprovalStore(rows).get(CC, approval_id)).payload_hash
+    seen = (await RowApprovalStore(rows).get(CC, approval_id)).revision
     assert await RowApprovalStore(rows).get(OTHER, approval_id) is None
     result = await _executor(rows).approve(OTHER, approval_id, approver=SAM,
-                                           seen_payload_hash=seen)
+                                           seen_revision=seen)
     assert result.status == "not_found" and served.state.calls == []
     assert await RowMcpCatalog(rows).approved_servers(OTHER) == ()
 
@@ -298,7 +298,7 @@ async def test_the_postgres_sweep_returns_due_writes_only(tenant, served):
     store = RowApprovalStore(rows)
     row = await store.get(CC, approval_id)
     assert await store.try_claim(CC, approval_id, claimed_by="p1", idempotency_key="k", now=NOW,
-                                 payload_hash=row.payload_hash, approver=row.approver)
+                                 revision=row.revision, approver=row.approver)
     later = NOW + timedelta(minutes=11)
     assert await rows.due(CC, now=later, stale_before=later - timedelta(minutes=10)) == [
         approval_id]
@@ -377,7 +377,7 @@ async def test_postgres_postpones_a_failing_due_write_and_then_leaves_it(tenant,
     store = RowApprovalStore(rows)
     row = await store.get(CC, approval_id)
     await store.try_claim(CC, approval_id, claimed_by="dead", idempotency_key="k", now=NOW,
-                          payload_hash=row.payload_hash, approver=row.approver)
+                          revision=row.revision, approver=row.approver)
     later = NOW + timedelta(minutes=11)
     for failures in range(1, 6):
         assert await store.postpone(CC, approval_id, now=later,
@@ -401,4 +401,17 @@ async def test_a_company_disabled_after_the_proposal_blocks_the_write(tenant, se
                          .values(state=DISABLED))
         await db.commit()
     assert await may_approve(_action(SAM, scope=of_701, company=COMPANY), None,
+                             by_company) is False
+
+
+async def test_a_run_of_one_selected_company_stays_valid_when_two_are_enabled(tenant):
+    may_approve = approver_access(async_session)
+    by_company = PinnedTool("create_task", "Open", {}, "write", company_argument="company")
+    async with async_session() as db:
+        db.add(enabled_company(CC, "702"))
+        await db.commit()
+    of_701 = {"sites": ["all"], "company": COMPANY}
+    assert await may_approve(_action(SAM, scope=of_701, company=COMPANY), None,
+                             by_company) is True
+    assert await may_approve(_action(SAM, scope=of_701, company="702"), None,
                              by_company) is False

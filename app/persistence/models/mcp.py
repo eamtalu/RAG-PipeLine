@@ -93,6 +93,8 @@ class McpPinnedTool(Base):
     # for a read about one site or company: the field of each returned record holding it
     result_site_field: Mapped[str | None] = mapped_column(String(64), nullable=True)
     result_company_field: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # for a read about one site or company: the only record fields passed on, plain values
+    result_fields: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
     # the pinner confirmed the tool handles no company's data (a task desk)
     is_company_neutral: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     # sha256 of name, description and input schema, checked against the row on every read
@@ -154,3 +156,6 @@ class McpActionApproval(Base):
                                                            nullable=True)
     # how often a sweep failed to look at it; after five it is left for a person
     check_failures: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # this proposal's own revision, new for every proposal and replacement; the card carries
+    # it, and claim and refusal are conditional on it
+    revision: Mapped[str] = mapped_column(String(32), nullable=False)

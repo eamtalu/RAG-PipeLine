@@ -98,6 +98,9 @@ class PinnedTool:
     #: site and its company, so a record outside the request is withheld, never shown
     result_site_field: str | None = None
     result_company_field: str | None = None
+    #: for a read about one site or company: the only record fields the model may see, each a
+    #: plain value; anything else of a record, nested data above all, is never passed on
+    result_fields: tuple[str, ...] = ()
     #: the person who pinned the tool confirmed it handles no company's data (a task list, a
     #: ticket desk), so a run of one company may use it without a company argument; False
     #: = it may touch company data, so such a run needs the company argument
@@ -216,6 +219,9 @@ class ServerApproval:
                 if pin.effect == "read" and not field_:
                     problems.append(f"{pin.name} reads one {kind} but names no field of the "
                                     f"records that holds the {kind}")
+                elif pin.effect == "read" and field_ not in pin.result_fields:
+                    problems.append(f"{pin.name} must pass on {field_}, the field that holds "
+                                    f"the {kind}, among its result fields")
             if pin.is_company_neutral and pin.company_argument:
                 problems.append(f"{pin.name} names a company argument but is marked as "
                                 "handling no company's data")
@@ -331,7 +337,7 @@ def pin_tool(tool: LiveTool, effect: Effect, idempotency_argument: str | None = 
              is_deduplicating: bool = False, lookup_tool: str | None = None,
              site_argument: str | None = None, company_argument: str | None = None,
              result_site_field: str | None = None,
-             result_company_field: str | None = None,
+             result_company_field: str | None = None, result_fields: tuple[str, ...] = (),
              is_company_neutral: bool = False) -> PinnedTool:
     """The pin of a listed tool, as a person approves it; ValueError when it cannot be pinned.
 
@@ -353,4 +359,5 @@ def pin_tool(tool: LiveTool, effect: Effect, idempotency_argument: str | None = 
                       site_argument=site_argument, company_argument=company_argument,
                       result_site_field=result_site_field,
                       result_company_field=result_company_field,
+                      result_fields=tuple(result_fields),
                       is_company_neutral=is_company_neutral)

@@ -231,24 +231,24 @@ async def test_no_write_happens_before_approval(served):
 async def test_15_two_approve_presses_at_once_create_one_task(served):
     catalog, store, _clock, _access, executor = await _world(served)
     approval_id = await _proposal(catalog, executor)
-    seen = (await store.get(ACME, approval_id)).payload_hash
+    seen = (await store.get(ACME, approval_id)).revision
     first, second = await asyncio.gather(*(
-        executor.approve(ACME, approval_id, approver=SAM, seen_payload_hash=seen)
+        executor.approve(ACME, approval_id, approver=SAM, seen_revision=seen)
         for _ in range(2)))
     assert sorted([first.status, second.status]) == ["already_handled", DONE]
     assert list(served.state.tasks.values()) == ["check H-07"]
     assert len(served.state.calls) == 1
     # a third press later finds it done and writes nothing
-    third = await executor.approve(ACME, approval_id, approver=SAM, seen_payload_hash=seen)
+    third = await executor.approve(ACME, approval_id, approver=SAM, seen_revision=seen)
     assert third.status == "already_handled" and len(served.state.calls) == 1
 
 
 async def test_9_an_expired_approval_is_not_executed(served):
     catalog, store, clock, _access, executor = await _world(served)
     approval_id = await _proposal(catalog, executor)
-    seen = (await store.get(ACME, approval_id)).payload_hash
+    seen = (await store.get(ACME, approval_id)).revision
     clock.now = NOW + timedelta(hours=25)
-    result = await executor.approve(ACME, approval_id, approver=SAM, seen_payload_hash=seen)
+    result = await executor.approve(ACME, approval_id, approver=SAM, seen_revision=seen)
     assert (result.status, result.approval.status) == (EXPIRED, EXPIRED)
     assert served.state.calls == []
 
@@ -259,7 +259,7 @@ async def test_9_a_changed_action_is_not_executed(served):
     stored = await store.get(ACME, approval_id)
     # the card showed another action than the one stored
     result = await executor.approve(ACME, approval_id, approver=SAM,
-                                    seen_payload_hash="0" * 64)
+                                    seen_revision="0" * 64)
     assert (result.status, result.reason) == (REFUSED, "action_changed")
     # the stored arguments were altered after the card was sent
     approval_id = await _proposal(catalog, executor)
@@ -267,7 +267,7 @@ async def test_9_a_changed_action_is_not_executed(served):
     from dataclasses import replace
     store._rows[(ACME, approval_id)] = replace(stored, arguments={"title": "delete H-07"})
     result = await executor.approve(ACME, approval_id, approver=SAM,
-                                    seen_payload_hash=stored.payload_hash)
+                                    seen_revision=stored.revision)
     assert (result.status, result.reason) == (REFUSED, "action_changed")
     assert served.state.calls == []
 
@@ -275,14 +275,14 @@ async def test_9_a_changed_action_is_not_executed(served):
 async def test_11_approval_after_access_was_removed_is_refused(served):
     catalog, store, _clock, access, executor = await _world(served)
     approval_id = await _proposal(catalog, executor)
-    seen = (await store.get(ACME, approval_id)).payload_hash
+    seen = (await store.get(ACME, approval_id)).revision
     # someone else presses Approve on Sam's card
-    other = await executor.approve(ACME, approval_id, approver="alex", seen_payload_hash=seen)
+    other = await executor.approve(ACME, approval_id, approver="alex", seen_revision=seen)
     assert (other.status, other.reason) == (REFUSED, "not_your_approval")
     assert (await store.get(ACME, approval_id)).status == PENDING
     # Sam lost the right to approve before pressing
     access.allowed.clear()
-    result = await executor.approve(ACME, approval_id, approver=SAM, seen_payload_hash=seen)
+    result = await executor.approve(ACME, approval_id, approver=SAM, seen_revision=seen)
     assert (result.status, result.reason) == (REFUSED, "access_removed")
     assert served.state.calls == []
 
@@ -291,16 +291,16 @@ async def test_17_a_tool_changed_or_revoked_after_approval_blocks_the_write(serv
     catalog, store, _clock, _access, executor = await _world(served)
     # the server changes the tool after it was pinned: the live check refuses the call
     approval_id = await _proposal(catalog, executor)
-    seen = (await store.get(ACME, approval_id)).payload_hash
+    seen = (await store.get(ACME, approval_id)).revision
     change_description(served.server, served.state)
-    result = await executor.approve(ACME, approval_id, approver=SAM, seen_payload_hash=seen)
+    result = await executor.approve(ACME, approval_id, approver=SAM, seen_revision=seen)
     assert (result.status, result.reason) == (REFUSED, "tool_changed")
     # the server is revoked for the tenant before the press
     catalog2, store2, _c, _a, executor2 = await _world(served)
     approval_id = await _proposal(catalog2, executor2)
-    seen = (await store2.get(ACME, approval_id)).payload_hash
+    seen = (await store2.get(ACME, approval_id)).revision
     catalog2.revoke(ACME, "tasks")
-    result = await executor2.approve(ACME, approval_id, approver=SAM, seen_payload_hash=seen)
+    result = await executor2.approve(ACME, approval_id, approver=SAM, seen_revision=seen)
     assert (result.status, result.reason) == (REFUSED, "server_revoked")
     assert served.state.calls == []
 
@@ -348,13 +348,13 @@ async def test_15_an_unanswered_write_is_unknown_and_never_sent_again(served):
     catalog, store, clock, _access, executor = await _world(served, timeout=0.5)
     served.state.answer_after_seconds = 3.0
     approval_id = await _proposal(catalog, executor)
-    seen = (await store.get(ACME, approval_id)).payload_hash
-    result = await executor.approve(ACME, approval_id, approver=SAM, seen_payload_hash=seen)
+    seen = (await store.get(ACME, approval_id)).revision
+    result = await executor.approve(ACME, approval_id, approver=SAM, seen_revision=seen)
     assert (result.status, result.reason) == (UNKNOWN, "no_answer")
     assert result.approval.outcome == {"reason": "no_answer", "sent": True}
     # neither another press nor a later reconcile sends it again
     clock.now = NOW + timedelta(hours=1)
-    again = await executor.approve(ACME, approval_id, approver=SAM, seen_payload_hash=seen)
+    again = await executor.approve(ACME, approval_id, approver=SAM, seen_revision=seen)
     settled = await executor.reconcile(ACME, approval_id)
     assert again.status == "already_handled"
     assert (settled.status, settled.reason) == (UNKNOWN, "no_idempotency_guarantee")
@@ -395,9 +395,9 @@ async def _crashed_after_the_call(served, *, recovery: str, connector=None):
                                    connector=connector or CrashAfterCall(),
                                    may_approve=access, clock=clock)
     approval_id = await _proposal(catalog, dying)
-    seen = (await store.get(ACME, approval_id)).payload_hash
+    seen = (await store.get(ACME, approval_id)).revision
     with pytest.raises(asyncio.CancelledError):
-        await dying.approve(ACME, approval_id, approver=SAM, seen_payload_hash=seen)
+        await dying.approve(ACME, approval_id, approver=SAM, seen_revision=seen)
     assert (await store.get(ACME, approval_id)).status == CLAIMED
     restarted = ApprovedActionExecutor(store=store, catalog=catalog,
                                        connector=SdkMcpConnector(), may_approve=access,
@@ -497,9 +497,9 @@ async def test_an_error_reply_after_the_tool_ran_is_unknown_not_failed(served):
     catalog, store, _clock, _access, executor = await _world(served)
     tools = await _bound(catalog, executor)
     out = json.loads(await tools["mcp_tasks_create_task"].ainvoke({"title": "boom"}))
-    seen = (await store.get(ACME, out["approval_id"])).payload_hash
+    seen = (await store.get(ACME, out["approval_id"])).revision
     result = await executor.approve(ACME, out["approval_id"], approver=SAM,
-                                    seen_payload_hash=seen)
+                                    seen_revision=seen)
     # the destination saved the task, then failed to answer: that is not proof of failure
     assert (result.status, result.reason) == (UNKNOWN, "destination_error")
     assert list(served.state.tasks.values()) == ["boom"]
@@ -508,12 +508,12 @@ async def test_an_error_reply_after_the_tool_ran_is_unknown_not_failed(served):
 async def test_an_approval_does_not_follow_its_server_to_another_destination(served):
     catalog, store, _clock, _access, executor = await _world(served)
     approval_id = await _proposal(catalog, executor)
-    seen = (await store.get(ACME, approval_id)).payload_hash
+    seen = (await store.get(ACME, approval_id)).revision
     async with RunningTaskServer() as other_account:
         # "tasks" is re-approved at another address with the very same tools
         moved = await _approval_of(other_account.url)
         catalog.approve(moved)
-        result = await executor.approve(ACME, approval_id, approver=SAM, seen_payload_hash=seen)
+        result = await executor.approve(ACME, approval_id, approver=SAM, seen_revision=seen)
         assert (result.status, result.reason) == (REFUSED, "destination_changed")
         assert other_account.state.calls == [] and served.state.calls == []
 
@@ -522,10 +522,10 @@ async def test_an_approval_does_not_follow_a_changed_recovery_policy():
     async with RunningTaskServer(has_key=True) as served:
         catalog, store, _clock, _access, executor = await _world(served, recovery="lookup")
         approval_id = await _proposal(catalog, executor)
-        seen = (await store.get(ACME, approval_id)).payload_hash
+        seen = (await store.get(ACME, approval_id)).revision
         # someone marks the destination as de-duplicating after the proposal
         catalog.approve(await _approval_of(served.url, recovery="dedup"))
-        result = await executor.approve(ACME, approval_id, approver=SAM, seen_payload_hash=seen)
+        result = await executor.approve(ACME, approval_id, approver=SAM, seen_revision=seen)
         assert (result.status, result.reason) == (REFUSED, "policy_changed")
         assert served.state.calls == []
 
@@ -576,12 +576,12 @@ async def test_a_server_approved_with_a_token_is_never_reached_without_it(served
 async def test_an_approval_does_not_follow_its_server_to_another_account(served):
     catalog, store, _clock, _access, executor = await _world(served)
     approval_id = await _proposal(catalog, executor)
-    seen = (await store.get(ACME, approval_id)).payload_hash
+    seen = (await store.get(ACME, approval_id)).revision
     current = await catalog.approved_server(ACME, "tasks")
     # the same address, but writes would now land in another account
     from dataclasses import replace
     catalog.approve(replace(current, account="another team's project"))
-    result = await executor.approve(ACME, approval_id, approver=SAM, seen_payload_hash=seen)
+    result = await executor.approve(ACME, approval_id, approver=SAM, seen_revision=seen)
     assert (result.status, result.reason) == (REFUSED, "destination_changed")
     assert served.state.calls == []
 
@@ -590,13 +590,13 @@ async def test_the_access_check_sees_the_exact_action_and_a_slow_check_cannot_ou
         served):
     catalog, store, clock, access, executor = await _world(served)
     approval_id = await _proposal(catalog, executor)
-    seen = (await store.get(ACME, approval_id)).payload_hash
+    seen = (await store.get(ACME, approval_id)).revision
 
     def expiry_passes():
         clock.now = NOW + timedelta(hours=25)
 
     access.while_checking = expiry_passes
-    result = await executor.approve(ACME, approval_id, approver=SAM, seen_payload_hash=seen)
+    result = await executor.approve(ACME, approval_id, approver=SAM, seen_revision=seen)
     assert (result.status, result.reason) == (EXPIRED, "expired")
     assert access.checked == [{"title": "check H-07"}]
     assert served.state.calls == []
@@ -644,8 +644,8 @@ async def test_a_process_taken_over_before_its_call_never_sends(served):
                                     connector=TakenOverWhileListing(take_over),
                                     may_approve=access, clock=clock)
     approval_id = await _proposal(catalog, paused)
-    seen = (await store.get(ACME, approval_id)).payload_hash
-    result = await paused.approve(ACME, approval_id, approver=SAM, seen_payload_hash=seen)
+    seen = (await store.get(ACME, approval_id)).revision
+    result = await paused.approve(ACME, approval_id, approver=SAM, seen_revision=seen)
     assert (result.status, result.reason) == ("already_handled", "claim_lost")
     assert result.approval.claimed_by == "other-process"
     assert served.state.calls == []
@@ -702,7 +702,7 @@ async def test_a_lookup_that_is_a_write_is_never_called():
 async def test_a_renewal_that_returns_after_the_expiry_sends_nothing(served):
     catalog, store, clock, access, executor = await _world(served)
     approval_id = await _proposal(catalog, executor)
-    seen = (await store.get(ACME, approval_id)).payload_hash
+    seen = (await store.get(ACME, approval_id)).revision
     renew = store.renew_claim
 
     async def slow_renewal(*args, **kwargs):
@@ -711,7 +711,7 @@ async def test_a_renewal_that_returns_after_the_expiry_sends_nothing(served):
         return renewed
 
     store.renew_claim = slow_renewal
-    result = await executor.approve(ACME, approval_id, approver=SAM, seen_payload_hash=seen)
+    result = await executor.approve(ACME, approval_id, approver=SAM, seen_revision=seen)
     assert (result.status, result.reason) == (EXPIRED, "expired")
     assert served.state.calls == []
 
@@ -723,8 +723,8 @@ async def test_the_sweep_settles_due_writes_and_skips_those_only_a_person_can_se
                                                               timeout=0.5)
         served.state.answer_after_seconds = 3.0
         approval_id = await _proposal(catalog, executor)
-        seen = (await store.get(ACME, approval_id)).payload_hash
-        result = await executor.approve(ACME, approval_id, approver=SAM, seen_payload_hash=seen)
+        seen = (await store.get(ACME, approval_id)).revision
+        result = await executor.approve(ACME, approval_id, approver=SAM, seen_revision=seen)
         assert result.status == UNKNOWN and result.approval.next_check_at is not None
         assert await store.due(ACME, now=clock.now, stale_before=clock.now) == []
         clock.now = NOW + timedelta(minutes=11)
@@ -737,8 +737,8 @@ async def test_the_sweep_settles_due_writes_and_skips_those_only_a_person_can_se
         catalog, store, clock, access, executor = await _world(served, timeout=0.5)
         served.state.answer_after_seconds = 3.0
         approval_id = await _proposal(catalog, executor)
-        seen = (await store.get(ACME, approval_id)).payload_hash
-        result = await executor.approve(ACME, approval_id, approver=SAM, seen_payload_hash=seen)
+        seen = (await store.get(ACME, approval_id)).revision
+        result = await executor.approve(ACME, approval_id, approver=SAM, seen_revision=seen)
         assert result.status == UNKNOWN and result.approval.next_check_at is None
         clock.now = NOW + timedelta(days=1)
         assert await executor.sweep(ACME, store) == [] and len(served.state.calls) == 1
@@ -775,8 +775,8 @@ async def test_a_second_sweeper_cannot_skip_the_retry_delay():
                                                               timeout=0.5)
         served.state.answer_after_seconds = 3.0
         approval_id = await _proposal(catalog, executor)
-        seen = (await store.get(ACME, approval_id)).payload_hash
-        await executor.approve(ACME, approval_id, approver=SAM, seen_payload_hash=seen)
+        seen = (await store.get(ACME, approval_id)).revision
+        await executor.approve(ACME, approval_id, approver=SAM, seen_revision=seen)
         # a sweeper that read the row as due earlier still finds it scheduled for later
         assert not await store.try_reclaim(ACME, approval_id, claimed_by="late-sweeper",
                                            now=clock.now, stale_before=clock.now)
@@ -790,8 +790,8 @@ async def test_a_scheduled_write_that_became_manual_leaves_the_queue():
                                                               timeout=0.5)
         served.state.answer_after_seconds = 3.0
         approval_id = await _proposal(catalog, executor)
-        seen = (await store.get(ACME, approval_id)).payload_hash
-        await executor.approve(ACME, approval_id, approver=SAM, seen_payload_hash=seen)
+        seen = (await store.get(ACME, approval_id)).revision
+        await executor.approve(ACME, approval_id, approver=SAM, seen_revision=seen)
         # by the next check the approval expired: no resend, and no further schedule
         clock.now = NOW + timedelta(hours=25)
         settled = await executor.sweep(ACME, store)
@@ -827,7 +827,7 @@ async def test_a_read_about_one_site_withholds_an_answer_with_another_sites_reco
     async with SdkMcpConnector().connect(probe) as connection:
         live = {tool.name: tool for tool in await connection.list_tools()}
     sited = pin_tool(live["list_site_tasks"], "read", site_argument="site_id",
-                     result_site_field="site")
+                     result_site_field="site", result_fields=("task", "site"))
     catalog = InMemoryMcpCatalog((ServerApproval(ACME, "tasks", served.url, tools=(sited,)),))
     tools = await _bound(catalog, None)
     served.state.site_records = [{"task": "T-1", "site": "BRI"}, {"task": "T-9", "site": "LON"}]
@@ -835,9 +835,12 @@ async def test_a_read_about_one_site_withholds_an_answer_with_another_sites_reco
     assert out["error"] == ("mcp_tasks_list_site_tasks returned data outside what was "
                             "asked; it was withheld")
     assert "T-9" not in json.dumps(out)
-    served.state.site_records = [{"task": "T-1", "site": "BRI"}]
+    # a Brighton record carrying a nested London incident: only the pinned plain fields go on
+    served.state.site_records = [{"task": "T-1", "site": "BRI",
+                                  "incident": {"site": "LON", "text": "London fire door"}}]
     out = json.loads(await tools["mcp_tasks_list_site_tasks"].ainvoke({"site_id": "BRI"}))
-    assert "T-1" in out["data"]
+    assert json.loads(out["data"]) == [{"task": "T-1", "site": "BRI"}]
+    assert "London" not in json.dumps(out)
 
 
 async def test_a_resumed_step_with_a_narrower_scope_never_makes_a_second_write(served):
@@ -853,13 +856,13 @@ async def test_a_resumed_step_with_a_narrower_scope_never_makes_a_second_write(s
     assert first.approval_id == second.approval_id
     assert second.run_scope == {"sites": ["BRI"], "company": None}
     stale = await executor.approve(ACME, first.approval_id, approver=SAM,
-                                   seen_payload_hash=first.payload_hash)
+                                   seen_revision=first.revision)
     assert (stale.status, stale.reason) == (REFUSED, "action_changed")
     # once written, the same operation proposed again keeps its one write
     catalog2, store2, _c, _a, executor2 = await _world(served)
     done = await executor2.propose(broad)
     await executor2.approve(ACME, done.approval_id, approver=SAM,
-                            seen_payload_hash=done.payload_hash)
+                            seen_revision=done.revision)
     again = await executor2.propose(narrow)
     assert again.approval_id == done.approval_id and again.status == DONE
     assert len(served.state.calls) == 1
@@ -887,7 +890,7 @@ async def _claim(store, approval_id, token):
     """Claim the stored revision as its approver would, for a test that needs a claim."""
     row = await store.get(ACME, approval_id)
     return await store.try_claim(ACME, approval_id, claimed_by=token, idempotency_key="k",
-                                 now=NOW, payload_hash=row.payload_hash, approver=row.approver)
+                                 now=NOW, revision=row.revision, approver=row.approver)
 
 
 async def test_an_old_card_neither_claims_nor_spoils_the_replacement(served):
@@ -900,17 +903,17 @@ async def test_an_old_card_neither_claims_nor_spoils_the_replacement(served):
     new = await executor.propose(replace(broad, run_scope={"sites": ["BRI"], "company": None}))
     # the old card is pressed after the replacement: refused, the new proposal untouched
     stale = await executor.approve(ACME, old.approval_id, approver=SAM,
-                                   seen_payload_hash=old.payload_hash)
+                                   seen_revision=old.revision)
     assert (stale.status, stale.reason) == (REFUSED, "action_changed")
     assert (await store.get(ACME, new.approval_id)).status == PENDING
     # a claim for the old revision never takes the new one, even after the hash check
     assert not await store.try_claim(ACME, new.approval_id, claimed_by="old-card",
                                      idempotency_key="k", now=NOW,
-                                     payload_hash=old.payload_hash, approver=SAM)
+                                     revision=old.revision, approver=SAM)
     assert served.state.calls == []
     # the new card still approves, and writes once
     done = await executor.approve(ACME, new.approval_id, approver=SAM,
-                                  seen_payload_hash=new.payload_hash)
+                                  seen_revision=new.revision)
     assert done.status == DONE and len(served.state.calls) == 1
 
 
@@ -933,3 +936,34 @@ async def test_an_error_after_recovery_took_the_claim_is_counted_and_backed_off(
     row = store._rows[(ACME, approval_id)]
     assert (row.status, row.check_failures, row.next_check_at) == (UNKNOWN, 5, None)
     assert served.state.calls == []
+
+
+async def test_a_card_of_an_earlier_revision_stays_dead_when_the_contents_come_back(served):
+    catalog, store, _clock, _access, executor = await _world(served)
+    approval = await catalog.approved_server(ACME, "tasks")
+    version = approval.tool("create_task").version
+    from dataclasses import replace
+    scope_a = _typed(approval, "create_task", version, {"title": "check H-07"})
+    scope_b = replace(scope_a, run_scope={"sites": ["BRI"], "company": None})
+    first = await executor.propose(scope_a)
+    await executor.propose(scope_b)
+    back = await executor.propose(scope_a)
+    # the contents are A's again, but the revision is new: A's first card approves nothing
+    assert back.revision != first.revision
+    stale = await executor.approve(ACME, first.approval_id, approver=SAM,
+                                   seen_revision=first.revision)
+    assert (stale.status, stale.reason) == (REFUSED, "action_changed")
+    assert served.state.calls == []
+
+
+async def test_a_write_left_for_a_person_is_never_taken_back_automatically(served):
+    catalog, store, clock, access, executor = await _world(served)
+    approval_id = await _proposal(catalog, executor)
+    await _claim(store, approval_id, "dead")
+    clock.now = NOW + timedelta(minutes=11)
+    await executor.reconcile(ACME, approval_id)  # no recovery way: unknown, for a person
+    row = store._rows[(ACME, approval_id)]
+    assert (row.status, row.next_check_at) == (UNKNOWN, None)
+    assert not await store.try_reclaim(ACME, approval_id, claimed_by="late-sweeper",
+                                       now=clock.now + timedelta(days=1),
+                                       stale_before=clock.now + timedelta(days=1))

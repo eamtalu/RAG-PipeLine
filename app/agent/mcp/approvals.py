@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any, Mapping, Protocol
@@ -158,6 +159,10 @@ class Approval:
     run_scope: Mapping[str, Any] = field(default_factory=dict, hash=False)
     #: how often a sweep failed to look at it; after a few it is left for a person
     check_failures: int = 0
+    #: this proposal's own revision, new for every proposal and every replacement: the card
+    #: carries it, so a card of an earlier revision never approves a later one, even when the
+    #: later one has the same contents
+    revision: str = field(default_factory=lambda: uuid.uuid4().hex)
     #: when a reconcile sweep should look at an unknown write again; None = only a person can
     #: settle it, so the sweep never picks it up again
     next_check_at: datetime | None = None
@@ -196,7 +201,7 @@ class ApprovalStore(Protocol):
         """The tenant's approval. ("acme", "ap-1") -> approval ; another tenant's id -> None"""
 
     async def try_claim(self, tenant: str, approval_id: str, *, claimed_by: str,
-                        idempotency_key: str, now: datetime, payload_hash: str,
+                        idempotency_key: str, now: datetime, revision: str,
                         approver: str) -> bool:
         """Turn a pending, unexpired approval of exactly this revision and approver into a
         claimed one, once.
@@ -208,13 +213,14 @@ class ApprovalStore(Protocol):
     async def try_reclaim(self, tenant: str, approval_id: str, *, claimed_by: str,
                           now: datetime, stale_before: datetime) -> bool:
         """Take over a write whose outcome is unclear, once: claimed by a process that stopped
-        renewing before `stale_before`, or unknown with its next check due (or none set).
+        renewing before `stale_before`, or unknown with its next check due. An unknown write
+        with no next check is a person's to settle and is never taken over automatically.
 
         (claimed at 06:00, stale_before 06:50) -> True, then False for a second process ;
         (claimed at 06:58) -> False ; (done) -> False
         """
 
-    async def replace_pending(self, approval: Approval, *, was_payload_hash: str) -> bool:
+    async def replace_pending(self, approval: Approval, *, was_revision: str) -> bool:
         """Replace a pending approval of the same operation with its newer proposal, once; False
         when it is no longer pending or already changed, so a claimed or ended operation is
         never proposed a second time. The card of the old proposal then no longer matches."""
@@ -237,7 +243,7 @@ class ApprovalStore(Protocol):
         """Record how the claimed write ended, if this token still holds the claim."""
 
     async def refuse(self, tenant: str, approval_id: str, *, status: str,
-                     outcome: Mapping[str, Any], now: datetime, payload_hash: str) -> bool:
+                     outcome: Mapping[str, Any], now: datetime, revision: str) -> bool:
         """End a pending approval of exactly this revision without a call, once; a newer
         revision is left as it is."""
 
@@ -277,11 +283,11 @@ class InMemoryApprovalStore:
         return self._rows.get((tenant, approval_id))
 
     async def try_claim(self, tenant: str, approval_id: str, *, claimed_by: str,
-                        idempotency_key: str, now: datetime, payload_hash: str,
+                        idempotency_key: str, now: datetime, revision: str,
                         approver: str) -> bool:
         row = self._rows.get((tenant, approval_id))
         if (row is None or row.status != PENDING or row.expires_at <= now
-                or row.payload_hash != payload_hash or row.approver != approver):
+                or row.revision != revision or row.approver != approver):
             return False
         self._rows[(tenant, approval_id)] = replace(
             row, status=CLAIMED, claimed_by=claimed_by, claimed_at=now,
@@ -294,17 +300,17 @@ class InMemoryApprovalStore:
         is_stale = (row is not None and row.status == CLAIMED and row.claimed_at is not None
                     and row.claimed_at < stale_before)
         is_due = (row is not None and row.status == UNKNOWN
-                  and (row.next_check_at is None or row.next_check_at <= now))
+                  and row.next_check_at is not None and row.next_check_at <= now)
         if row is None or not (is_stale or is_due):
             return False
         self._rows[(tenant, approval_id)] = replace(row, status=CLAIMED, claimed_by=claimed_by,
                                                     claimed_at=now)
         return True
 
-    async def replace_pending(self, approval: Approval, *, was_payload_hash: str) -> bool:
+    async def replace_pending(self, approval: Approval, *, was_revision: str) -> bool:
         key = (approval.tenant, approval.approval_id)
         row = self._rows.get(key)
-        if row is None or row.status != PENDING or row.payload_hash != was_payload_hash:
+        if row is None or row.status != PENDING or row.revision != was_revision:
             return False
         self._rows[key] = approval
         return True
@@ -358,9 +364,9 @@ class InMemoryApprovalStore:
         return True
 
     async def refuse(self, tenant: str, approval_id: str, *, status: str,
-                     outcome: Mapping[str, Any], now: datetime, payload_hash: str) -> bool:
+                     outcome: Mapping[str, Any], now: datetime, revision: str) -> bool:
         row = self._rows.get((tenant, approval_id))
-        if row is None or row.status != PENDING or row.payload_hash != payload_hash:
+        if row is None or row.status != PENDING or row.revision != revision:
             return False
         self._rows[(tenant, approval_id)] = replace(row, status=status, outcome=dict(outcome),
                                                     finished_at=now)

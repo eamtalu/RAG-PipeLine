@@ -2610,6 +2610,7 @@ erDiagram
         string company_argument "nullable; the argument naming the call's company"
         string result_site_field "nullable; the record field holding a read's site"
         string result_company_field "nullable; the record field holding a read's company"
+        json result_fields "for a scoped read: the only plain record fields passed on"
         bool is_company_neutral "the pinner confirmed it handles no company's data"
         string version "sha256 of name, description and schema"
         string approved_by
@@ -2627,6 +2628,7 @@ erDiagram
         json recovery_policy "key argument, de-duplication, lookup and its version, site argument"
         json run_scope "the sites and company the proposing run was limited to"
         int check_failures "sweeps that failed on it; five leave it for a person"
+        string revision "this proposal's own revision; the card carries it"
         json arguments
         string payload_hash
         string approver "the one person who may approve"
