@@ -142,8 +142,9 @@ def row_problem(which: str, row: dict) -> str | None:
             return "a listed short line has no expected quantity"
         if line.picked >= line.expected:
             return "a listed short line was picked in full"
-    # a short flag the row carries must be the one its quantities give (fourth review)
-    if "is_short" in row and row["is_short"] is not None:
+    # a short flag the row carries must be the one its quantities give, an empty one only for a
+    # line with no expected quantity (fourth and fifth reviews)
+    if "is_short" in row:
         is_short = None if line.expected is None else line.picked < line.expected
         if row["is_short"] is not is_short:
             return "a row's short flag contradicts its quantities"
@@ -209,12 +210,15 @@ def _recomputed(rows, record: dict, which: str, start, end, *, is_complete: bool
     fields = (("short_lines", "units_short") if which == "short" else
               ("pick_lines", "lines_in_full", "lines_unknown", "units_expected", "units_short",
                "units_over", "fill_rate", "lines_in_full_rate"))
+    # every list, short-only or not, cut or complete, adds up to no more than the record in
+    # any count or quantity (fifth review: a short line of 25 ordered beside 20 in all)
+    above = [name for name in ADDITIVE
+             if Decimal(str(own[name])) > Decimal(str(record.get(name)))]
+    problems = [f"the list shows more {', '.join(above)} than its figure"] if above else []
     if is_complete:
         differ = [name for name in fields if not _same(own[name], record.get(name))]
-        return [f"the complete list gives other {', '.join(differ)}"] if differ else []
-    above = [name for name in fields if name in ADDITIVE
-             and Decimal(str(own[name])) > Decimal(str(record.get(name)))]
-    return [f"the list shows more {', '.join(above)} than its figure"] if above else []
+        problems += [f"the complete list gives other {', '.join(differ)}"] if differ else []
+    return problems
 
 
 def _same(own, given) -> bool:

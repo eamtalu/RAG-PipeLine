@@ -296,3 +296,8 @@ Examples:
 - A cut list may show no count or quantity above its figure: a one-row preview with three units short beside a figure of two units short is refused.
 - Flags must be the ones the facts give: a row's `is_short` must match its quantities (10 ordered, 8 picked is short), and a source's `is_complete` must match its counts (`FactContract.completeness`: no line without an expected quantity).
 - A row whose key, company or warehouse is not text (a list as a key) is refused, never an error.
+
+## Fifth review of step J part 1 (Codex, 22 Dec 2026)
+
+- Every list, short-only or not, cut or complete, adds up to no more than its figure in any count or quantity: a short line of 25 ordered beside a figure of 20 ordered in all is refused.
+- An empty short flag is valid only for a line with no expected quantity; on a known line it must be the flag its quantities give.

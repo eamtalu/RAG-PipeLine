@@ -479,3 +479,25 @@ async def test_j4_a_malformed_row_key_is_a_refusal():
     with pytest.raises(AdapterUnavailable) as down:
         await source_adapters.run_rows_spec(spec, request, "short_lines", 5)
     assert down.value.reason == "contract_broken"
+
+
+# ---- Codex's fifth review of step J part 1, 22 Dec 2026 ----
+
+@pytest.mark.parametrize("limit", [5, 1])
+async def test_j5_a_short_list_cannot_order_more_than_the_figure(limit):
+    from app.services.source_adapters.contract import AdapterUnavailable
+
+    # GOOD orders 20 units in all; a short line of 25 ordered, 23 picked keeps the shortage (2)
+    # but orders more than the whole figure
+    spec, request = _rows_gate((_row("A", "25", "23"),), 1)
+    with pytest.raises(AdapterUnavailable) as down:
+        await source_adapters.run_rows_spec(spec, request, "short_lines", limit)
+    assert "units_expected" in str(down.value)
+
+
+async def test_j5_an_empty_short_flag_is_valid_only_for_an_unknown_line():
+    from app.services.source_adapters.contract import AdapterUnavailable
+
+    spec, request = _rows_gate(({**_row("BREAD", "10", "8"), "is_short": None},), 1)
+    with pytest.raises(AdapterUnavailable):
+        await source_adapters.run_rows_spec(spec, request, "short_lines", 5)
