@@ -1,0 +1,33 @@
+# Report builders (Gate 2 chunk I)
+
+A report builder is backend code that works out one set of figures for a window, with fixed rules, and returns them with the window and the evidence behind them.
+Pages read it, and from chunk J the agents read it through a tool, so a page, a Teams answer and the weekly review can never show two numbers under one name.
+A model never computes a figure.
+
+Code: `app/services/report_builders/`.
+
+## Fill rate and lines fulfilled in full (chunk 410)
+
+`app/services/report_builders/fill_rate.py`, from the `pick_release` settlement.
+
+| Figure | Rule |
+| --- | --- |
+| Fill rate | (units expected - units short) / units expected; units short are summed over short lines only |
+| Lines fulfilled in full | lines picked in full / lines ordered; a line picked over its order counts as in full, a partial pick does not |
+
+The owner chose these rules on 22 Dec 2026.
+
+- Example: Brighton orders 10 milk and 10 bread and picks 12 milk and 8 bread.
+  The fill rate is 90%, because the extra milk does not replace the missing bread, and 1 of the 2 lines was fulfilled in full, 50%.
+- Example: a window in which nothing was ordered has no figures (shown as a dash), never 100%.
+
+Neither figure proves stock was missing: a line can be short for another reason, so the report says what happened, not why.
+
+The evidence returned with the figures: the window, the site, the source settlement, lines ordered, lines fulfilled in full, units expected, units short, and units picked over the order (shown, never netted).
+
+Where it is read:
+
+- The Stock page row carries it for today and the last 7 days (`windows.today.fill`, `windows.week.fill`); `None` where the data space has no pick settlement.
+- Not yet: Home, the executive Home, Releases, the all-sites view, the site checks and the watches still use their own calculation.
+  The executive Home, the all-sites view and the site checks net over-picks against shorts (95.6% against 95.5% on dev for the week to 22 Dec 2026).
+  They move to this builder in a separate pull request, with tests for any alert that changes, before the customer rollout.

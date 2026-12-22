@@ -1,0 +1,119 @@
+"""Chunk 410 (Gate 2 chunk I, first builder): the fill-rate report.
+
+One backend calculation of two figures, with the window and the evidence behind them:
+
+- fill rate: the share of expected units that were picked. Over-picks never cancel shortages
+  (owner, 22 Dec 2026, Q1 a): Brighton orders 10 milk and 10 bread and picks 12 milk and 8
+  bread, so the customer still lacks 2 bread and the fill rate is 90%, not 100%;
+- lines fulfilled in full: the share of order lines picked in full (owner Q2 a). In the same
+  order 1 of 2 lines was picked in full, so 50%. Neither figure proves the bread was out of
+  stock; it may have been missed for another reason.
+
+The Stock page shows it for today and the last 7 days (owner Q3 b); the other pages move to it in
+a later pull request.
+"""
+
+from datetime import timedelta
+from decimal import Decimal
+
+from app.config.database import async_session
+from app.services.report_builders.fill_rate import FillRateReport, build, figures
+from tests.golden.plant import (
+    BODY,
+    T0,
+    fact,
+    register_analytics_tenant,
+    wipe_analytics,
+)
+from app.api.v1 import analytics as api
+
+CC = "fillrate410"
+#: the settlement as tmp-live and tmp-test define it, which carries the warehouse a site reads by
+SETTLEMENT = {**BODY, "carry": [*BODY["carry"], "warehouse"]}
+
+
+def test_over_picks_never_cancel_a_shortage():
+    # 10 milk ordered, 12 picked; 10 bread ordered, 8 picked: 2 units short of 20
+    fill, in_full = figures(units_expected=Decimal(20), units_short=Decimal(2), lines=2,
+                            short_lines=1)
+    assert (fill, in_full) == (0.9, 0.5)
+
+
+def test_a_partial_pick_is_a_line_not_fulfilled_in_full():
+    fill, in_full = figures(units_expected=Decimal(10), units_short=Decimal(3), lines=1,
+                            short_lines=1)
+    assert (fill, in_full) == (0.7, 0.0)
+
+
+def test_a_window_with_no_orders_has_no_figures_rather_than_100_percent():
+    assert figures(units_expected=Decimal(0), units_short=Decimal(0), lines=0,
+                   short_lines=0) == (None, None)
+
+
+async def _plant(lines: list[tuple[str, int, int]]) -> None:
+    await wipe_analytics(CC)
+    await register_analytics_tenant(CC)
+    async with async_session() as db:
+        for at, (rep, expected, picked) in enumerate(lines):
+            db.add(fact(CC, at, expected, picked, rep=rep, item=f"item-{rep}"))
+        await db.commit()
+        await api.create_settlement(body=SETTLEMENT, backfill=True, customer=CC, db=db)
+
+
+async def test_the_report_reads_the_settled_picks_with_its_window_and_evidence():
+    await _plant([("MILK", 10, 12), ("BREAD", 10, 8)])
+    start, end = T0 - timedelta(hours=1), T0 + timedelta(hours=1)
+    async with async_session() as db:
+        report = await build(db, CC, start=start, end=end, site_id="BRI")
+
+    assert isinstance(report, FillRateReport)
+    assert (report.fill_rate, report.lines_in_full_rate) == (0.9, 0.5)
+    assert (report.lines_ordered, report.lines_in_full) == (2, 1)
+    assert (report.units_expected, report.units_short, report.units_over) == (
+        Decimal(20), Decimal(2), Decimal(2))
+    record = report.to_record()
+    assert record["window"] == {"start": start.isoformat(), "end": end.isoformat()}
+    assert record["site_id"] == "BRI" and record["source"] == "pick_release"
+    assert record["fill_rate"] == 0.9 and record["units_short"] == "2"
+    await wipe_analytics(CC)
+
+
+async def test_another_site_or_an_empty_window_reads_no_figures():
+    await _plant([("MILK", 10, 12), ("BREAD", 10, 8)])
+    async with async_session() as db:
+        london = await build(db, CC, start=T0 - timedelta(hours=1), end=T0 + timedelta(hours=1),
+                             site_id="LON")
+        before = await build(db, CC, start=T0 - timedelta(days=2), end=T0 - timedelta(days=1))
+    for report in (london, before):
+        figures_read = (report.lines_ordered, report.fill_rate, report.lines_in_full_rate)
+        assert figures_read == (0, None, None)
+    await wipe_analytics(CC)
+
+
+async def test_the_stock_page_shows_the_report_for_today_and_the_last_7_days():
+    from app.services.teams import stock_page
+    from app.services.teams.sites import Site
+
+    await _plant([("MILK", 10, 12), ("BREAD", 10, 8)])
+    async with async_session() as db:
+        row = await stock_page.compute(db, CC, Site("BRI", "Brighton"),
+                                       now=T0 + timedelta(hours=1))
+    for window in ("today", "week"):
+        fill = row["windows"][window]["fill"]
+        assert (fill["fill_rate"], fill["lines_in_full_rate"]) == (0.9, 0.5)
+        assert fill["site_id"] == "BRI"
+        assert fill["window"]["start"] == row["windows"][window]["start"]
+    await wipe_analytics(CC)
+
+
+async def test_a_data_space_without_the_pick_settlement_shows_no_fill_report():
+    from app.services.teams import stock_page
+    from app.services.teams.sites import Site
+
+    await wipe_analytics(CC)
+    await register_analytics_tenant(CC)
+    async with async_session() as db:
+        row = await stock_page.compute(db, CC, Site("BRI", "Brighton"),
+                                       now=T0 + timedelta(hours=1))
+    assert row["windows"]["today"]["fill"] is None
+    await wipe_analytics(CC)
