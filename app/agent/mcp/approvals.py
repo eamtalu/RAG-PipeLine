@@ -189,6 +189,11 @@ class ApprovalStore(Protocol):
         (claimed at 06:58) -> False ; (done) -> False
         """
 
+    async def renew_claim(self, tenant: str, approval_id: str, *, claimed_by: str,
+                          now: datetime) -> bool:
+        """Show this token still holds the claim, right before a call; False when it was
+        taken over, so a paused process never sends after another took the write."""
+
     async def finish(self, tenant: str, approval_id: str, *, claimed_by: str, status: str,
                      outcome: Mapping[str, Any], now: datetime) -> bool:
         """Record how the claimed write ended, if this token still holds the claim."""
@@ -233,6 +238,14 @@ class InMemoryApprovalStore:
             return False
         self._rows[(tenant, approval_id)] = replace(row, status=CLAIMED, claimed_by=claimed_by,
                                                     claimed_at=now)
+        return True
+
+    async def renew_claim(self, tenant: str, approval_id: str, *, claimed_by: str,
+                          now: datetime) -> bool:
+        row = self._rows.get((tenant, approval_id))
+        if row is None or row.status != CLAIMED or row.claimed_by != claimed_by:
+            return False
+        self._rows[(tenant, approval_id)] = replace(row, claimed_at=now)
         return True
 
     async def finish(self, tenant: str, approval_id: str, *, claimed_by: str, status: str,

@@ -98,8 +98,10 @@ class SdkMcpConnector:
         # Step 1: Read the tenant's token by its reference only now, so that a token is held
         # for one connection and never stored with the approval.
         auth = None
-        if approval.secret_ref and self._secret_for is not None:
-            token = await self._secret_for(approval.tenant, approval.secret_ref)
+        if approval.secret_ref:
+            # a server approved with a token is never reached without it
+            token = (await self._secret_for(approval.tenant, approval.secret_ref)
+                     if self._secret_for is not None else None)
             if not token:
                 raise McpUnavailable(f"no token is stored for {approval.server}")
             auth = BearerAuth(token)
@@ -156,7 +158,9 @@ class _SdkConnection:
         from mcp.shared.exceptions import ConnectionClosedError, MCPError, RequestTimeoutError
 
         try:
-            result = await self._client.call_tool(name, dict(arguments))
+            # the session's single request: the high-level client may re-list a changed tool
+            # and send again by itself, and every resend is the executor's decision alone
+            result = await self._client.session.call_tool(name, dict(arguments))
         except (RequestTimeoutError, ConnectionClosedError) as exc:
             # the SDK says of both: the peer may still have acted on the request
             raise McpOutcomeUnknown(f"{name} on {self._server}: no answer") from exc

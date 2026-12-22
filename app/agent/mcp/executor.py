@@ -9,21 +9,27 @@ approval, and it must still be pending. Then the gate checks, before the claim a
 before the call:
     it has not expired                                       -> else expired
     the stored action still hashes to the approved one       -> else action_changed
-    the server is still approved, at the same destination    -> else server_revoked /
+    the server is still approved, at the same address,
+    account and token reference                              -> else server_revoked /
                                                                 destination_changed
     the tool is still a pinned write with the same version
-    and the same recovery policy                             -> else tool_not_approved /
+    and the same recovery policy (lookup version included)   -> else tool_not_approved /
                                                                 tool_changed / policy_changed
-    the person may still approve this write                  -> else access_removed
+    the person may still approve this exact action           -> else access_removed
+    and it still has not expired once that check returned    -> else expired
 Between the two checks the executor claims the approval atomically (the stored intent with its
 idempotency key) and compares the server's live tool with the pin; the exact outbound
-arguments, key included, are checked against the pinned schema; then it calls once.
+arguments, key included, are checked against the pinned schema; the claim is renewed, so a
+process that was taken over never sends; then it calls once, with a single request the SDK
+does not repeat by itself.
 
 `reconcile` settles a write whose outcome is unclear (a claim whose process stopped, or an
 unknown outcome). The gate is checked first: if it fails, the write stays unknown. Then:
-    the pin names a lookup tool       -> read the destination by the key: found -> done ;
-                                         not found -> sent again only if de-duplicating,
-                                         else failed (verified not written) ; unclear -> unknown
+    the pin names a lookup tool       -> read the destination by the key, after the gate again
+                                         and a check of the lookup's own pin and arguments:
+                                         found -> done ; not found -> sent again only if
+                                         de-duplicating, else unknown, because the write may
+                                         still be in flight ; unclear -> unknown
     the destination de-duplicates     -> sent again with the same key
     neither                           -> unknown, check by hand; nothing is sent again
 """
@@ -47,9 +53,10 @@ from app.agent.mcp.pins import McpCatalog, PinnedTool, ServerApproval
 
 logger = logging.getLogger(__name__)
 
-#: Whether a person may still approve this write now: (tenant, approver, server, pin) -> bool.
-#: The host answers from the person's current access, never from the approval's own record.
-ApproverAccess = Callable[[str, str, ServerApproval, PinnedTool], Awaitable[bool]]
+#: Whether the bound approver may still have this exact action carried out now:
+#: (approval, server, pin) -> bool. The host answers from the person's current access and the
+#: action's own arguments (such as its site), never from the approval's record of the past.
+ApproverAccess = Callable[[Approval, ServerApproval, PinnedTool], Awaitable[bool]]
 
 #: how long a claimed write may go without an answer before `reconcile` may take it over
 DEFAULT_CLAIM_LEASE = timedelta(minutes=10)
@@ -114,7 +121,7 @@ class ApprovedActionExecutor:
         pin = server.tool(action.tool) if server is not None else None
         if pin is None or pin.effect != "write":
             raise ProposalRefused("it is not an approved write")
-        if (pin.version, pin.recovery_policy, server.destination) != (
+        if (pin.version, server.recovery_policy(pin), server.destination) != (
                 action.tool_version, action.recovery_policy, action.destination):
             raise ProposalRefused("the tool or its server changed")
         # Step 2: Check the arguments against the pinned schema here too, because a workflow
@@ -219,10 +226,13 @@ class ApprovedActionExecutor:
             return None, "tool_not_approved"
         if pin.version != approval.tool_version:
             return None, "tool_changed"
-        if pin.recovery_policy != approval.recovery_policy:
+        if server.recovery_policy(pin) != approval.recovery_policy:
             return None, "policy_changed"
-        if not await self._may_approve(approval.tenant, approval.approver, server, pin):
+        if not await self._may_approve(approval, server, pin):
             return None, "access_removed"
+        # the access check may be slow: the deadline is checked again once it returned
+        if approval.expires_at <= self._clock():
+            return None, "expired"
         return _Cleared(server, pin), None
 
     async def _send(self, approval: Approval, cleared: _Cleared, token: str, *,
@@ -251,7 +261,11 @@ class ApprovedActionExecutor:
                 if reason is not None or problems:
                     return await self._finish(approval, token, not_sent(REFUSED), {
                         "reason": reason or "arguments_rejected", "sent": False})
-                # Step 3: Call once; whatever happens next is recorded, never retried here.
+                # Step 3: Renew the claim, so a process paused past its lease and taken over
+                # by another never sends; then call once, and record whatever happens next.
+                if not await self._store.renew_claim(approval.tenant, approval.approval_id,
+                                                     claimed_by=token, now=self._clock()):
+                    return await self._claim_lost(approval)
                 result = await connection.call_tool(pin.name, outbound)
         except McpUnavailable:
             return await self._finish(approval, token, not_sent(FAILED),
@@ -266,27 +280,44 @@ class ApprovedActionExecutor:
                          ) -> ExecutionResult:
         """Settle an unclear write by reading the destination with the write's key."""
         lookup = cleared.server.tool(cleared.pin.lookup_tool)
+        request = {cleared.pin.idempotency_argument: approval.idempotency_key}
         try:
             async with self._connector.connect(cleared.server) as connection:
+                # Step 1: Hold the lookup to the same checks as a write: its live tool against
+                # its pin, the whole gate again, and the exact request against its schema.
                 if not await _is_live(connection, lookup):
                     return await self._finish(approval, token, UNKNOWN,
                                               {"reason": "lookup_changed", "sent_again": False})
-                answer = await connection.call_tool(lookup.name, {
-                    cleared.pin.idempotency_argument: approval.idempotency_key})
+                _, reason = await self._gate(approval)
+                _, problems = checked_arguments(lookup.closed_schema(), request)
+                if reason is not None or problems:
+                    return await self._finish(approval, token, UNKNOWN, {
+                        "reason": reason or "lookup_arguments_rejected", "sent_again": False})
+                if not await self._store.renew_claim(approval.tenant, approval.approval_id,
+                                                     claimed_by=token, now=self._clock()):
+                    return await self._claim_lost(approval)
+                answer = await connection.call_tool(lookup.name, request)
         except (McpUnavailable, McpOutcomeUnknown):
             return await self._finish(approval, token, UNKNOWN,
                                       {"reason": "lookup_unreachable", "sent_again": False})
+        # Step 2: Only a found write settles it without a resend; "not found" may be a write
+        # still in flight, so it is sent again only to a destination that de-duplicates.
         exists = None if answer.is_error else _exists(answer)
         if exists is True:
             return await self._finish(approval, token, DONE,
                                       {"reason": "verified_written", "sent_again": False})
-        if exists is None:
-            return await self._finish(approval, token, UNKNOWN,
-                                      {"reason": "lookup_unclear", "sent_again": False})
-        if cleared.pin.is_deduplicating:
+        if exists is False and cleared.pin.is_deduplicating:
             return await self._send(approval, cleared, token, is_first_send=False)
-        return await self._finish(approval, token, FAILED,
-                                  {"reason": "verified_not_written", "sent_again": False})
+        return await self._finish(approval, token, UNKNOWN, {
+            "reason": "lookup_not_found" if exists is False else "lookup_unclear",
+            "sent_again": False})
+
+    async def _claim_lost(self, approval: Approval) -> ExecutionResult:
+        """Stop without a call: another process took the write over, and it decides."""
+        logger.warning("mcp.claim_lost tenant=%s approval=%s", approval.tenant,
+                       approval.approval_id)
+        latest = await self._store.get(approval.tenant, approval.approval_id)
+        return ExecutionResult("already_handled", "claim_lost", latest)
 
     async def _finish(self, approval: Approval, token: str, status: str,
                       outcome: Mapping[str, Any]) -> ExecutionResult:

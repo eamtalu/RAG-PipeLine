@@ -93,16 +93,6 @@ class PinnedTool:
     def version(self) -> str:
         return tool_version(self.name, self.description, self.input_schema)
 
-    @property
-    def recovery_policy(self) -> str:
-        """How an unclear write of this tool is settled, as approved; bound to each approval.
-
-        >>> PinnedTool("t", "d", {}, "write", "key", True).recovery_policy
-        'key=key;dedup=True;lookup=None'
-        """
-        return (f"key={self.idempotency_argument};dedup={self.is_deduplicating};"
-                f"lookup={self.lookup_tool}")
-
     def closed_schema(self) -> dict[str, Any]:
         """The schema the executor checks arguments against: no argument outside the pin.
 
@@ -139,6 +129,9 @@ class ServerApproval:
     #: where the tenant's token for the server is kept; never the token itself
     secret_ref: str | None = None
     tools: tuple[PinnedTool, ...] = ()
+    #: the account or project on the server that writes land in, as the approver named it
+    #: ("warehouse-team project"); a token for another account needs a new approval with it
+    account: str = ""
 
     def tool(self, name: str) -> PinnedTool | None:
         """The pinned tool by its server-side name. ("create_task") -> pin ; ("drop") -> None"""
@@ -146,14 +139,31 @@ class ServerApproval:
 
     @property
     def destination(self) -> str:
-        """The fingerprint of where writes go: the address and the account's token reference.
+        """The fingerprint of where writes go: the address, the account and its token reference.
 
-        >>> a = ServerApproval("acme", "tasks", "https://a/mcp", "s1")
-        >>> a.destination == ServerApproval("acme", "tasks", "https://b/mcp", "s1").destination
+        >>> a = ServerApproval("acme", "tasks", "https://a/mcp", "s1", account="team")
+        >>> a.destination == ServerApproval("acme", "tasks", "https://b/mcp", "s1",
+        ...                                 account="team").destination
+        False
+        >>> a.destination == ServerApproval("acme", "tasks", "https://a/mcp", "s1",
+        ...                                 account="other").destination
         False
         """
-        text = json.dumps({"url": self.url, "secret_ref": self.secret_ref}, sort_keys=True)
+        text = json.dumps({"url": self.url, "secret_ref": self.secret_ref,
+                           "account": self.account}, sort_keys=True)
         return hashlib.sha256(text.encode()).hexdigest()
+
+    def recovery_policy(self, pin: PinnedTool) -> str:
+        """How an unclear write of this pin is settled, as approved, with the lookup tool's
+        version; bound to each approval, so a changed policy or lookup refuses it.
+
+        >>> ServerApproval("acme", "tasks", "u").recovery_policy(
+        ...     PinnedTool("t", "d", {}, "write", "key", True))
+        'key=key;dedup=True;lookup=None@None'
+        """
+        lookup = self.tool(pin.lookup_tool) if pin.lookup_tool else None
+        return (f"key={pin.idempotency_argument};dedup={pin.is_deduplicating};"
+                f"lookup={pin.lookup_tool}@{lookup.version if lookup else None}")
 
     def problems(self) -> list[str]:
         """Why this approval is not consistent; empty when it is.

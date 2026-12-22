@@ -17,7 +17,7 @@ import pytest
 
 from app.agent.capabilities.registry import ToolRegistry
 from app.agent.mcp.approvals import (
-    CLAIMED, DONE, EXPIRED, FAILED, PENDING, REFUSED, UNKNOWN, InMemoryApprovalStore,
+    CLAIMED, DONE, EXPIRED, PENDING, REFUSED, UNKNOWN, InMemoryApprovalStore,
     ProposedAction)
 from app.agent.mcp.connection import SdkMcpConnector
 from app.agent.mcp.executor import ApprovedActionExecutor, ProposalRefused
@@ -70,9 +70,15 @@ class Access:
 
     def __init__(self) -> None:
         self.allowed = {(ACME, SAM)}
+        #: what happens while the host checks, such as the clock passing the expiry
+        self.while_checking = None
+        self.checked: list[dict] = []
 
-    async def __call__(self, tenant, approver, _server, _pin) -> bool:
-        return (tenant, approver) in self.allowed
+    async def __call__(self, approval, _server, _pin) -> bool:
+        self.checked.append(dict(approval.arguments))
+        if self.while_checking is not None:
+            self.while_checking()
+        return (approval.tenant, approval.approver) in self.allowed
 
 
 async def _world(served, *, recovery: str = "none", timeout: float = 20.0):
@@ -288,7 +294,8 @@ def _typed(approval, tool, version, arguments, *, step="review") -> ProposedActi
     """A proposal as a workflow step makes it, without the model or the registry."""
     return ProposedAction(
         tenant=ACME, server="tasks", destination=approval.destination, tool=tool,
-        tool_version=version, recovery_policy=approval.tool("create_task").recovery_policy,
+        tool_version=version,
+        recovery_policy=approval.recovery_policy(approval.tool("create_task")),
         arguments=arguments, approver=SAM, proposed_by="run-1", step=step, summary="x")
 
 
@@ -444,12 +451,14 @@ async def test_15_a_lookup_settles_an_unclear_write_by_reading_the_destination()
         assert (settled.status, settled.reason) == (DONE, "verified_written")
         assert len(served.state.calls) == 1
     async with RunningTaskServer(has_key=True) as served:
-        # the process died before the call left: the lookup proves nothing was written
+        # the process died before the call left: "not found" may still be a write in
+        # flight, so it stays unknown and nothing is resent to a destination that does not
+        # de-duplicate (second review, finding 4)
         approval_id, _store, clock, restarted, _ = await _crashed_after_the_call(
             served, recovery="lookup", connector=CrashBeforeCall())
         clock.now = NOW + timedelta(minutes=11)
         settled = await restarted.reconcile(ACME, approval_id)
-        assert (settled.status, settled.reason) == (FAILED, "verified_not_written")
+        assert (settled.status, settled.reason) == (UNKNOWN, "lookup_not_found")
         assert served.state.calls == [] and served.state.tasks == {}
 
 
@@ -515,3 +524,114 @@ def test_a_lookup_must_be_a_pinned_read_that_takes_the_key():
     with pytest.raises(ValueError, match="anyOf"):
         pin_tool(LiveTool("create_task", "Open", {"type": "object", "properties": {},
                                                   "anyOf": []}), "write")
+
+
+async def test_a_server_approved_with_a_token_is_never_reached_without_it(served):
+    from app.agent.mcp.connection import McpUnavailable
+    with_token = ServerApproval(ACME, "tasks", served.url, secret_ref="secret-1")
+    with pytest.raises(McpUnavailable, match="no token"):
+        async with SdkMcpConnector().connect(with_token):
+            pass
+
+    async def no_token(_tenant, _ref):
+        return None
+
+    with pytest.raises(McpUnavailable, match="no token"):
+        async with SdkMcpConnector(secret_for=no_token).connect(with_token):
+            pass
+    assert served.state.reads == 0
+
+
+async def test_an_approval_does_not_follow_its_server_to_another_account(served):
+    catalog, store, _clock, _access, executor = await _world(served)
+    approval_id = await _proposal(catalog, executor)
+    seen = (await store.get(ACME, approval_id)).payload_hash
+    current = await catalog.approved_server(ACME, "tasks")
+    # the same address, but writes would now land in another account
+    from dataclasses import replace
+    catalog.approve(replace(current, account="another team's project"))
+    result = await executor.approve(ACME, approval_id, approver=SAM, seen_payload_hash=seen)
+    assert (result.status, result.reason) == (REFUSED, "destination_changed")
+    assert served.state.calls == []
+
+
+async def test_the_access_check_sees_the_exact_action_and_a_slow_check_cannot_outlive_expiry(
+        served):
+    catalog, store, clock, access, executor = await _world(served)
+    approval_id = await _proposal(catalog, executor)
+    seen = (await store.get(ACME, approval_id)).payload_hash
+
+    def expiry_passes():
+        clock.now = NOW + timedelta(hours=25)
+
+    access.while_checking = expiry_passes
+    result = await executor.approve(ACME, approval_id, approver=SAM, seen_payload_hash=seen)
+    assert (result.status, result.reason) == (EXPIRED, "expired")
+    assert access.checked == [{"title": "check H-07"}]
+    assert served.state.calls == []
+
+
+class TakenOverWhileListing:
+    """The SDK connector, with another process taking the write over while this one lists."""
+
+    def __init__(self, take_over) -> None:
+        self._inner = SdkMcpConnector()
+        self._take_over = take_over
+
+    def connect(self, approval):
+        inner = self._inner.connect(approval)
+        take_over = self._take_over
+
+        class _Paused:
+            async def __aenter__(self_inner):
+                connection = await inner.__aenter__()
+
+                class _Connection:
+                    call_tool = connection.call_tool
+
+                    async def list_tools(self_c):
+                        listed = await connection.list_tools()
+                        await take_over()
+                        return listed
+
+                return _Connection()
+
+            async def __aexit__(self_inner, *exc):
+                return await inner.__aexit__(*exc)
+
+        return _Paused()
+
+
+async def test_a_process_taken_over_before_its_call_never_sends(served):
+    catalog, store, clock, access, _executor = await _world(served)
+
+    async def take_over():
+        assert await store.try_reclaim(ACME, approval_id, claimed_by="other-process",
+                                       now=clock.now, stale_before=clock.now + timedelta(1))
+
+    paused = ApprovedActionExecutor(store=store, catalog=catalog,
+                                    connector=TakenOverWhileListing(take_over),
+                                    may_approve=access, clock=clock)
+    approval_id = await _proposal(catalog, paused)
+    seen = (await store.get(ACME, approval_id)).payload_hash
+    result = await paused.approve(ACME, approval_id, approver=SAM, seen_payload_hash=seen)
+    assert (result.status, result.reason) == ("already_handled", "claim_lost")
+    assert result.approval.claimed_by == "other-process"
+    assert served.state.calls == []
+
+
+async def test_a_changed_lookup_tool_keeps_an_unclear_write_unknown():
+    async with RunningTaskServer(has_key=True) as served:
+        approval_id, _store, clock, restarted, _ = await _crashed_after_the_call(
+            served, recovery="lookup")
+        # find_task is re-pinned with other text: the approval's policy named the old version
+        approval = await restarted._catalog.approved_server(ACME, "tasks")
+        from dataclasses import replace
+        lookup = approval.tool("find_task")
+        changed = replace(lookup, description="Tell whether a task exists, by key or title.")
+        restarted._catalog.approve(replace(approval, tools=tuple(
+            changed if pin.name == "find_task" else pin for pin in approval.tools)))
+        clock.now = NOW + timedelta(minutes=11)
+        settled = await restarted.reconcile(ACME, approval_id)
+        assert (settled.status, settled.reason) == (UNKNOWN, "policy_changed")
+        assert served.state.reads == 0 and len(served.state.calls) == 1

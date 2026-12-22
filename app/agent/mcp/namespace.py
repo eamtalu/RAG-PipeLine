@@ -144,7 +144,8 @@ async def _proposed(proposer: Proposer | None, context: ExecutionContext,
     # it if either changed since
     action = ProposedAction(
         tenant=context.tenant, server=server.server, destination=server.destination,
-        tool=pin.name, tool_version=pin.version, recovery_policy=pin.recovery_policy,
+        tool=pin.name, tool_version=pin.version,
+        recovery_policy=server.recovery_policy(pin),
         arguments=dict(args), approver=context.principal.object_id,
         proposed_by=context.parent_run_id or request.request_id,
         step=request.profile if context.parent_run_id else "",
