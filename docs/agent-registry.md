@@ -33,10 +33,10 @@ The plan they produce is unchanged by this chunk: `tests/test_agent_run_plan_chu
 ## Two examples
 
 - A Gate 2 worker that finds the week's stock facts is declared with `input_type=AgentRequest`, `output_type=Facts` and `works=frozenset()`, because no message is routed to it; the orchestrator calls it inside the weekly review.
-  `registry.can_hand_off("stock", "review")` is true only when Review takes `Facts`.
+  `registry.can_hand_off("stock", "review")` is true only when Review takes `Handoff[Facts]`, because a later workflow stage is given the hand-off envelope (the facts that exist and the steps that are missing), never a bare `Facts`.
 - Giving diagnosis its own agent on the strong tier is one `AgentSpec` with `works={"diagnosis"}` and the Analyst's works narrowed; `plan_run(..., agents=registry)` then routes "why did request 5581590 fail?" to it (`tests/test_agent_registry_chunk407.py`).
 
 ## Not in this chunk
 
-- A per-agent budget (rounds, tokens): it is needed by workflow steps and comes with the orchestrator (chunk H).
+- A per-agent budget (rounds, tokens): it is enforced by the step runner, so it comes with the runner and the workers (chunk J); the orchestrator (chunk H, `docs/agent-orchestrator.md`) only decides what runs and when.
 - Workers and their typed facts: chunk J.

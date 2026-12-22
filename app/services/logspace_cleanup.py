@@ -76,6 +76,7 @@ from app.persistence.models.agent_in_flight import AgentInFlight
 from app.persistence.models.quota_window import QuotaWindow
 from app.persistence.models.usage_daily import UsageDaily
 from app.persistence.models.agent_usage_event import AgentUsageEvent
+from app.persistence.models.workflow_run import WorkflowRun, WorkflowStep
 from app.persistence.models.agent_focus_subject import AgentFocusSubject
 from app.persistence.models.agent_pending_choice import AgentPendingChoice
 from app.persistence.models.tenant_secret import TenantSecret
@@ -221,6 +222,9 @@ async def purge_logspace(db: AsyncSession, customer_code: str) -> bool:
         delete(AgentFocusSubject).where(AgentFocusSubject.customer_code == customer_code))
     await db.execute(
         delete(AgentPendingChoice).where(AgentPendingChoice.customer_code == customer_code))
+    # workflow state: steps first, though deleting the run would cascade them too
+    await db.execute(delete(WorkflowStep).where(WorkflowStep.customer_code == customer_code))
+    await db.execute(delete(WorkflowRun).where(WorkflowRun.customer_code == customer_code))
 
     # 4) The tenant row → cascades customer_display_names + logspace_presence.
     await db.execute(delete(Customer).where(Customer.customer_code == customer_code))

@@ -13,6 +13,7 @@ import pytest
 
 from app.agent.contracts import AgentRequest, AgentResult
 from app.agent.intent.decision import IntentResult
+from app.agent.orchestration.handoff import Handoff
 from app.agent.orchestration.agents import (
     ASK_AGENTS,
     AgentRegistry,
@@ -101,9 +102,13 @@ def test_a_result_is_handed_on_only_to_an_agent_that_takes_its_type():
                        input_type=AgentRequest, output_type=Facts,
                        read_groups=frozenset({"analytics"}), works=frozenset())
     review = AgentSpec(name="review", job="Write the brief from the facts.", profile="analytics",
-                       input_type=Facts, output_type=AgentResult, works=frozenset())
+                       input_type=Handoff[Facts], output_type=AgentResult, works=frozenset())
     registry = AgentRegistry.of(ANALYST_SPEC, ACTIONS_SPEC, worker, review)
     assert registry.can_hand_off("stock", "review")
+    # chunk 408 review: a later stage is given a Handoff, so a bare Facts declaration is wrong
+    bare = replace(review, name="bare_review", input_type=Facts)
+    assert not AgentRegistry.of(ANALYST_SPEC, ACTIONS_SPEC, worker, bare).can_hand_off(
+        "stock", "bare_review")
     assert not registry.can_hand_off("review", "stock")
     assert not registry.can_hand_off("analyst", "review")
 

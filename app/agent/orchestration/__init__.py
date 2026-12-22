@@ -1,5 +1,7 @@
-"""The orchestrator: turns what a message is into how it is answered (agent, tier, tools).
+"""Orchestration: turns what a message or a schedule asks for into which agents run, and when.
 
-It reads an `IntentResult` and never a model's raw scores; the gateway then picks the model for
-the tier it names.
+For Ask, `run_plan` reads an `IntentResult` (never a model's raw scores) and picks one agent,
+its tier and its tools. For a workflow, `orchestrator` runs a `workflow.WorkflowPlan`'s stages,
+keeps every step in `workflow_state`, and resumes a stopped run. Both read the declared agents
+in `agents`.
 """
