@@ -761,3 +761,20 @@ async def test_n5_a_repeat_with_another_completion_time_refuses(monkeypatch):
     with pytest.raises(AdapterUnavailable) as down:
         await _vendor()
     assert down.value.reason == "contract_broken"
+
+
+# ---- Codex's sixth review of step N, 22 Dec 2026 ----
+
+def test_n6_zero_percent_is_only_shown_for_exactly_nothing():
+    from app.agent.runtime.governed import _value
+
+    assert _value(0.0001, "share") == "<0.1%" and _value(0.0, "share") == "0%"
+
+
+def test_n6_the_contract_holds_the_endpoints_exactly():
+    one_short = {**GOOD, "units_expected": "10000000000", "units_short": "1",
+                 "fill_rate": 1.0}
+    assert FILL_RATE_CONTRACT.consistency(one_short) is not None
+    one_picked = {**GOOD, "units_expected": "10000000000", "units_short": "9999999999",
+                  "fill_rate": 0.0}
+    assert FILL_RATE_CONTRACT.consistency(one_picked) is not None

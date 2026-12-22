@@ -237,3 +237,8 @@ Every figure records what it rests on (C6): the metric version, the mapping vers
 
 - A share is 1.0 only when nothing was short and 0.0 only when nothing was fulfilled (`fill_rate._strict`): a millionth short of a trillion units is the float just below 1.0, which the answer shows as ">99.9%", never "100%". The contract checks rates with the builder's own `figures`, so the check and the formula cannot drift apart.
 - A vendor record is one version of (company, warehouse, line id) with its completion time: a repeat at another time refuses the read.
+
+## Sixth review of step N (Codex, 22 Dec 2026)
+
+- The answer shows "0%" only for exactly nothing: 1 unit picked of 10,000 is "<0.1%", as a millionth short is ">99.9%".
+- The contract holds 0.0 and 1.0 exactly: a record claiming 1.0 with one unit short of 10 billion, or 0.0 with one unit picked, is refused; the rounding allowance applies between the endpoints only.

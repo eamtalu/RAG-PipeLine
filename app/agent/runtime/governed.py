@@ -132,6 +132,9 @@ def _value(value, unit: str) -> str:
         percent = round(float(value) * 1000) / 10
         if percent >= 100 and float(value) < 1:
             return ">99.9%"
+        # 0% only for exactly nothing (sixth review of step N)
+        if percent <= 0 and float(value) > 0:
+            return "<0.1%"
         return f"{percent:g}%"
     # an exact count is written in full, never rounded ("1,234,567", not "1.23457e+06")
     if isinstance(value, int) or (isinstance(value, float) and value.is_integer()):

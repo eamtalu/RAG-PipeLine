@@ -44,8 +44,12 @@ def _record_agrees(record: dict) -> str | None:
                                       short_lines=judged - record["lines_in_full"])
     for name, implied in (("fill_rate", fill), ("lines_in_full_rate", in_full)):
         given = record[name]
+        # the endpoints are exact: 1.0 means nothing short and 0.0 nothing fulfilled, so they
+        # take no rounding allowance (sixth review of step N)
+        is_endpoint = given in (0.0, 1.0) or implied in (0.0, 1.0)
+        allowance = 0.0 if is_endpoint else TOLERANCE
         if (given is None) != (implied is None) or (
-                given is not None and abs(given - implied) > TOLERANCE):
+                given is not None and abs(given - implied) > allowance):
             unit = "units" if name == "fill_rate" else "lines"
             return f"{name} disagrees with its {unit}"
     return None
