@@ -15,6 +15,8 @@ from app.agent.context.subjects import ENTITY_ARGS, LABELS, STRONG, TOOL_ARGS, F
 from app.agent.intent.classifier import SubjectOption
 
 MAX_SUBJECTS = 4
+#: the frame arguments that still say what a subject is about, when no thing is named
+RECOGNISABLE_FRAME = ("where", "metric", "measure", "group_by")
 ALL_SITES = "all"
 
 
@@ -27,6 +29,16 @@ class Shortlist:
 
     def subject(self, subject_id: str) -> FocusSubject | None:
         return next((s for s in self.subjects if s.id == subject_id), None)
+
+    def is_recognisable(self, subject_id: str) -> bool:
+        """Whether a person could tell what choosing this subject means (chunk 404).
+
+        (route BRI14 on a day) -> True ; (a filter such as shortfall<0) -> True ;
+        (only a day) -> False: its label would be "An earlier question on 21 Dec"
+        """
+        subject = self.subject(subject_id)
+        return subject is not None and any(
+            key in subject.fields for key in (*ENTITY_ARGS, *RECOGNISABLE_FRAME))
 
     def label(self, subject_id: str, now: datetime) -> str:
         """What a person is shown for one offered subject (`label_of`); "" when not offered.

@@ -22,6 +22,8 @@ NO_PERMISSION = (
     "You do not have permission to do that. Ask your admin if that is wrong."
 )
 WHICH_ONE = "Which of these do you mean?"
+#: the last choice of every card: the question is about something new (chunk 404)
+NEW_QUESTION = "A new question"
 REPHRASE = (
     "I am not sure what that refers to. Please say what you want to know in full, for "
     "example \"short releases at Brighton yesterday\"."

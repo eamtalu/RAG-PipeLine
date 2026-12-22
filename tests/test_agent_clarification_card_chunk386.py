@@ -87,7 +87,8 @@ async def test_an_unclear_follow_up_gets_a_card_with_one_button_per_subject(monk
     assert asked == [SMALL] and row["outcome"] == "clarified"
     (block,) = result.blocks
     assert block["type"] == "choice" and block["question"] == replies.WHICH_ONE
-    assert [option["id"] for option in block["options"]] == ["s1", "s2"]
+    # the two subjects, then the way out of the card (chunk 404)
+    assert [option["id"] for option in block["options"]] == ["s1", "s2", "standalone"]
     first = block["options"][0]
     assert first["label"].startswith("Route 14")  # a line a person can read (chunk 395)
     (saved, scope), = choices.opened
@@ -95,7 +96,7 @@ async def test_an_unclear_follow_up_gets_a_card_with_one_button_per_subject(monk
                                 "payload": {"choice_id": saved["choice_id"], "subject_id": "s1"}}
     assert saved["tenant"] == CC and saved["conversation_id"] == "conv-1"
     assert saved["user_id"] == "test-user" and saved["site_id"] == "BRI"
-    assert saved["question"] == "and yesterday?" and saved["subject_ids"] == ["s1", "s2"]
+    assert saved["question"] == "and yesterday?" and saved["subject_ids"] == ["s1", "s2", "standalone"]
     assert saved["decision"]["work"] == "lookup" and saved["decision"]["capabilities"] == ["analytics"]
     assert saved["expires_at"] > datetime.now(timezone.utc)
 
