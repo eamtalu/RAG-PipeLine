@@ -2439,6 +2439,7 @@ A version moves draft, approved, published; a published version never changes, a
 Definitions are shared by every customer, so the table has no `customer_code`; customer-specific source mappings come in a later part of chunk M.
 `dictionary_terms` holds the words of the published versions, keyed by the normalised word, so two published metrics can never answer to one word even when two publications race; publishing writes them in the same transaction, and retiring or blocking the version removes them.
 `dictionary_sources` (chunk 412) records where facts can come from (a fixed-rule builder, an approved database view, a read-only API) and the adapter code that reaches it; credentials stay in the adapter, never here.
+The adapter column is unique: one source per adapter, so the source a mapping names is the read that runs, never a second label on the same read; a new source needs its own adapter.
 `dictionary_mappings` binds a published metric to a source for one customer (`customer_code`, the soft tenant key), for some or all of its sites over a covered period, with an explicit precedence; versioned like a metric, one published version per customer, metric and source; the resolver picks the covering published mapping with the lowest precedence and refuses a tie.
 A mapping records the metric version it was approved for (`metric_version`); publishing a changed definition serves no old mapping until it is mapped again, and the resolver reads the words, the version and its mappings in one snapshot.
 One mapping is published per customer, metric, source and metric version, so a mapping for the next metric version can be staged while the current one serves; publishing locks the bound metric version and rechecks it in the same transaction.
@@ -2485,7 +2486,7 @@ erDiagram
     dictionary_sources {
         string source_key PK
         string kind "builder, database or api"
-        string adapter "the code that reaches it, e.g. report_builder:fill_rate"
+        string adapter UK "the code that reaches it, e.g. report_builder:fill_rate; one source per adapter"
         text description
         string created_by
         datetime created_at

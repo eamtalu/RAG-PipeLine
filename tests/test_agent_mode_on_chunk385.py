@@ -247,9 +247,16 @@ async def test_review_a_published_metric_is_answered_although_the_classifier_vot
     metric for it. The classifier votes the fill-rate question unsupported; the request's glossary
     holds "fill rate", so the run goes to the answer model."""
     nothing = {"analytics": 0.02, "logs": 0.03, "tasks": 0.04}
+    answer = _answer()
     result, asked, row = await _ask(monkeypatch, _scores(capabilities=nothing, unsupported=0.95),
+                                    answer=answer,
                                     question="what was fill rate at Brighton today?",
                                     glossary={"metrics": ("Fill rate", "fill rate")})
     assert result.answer != replies.CANNOT_YET
     assert asked[0] == SMALL and len(asked) > 1
     assert row["outcome"] == "answered"
+    # fourth review: the governed figure can only come from the dictionary, so the answer model
+    # is offered get_metric alone among the data tools (no release or log tool)
+    data_tools = {getattr(t, "name", None) for call in answer.bound for t in call["tools"]}
+    assert "get_metric" in data_tools
+    assert not data_tools & {"aggregate_releases", "describe_releases", "list_transactions"}

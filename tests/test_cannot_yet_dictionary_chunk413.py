@@ -33,3 +33,44 @@ def test_published_words_are_matched_as_whole_words_in_the_question():
 def test_review3_a_metric_id_in_the_question_counts_as_its_published_word():
     assert names_a_published_word("show kpi_042 for Brighton", {"metrics": ("kpi_042",)})
     assert names_a_published_word("show KPI-042 for Brighton", {"metrics": ("kpi_042",)})
+
+
+# ---- Codex's fourth review of step M, 22 Dec 2026 ----
+
+def _lookup() -> IntentResult:
+    return IntentResult(scope="in_scope", work="lookup", capabilities=frozenset({"analytics"}),
+                        focus="standalone")
+
+
+def test_review4_a_question_naming_a_covered_metric_is_offered_get_metric_alone():
+    from app.agent.orchestration.run_plan import METRICS_TOOL, tool_plan_of
+
+    spec = plan_run(_lookup(), is_presentation_on=True, names_published_metric=True)
+    assert spec.command_tool == METRICS_TOOL == "get_metric"
+    assert spec.tool_groups <= {"analytics", "presentation"} and "logs" not in spec.tool_groups
+    plan = tool_plan_of(spec)
+    assert plan.command_tool == "get_metric"
+
+
+def test_review4_an_ad_hoc_question_keeps_every_read_tool():
+    spec = plan_run(_lookup(), is_presentation_on=True)
+    assert spec.command_tool is None and "analytics" in spec.tool_groups
+
+
+def test_review4_the_registry_shows_only_get_metric_from_analytics_for_such_a_plan():
+    from app.agent.orchestration.run_plan import tool_plan_of
+    from app.agent.profiles import load_profile
+    from app.services.analytics_agent.metric_tools import GET_METRIC
+    from tests.agent_helpers import tool_registry
+
+    spec = plan_run(_lookup(), is_presentation_on=True, names_published_metric=True)
+    offered = tool_registry().offered(load_profile("analytics").namespaces, tool_plan_of(spec))
+    analytics = [s.name for s in offered if s.namespace == "analytics"]
+    assert analytics == [GET_METRIC]
+    assert not any(s.namespace == "logs" for s in offered)
+
+
+def test_review4_accented_words_match_on_both_sides():
+    glossary = {"metrics": ("taux de conformité",)}
+    assert names_a_published_word("Quel est le taux de conformité à Brighton ?", glossary)
+    assert names_a_published_word("quel est le TAUX DE CONFORMITE", glossary)

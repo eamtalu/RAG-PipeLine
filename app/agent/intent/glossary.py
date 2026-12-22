@@ -9,14 +9,23 @@ way the dictionary matches them (lower case, hyphens and underscores as spaces).
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Mapping, Sequence
 
 
-_NOT_A_WORD = re.compile(r"[^A-Za-z0-9_\- ]")
+_NOT_A_WORD = re.compile(r"[^\w\- ]")
 
 
 def _plain(words: str) -> str:
-    return re.sub(r"\s+", " ", re.sub(r"[-_]", " ", words)).strip().lower()
+    """Words as both sides are matched: accents removed, case folded, hyphens and underscores
+    as spaces, single spaces (fourth review of step M: the same on the question and the entry).
+
+    >>> _plain("Taux de Conformité"), _plain("fill-rate"), _plain("kpi_042")
+    ('taux de conformite', 'fill rate', 'kpi 042')
+    """
+    without_accents = "".join(c for c in unicodedata.normalize("NFKD", words)
+                              if not unicodedata.combining(c))
+    return re.sub(r"\s+", " ", re.sub(r"[-_]", " ", without_accents)).strip().casefold()
 
 
 def names_a_published_word(question: str, glossary: Mapping[str, Sequence[str]]) -> bool:

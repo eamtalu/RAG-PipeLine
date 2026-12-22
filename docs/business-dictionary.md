@@ -129,6 +129,12 @@ Until a Data Publisher publishes a metric and a mapping, the glossary is empty a
 - A relationship binds the exact published metric version in one transaction, locking the metric version and the entity, and is read with the published version joined in one query.
 - One source per adapter (a unique adapter column), so the source a mapping names is the read that runs, never a second label on the same read.
 
+## Fourth review of step M (Codex, 22 Dec 2026)
+
+- A question naming a published metric covered at the person's site is offered the metrics tool alone among the data tools (`run_plan.METRICS_TOOL`), so a governed figure always comes from the dictionary and a date no mapping covers gets an error, never a number from an ad hoc tool; ad hoc questions keep every read tool. The "answered without any tool call" redraft applies to it too.
+- Words are matched with accents removed and case folded on both the question and the glossary entry ("taux de conformité").
+- The ER diagram marks the unique adapter column.
+
 The migrations of step M were changed in place while no server had run them; an upgrade from the last deployed revision (`e5a7c9b1d3f6`) to the head runs both cleanly.
 
 Known limit: the web chat endpoints do not fill the glossary yet; only the Teams channel does.

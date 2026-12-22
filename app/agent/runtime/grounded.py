@@ -32,6 +32,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langgraph.errors import GraphRecursionError
 
+from app.agent.orchestration.run_plan import METRICS_TOOL
 from app.agent.contracts import (AgentRequest, AgentResult, ExecutionContext, ModelSettings,
                                  ToolCall)
 from app.agent.presentation import presentation_for
@@ -708,6 +709,8 @@ def _is_untried(request: AgentRequest, draft: dict) -> bool:
     (no plan, as with routing off) -> False ; (a plan that reads no data) -> False
     """
     plan = request.tool_plan
-    return (plan is not None and plan.command_tool is None and bool(plan.groups & DATA_GROUPS)
+    # a metric question (its plan names the metrics tool) is a data question too
+    is_data_plan = plan is not None and plan.command_tool in (None, METRICS_TOOL)
+    return (is_data_plan and bool(plan.groups & DATA_GROUPS)
             and not draft["trace"] and bool(draft["answer"].strip()))
 

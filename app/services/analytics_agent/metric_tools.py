@@ -26,7 +26,9 @@ from app.services.business_dictionary import resolver
 from app.services.scoped_data import DataScope
 from app.services.teams.sites import list_sites
 
-GET_METRIC = "get_metric"
+from app.agent.orchestration.run_plan import METRICS_TOOL  # noqa: E402 - the plan names it
+
+GET_METRIC = METRICS_TOOL
 #: the longest window one call may ask for, so a call stays a bounded read
 MAX_WINDOW_DAYS = 92
 
