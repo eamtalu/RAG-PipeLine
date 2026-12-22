@@ -677,3 +677,40 @@ async def test_r9_unexpected_errors_and_cancellation_still_escape_the_reader(mon
         monkeypatch.setattr(metric_tools, "run", run)
         with pytest.raises(type(error)):
             await ScopedMetricReader(BRIGHTON).read(WEEK, KEY)
+
+
+# ---- Codex's tenth review of step J part 2, 22 Dec 2026 ----
+
+def _driver_error(sqlstate: str):
+    from sqlalchemy.exc import DBAPIError
+
+    class DriverError(Exception):
+        pass
+
+    orig = DriverError("canceling statement due to statement timeout")
+    orig.sqlstate = orig.pgcode = sqlstate
+    return DBAPIError("SELECT 1", {}, orig)
+
+
+async def test_r10_a_statement_timeout_is_a_per_metric_timeout(monkeypatch):
+    from app.services.analytics_agent import metric_tools
+
+    async def run(tool, scope, args):
+        raise _driver_error("57014")
+
+    monkeypatch.setattr(metric_tools, "run", run)
+    out = await ScopedMetricReader(BRIGHTON).read(WEEK, KEY)
+    assert out["unsupported"] == "source_unavailable" and out["detail"].startswith("timed_out")
+
+
+async def test_r10_an_unrelated_database_error_still_escapes(monkeypatch):
+    from sqlalchemy.exc import DBAPIError
+
+    from app.services.analytics_agent import metric_tools
+
+    async def run(tool, scope, args):
+        raise _driver_error("23505")                     # a unique violation is a bug
+
+    monkeypatch.setattr(metric_tools, "run", run)
+    with pytest.raises(DBAPIError):
+        await ScopedMetricReader(BRIGHTON).read(WEEK, KEY)

@@ -25,6 +25,16 @@ DATABASE_FAILURES = (TimeoutError, sqlalchemy_exc.TimeoutError, sqlalchemy_exc.O
                      sqlalchemy_exc.InterfaceError)
 
 
+#: PostgreSQL's "query canceled", the SQLSTATE of a statement timeout
+STATEMENT_TIMEOUT = "57014"
+
+
+def _sqlstate(failed: Exception) -> str | None:
+    """The SQLSTATE the driver gave, if any. (a wrapped statement timeout) -> "57014" """
+    orig = getattr(failed, "orig", None)
+    return getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+
+
 def _refusal_of(failed: Exception) -> dict:
     """A database failure as the metric's refusal, with its stable reason and no message.
 
@@ -67,6 +77,12 @@ class ScopedMetricReader:
             result = await metric_tools.run(metric_tools.GET_METRIC, self._scope, args)
         except DATABASE_FAILURES as failed:
             return _refusal_of(failed)
+        except sqlalchemy_exc.DBAPIError as failed:
+            # a statement timeout reaches us as the driver's generic error with SQLSTATE 57014
+            # (tenth review); any other database error is a bug and escapes
+            if _sqlstate(failed) != STATEMENT_TIMEOUT:
+                raise
+            return _refusal_of(TimeoutError("statement timeout"))
         return json.loads(checked_governed_result(RESOLVED, metric_tools.GET_METRIC, result))
 
     def _mismatch(self, week: Week) -> str | None:

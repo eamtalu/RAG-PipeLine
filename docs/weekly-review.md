@@ -96,3 +96,7 @@ Handhelds: not defined yet: handheld offline intervals are parked until their de
 
 - A known database failure on the way to a figure (a pool or statement timeout, or a lost connection, during the dictionary lookup too) is that metric's refusal (`timed_out` or `upstream_failed`), so Stock keeps what it read and retries only that read; a cancellation or an unexpected error still escapes.
   Example: fill rate read (90%), short lines' lookup times out: the retry reads short lines alone, both figures stand, and the run is `done`.
+
+## Tenth review of step J part 2 (Codex, 22 Dec 2026)
+
+- A PostgreSQL statement timeout reaches the reader as the driver's generic error with SQLSTATE 57014; it is that metric's `timed_out` refusal too, so Stock retries only that read; any other database error (a unique violation, say) still escapes as the bug it is.
