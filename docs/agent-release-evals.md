@@ -265,3 +265,34 @@ The profile allows that sentence only after a data call failed.
 Now a planned run whose tools read data, and whose draft called no tool at all, is drafted once more with a nudge to call the tool first (`_is_untried` in `app/agent/runtime/grounded.py`, recorded as the trace event `retry: untried`); a second untried draft is kept as the honest answer.
 A golden question covers it: `a_loosely_worded_shorts_question_still_reads_the_data`.
 Three real runs of the question through the dev route table on synthetic data all read the data first; the give-up did not repeat, so the nudge is proven by the scripted tests.
+
+## A bare follow-up carried to an older subject, 22 December 2026 (chunk 406)
+
+**What happened on dev.**
+A person asked "which items were short yesterday?", then about one route, then "and the day before?".
+The classifier scored the older short-items subject 0.75 and the route, asked a minute later, 0.10, so the short items were carried without asking.
+It did the same twice in a row, in two separate conversations.
+
+**Root cause.**
+The question names nothing and only says when, so the model has to guess which subject it continues.
+It prefers the older, larger subject over the one asked last, and no rule in code looked at which subject was the latest.
+Asked six times through the direct route with subject lines shaped exactly like dev's (values invented, cases `day-05` and `day-06`), Claude Haiku 5.5 preferred the older subject every time (0.5 to 0.6 against 0.2 to 0.3).
+Those calls did not reach dev's 0.75, so the deployed thresholds already ask there; the unit test `tests/test_agent_older_subject_card_chunk406.py` replays dev's exact scores.
+
+**The rule (owner, Q1 a).**
+A follow-up that points back and consists only of joining words and words that say when ("and the day before?", "what about yesterday?") is asked about when it would be carried to a subject that is not the latest one (`app/agent/intent/bare_follow_up.py`, used in `decision.decide`).
+Carried to the latest subject, it is carried as before.
+A follow-up that names what it means ("back to the short releases", "that route") keeps the model's choice.
+The shortlist marks the latest subject (`SubjectOption.is_latest`); the model never sees that mark.
+The decision records the rule in the trace (`focus ... by rule older_subject`).
+The eval marks the latest subject from the ages in the field lines, as production does; the sentence format has no ages, so the rule stays out there.
+
+**Measured.**
+Last night's 128 scored cases, graded again with the new code without calling a model: no result changed (wrong carryover 0 of 64 and 1 of 64, missed questions 0 of 7 and 1 of 8, as before).
+New labelled cases in invented wording: `day-01` to `day-06`.
+Spend: at most 0.004 USD at list prices.
+
+**The card's labels (owner, Q2 a).**
+The card showed raw filters: "Shortfall<0, shortfall<0, picked>0 by item number, lookup:item description.ItemDescription on yesterday, BRI, 1 min ago".
+Labels are now words built from the subject's fields (`app/agent/context/subject_labels.py`): "Short items, partly picked - yesterday", "Route 14 - 17 Dec".
+See `docs/agent-conversation-memory.md` for the rules.

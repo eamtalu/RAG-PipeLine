@@ -159,6 +159,8 @@ class ShadowClassifier:
             "work": intent.work,
             "capabilities": sorted(intent.capabilities),
             "focus": intent.focus,
+            # the rule that overruled the model's subject, so a trace explains a card (chunk 406)
+            "focus_rule": intent.focus_rule,
             "needs_clarification": intent.needs_clarification,
             "is_unsupported_candidate": intent.is_unsupported_candidate,
             "classifier_model": model_name,

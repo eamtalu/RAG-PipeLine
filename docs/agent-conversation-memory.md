@@ -123,9 +123,12 @@ A second test is the control: with the mode `off` the same earlier messages are 
 What the test does not prove is that a real classifier picks the right subject, because its classifier is scripted; that is measured by the release evals (`mixed-01` to `mixed-06` in `tests/evals/classifier.yaml`).
 
 The carried subject says which site was selected at that turn, so the model knows what the subject was about; what may be read is still decided by the site selected now.
-## What a clarification card's buttons say (chunk 395)
+## What a clarification card's buttons say (chunks 395, 406)
 
 The classifier chooses among earlier subjects from lines of fields, such as `site=BRI | the person named: route=14 | chosen by a tool: day=2026-12-17 | 12 min ago`.
-A person is shown the same subject as a phrase (`label_of` in `app/agent/context/shortlist.py`): "Route 14 on 17 Dec, BRI, 12 min ago".
-A subject with no named thing says how its figures were cut: "Shortfall<0 by item number on 18 Sep, BRI, 12 min ago".
-The card's buttons and the question in words use the phrase; the classifier's lines are unchanged.
+A person is shown the same subject in words (`label_of` and `card_labels` in `app/agent/context/subject_labels.py`, chunk 406): "Route 14 - 17 Dec".
+A subject with no named thing says what it measured, never its filters: "Short items, partly picked - yesterday", "Pick rate by user - last 7 days".
+With no named thing and no known measure, the kind of data its tools read is used: "Vans at risk - yesterday".
+A subject none of these can describe gets no label and is not offered on the card.
+The site is added only when the card's subjects are from more than one site ("Route 14 at BRI"), and the age only when two labels would otherwise read the same ("Route 14, 30 min ago").
+The card's buttons and the question in words use the same labels in the same order; the classifier's lines are unchanged.

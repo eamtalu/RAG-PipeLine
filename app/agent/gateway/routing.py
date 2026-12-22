@@ -211,15 +211,14 @@ async def _asked(
     words, and never a second card for the same unclear point.
 
     (two subjects, a first ask) -> "Which of these do you mean?" with a card, each subject
-    as a phrase ("Route 14 on 17 Dec, BRI, 5 min ago") ;
+    as words ("Route 14 - 17 Dec") ;
     (the typed reply to a card, still unclear) -> a plain request to say it in full ;
     (points back, nothing saved) -> the same plain request
     """
     # The person reads each subject as a phrase; the lines of fields are the classifier's.
     # Only subjects a person can recognise are offered; a vague one stays with the classifier
     # (chunk 404). "A new question" is always a choice, so the person is never forced onto one.
-    lines = [listed.label(subject_id, context.started_at)
-             for subject_id in intent.clarify_options if listed.is_recognisable(subject_id)]
+    lines = list(listed.labels(intent.clarify_options, context.started_at).values())
     # The person is asked which subject they mean at most once per question.
     if not lines or request.is_clarification_reply:
         return _fixed(context, request, trace, replies.REPHRASE, outcome=CLARIFIED)

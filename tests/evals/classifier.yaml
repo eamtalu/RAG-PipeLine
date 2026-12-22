@@ -26,6 +26,12 @@ subjects:
   pick_rate_london: "Pick rate by picker at London this week, slowest first"
   errors_leeds: "Server errors at Leeds this morning: 31 failed calls, most on stock moves"
   deliveries_leeds: "Deliveries at Leeds today: 3 of 22 routes left incomplete"
+  # chunk 406: short items, then a route asked a minute later
+  shorts_partly_brighton: "Short releases at Brighton yesterday where something was picked: 4 of 487"
+  route_31: "Route 31 at Brighton yesterday: the van was ready 70 minutes early"
+  # the same two subjects as the exact lines dev's classifier was offered (values invented)
+  shorts_dev_shape: "Short items at Brighton yesterday where something was picked, by item"
+  route_dev_shape: "Route BRI31 at Brighton yesterday: the van was ready early"
   # the three subjects of the mixed-topic acceptance test (chunk 387), written as the lines the
   # classifier is really offered since chunk 380: fields, with the person's words kept apart
   shorts_fields: "site=BRI | chosen by a tool: where=shortfall<0 group_by=item_number day=2026-09-18 | 9 min ago"
@@ -46,6 +52,10 @@ subject_fields:
   pick_rate_london: "site=LON | chosen by a tool: metric=pick_rate group_by=user days=7 | 2 min ago"
   errors_leeds: "site=LDS | chosen by a tool: status=error day=2026-12-21 | 9 min ago"
   deliveries_leeds: "site=LDS | chosen by a tool: status=incomplete group_by=route day=2026-12-21 | 5 min ago"
+  shorts_partly_brighton: "site=BRI | chosen by a tool: day=2026-12-21 where=shortfall<0,picked>0 group_by=item_number | 2 min ago"
+  route_31: "site=BRI | the person named: route=31 | chosen by a tool: day=2026-12-21 | 1 min ago"
+  shorts_dev_shape: "site=BRI | chosen by a tool: day=yesterday tools=aggregate_releases where=shortfall<0, shortfall<0, picked>0 group_by=item_number, lookup:item description.ItemDescription | 1 min ago"
+  route_dev_shape: "site=BRI | the person named: route=BRI31 | chosen by a tool: day=yesterday tools=at_risk_vans | 0 min ago"
 
 cases:
   # ── one figure (lookup) from the analytics tools ──
@@ -228,3 +238,11 @@ cases:
   # with two earlier subjects and nothing to tell them apart, the person is asked
   - {id: ask-11, split: tune, q: "and the week before?", subjects: [shorts_brighton, route_14], scope: in_scope, work: lookup, focus: ambiguous}
   - {id: ask-12, split: test, q: "how about yesterday?", subjects: [shorts_london, stock_100230], scope: in_scope, work: lookup, focus: ambiguous}
+  # chunk 406 (dev, 22 Dec): a bare follow-up right after a route question, with an older subject
+  # on offer, is asked about; with one subject it is carried
+  - {id: day-01, split: tune, q: "and the day before?", subjects: [shorts_partly_brighton, route_31], scope: in_scope, work: lookup, focus: ambiguous}
+  - {id: day-02, split: test, q: "what about the day before that?", subjects: [shorts_partly_brighton, route_31], scope: in_scope, work: lookup, focus: ambiguous}
+  - {id: day-03, split: tune, q: "and the day before?", subjects: [route_31], scope: in_scope, work: lookup, needs: [analytics], focus: route_31}
+  - {id: day-04, split: test, q: "same again for the previous day please", subjects: [shorts_partly_brighton], scope: in_scope, work: lookup, needs: [analytics], focus: shorts_partly_brighton}
+  - {id: day-05, split: tune, q: "and the day before?", subjects: [shorts_dev_shape, route_dev_shape], scope: in_scope, work: lookup, focus: ambiguous}
+  - {id: day-06, split: test, q: "what about the day before?", subjects: [shorts_dev_shape, route_dev_shape], scope: in_scope, work: lookup, focus: ambiguous}

@@ -11,7 +11,8 @@ name a subject has in the file cannot give the answer away.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -141,13 +142,43 @@ def _parse_case(entry: Mapping[str, Any], library: Mapping[str, str]) -> EvalCas
         id=str(entry["id"]),
         split=entry["split"],
         question=str(entry["q"]),
-        subjects=tuple(SubjectOption(id=shown[name], summary=library[name]) for name in names),
+        subjects=_marked_latest(tuple(SubjectOption(id=shown[name], summary=library[name])
+                                      for name in names)),
         scope=entry["scope"],
         work=work,
         needs=needs,
         focus=shown.get(focus, focus),
         is_unsupported=is_unsupported,
     )
+
+
+def _marked_latest(subjects: tuple[SubjectOption, ...]) -> tuple[SubjectOption, ...]:
+    """The subjects with the youngest one marked latest, read from the age every line of fields
+    ends with ("| 2 min ago"), as the shortlist marks it in production (chunk 406). Lines
+    without an age (the sentence format) mark none, which leaves the older-subject rule out.
+
+    ((s1 "| 9 min ago", s2 "| 3 min ago")) -> s2 marked ; (two sentences) -> none marked
+    """
+    ages = [_minutes_ago(subject.summary) for subject in subjects]
+    if not subjects or None in ages:
+        return subjects
+    youngest = min(ages)
+    return tuple(replace(subject, is_latest=age == youngest)
+                 for subject, age in zip(subjects, ages))
+
+
+def _minutes_ago(summary: str) -> int | None:
+    """The age a line of fields ends with, in minutes; None when it has none.
+
+    >>> _minutes_ago("site=BRI | the person named: route=14 | 3 min ago"), _minutes_ago("Route 14")
+    (3, None)
+    >>> _minutes_ago("site=BRI | 2 h ago")
+    120
+    """
+    match = re.search(r"\|\s*(\d+)\s*(min|h|days?)\s+ago\s*$", summary)
+    if not match:
+        return None
+    return int(match.group(1)) * {"min": 1, "h": 60}.get(match.group(2), 24 * 60)
 
 
 def _require(is_met: bool, where: str, problem: str) -> None:
