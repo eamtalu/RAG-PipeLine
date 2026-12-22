@@ -59,14 +59,15 @@ class WeeklyReviewRunner:
         self._proposer = proposer
 
     async def run(self, agent: AgentSpec, given: Any, *, customer_code: str, run_id: str,
-                  is_last_attempt: bool = True) -> Any:
+                  is_last_attempt: bool = True, progress: dict | None = None) -> Any:
         """The agent's section or brief. (stock, Week of BRI) -> StepResult ; (review,
         Handoff[StepResult]) -> Brief ; (a week of another tenant) -> raises"""
         if isinstance(given, Week) and given.customer_code != customer_code:
             raise ValueError("the week belongs to another tenant than the run")
         if agent.name == "stock":
-            return await workers.stock_section(given, self._reader_for(given),
-                                               is_last_attempt=is_last_attempt)
+            return await workers.stock_section(
+                given, self._reader_for(given), is_last_attempt=is_last_attempt,
+                progress=workers.StockProgress.from_record(progress) if progress else None)
         if agent.name in workers.PARKED:
             return await workers.undefined_section(agent.name, given, self._reader_for(given))
         if agent.name == "review":

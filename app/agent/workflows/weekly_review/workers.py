@@ -12,13 +12,21 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Mapping, Protocol, Sequence
 
 from app.agent.orchestration.handoff import Handoff
+from app.agent.orchestration.orchestrator import RetryWithProgress
 from app.agent.runtime.governed import format_value
 from app.agent.workflows.weekly_review import evidence
-from app.agent.workflows.weekly_review.contracts import Brief, Relation, StepResult, Week
+from app.agent.workflows.weekly_review.contracts import (
+    Brief,
+    Fact,
+    Relation,
+    StepResult,
+    Week,
+)
 
 #: a refusal that means the metric has no published definition or mapping for this site
 NOT_DEFINED_REASONS = frozenset({"no_published_metric", "no_coverage"})
@@ -53,51 +61,91 @@ class NoRelations:
         return ()
 
 
-async def stock_section(week: Week, reader: GovernedReader, *,
-                        is_last_attempt: bool = True) -> StepResult:
+@dataclass(frozen=True)
+class StockProgress:
+    """What a Stock attempt checked before asking for its retry: the facts kept, the reads
+    settled (their notes) and the reads still to try, stored by the orchestrator between
+    attempts so the retry, after a restart too, re-reads only what failed."""
+
+    facts: tuple[Fact, ...]
+    notes: Mapping[str, tuple[str, ...]]
+    pending: tuple[str, ...]
+
+    def to_record(self) -> dict:
+        return {"facts": [fact.to_record() for fact in self.facts],
+                "notes": {key: list(value) for key, value in self.notes.items()},
+                "pending": list(self.pending)}
+
+    @classmethod
+    def from_record(cls, data: dict) -> "StockProgress":
+        return cls(facts=tuple(Fact.from_record(f) for f in data.get("facts") or ()),
+                   notes={k: tuple(v) for k, v in (data.get("notes") or {}).items()},
+                   pending=tuple(data.get("pending") or ()))
+
+
+async def stock_section(week: Week, reader: GovernedReader, *, is_last_attempt: bool = True,
+                        progress: StockProgress | None = None) -> StepResult:
     """The Stock section: one checked fact per saved metric that could be read.
 
     (fill rate published, 0.9 at BRI) -> ok with one fact ; (not published) -> not_defined ;
     (no source for the period, or only lines with no expected quantity) -> failed ; (nothing
-    to count) -> empty ; (a read timed out, a retry still to come) -> raises, so the
-    orchestrator retries the step from its stored attempt count ; (timed out on the last
-    attempt beside a good figure) -> ok, the figure kept, the failure named, the run partial
+    to count) -> empty ; (a read timed out, a retry still to come) -> RetryWithProgress, so
+    the orchestrator retries only that read from its stored attempt count ; (timed out on the
+    last attempt beside a good figure) -> ok, the figure kept, the failure named, run partial
     """
-    facts = []
-    notes = {"undefined": [], "uncovered": [], "unreadable": [], "incomplete": [],
-             "unassessable": []}
-    is_retry_wanted = False
+    # Step 1: Start from what an earlier attempt checked, so a retry re-reads only the reads
+    # that failed and never throws away a figure already read (sixth review of step J part 2).
+    facts = list(progress.facts) if progress else []
+    notes = {key: list((progress.notes if progress else {}).get(key, ()))
+             for key in ("undefined", "uncovered", "unreadable", "incomplete", "unassessable")}
+    to_read = set(progress.pending) if progress else set(week.stock_metrics)
+    pending = []
     for number, metric in enumerate(week.stock_metrics, start=1):
-        # Step 1: Read through the governed path only, so the executor's scope check and the
+        if metric not in to_read:
+            continue
+        # Step 2: Read through the governed path only, so the executor's scope check and the
         # published definition apply to every figure of the brief.
         result = await reader.read(week, metric)
-        is_retry_wanted = is_retry_wanted or _is_retryable(result)
-        if "error" in result:
-            _sort_refusal(metric, result, notes)
+        if _is_retryable(result) and not is_last_attempt:
+            pending.append(metric)
             continue
-        # a count over no line that could be assessed is not a zero (second review)
-        if _is_unassessable(result):
-            notes["unassessable"].append(metric)
-            continue
-        # Step 2: Keep the fact only when it is the saved metric, matches its evidence and is
-        # the week asked for, otherwise the brief could state another metric, site or window.
-        fact = evidence.fact_of("stock", number, result)
-        window = result.get("window") or {}
-        if (fact.metric != metric or evidence.fact_problem(fact, result)
-                or fact.site != week.site
-                or (window.get("from"), window.get("to")) != (week.start, week.end)):
-            notes["unreadable"].append(f"{metric} could not be read: the result did not match "
-                                       "what was asked")
-            continue
-        if not fact.is_complete:
-            notes["incomplete"].append(metric)
-        facts.append(fact)
+        fact = _checked_fact(week, number, metric, result, notes)
+        if fact is not None:
+            facts.append(fact)
     # Step 3: A source that timed out or could not be reached is the step's one retry (C5,
     # C7), counted and stored by the orchestrator, so a restart never gives a fresh budget;
     # on the last attempt the figures read stand and the failure is named.
-    if is_retry_wanted and not is_last_attempt:
-        raise TimeoutError("a Stock source did not answer; the step is tried once more")
+    if pending:
+        raise RetryWithProgress(StockProgress(
+            facts=tuple(facts), notes={k: tuple(v) for k, v in notes.items()},
+            pending=tuple(pending)).to_record())
+    facts.sort(key=lambda fact: int(fact.id.rsplit("-", 1)[1]))
     return _section(facts, notes)
+
+
+def _checked_fact(week: Week, number: int, metric: str, result: Mapping[str, Any],
+                  notes: dict) -> Fact | None:
+    """The fact a result states when it can be kept, else None with the reason filed."""
+    if "error" in result:
+        _sort_refusal(metric, result, notes)
+        return None
+    # a count over no line that could be assessed is not a zero (second review)
+    if _is_unassessable(result):
+        notes["unassessable"].append(metric)
+        return None
+    # keep the fact only when it is the saved metric, matches its evidence and is the week
+    # asked for, otherwise the brief could state another metric, site or window
+    fact = evidence.fact_of("stock", number, result)
+    window = result.get("window") or {}
+    if (fact.metric != metric or evidence.fact_problem(fact, result) or fact.site != week.site
+            or (window.get("from"), window.get("to")) != (week.start, week.end)):
+        notes["unreadable"].append(f"{metric} could not be read: the result did not match "
+                                   "what was asked")
+        return None
+    if not fact.is_complete:
+        notes["incomplete"].append(metric)
+    return fact
+
 
 #: why a source failed, in safe fixed words; a raw message could carry a host or a token
 READ_FAILURES = {

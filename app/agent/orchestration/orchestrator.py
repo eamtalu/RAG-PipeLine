@@ -68,14 +68,25 @@ READ_RETRIES = 1
 CLAIM_LEASE = timedelta(minutes=10)
 
 
+class RetryWithProgress(Exception):
+    """A step asks for its retry and hands over what it already checked, so the next attempt
+    (a restart included) re-reads only what failed. The orchestrator stores the progress on the
+    running step and gives it back; the retry budget stays the orchestrator's (C5, C7)."""
+
+    def __init__(self, progress: dict):
+        super().__init__("the step asks for its retry")
+        self.progress = progress
+
+
 class StepRunner(Protocol):
     """Runs one declared agent on what it is given and returns its typed result."""
 
     async def run(self, agent: AgentSpec, given: Any, *, customer_code: str, run_id: str,
-                  is_last_attempt: bool = True) -> Any:
+                  is_last_attempt: bool = True, progress: dict | None = None) -> Any:
         """The agent's result. (stock worker, Week 21 Dec) -> Section ; a failure raises.
         `is_last_attempt` says no retry follows, from the stored attempt count, so a step can
-        keep what it read instead of failing (weekly review, review of step J part 2)."""
+        keep what it read instead of failing; `progress` is what an earlier attempt checked
+        and handed over (`RetryWithProgress`) (weekly review, reviews of step J part 2)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,9 +226,12 @@ class Orchestrator:
         run, steps = reloaded
         attempts_used = {key: step.attempts for key, step in steps.items()
                          if step.status == RUNNING}
+        # what an unfinished step already checked, handed back to its next attempt
+        progress = {key: step.output for key, step in steps.items()
+                    if step.status == RUNNING and step.output}
         given = plan.input_type.from_record(run.input)
         return await self._carry_on(plan, run, token, given, ended=self._ended(steps),
-                                    attempts_used=attempts_used)
+                                    attempts_used=attempts_used, progress=progress)
 
     async def _carry_on(
         self,
@@ -228,6 +242,7 @@ class Orchestrator:
         *,
         ended: dict[str, StepOutcome],
         attempts_used: dict[str, int],
+        progress: dict[str, dict] | None = None,
     ) -> WorkflowResult:
         """Run every stage from the first, reusing ended steps, and store how the run ended."""
         outcomes: dict[str, StepOutcome] = {}
@@ -245,7 +260,8 @@ class Orchestrator:
             # Step 2: Run the stage's steps at the same time while the claim is kept renewed.
             results = await self._run_stage(run, token, [
                 self._run_step(run, token, index, step, stage_input, ended,
-                               attempts_used.get(step.key, 0))
+                               attempts_used.get(step.key, 0),
+                               (progress or {}).get(step.key))
                 for step in stage])
             outcomes.update((outcome.key, outcome) for outcome in results)
         # Step 3: Store the ending, only while still the owner: done when every step worked,
@@ -310,6 +326,7 @@ class Orchestrator:
         given: Any,
         ended: dict[str, StepOutcome],
         used: int,
+        progress: dict | None = None,
     ) -> StepOutcome:
         """The step's outcome: reused when it ended before, else run within its attempt limit."""
         if step.key in ended:
@@ -317,7 +334,8 @@ class Orchestrator:
         agent = self._agents[step.agent]
         record = StepRecord(run_id=run.run_id, customer_code=run.customer_code, key=step.key,
                             stage=stage, agent=agent.name, status=RUNNING,
-                            input=given.to_record(), started_at=self._clock(), attempts=used)
+                            input=given.to_record(), started_at=self._clock(), attempts=used,
+                            output=progress)
         failure = "interrupted"
         # Step 1: Go on from the stored attempt count, because a restart must not give a
         # step a fresh retry budget; an interrupted attempt counts as used.
@@ -329,7 +347,15 @@ class Orchestrator:
             try:
                 output = await self._runner.run(
                     agent, given, customer_code=run.customer_code, run_id=run.run_id,
-                    is_last_attempt=attempt >= self._attempt_limit)
+                    is_last_attempt=attempt >= self._attempt_limit, progress=progress)
+            except RetryWithProgress as more:
+                # Step 2b: Store what the attempt checked before the next one, so a restart
+                # hands it back instead of reading it again.
+                progress = more.progress
+                record = replace(record, output=progress)
+                await self._save(record, token)
+                failure = "timeout"
+                continue
             except TimeoutError:
                 failure = "timeout"
                 continue

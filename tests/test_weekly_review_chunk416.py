@@ -529,8 +529,9 @@ async def test_r5_the_step_retry_is_the_orchestrators_stored_one():
                                 proposer=workers.NoRelations())
     result = await Orchestrator(AGENTS, runner, InMemoryWorkflowStore(),
                                 may_resume=_allowed).start(WEEKLY_REVIEW, WEEK3, customer_code=CC)
-    # one retry of the whole step, counted and stored by the orchestrator
-    assert reads == ["fill_rate", "short_lines", "units_short"] * 2
+    # one retry of the step, counted and stored by the orchestrator, re-reading only the two
+    # failed reads (sixth review)
+    assert reads == ["fill_rate", "short_lines", "units_short", "short_lines", "units_short"]
     assert result.outcomes["stock"].attempts == 2 and result.status == "partial"
     assert result.outcomes["stock"].output.facts[0].value == pytest.approx(0.9)
 
@@ -551,3 +552,32 @@ async def test_r5_a_crash_during_the_retry_gives_no_fresh_budget_on_resume():
     resumed = await later.resume(WEEKLY_REVIEW, customer_code=CC, run_id="run-r5")
     assert len(reads) == 5                               # Stock is not run a third time
     assert [m.step for m in resumed.missing] == ["stock"] and resumed.status == "partial"
+
+
+# ---- Codex's sixth review of step J part 2, 22 Dec 2026 ----
+
+async def test_r6_a_retry_rereads_only_the_failed_read_and_keeps_the_figure():
+    reads = []
+
+    class Flaky:
+        async def read(self, week, metric):
+            reads.append(metric)
+            first_pass = len(reads) <= 2
+            if metric == "short_lines" and first_pass:
+                return _figure(unsupported="source_unavailable", detail="timed_out: slow")
+            if metric == "fill_rate" and not first_pass:
+                # would time out if it were read again: the retry must not read it
+                return _figure(unsupported="source_unavailable", detail="timed_out: slow")
+            return _figure(metric, value=0.9 if metric == "fill_rate" else 1)
+
+    week = Week(customer_code=CC, site="BRI", start=str(DAY), end=str(DAY),
+                stock_metrics=("fill_rate", "short_lines"))
+    runner = WeeklyReviewRunner(reader_for=lambda _w: Flaky(), proposer=workers.NoRelations())
+    result = await Orchestrator(AGENTS, runner, InMemoryWorkflowStore(),
+                                may_resume=_allowed).start(WEEKLY_REVIEW, week, customer_code=CC)
+    stock = result.outcomes["stock"].output
+    assert reads == ["fill_rate", "short_lines", "short_lines"]
+    assert [(f.metric, f.value) for f in stock.facts] == [("fill_rate", 0.9),
+                                                          ("short_lines", 1)]
+    assert [f.id for f in stock.facts] == ["stock-1", "stock-2"]
+    assert result.status == "done" and not stock.has_failures
