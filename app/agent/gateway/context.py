@@ -40,6 +40,7 @@ def snapshot_settings() -> RunSettings:
             ),
             gate_model=settings.analytics_agent_gate_model.strip(),
             anthropic_workspace_id=settings.anthropic_workspace_id.strip(),
+            anthropic_api_key=settings.anthropic_api_key.strip(),
             prompt_cache_models=tuple(
                 m.strip() for m in settings.agent_prompt_cache_models.split(",") if m.strip()
             ),

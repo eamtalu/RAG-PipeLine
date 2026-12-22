@@ -43,6 +43,9 @@ def _model_settings(name=PRIMARY, *, fallbacks=(), gate_model="", context_tokens
         fallback_models=tuple(fallbacks),
         gate_model=gate_model,
         context_tokens=context_tokens,
+        # never the key of the machine the tests run on: a failing assert would print it
+        anthropic_api_key="",
+        anthropic_workspace_id="",
     )
 
 
