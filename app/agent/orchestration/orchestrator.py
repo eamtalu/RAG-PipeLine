@@ -190,11 +190,11 @@ class Orchestrator:
             if run.status == RUNNING:
                 await self._end_refused_run(run, token)
             return self._refused(plan, run_id, "access_withdrawn")
-        # Step 2b: Refuse a run started under another version of the workflow, because its
-        # stored sections were made under rules the steps run now no longer follow.
+        # Step 2b: Decline a run started under another version of the workflow, because its
+        # stored sections were made under rules the steps here do not follow. Leave the run as
+        # it is: during a rolling deploy or a rollback, a process on the run's own version can
+        # still finish it; the scheduler closes it only once that version is gone (chunk L).
         if run.workflow_version != plan_version(plan, self._agents):
-            if run.status == RUNNING:
-                await self._end_refused_run(run, token)
             return self._refused(plan, run_id, "workflow_changed")
         # Step 3: Give back a run that has ended as it was stored, because running it again
         # would repeat its reads for nothing.
@@ -284,9 +284,7 @@ class Orchestrator:
         finally:
             # Step 2: Stop every worker still running and wait for all of them, otherwise one
             # could save a result after the run let go of its claim.
-            for task in (*workers, keeper):
-                task.cancel()
-            await asyncio.wait([*workers, keeper])
+            await _stop_and_wait([*workers, keeper])
 
     async def _keep_claim(self, run: RunRecord, token: str) -> None:
         """Renew the claim on a timer until cancelled; raise `ClaimLost` once it is refused."""
@@ -406,3 +404,26 @@ def _handoff(item_type: type, outcomes: tuple[StepOutcome, ...]) -> Handoff:
         received=tuple(o.key for o in done),
         missing=tuple(Missing(o.key, o.failure or "error") for o in outcomes if not o.is_done),
     )
+
+
+async def _stop_and_wait(tasks: list[asyncio.Task]) -> None:
+    """Cancel these tasks and wait until every one has stopped, even if cancelled meanwhile.
+
+    (workers cleaning up for 0.1 s, the stage cancelled again) -> returns after they stopped,
+    then raises that cancellation ; (nothing cancels the stage) -> returns once they stopped
+    """
+    for task in tasks:
+        task.cancel()
+    was_cancelled = False
+    pending = [task for task in tasks if not task.done()]
+    # Step 1: Keep waiting through repeated cancellations, because a worker still cleaning up
+    # could otherwise save a result after the stage has returned.
+    while pending:
+        try:
+            await asyncio.wait(pending)
+        except asyncio.CancelledError:
+            was_cancelled = True
+        pending = [task for task in tasks if not task.done()]
+    # Step 2: Pass a cancellation that arrived while waiting on, now that nothing runs.
+    if was_cancelled:
+        raise asyncio.CancelledError()

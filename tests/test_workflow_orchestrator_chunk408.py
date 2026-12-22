@@ -521,8 +521,52 @@ async def test_review2_a_run_started_under_another_version_is_not_resumed_or_mix
     assert (resumed.status, resumed.output, resumed.outcomes) == ("failed", None, {})
     assert {m.failure for m in resumed.missing} == {"workflow_changed"}
     assert "fresh run" in resumed.missing[0].message
-    run, _ = await store.load(CC, "run-old")
-    assert run.status == "failed"
+
+
+async def test_review3_a_wrong_version_worker_declines_and_leaves_the_run_for_the_right_one():
+    """During a rolling deploy or a rollback, a process on another version declines without
+    changing the stored run; a process on the run's own version then finishes it."""
+    store = InMemoryWorkflowStore()
+    await _stopped_in_review(store, "run-rolling")
+    newer = WorkflowPlan.of("weekly_review", "2026-12-29", Week, *WEEKLY.stages)
+    later = NOW + timedelta(hours=1)
+
+    declined = await _orchestrator(FakeRunner(), store, at=later).resume(
+        newer, customer_code=CC, run_id="run-rolling")
+    assert {m.failure for m in declined.missing} == {"workflow_changed"}
+    run, _ = await store.load(CC, "run-rolling")
+    assert (run.status, run.claimed_by, run.claimed_at) == ("running", run.claimed_by, NOW)
+
+    right = FakeRunner()
+    resumed = await _orchestrator(right, store, at=later).resume(
+        WEEKLY, customer_code=CC, run_id="run-rolling")
+    assert (resumed.status, right.calls) == ("done", ["review"])
+
+
+async def test_review3_a_second_cancellation_still_waits_for_every_worker_to_stop():
+    """The stage is cancelled, its workers start cleaning up, and the stage is cancelled again:
+    it must still wait for them, then raise the cancellation."""
+    started = asyncio.Event()
+    cleaned = {"deliveries": False}
+
+    async def careful_deliveries(given):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.1)  # closing a connection, say
+            cleaned["deliveries"] = True
+            raise
+
+    running = asyncio.ensure_future(_orchestrator(FakeRunner(deliveries=careful_deliveries)).start(
+        WEEKLY, Week("2026-12-21"), customer_code=CC))
+    await started.wait()
+    running.cancel()
+    await asyncio.sleep(0.01)
+    running.cancel()  # a second cancellation while the worker cleans up
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    assert cleaned["deliveries"] is True
 
 
 async def test_review2_a_changed_agent_behind_a_step_changes_the_version_on_its_own():

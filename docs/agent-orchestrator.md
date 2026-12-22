@@ -29,10 +29,11 @@ That gives three moves and no others:
 
 A plan carries a version the team bumps when a step's rules change without its declaration changing, such as a report builder's new definition of fill rate.
 A run records `plan_version`: that version plus a fingerprint of every step's agent declaration (types, groups, tier, checks, profile), so a swapped agent changes it even if nobody bumped the version.
-A run is resumed only under the version it started with; otherwise it is ended `failed` with `workflow_changed`, no stored section is returned, and a fresh run is needed.
+A run is resumed only under the version it started with.
+A process on another version declines with `workflow_changed`, returns no stored section, and leaves the run unchanged, so during a rolling deploy or a rollback a process on the run's own version can still finish it; the scheduler closes the run, and starts a fresh one, only once that version is gone (chunk L).
 
 - Example: Monday's review stops before Review; on Tuesday a new Stock builder ships as version "2026-12-29".
-  Resuming Monday's run would put an old-rules Stock section next to new-rules steps, so it is refused and the scheduler starts a fresh run.
+  A process on the new version declines Monday's run rather than put an old-rules Stock section next to new-rules steps; if the old version is still deployed somewhere it finishes the run, otherwise the scheduler closes it and starts a fresh one.
 - Example: someone points the `stock` step at a worker that reads `logs` instead of `analytics`; the fingerprint changes and the same refusal follows.
 
 ## A plan is checked before anything runs
@@ -86,6 +87,7 @@ The process running a run owns it by a claim token (`claimed_by`) and renews `cl
 Every write names the token: a step, a renewal, the run's ending.
 A write from a process that no longer owns the run is refused, and that process stops with `ClaimLost`.
 When a stage stops early, because the process is stopping or the claim was lost, every worker in it is cancelled and waited for before the stage exits, so no worker saves a result after the run let go of it.
+The wait holds through a second cancellation, and the cancellation is passed on once every worker has stopped.
 
 - Example: Review takes half an hour on a slow model.
   Its process keeps renewing, so a second process that looks at the run finds it fresh and leaves it alone.
@@ -99,7 +101,7 @@ A step is written as running before an attempt starts, so a crash leaves it visi
 
 1. It asks `may_resume` whether the run may still be seen and go on, before it returns or reuses anything (plan C2).
    A refusal returns `failed` with no step data at all, and a running run is ended `failed`.
-   It then checks the run's recorded version is this plan's version; a run of another version is refused the same way, with `workflow_changed`.
+   It then checks the run's recorded version is this plan's version; a process on another version declines with `workflow_changed` and leaves the run unchanged.
 2. A run that has ended is given back as stored, and nothing runs again.
 3. A running run is taken over only when nobody renewed it for ten minutes, in one UPDATE, and its state is read again after the takeover.
 4. Finished steps are reused, failed steps stay failed, and an interrupted step continues from its stored attempt count.
