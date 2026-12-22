@@ -107,6 +107,8 @@ class FactContract:
     fields: Mapping[str, FieldRule]
     #: why the record's fields disagree with each other, or None
     consistency: Callable[[dict], str | None] = field(default=lambda record: None)
+    #: whether the record is complete, by its own counts; a source's flag must agree with it
+    completeness: Callable[[dict], bool] | None = None
 
     def check(self, record: Mapping) -> None:
         """Nothing for a record that keeps the contract; else AdapterUnavailable."""

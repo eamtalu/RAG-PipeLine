@@ -433,3 +433,49 @@ async def test_j3_a_missing_row_collection_is_a_refusal():
 async def test_j3_a_complete_matching_list_passes():
     spec, request = _rows_gate((_row("BREAD", "10", "8"),), 1)
     assert (await source_adapters.run_rows_spec(spec, request, "short_lines", 5)).total == 1
+
+
+# ---- Codex's fourth review of step J part 1, 22 Dec 2026 ----
+
+async def test_j4_a_cut_list_cannot_show_more_than_its_figure():
+    from datetime import datetime
+    from decimal import Decimal
+
+    from app.services.report_builders import fill_rate
+    from app.services.source_adapters.contract import AdapterUnavailable
+
+    # two short lines, two units short in all; a one-row preview showing three units short
+    two_short = fill_rate.report_from_lines(
+        [fill_rate.PickLineFact(Decimal(10), Decimal(9))] * 2, site_id="BRI",
+        start=datetime(2026, 12, 21), end=datetime(2026, 12, 22)).to_record()
+    spec, request = _rows_gate((_row("A", "10", "7"),), 2, two_short)
+    with pytest.raises(AdapterUnavailable) as down:
+        await source_adapters.run_rows_spec(spec, request, "short_lines", 1)
+    assert "units_short than its figure" in str(down.value)
+
+
+async def test_j4_flags_must_agree_with_the_quantities_and_counts():
+    from app.services.source_adapters.contract import (
+        AdapterUnavailable, SourceFacts, SourceLimits)
+    from tests.test_source_connectors_chunk414 import GOOD, _gate, _spec
+
+    spec, request = _rows_gate(({**_row("BREAD", "10", "8"), "is_short": False},), 1)
+    with pytest.raises(AdapterUnavailable):
+        await source_adapters.run_rows_spec(spec, request, "short_lines", 5)
+    unknown = {**GOOD, "pick_lines": 3, "lines_unknown": 1}
+
+    async def claims_complete(_request):
+        return SourceFacts(record=unknown, is_complete=True)
+
+    with pytest.raises(AdapterUnavailable) as down:
+        await _gate(_spec(claims_complete, limits=SourceLimits(timeout_seconds=1)))
+    assert down.value.reason == "contract_broken"
+
+
+async def test_j4_a_malformed_row_key_is_a_refusal():
+    from app.services.source_adapters.contract import AdapterUnavailable
+
+    spec, request = _rows_gate(({**_row("A", "10", "8"), "key": ["A", "B"]},), 1)
+    with pytest.raises(AdapterUnavailable) as down:
+        await source_adapters.run_rows_spec(spec, request, "short_lines", 5)
+    assert down.value.reason == "contract_broken"

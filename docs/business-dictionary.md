@@ -290,3 +290,9 @@ Examples:
   Example: a 90% fill rate beside a complete list of two lines picked in full is refused, and so is a two-unit shortage beside a list showing one unit short.
 - Each row is one line of the scope inside the window: unique by (company, warehouse, key), its company and warehouse a pair of the scope, its time with a zone in [start, end).
 - A missing row collection is `contract_broken`, never an error that escapes.
+
+## Fourth review of step J part 1 (Codex, 22 Dec 2026)
+
+- A cut list may show no count or quantity above its figure: a one-row preview with three units short beside a figure of two units short is refused.
+- Flags must be the ones the facts give: a row's `is_short` must match its quantities (10 ordered, 8 picked is short), and a source's `is_complete` must match its counts (`FactContract.completeness`: no line without an expected quantity).
+- A row whose key, company or warehouse is not text (a list as a key) is refused, never an error.

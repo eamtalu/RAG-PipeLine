@@ -162,6 +162,11 @@ def _check(spec: AdapterSpec, request: SourceRequest, facts) -> None:
         # arithmetic on a malformed record stays inside the refusal path
         raise AdapterUnavailable("contract_broken",
                                  f"{spec.name}: malformed ({type(malformed).__name__})") from None
+    # the source's completeness must be the one its counts give, never a claim of its own
+    completeness = spec.contract.completeness
+    if completeness is not None and facts.is_complete is not completeness(facts.record):
+        raise AdapterUnavailable("contract_broken",
+                                 f"{spec.name} reports a completeness its counts contradict")
     # a watermark ahead of our clock is not believed: it would make any data look fresh
     latest = request.now + CLOCK_TOLERANCE
     if any(at and at > latest for at in (facts.fresh_at, facts.covered_to)):
