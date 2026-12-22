@@ -88,6 +88,8 @@ FILL_RATE_OUTPUTS = ("fill_rate", "lines_in_full_rate", "units_short", "short_li
 #: short lines for the short counts, every pick line for the rates (Gate 2 step J)
 SUPPORTING_ROWS = {"short_lines": "short", "units_short": "short", "fill_rate": "all",
                    "lines_in_full_rate": "all"}
+#: the count each kind of supporting rows must reconcile to: the rows' total is that count
+ROWS_RECONCILE = {"short": "short_lines", "all": "pick_lines"}
 
 
 def pick_line(expected, picked) -> fill_rate.PickLineFact:

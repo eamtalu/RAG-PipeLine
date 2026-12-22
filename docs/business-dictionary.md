@@ -266,3 +266,12 @@ Examples:
 
 - Brighton, 18 September: the short-line count is 1, and the list holds that one line (bread, 10 ordered, 8 picked), both naming `short_lines` v1 from the WMS source, mapping v1.
 - A person whose company holds no place at the selected site, or a tenant with no covering mapping, is refused before any source is read, although the definition is published: publishing a definition grants no access.
+
+## Review of step J part 1 (Codex, 22 Dec 2026)
+
+- The executor checks the caller's scope itself before a governed tool's code runs: a namespace that serves governed tools declares a check (`Namespace.authorize`), and a governed call in a namespace without one is refused unrun.
+  The analytics namespace's check is `metric_tools.authorize` (closed scope, operations data closed, All sites, a site other than the selected one, no warehouse); the tools run the same check again (`_scope_refusal`).
+  Example: a future Stock worker tool that forgot the scoped reader still never runs for a London read asked in a Brighton scope.
+- The result check takes only a real published version (a whole number from 1, never `true` or "draft") for the definition and the mapping, and a refusal reaches the model with its `error`, `unsupported` and `detail` only: a figure or rows inside a refusal are dropped.
+- A list keeps two flags apart: `is_complete` is the source's own (lines with no expected quantity make it false), `is_list_complete` says whether every row is shown.
+- The gate checks the rows reconcile with their figure before success: the total is the figure's own count (short lines, or pick lines), no more rows than the total or the limit, and each row a record.

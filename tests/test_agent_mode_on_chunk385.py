@@ -283,7 +283,10 @@ async def test_review5_a_refused_metric_never_reaches_the_person_as_a_percentage
                             seen=[], messages=[], bound=[])
     result, _asked, _row = await _ask(monkeypatch, _scores(), answer=answer,
                                       question="what was fill rate at Brighton yesterday?",
-                                      glossary={"metrics": ("fill rate",)})
+                                      glossary={"metrics": ("fill rate",)},
+                                      # a Brighton person with Brighton selected: the executor
+                                      # checks this scope before the governed tool (step J)
+                                      data_scope=_BRIGHTON)
     assert "91.2" not in result.answer
     assert result.answer.startswith("That figure is not available")
 
@@ -302,6 +305,15 @@ async def test_review6_punctuated_and_decomposed_aliases_reach_the_metrics_plan(
                                           answer=_never_reads(),
                                           question=question, glossary={"metrics": (word,)})
         assert result.answer != replies.CANNOT_YET, question
+
+
+def _brighton():
+    from app.services.scoped_data import DataScope
+
+    return DataScope(CC, site_ids=("BRI",), selected_site="BRI")
+
+
+_BRIGHTON = _brighton()
 
 
 def _served_fill_rate(value: float) -> str:
@@ -338,7 +350,10 @@ async def test_review7_a_governed_answer_has_one_path_and_no_model_drawn_card(mo
                             seen=[], messages=[], bound=[])
     result, _asked, _row = await _ask(monkeypatch, _scores(), answer=answer,
                                       question="what was fill rate at Brighton yesterday?",
-                                      glossary={"metrics": ("fill rate",)})
+                                      glossary={"metrics": ("fill rate",)},
+                                      # a Brighton person with Brighton selected: the executor
+                                      # checks this scope before the governed tool (step J)
+                                      data_scope=_BRIGHTON)
     assert result.answer.startswith("Fill rate at BRI, 2026-12-21: 91.2%")
     assert "99.9" not in result.answer and "4,321" not in result.answer
     assert result.blocks == () and result.evidence is None
@@ -363,6 +378,9 @@ async def test_review8_a_card_only_first_draft_is_nudged_to_read_the_metric(monk
                             seen=[], messages=[], bound=[])
     result, _asked, _row = await _ask(monkeypatch, _scores(), answer=answer,
                                       question="what was fill rate at Brighton yesterday?",
-                                      glossary={"metrics": ("fill rate",)})
+                                      glossary={"metrics": ("fill rate",)},
+                                      # a Brighton person with Brighton selected: the executor
+                                      # checks this scope before the governed tool (step J)
+                                      data_scope=_BRIGHTON)
     assert result.retries == 1
     assert result.answer.startswith("Fill rate at BRI, 2026-12-21: 91.2%")

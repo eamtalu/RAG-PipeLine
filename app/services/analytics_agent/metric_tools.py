@@ -121,6 +121,42 @@ def _refusal(reason: str, detail: str) -> str:
                        "detail": detail})
 
 
+def authorize(scope: DataScope, args: Mapping[str, Any]) -> str | None:
+    """The executor's scope check of a governed metrics call (Gate 2 step J): None to allow,
+    else the refusal as a tool error, before the tool's code runs.
+
+    (Brighton selected, no site argument) -> None ; (All sites) -> a refusal ; (site "LON"
+    asked in a Brighton scope) -> a refusal
+    """
+    refused = _scope_refusal(scope, args)
+    if refused is None:
+        return None
+    reason, detail = refused
+    return json.loads(_refusal(reason, detail))["error"] + f" ({detail})"
+
+
+def _scope_refusal(scope: DataScope, args: Mapping[str, Any]) -> tuple[str, str] | None:
+    """Why the scope cannot be read for this call, as (reason, detail), or None. The site comes
+    from the trusted context: the selected site, or the person's one site; a model never
+    narrows "All sites" to a site of its choosing (review of step M)."""
+    if scope.is_closed:
+        return "closed_scope", scope.closed_reason
+    # the pick figures are operations data: a scope without it is refused before any read, so an
+    # empty read can never become a grounded zero (third review of step M)
+    if scope.category_is_closed("operations"):
+        return "category_closed", "operations data is not in this scope"
+    if scope.all_sites or not (scope.selected_site or len(scope.site_ids) == 1):
+        # All sites, even with one active site: the metric is served per selected site, and the
+        # scope of All sites names no warehouse pairs to read (second review of step M)
+        return "all_sites_not_supported", "this metric is served for one selected site"
+    site = scope.selected_site or scope.site_ids[0]
+    if args.get("site") and str(args["site"]) != site:
+        return "site_mismatch", f"the selected site is {site}"
+    if not scope.site_places:
+        return "no_site", "the scope names no warehouse to read"
+    return None
+
+
 async def _prepare(scope: DataScope, args: Mapping[str, Any]) -> _Prepared:
     """Check the window and the scope, and resolve the definition and its source, all before
     any source read (acceptance test 38: a published definition grants no access)."""
@@ -129,32 +165,20 @@ async def _prepare(scope: DataScope, args: Mapping[str, Any]) -> _Prepared:
     start, end = _days(args.get("start")), _days(args.get("end"))
     if start is None or end is None or end < start or (end - start).days >= MAX_WINDOW_DAYS:
         raise resolver.Unsupported("bad_window", f"whole days in order, at most {MAX_WINDOW_DAYS}")
-    # Step 2: Refuse a closed scope before anything is read, and take the site from the trusted
-    # context only: the selected site, or the person's one site. A model never narrows "All
-    # sites" to a site of its choosing (review of step M).
-    if scope.is_closed:
-        raise resolver.Unsupported("closed_scope", scope.closed_reason)
-    # the pick figures are operations data: a scope without it is refused before any read, so an
-    # empty read can never become a grounded zero (third review of step M)
-    if scope.category_is_closed("operations"):
-        raise resolver.Unsupported("category_closed", "operations data is not in this scope")
-    if scope.all_sites or not (scope.selected_site or len(scope.site_ids) == 1):
-        # All sites, even with one active site: the metric is served per selected site, and the
-        # scope of All sites names no warehouse pairs to read (second review of step M)
-        raise resolver.Unsupported("all_sites_not_supported",
-                                   "this metric is served for one selected site")
+    # Step 2: Check the scope before anything is read (the executor has run the same check,
+    # `authorize`), and take the site from the trusted context only.
+    refused = _scope_refusal(scope, args)
+    if refused is not None:
+        raise resolver.Unsupported(*refused)
     allowed = await _allowed_sites(scope)
     site = scope.selected_site or scope.site_ids[0]
-    if args.get("site") and str(args["site"]) != site:
-        raise resolver.Unsupported("site_mismatch", f"the selected site is {site}")
     # Step 3: Resolve the metric by id or words and its source, in one snapshot.
     picked = await resolver.resolve(str(args.get("metric") or ""),
                                     customer_code=scope.customer_code, site=site,
                                     allowed_sites=allowed, start=start, end=end)
     # Step 4: Take the scope's (company, warehouse) pairs, so the source reads only those.
+    # (an empty scope was refused in step 2)
     places = tuple((p.company, p.warehouse) for p in scope.site_places)
-    if not places:
-        raise resolver.Unsupported("no_site", "the scope names no warehouse to read")
     async with async_session() as db:
         tz = ZoneInfo(await get_customer_timezone(db, scope.customer_code))
 
@@ -229,7 +253,10 @@ async def _serve_rows(scope: DataScope, prepared: _Prepared, limit) -> dict:
         "value": result.record.get(output),
         "rows": list(result.rows),
         "total": result.total,
-        "is_complete": result.total is not None and len(result.rows) >= result.total,
+        # the source's own completeness (lines with no expected quantity), kept apart from
+        # whether this list shows every row (review of step J part 1)
+        "is_complete": result.is_complete,
+        "is_list_complete": result.total is not None and len(result.rows) >= result.total,
     }
 
 

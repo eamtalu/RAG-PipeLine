@@ -147,7 +147,14 @@ def analytics_namespace(session_factory: SessionFactory = async_session) -> Name
                   *forecast_tools.FORECAST_TOOLS, *usage_tools.USAGE_TOOLS, *activity_tools.ACTIVITY_TOOLS,
                   *story_tools.STORY_TOOLS, *metric_tools.METRIC_TOOLS)
     )
-    return Namespace(name="analytics", specs=specs, runner=run, tool_text=ANALYTICS_TOOL_TEXT)
+    async def authorize(
+        context: ExecutionContext, request: AgentRequest, name: str, args: Mapping[str, Any]
+    ) -> str | None:
+        # the executor's own scope check before any governed read (Gate 2 step J)
+        return metric_tools.authorize(_scope(context, request), args)
+
+    return Namespace(name="analytics", specs=specs, runner=run, tool_text=ANALYTICS_TOOL_TEXT,
+                     authorize=authorize)
 
 
 def presentation_namespace(enabled: bool) -> Namespace:

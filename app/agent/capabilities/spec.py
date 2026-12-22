@@ -12,6 +12,10 @@ from app.agent.contracts import AgentRequest, ExecutionContext
 
 #: Runs one tool call: the tenant is joined from the context inside, never taken from the args.
 ToolRunner = Callable[[ExecutionContext, AgentRequest, str, Mapping[str, Any]], Awaitable[str]]
+#: Checks a governed call against the caller's effective scope before it runs: None to allow,
+#: else the refusal in words (Gate 2 step J: the executor checks access, not only the tool).
+Authorizer = Callable[[ExecutionContext, AgentRequest, str, Mapping[str, Any]],
+                      Awaitable["str | None"]]
 #: Says what the records a namespace reads are, for the question frame; may refuse the context.
 Describer = Callable[[ExecutionContext, AgentRequest], "str | None"]
 
@@ -81,6 +85,9 @@ class Namespace:
     runner: ToolRunner
     tool_text: str = ""
     describe: Describer | None = None
+    #: The scope check the executor runs before any governed tool of this namespace; a namespace
+    #: with a governed tool and no check has its governed calls refused (`registry.py`).
+    authorize: Authorizer | None = None
 
     def __post_init__(self) -> None:
         if not _NAMESPACE.match(self.name):

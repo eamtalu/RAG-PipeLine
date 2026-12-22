@@ -68,7 +68,8 @@ async def short_published(served):
 # ---- the declaration and its check in the executor ----
 
 def test_the_governed_tools_declare_how_they_choose_their_definition():
-    specs = {spec["name"]: ToolSpec.from_dict("analytics", spec) for spec in metric_tools.METRIC_TOOLS}
+    specs = {spec["name"]: ToolSpec.from_dict("analytics", spec)
+             for spec in metric_tools.METRIC_TOOLS}
     assert specs[metric_tools.GET_METRIC].governed_definition == "resolved"
     assert specs[metric_tools.LIST_METRIC_ROWS].governed_definition == "resolved"
 
@@ -97,7 +98,8 @@ async def test_35_the_count_and_its_list_agree_and_name_the_same_definition(shor
     count = await _call(metric_tools.GET_METRIC, BRIGHTON, metric=SHORT, **window)
     listed = await _call(metric_tools.LIST_METRIC_ROWS, BRIGHTON, metric=SHORT, **window)
     assert count["value"] == 1
-    assert listed["total"] == count["value"] == len(listed["rows"]) and listed["is_complete"]
+    assert listed["total"] == count["value"] == len(listed["rows"])
+    assert listed["is_list_complete"] and listed["is_complete"]
     assert listed["rows"][0]["expected"] == "10" and listed["rows"][0]["picked"] == "8"
     # the same definition, version, grain, window, scope and provenance
     assert count["definition"] == listed["definition"] == {"key": SHORT, "version": 1}
@@ -111,7 +113,8 @@ async def test_35_a_list_names_its_total_from_the_same_snapshot_when_cut(short_p
     listed = await _call(metric_tools.LIST_METRIC_ROWS, BRIGHTON, metric=KEY, start=str(DAY),
                          end=str(DAY), limit=1)
     # fill rate's supporting rows are every judged line: two, one shown
-    assert listed["total"] == 2 and len(listed["rows"]) == 1 and not listed["is_complete"]
+    assert listed["total"] == 2 and len(listed["rows"]) == 1
+    assert listed["is_list_complete"] is False and listed["is_complete"] is True
 
 
 # ---- acceptance test 36: unavailable, never a substitute ----
@@ -162,3 +165,94 @@ async def test_38_a_published_definition_grants_no_access(short_published, no_so
     for tool in (metric_tools.GET_METRIC, metric_tools.LIST_METRIC_ROWS):
         out = await _call(tool, scope, metric=SHORT, start=str(DAY), end=str(DAY))
         assert out["unsupported"] == reason and not {"value", "rows"} & set(out), (tool, out)
+
+
+# ---- Codex's review of step J part 1, 22 Dec 2026 ----
+
+async def test_j1_the_executor_refuses_a_governed_call_its_namespace_does_not_authorize():
+    from app.agent.capabilities.registry import ToolRegistry
+    from app.agent.capabilities.spec import Namespace
+    from tests.agent_helpers import context_for, request_for
+
+    reached = []
+
+    async def runner(_context, _request, _name, _args):
+        reached.append(_name)
+        return json.dumps({"value": 1, "definition": {"key": "k", "version": 1},
+                           "provenance": {"source": "s", "mapping_version": 1}})
+
+    governed = ToolSpec(namespace="t415", name="governed_read", description="d",
+                        input_schema={"type": "object", "properties": {}},
+                        governed_definition="resolved")
+
+    async def deny(_context, _request, _name, _args):
+        return "that site is not one of yours"
+
+    for authorize, refusal in ((deny, "not one of yours"), (None, "no scope check")):
+        registry = ToolRegistry([Namespace(name="t415", specs=(governed,), runner=runner,
+                                           authorize=authorize)])
+        tools = registry.bind(context_for("c415"), request_for("c415", "q"), ("t415",))
+        out = json.loads(await tools.tools[0].ainvoke({}))
+        assert refusal in out["error"] and reached == []
+
+
+def test_j1_the_result_check_demands_real_versions_and_empty_refusals():
+    malformed = json.dumps({"value": 1, "definition": {"key": "k", "version": True},
+                            "provenance": {"source": "s", "mapping_version": "draft"}})
+    assert "error" in json.loads(checked_governed_result("resolved", "t", malformed))
+    leaky = json.dumps({"error": "metric not available: x", "unsupported": "x",
+                        "detail": "d", "value": 0.9, "rows": [1]})
+    assert json.loads(checked_governed_result("resolved", "t", leaky)) == {
+        "error": "metric not available: x", "unsupported": "x", "detail": "d"}
+
+
+async def test_j1_a_list_keeps_the_sources_completeness_apart_from_its_cut(short_published,
+                                                                          monkeypatch):
+    from app.services.source_adapters.contract import AdapterResult
+
+    async def incomplete(*_args, **_kwargs):
+        return AdapterResult(record={"short_lines": 1}, is_complete=False,
+                             adapter="report_builder:fill_rate", adapter_version="fill_rate.1",
+                             rows=({"key": "BREAD"},), total=1)
+
+    monkeypatch.setattr(source_adapters, "run_rows", incomplete)
+    listed = await _call(metric_tools.LIST_METRIC_ROWS, BRIGHTON, metric=SHORT,
+                         start=str(DAY), end=str(DAY))
+    assert listed["is_complete"] is False and listed["is_list_complete"] is True
+
+
+async def test_j1_rows_that_do_not_reconcile_with_the_figure_are_refused():
+    from datetime import datetime, timedelta, timezone
+
+    from app.services.source_adapters.canonical import FILL_RATE_CONTRACT
+    from app.services.source_adapters.contract import (
+        AdapterSpec, AdapterUnavailable, SourceFacts, SourceLimits, SourceRequest, SourceRows)
+    from tests.test_source_connectors_chunk414 import GOOD
+
+    start = datetime(2026, 12, 21, tzinfo=timezone.utc)
+    request = SourceRequest(customer_code=CC, site="BRI", places=(("701", "BRI"),), start=start,
+                            end=start + timedelta(days=1), now=start + timedelta(days=2),
+                            session_factory=async_session)
+
+    def spec_with(rows, total):
+        async def read(_request, _which, _limit):
+            return SourceRows(facts=SourceFacts(record=GOOD, is_complete=True), rows=rows,
+                              total=total)
+
+        async def fetch(_request):
+            raise AssertionError("not used")
+
+        return AdapterSpec(name="test:rows", version="r1", kinds=("database",),
+                           outputs=("short_lines",), contract=FILL_RATE_CONTRACT,
+                           limits=SourceLimits(timeout_seconds=1), fetch=fetch, rows=read)
+
+    # GOOD has one short line: no rows and a total of 0, more rows than the limit, or more
+    # rows than the total are all refused
+    for rows, total, limit in (((), 0, 5), (({"k": 1}, {"k": 2}), 1, 5), (({"k": 1},), 1, 0)):
+        with pytest.raises(AdapterUnavailable) as down:
+            await source_adapters.run_rows_spec(spec_with(rows, total), request, "short_lines",
+                                                max(limit, 1) if limit else 0)
+        assert down.value.reason == "contract_broken", (rows, total, limit)
+    ok = await source_adapters.run_rows_spec(spec_with(({"k": 1},), 1), request, "short_lines",
+                                             5)
+    assert ok.total == 1

@@ -265,6 +265,17 @@ class ToolRegistry:
                                       result=refusal, ms=0, ok=False,
                                       sensitive_args=spec.sensitive_args)
                 return refusal
+            # Step 0b: Check a governed call against the caller's scope before its code runs, so
+            # that access never rests on each tool remembering to check it (Gate 2 step J): a
+            # namespace that declares no check has its governed calls refused.
+            if spec.governed_definition is not None:
+                refusal = await _authorized(namespace, context, request, name, args)
+                if refusal is not None:
+                    if trace is not None:
+                        trace.record_tool(namespace=namespace.name, name=name, args=args,
+                                          result=refusal, ms=0, ok=False,
+                                          sensitive_args=spec.sensitive_args)
+                    return refusal
             # The runner may leave notes beside its call (the tables it read); they are collected
             # per call here, so two calls of one run never share them.
             with collecting_call_notes() as notes:
@@ -324,3 +335,17 @@ class ToolRegistry:
                         )
 
         return run
+
+
+async def _authorized(namespace: Namespace, context: ExecutionContext, request: AgentRequest,
+                      name: str, args: Mapping[str, Any]) -> str | None:
+    """None when the governed call may run, else its refusal as a tool error.
+
+    (a namespace whose check allows) -> None ; (a check that refuses "not one of your sites")
+    -> '{"error": "not one of your sites"}' ; (no check declared) -> refusal
+    """
+    if namespace.authorize is None:
+        return json.dumps({"error": f"{name} is governed and no scope check is declared for "
+                                    f"{namespace.name}; it was not run"})
+    reason = await namespace.authorize(context, request, name, args)
+    return None if reason is None else json.dumps({"error": reason})

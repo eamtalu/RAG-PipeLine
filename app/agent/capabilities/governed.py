@@ -28,8 +28,10 @@ def checked_governed_result(declared: str | None, tool: str, result: str) -> str
     ("resolved", "get_metric", '{"value": 0.9}') -> '{"error": "get_metric gave no published
     definition ..."}' ; ("units_short", ..., a result for fill_rate) -> error naming both
     """
-    if declared is None or result.lstrip().startswith('{"error"'):
+    if declared is None:
         return result
+    if result.lstrip().startswith('{"error"'):
+        return _bare_refusal(result)
     problem = _problem(declared, result)
     if problem is None:
         return result
@@ -47,12 +49,40 @@ def _problem(declared: str, result: str) -> str | None:
     if not isinstance(out, dict):
         return "the result is not a JSON object"
     definition, provenance = out.get("definition"), out.get("provenance")
-    if not (isinstance(definition, dict) and definition.get("key")
-            and isinstance(definition.get("version"), int)):
-        return "no definition key and version"
+    if not (isinstance(definition, dict) and _is_text(definition.get("key"))
+            and _is_version(definition.get("version"))):
+        return "no definition key and published version"
     if declared != RESOLVED and definition["key"] != declared:
         return f"it declares {declared} but names {definition['key']}"
-    if not (isinstance(provenance, dict) and provenance.get("source")
-            and provenance.get("mapping_version") is not None):
+    if not (isinstance(provenance, dict) and _is_text(provenance.get("source"))
+            and _is_version(provenance.get("mapping_version"))):
         return "no provenance (source and mapping version)"
     return None
+
+
+#: the only fields a refusal may carry, so a refusal never smuggles a figure or rows
+REFUSAL_FIELDS = ("error", "unsupported", "detail")
+
+
+def _bare_refusal(result: str) -> str:
+    """A refusal with its data stripped (review of step J part 1).
+
+    >>> _bare_refusal('{"error": "x", "unsupported": "y", "value": 0.9}')
+    '{"error": "x", "unsupported": "y"}'
+    """
+    try:
+        out = json.loads(result)
+    except ValueError:
+        return json.dumps({"error": "the governed tool refused"})
+    if not isinstance(out, dict):
+        return json.dumps({"error": "the governed tool refused"})
+    return json.dumps({k: out[k] for k in REFUSAL_FIELDS if isinstance(out.get(k), str)})
+
+
+def _is_text(value) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _is_version(value) -> bool:
+    """A published version: a whole number from 1. (1) -> True ; (True), ("draft") -> False"""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
