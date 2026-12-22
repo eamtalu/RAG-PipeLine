@@ -37,6 +37,8 @@ STATUS_NOTES = {
     "done": "This action was already carried out earlier; do not ask for Approve again.",
     "unknown": "This action was already sent earlier and its outcome is not known; tell the "
                "person it needs checking by hand, and do not ask for Approve again.",
+    "unknown_checking": "This action was already sent earlier and its outcome is being "
+                        "checked automatically; do not ask for Approve again.",
     "claimed": "This action is being carried out now; do not ask for Approve again.",
     "other": "This action was already decided earlier and will not be done now; do not ask "
              "for Approve again.",
@@ -221,9 +223,12 @@ async def _proposed(proposer: Proposer | None, context: ExecutionContext,
     # the same operation may already have been approved before (a resumed step): say what
     # is stored, and ask for Approve only while it is still pending
     if approval.status != PENDING:
+        status = approval.status
+        if status == "unknown" and approval.next_check_at is not None:
+            status = "unknown_checking"
         return json.dumps({"proposed": False, "approval_id": approval.approval_id,
                            "status": approval.status,
-                           "note": STATUS_NOTES.get(approval.status, STATUS_NOTES["other"])})
+                           "note": STATUS_NOTES.get(status, STATUS_NOTES["other"])})
     return json.dumps({"proposed": True, "approval_id": approval.approval_id,
                        "revision": approval.revision, "status": "waiting for approval",
                        "note": "Nothing has been done yet. Tell the person the action waits "
