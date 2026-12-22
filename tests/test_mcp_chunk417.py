@@ -967,3 +967,15 @@ async def test_a_write_left_for_a_person_is_never_taken_back_automatically(serve
     assert not await store.try_reclaim(ACME, approval_id, claimed_by="late-sweeper",
                                        now=clock.now + timedelta(days=1),
                                        stale_before=clock.now + timedelta(days=1))
+
+
+async def test_proposing_an_operation_already_done_says_so_and_asks_for_nothing(served):
+    catalog, store, _clock, _access, executor = await _world(served)
+    tools = await _bound(catalog, executor)
+    out = json.loads(await tools["mcp_tasks_create_task"].ainvoke({"title": "check H-07"}))
+    await executor.approve(ACME, out["approval_id"], approver=SAM,
+                           seen_revision=out["revision"])
+    again = json.loads(await tools["mcp_tasks_create_task"].ainvoke({"title": "check H-07"}))
+    assert (again["proposed"], again["status"]) == (False, "done")
+    assert "already carried out" in again["note"] and "revision" not in again
+    assert len(served.state.calls) == 1
