@@ -2437,6 +2437,7 @@ The business dictionary says what the business means by its words, kept apart fr
 `dictionary_metrics` holds versioned metric definitions: what is counted, the grain, the window rule, how missing data is handled, and which fixed-rule builder (`app/services/report_builders/BUILDERS`) and which of its outputs give the figure, with the words people use for it.
 A version moves draft, approved, published; a published version never changes, a newer published version retires it, and any version can be blocked with a reason; at most one version of a metric is published (a partial unique index).
 Definitions are shared by every customer, so the table has no `customer_code`; customer-specific source mappings come in a later part of chunk M.
+`dictionary_terms` holds the words of the published versions, keyed by the normalised word, so two published metrics can never answer to one word even when two publications race; publishing writes them in the same transaction, and retiring or blocking the version removes them.
 `dictionary_role_grants` holds who may approve, publish and block: the Data Publisher role as a grant with a scope (`*` for shared definitions, or one customer code), never a hard-coded person; a revoked grant keeps its row with `revoked_at`.
 
 ```mermaid
@@ -2466,6 +2467,14 @@ erDiagram
         datetime blocked_at "nullable"
         text blocked_reason "nullable"
     }
+
+    dictionary_terms {
+        string term PK "the normalised word; one published metric per word"
+        string metric_key "soft link to dictionary_metrics.metric_key; indexed"
+        int version "the published version the word belongs to"
+    }
+
+    dictionary_metrics ||..o{ dictionary_terms : "words of the published version"
 
     dictionary_role_grants {
         uuid id PK

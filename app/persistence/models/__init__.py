@@ -104,7 +104,11 @@ from app.persistence.models.agent_usage_event import AgentUsageEvent
 from app.persistence.models.agent_focus_subject import AgentFocusSubject
 from app.persistence.models.agent_pending_choice import AgentPendingChoice
 from app.persistence.models.workflow_run import WorkflowRun, WorkflowStep
-from app.persistence.models.business_dictionary import DictionaryMetric, DictionaryRoleGrant
+from app.persistence.models.business_dictionary import (
+    DictionaryMetric,
+    DictionaryRoleGrant,
+    DictionaryTerm,
+)
 from app.persistence.models.tenant_secret import TenantSecret
 
 __all__ = [
@@ -212,5 +216,6 @@ __all__ = [
     "WorkflowStep",
     "DictionaryMetric",
     "DictionaryRoleGrant",
+    "DictionaryTerm",
     "TenantSecret",
 ]

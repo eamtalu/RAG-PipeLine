@@ -14,7 +14,11 @@ import pytest
 from sqlalchemy import delete
 
 from app.config.database import async_session
-from app.persistence.models.business_dictionary import DictionaryMetric, DictionaryRoleGrant
+from app.persistence.models.business_dictionary import (
+    DictionaryMetric,
+    DictionaryRoleGrant,
+    DictionaryTerm,
+)
 from app.services.business_dictionary import metrics as dictionary
 from app.services.business_dictionary.metrics import (
     DictionaryError,
@@ -43,7 +47,10 @@ DRAFT = MetricDraft(
 
 async def _wipe():
     async with async_session() as db:
-        await db.execute(delete(DictionaryMetric).where(DictionaryMetric.metric_key == KEY))
+        await db.execute(delete(DictionaryTerm).where(
+            DictionaryTerm.metric_key.in_([KEY, KEY + "_twin"])))
+        await db.execute(delete(DictionaryMetric).where(
+            DictionaryMetric.metric_key.in_([KEY, KEY + "_twin"])))
         await db.execute(delete(DictionaryRoleGrant).where(
             DictionaryRoleGrant.principal.in_([OWNER, SUPERVISOR])))
         await db.commit()
@@ -187,3 +194,71 @@ def test_the_script_reads_its_commands():
 
     args = parse(["publish", "fill_rate", "1", "--as", OWNER])
     assert (args.command, args.key, args.version, args.as_) == ("publish", "fill_rate", 1, OWNER)
+
+
+# ---- review, 22 Dec 2026 ----
+
+async def test_review_an_edit_in_progress_makes_the_approval_wait(clean, monkeypatch):
+    """An edit checks it is a draft and pauses; meanwhile the version is approved and published.
+    The edit must not land on the published version."""
+    import asyncio
+
+    await dictionary.create_draft(DRAFT, by=OWNER, now=NOW)
+    await dictionary.grant_publisher(OWNER, scope="*", granted_by="server operator", now=NOW)
+    paused, resume = asyncio.Event(), asyncio.Event()
+    real = dictionary._check_aliases_free
+
+    async def pause_then_check(db, draft):
+        paused.set()
+        await resume.wait()
+        await real(db, draft)
+
+    monkeypatch.setattr(dictionary, "_check_aliases_free", pause_then_check)
+    edited = MetricDraft(**{**DRAFT.__dict__, "output": "lines_in_full_rate"})
+    edit = asyncio.ensure_future(dictionary.update_draft(KEY, 1, edited, by=OWNER))
+    await paused.wait()
+    monkeypatch.setattr(dictionary, "_check_aliases_free", real)
+    lifecycle = asyncio.ensure_future(_approve_and_publish())
+    await asyncio.sleep(0.2)
+    # the approval waits for the edit in progress, so the version it approves is the edited one
+    assert not lifecycle.done()
+    resume.set()
+    await asyncio.gather(edit, lifecycle)
+    served = await dictionary.published(KEY)
+    assert (served.output, served.approved_by) == ("lines_in_full_rate", OWNER)
+
+
+async def test_review_an_edit_after_approval_is_refused(clean):
+    await dictionary.create_draft(DRAFT, by=OWNER, now=NOW)
+    await dictionary.grant_publisher(OWNER, scope="*", granted_by="server operator", now=NOW)
+    await dictionary.approve(KEY, 1, by=OWNER, now=NOW)
+    edited = MetricDraft(**{**DRAFT.__dict__, "output": "lines_in_full_rate"})
+    with pytest.raises(DictionaryError, match="approved"):
+        await dictionary.update_draft(KEY, 1, edited, by=OWNER)
+    assert (await dictionary.version(KEY, 1)).output == "fill_rate"
+
+
+async def _approve_and_publish() -> None:
+    await dictionary.approve(KEY, 1, by=OWNER, now=NOW)
+    await dictionary.publish(KEY, 1, by=OWNER, now=NOW)
+
+
+async def test_review_two_metrics_can_never_both_be_published_under_one_word(clean):
+    twin_key = KEY + "_twin"
+    first = MetricDraft(**{**DRAFT.__dict__, "aliases": ("service-level",)})
+    second = MetricDraft(**{**DRAFT.__dict__, "key": twin_key, "name": "Twin",
+                            "output": "lines_in_full_rate", "aliases": ("SERVICE level",)})
+    await dictionary.grant_publisher(OWNER, scope="*", granted_by="server operator", now=NOW)
+    # both drafts are written while neither is published, so the draft check cannot catch it
+    await dictionary.create_draft(first, by=OWNER, now=NOW)
+    await dictionary.create_draft(second, by=OWNER, now=NOW)
+    await dictionary.approve(KEY, 1, by=OWNER, now=NOW)
+    await dictionary.approve(twin_key, 1, by=OWNER, now=NOW)
+    await dictionary.publish(KEY, 1, by=OWNER, now=NOW)
+    with pytest.raises(DictionaryError, match="service level"):
+        await dictionary.publish(twin_key, 1, by=OWNER, now=NOW)
+    assert await dictionary.published(twin_key) is None
+    assert (await dictionary.find_by_term("Service Level")).key == KEY
+    async with async_session() as db:
+        await db.execute(delete(DictionaryMetric).where(DictionaryMetric.metric_key == twin_key))
+        await db.commit()

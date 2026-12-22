@@ -8,7 +8,11 @@ The lifecycle of one metric key (owner decisions, 22 Dec 2026):
 - a published version never changes: a change is a new version;
 - any version can be blocked with a reason, and a blocked version is never served;
 - approving, publishing and blocking need the Data Publisher role as a grant with a scope. A
-  shared definition needs a shared grant ("*"); a grant for one customer can never act on it.
+  shared definition needs a shared grant ("*"); a grant for one customer can never act on it;
+- every change locks the version's row first, so an edit and an approval never interleave: an
+  edit in progress makes the approval wait, and an edit after approval is refused;
+- the words of published versions are rows keyed by the word (`dictionary_terms`), written in
+  the publishing transaction, so two published metrics never answer to one word.
 
 Example: the owner, holding a "*" grant, approves and publishes "fill_rate" version 1; a
 Supervisor without a grant who tries to publish gets NotAPublisher; publishing version 2 later
@@ -22,11 +26,16 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Callable
 
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config.database import async_session
-from app.persistence.models.business_dictionary import DictionaryMetric, DictionaryRoleGrant
+from app.persistence.models.business_dictionary import (
+    DictionaryMetric,
+    DictionaryRoleGrant,
+    DictionaryTerm,
+)
 from app.services.report_builders import BUILDERS
 
 PUBLISHER = "data_publisher"
@@ -115,7 +124,7 @@ async def update_draft(key: str, version: int, draft: MetricDraft, *, by: str,
     """Change a draft; anything past draft is refused, because it was checked as it stands."""
     _check_draft(draft)
     async with session_factory() as db:
-        row = await _row(db, key, version)
+        row = await _row(db, key, version, lock=True)
         if row.status != DRAFT:
             raise DictionaryError(f"{key} v{version} is {row.status}; only a draft can change")
         await _check_aliases_free(db, draft)
@@ -129,7 +138,7 @@ async def approve(key: str, version: int, *, by: str, now: datetime,
     """Record that a Data Publisher checked the draft's meaning. (draft, publisher) -> approved"""
     async with session_factory() as db:
         await _require_publisher(db, by)
-        row = await _row(db, key, version)
+        row = await _row(db, key, version, lock=True)
         if row.status != DRAFT:
             raise DictionaryError(f"{key} v{version} is {row.status}; only a draft is approved")
         row.status, row.approved_by, row.approved_at = APPROVED, by, now
@@ -144,7 +153,7 @@ async def publish(key: str, version: int, *, by: str, now: datetime,
     """
     async with session_factory() as db:
         await _require_publisher(db, by)
-        row = await _row(db, key, version)
+        row = await _row(db, key, version, lock=True)
         if row.status != APPROVED:
             raise DictionaryError(f"{key} v{version} is {row.status}; only an approved version "
                                   f"is published")
@@ -155,6 +164,18 @@ async def publish(key: str, version: int, *, by: str, now: datetime,
                                 DictionaryMetric.status == PUBLISHED)
                          .values(status=RETIRED, retired_at=now))
         row.status, row.published_by, row.published_at = PUBLISHED, by, now
+        # Step 2: Claim the version's words; a word another published metric holds fails the
+        # whole publication, because the word is the key of dictionary_terms.
+        words = sorted(_words_of(_metric(row)))
+        await db.execute(delete(DictionaryTerm).where(DictionaryTerm.metric_key == key))
+        db.add_all([DictionaryTerm(term=term, metric_key=key, version=version) for term in words])
+        try:
+            await db.flush()
+        except IntegrityError:
+            await db.rollback()
+            raise DictionaryError(
+                f"{key} v{version} was not published: {await _taken(key, words, session_factory)}"
+            ) from None
         await db.commit()
 
 
@@ -163,7 +184,10 @@ async def block(key: str, version: int, *, reason: str, by: str, now: datetime,
     """Stop a version from ever being served, with the reason. (published v1) -> blocked"""
     async with session_factory() as db:
         await _require_publisher(db, by)
-        row = await _row(db, key, version)
+        row = await _row(db, key, version, lock=True)
+        if row.status == PUBLISHED:
+            # a blocked version answers to no word any more
+            await db.execute(delete(DictionaryTerm).where(DictionaryTerm.metric_key == key))
         row.status, row.blocked_by, row.blocked_at, row.blocked_reason = BLOCKED, by, now, reason
         await db.commit()
 
@@ -187,11 +211,10 @@ async def find_by_term(words: str, *, session_factory: Callable = async_session)
 
     ("Fill-Rate") -> fill_rate ; ("weather") -> None
     """
-    wanted = normalise(words)
-    for metric in await published_metrics(session_factory=session_factory):
-        if wanted in _words_of(metric):
-            return metric
-    return None
+    async with session_factory() as db:
+        key = await db.scalar(select(DictionaryTerm.metric_key)
+                              .where(DictionaryTerm.term == normalise(words)))
+    return await published(key, session_factory=session_factory) if key else None
 
 
 async def published_metrics(*, session_factory: Callable = async_session) -> list[Metric]:
@@ -260,12 +283,22 @@ async def _has_grant(db: AsyncSession, principal: str, scope: str) -> bool:
         DictionaryRoleGrant.scope == scope, DictionaryRoleGrant.revoked_at.is_(None))) is not None
 
 
-async def _row(db: AsyncSession, key: str, number: int) -> DictionaryMetric:
-    row = await db.scalar(select(DictionaryMetric).where(
-        DictionaryMetric.metric_key == key, DictionaryMetric.version == number))
+async def _row(db: AsyncSession, key: str, number: int, *, lock: bool = False) -> DictionaryMetric:
+    """The stored version; with `lock`, held until the transaction ends, so changes queue."""
+    query = select(DictionaryMetric).where(
+        DictionaryMetric.metric_key == key, DictionaryMetric.version == number)
+    row = await db.scalar(query.with_for_update() if lock else query)
     if row is None:
         raise DictionaryError(f"no {key} v{number}")
     return row
+
+
+async def _taken(key: str, words: list[str], session_factory: Callable) -> str:
+    """Which of the version's words another published metric holds, for the refusal."""
+    async with session_factory() as db:
+        held = (await db.execute(select(DictionaryTerm.term, DictionaryTerm.metric_key).where(
+            DictionaryTerm.term.in_(words), DictionaryTerm.metric_key != key))).all()
+    return "; ".join(f"{term!r} already names {owner}" for term, owner in held) or "a word clash"
 
 
 def _columns(draft: MetricDraft) -> dict:

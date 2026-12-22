@@ -10,6 +10,11 @@
 #   Metric definitions are shared by every customer, so the table has no customer_code; a
 #   customer-specific mapping comes with sources (a later part of chunk M).
 #
+#   dictionary_terms holds the words of the published versions, one row per normalised word with
+#   the word as its primary key, so two published metrics can never answer to one word, even when
+#   two publications race (review of chunk 411). Publishing writes the version's words in the
+#   same transaction; retiring or blocking it removes them.
+#
 #   dictionary_role_grants holds who may publish: the Data Publisher role as a grant with a
 #   scope ("*" for shared definitions, or one customer code), never a hard-coded person (owner,
 #   22 Dec 2026, Q2 a). A revoked grant keeps its row, with revoked_at, for the audit trail.
@@ -59,6 +64,15 @@ class DictionaryMetric(Base):
     blocked_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
     blocked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     blocked_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class DictionaryTerm(Base):
+    __tablename__ = "dictionary_terms"
+
+    # the normalised word: lower case, hyphens and underscores as spaces, single spaces
+    term: Mapped[str] = mapped_column(String(256), primary_key=True)
+    metric_key: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
 class DictionaryRoleGrant(Base):

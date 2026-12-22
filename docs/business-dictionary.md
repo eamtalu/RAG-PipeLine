@@ -27,7 +27,12 @@ A version moves through a lifecycle:
 - Example: a Supervisor with no grant tries to publish; it is refused, and nothing served changes.
 - Example: version 2 of `fill_rate` is published later; version 1 becomes retired in the same transaction, so there is never a moment with two served versions or none.
 
-Two words can never name two published metrics: a draft whose alias another published metric already uses is refused.
+Two published metrics can never answer to one word.
+The words of a published version are rows keyed by the word (`dictionary_terms`), written in the publishing transaction, so a clash fails the publication even when two publications race; a draft whose alias a published metric already uses is refused early too.
+
+- Example: "service-level" and "SERVICE level" are the same plain words; the second metric to be published with them is refused, and asking for "Service Level" finds the first.
+
+Every change locks the version's row first, so an edit and an approval never interleave (review of chunk 411): an edit in progress makes the approval wait, and an edit after approval is refused.
 
 ### The Data Publisher role
 
