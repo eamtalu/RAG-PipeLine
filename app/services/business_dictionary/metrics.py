@@ -209,12 +209,20 @@ async def version(key: str, number: int, *, session_factory: Callable = async_se
 async def find_by_term(words: str, *, session_factory: Callable = async_session) -> Metric | None:
     """The published metric these words name, by its key, name or an alias; None for no match.
 
-    ("Fill-Rate") -> fill_rate ; ("weather") -> None
+    ("Fill-Rate") -> fill_rate ; ("weather") -> None ; (a word v2 dropped, while v2 is being
+    published) -> v1 or None, never v2
     """
+    # One query joins the word to the exact version that owns it and requires that version to
+    # be the published one, so a version published in between can never answer for a word it
+    # does not have (second review of chunk 411).
     async with session_factory() as db:
-        key = await db.scalar(select(DictionaryTerm.metric_key)
-                              .where(DictionaryTerm.term == normalise(words)))
-    return await published(key, session_factory=session_factory) if key else None
+        row = await db.scalar(
+            select(DictionaryMetric)
+            .join(DictionaryTerm, (DictionaryTerm.metric_key == DictionaryMetric.metric_key)
+                  & (DictionaryTerm.version == DictionaryMetric.version))
+            .where(DictionaryTerm.term == normalise(words),
+                   DictionaryMetric.status == PUBLISHED))
+    return _metric(row) if row else None
 
 
 async def published_metrics(*, session_factory: Callable = async_session) -> list[Metric]:

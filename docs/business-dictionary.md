@@ -32,6 +32,8 @@ The words of a published version are rows keyed by the word (`dictionary_terms`)
 
 - Example: "service-level" and "SERVICE level" are the same plain words; the second metric to be published with them is refused, and asking for "Service Level" finds the first.
 
+A lookup by words is one query that joins the word to the exact version owning it and requires that version to be published, so a newer version published at the same moment can never answer for a word it dropped (second review of chunk 411).
+
 Every change locks the version's row first, so an edit and an approval never interleave (review of chunk 411): an edit in progress makes the approval wait, and an edit after approval is refused.
 
 ### The Data Publisher role

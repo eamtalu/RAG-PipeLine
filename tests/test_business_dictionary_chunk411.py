@@ -262,3 +262,33 @@ async def test_review_two_metrics_can_never_both_be_published_under_one_word(cle
     async with async_session() as db:
         await db.execute(delete(DictionaryMetric).where(DictionaryMetric.metric_key == twin_key))
         await db.commit()
+
+
+# ---- second review, 22 Dec 2026 ----
+
+async def test_review2_a_word_never_resolves_to_a_version_that_dropped_it(clean, monkeypatch):
+    """v1 answers to "service level"; v2 drops that word and is published while a lookup is
+    between reading the word and reading the version. The lookup must return v1 or nothing,
+    never v2; once v2 is served, the word finds nothing."""
+    v1 = MetricDraft(**{**DRAFT.__dict__, "aliases": ("service level",)})
+    v2 = MetricDraft(**{**DRAFT.__dict__, "aliases": ()})
+    await dictionary.create_draft(v1, by=OWNER, now=NOW)
+    await _published()
+    await dictionary.create_draft(v2, by=OWNER, now=NOW)
+    await dictionary.approve(KEY, 2, by=OWNER, now=NOW)
+
+    real_published = dictionary.published
+
+    async def publish_v2_first(key, **kwargs):
+        await dictionary.publish(KEY, 2, by=OWNER, now=NOW)
+        return await real_published(key, **kwargs)
+
+    monkeypatch.setattr(dictionary, "published", publish_v2_first)
+    found = await dictionary.find_by_term("service level")
+    monkeypatch.setattr(dictionary, "published", real_published)
+    assert found is None or (found.version == 1 and "service level" in found.aliases)
+
+    if (await dictionary.version(KEY, 2)).status != "published":
+        await dictionary.publish(KEY, 2, by=OWNER, now=NOW)
+    assert await dictionary.find_by_term("service level") is None
+    assert (await dictionary.find_by_term("fill rate")).version == 2
