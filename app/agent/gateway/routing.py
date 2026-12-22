@@ -28,6 +28,7 @@ from app.agent.gateway.memory import load_shortlist, load_subjects, own_words
 from app.agent.gateway.ports import AgentRuntime, ChoiceStore, SubjectStore
 from app.agent.gateway.shadow import ON, ShadowClassifier
 from app.agent.gateway.usage_log import CLARIFIED, FIXED_REPLY
+from app.agent.intent.scores import STANDALONE
 from app.agent.intent.decision import IntentResult
 from app.agent.profiles.version import code_version
 from app.agent.orchestration.run_plan import (
@@ -174,6 +175,15 @@ async def _resumed(
     call ; (s1 covers a site the person lost since) -> "that choice is no longer available"
     """
     chosen_id = request.resumed_choice["subject_id"]
+    decision = request.resumed_choice["decision"]
+    # Step 0: "A new question" was pressed: the question is answered on its own, with no
+    # earlier subject (chunk 404).
+    if chosen_id == STANDALONE:
+        spec = plan_run(intent_from(decision, STANDALONE),
+                        is_presentation_on=DRAWING_GROUP in runtime.profile.namespaces,
+                        command_tool=decision.get("command_tool"))
+        return _planned(spec, None, runtime, context, request, run_settings, trace,
+                        chosen_by=CLARIFICATION_ANSWER)
     # Step 1: Read the subject again under today's access, because the card was shown
     # earlier and the person's sites or company may have changed since.
     subject = next(
@@ -184,7 +194,6 @@ async def _resumed(
     # Step 2: The person picked this subject themselves, so every field of it is now known
     # by their own answer, which is as strong as their own words.
     chosen = replace(subject, sources=dict.fromkeys(subject.sources, CLARIFICATION_ANSWER))
-    decision = request.resumed_choice["decision"]
     spec = plan_run(
         intent_from(decision, chosen_id),
         is_presentation_on=DRAWING_GROUP in runtime.profile.namespaces,
@@ -207,13 +216,16 @@ async def _asked(
     (points back, nothing saved) -> the same plain request
     """
     # The person reads each subject as a phrase; the lines of fields are the classifier's.
-    lines = [line for line in (listed.label(subject_id, context.started_at)
-                               for subject_id in intent.clarify_options) if line]
+    # Only subjects a person can recognise are offered; a vague one stays with the classifier
+    # (chunk 404). "A new question" is always a choice, so the person is never forced onto one.
+    lines = [listed.label(subject_id, context.started_at)
+             for subject_id in intent.clarify_options if listed.is_recognisable(subject_id)]
     # The person is asked which subject they mean at most once per question.
     if not lines or request.is_clarification_reply:
         return _fixed(context, request, trace, replies.REPHRASE, outcome=CLARIFIED)
     block = await open_choice(choice_store, context, request, intent, listed, own_words(request))
-    return _fixed(context, request, trace, replies.which_one(lines), outcome=CLARIFIED,
+    return _fixed(context, request, trace, replies.which_one([*lines, replies.NEW_QUESTION]),
+                  outcome=CLARIFIED,
                   blocks=() if block is None else (block,))
 
 

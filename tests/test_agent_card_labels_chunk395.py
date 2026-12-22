@@ -70,7 +70,9 @@ async def test_the_card_and_the_reply_show_readable_lines_and_the_classifier_get
                               site_id="BRI", asked_text="and yesterday?")
     (card,) = result.blocks
     labels = [option["label"] for option in card["options"]]
-    assert labels == ["Route 14 on 17 Dec, BRI, 5 min ago", "Item 100230, BRI, 5 min ago"]
+    # every card ends with the way out, "A new question" (chunk 404)
+    assert labels == ["Route 14 on 17 Dec, BRI, 5 min ago", "Item 100230, BRI, 5 min ago",
+                      "A new question"]
     for label in labels:
         assert f"- {label}" in result.answer
     assert "site=" not in result.answer
