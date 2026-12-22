@@ -9,6 +9,7 @@ is refused before anything is read (reviews of step J part 2).
 
 from __future__ import annotations
 
+import errno
 import json
 import socket
 from typing import Any, Mapping
@@ -25,6 +26,13 @@ from app.services.scoped_data import DataScope
 STATEMENT_TIMEOUT = "57014"
 #: the SQLSTATE class of a lost or refused connection
 CONNECTION_CLASS = "08"
+#: the socket failures of a database connection, by errno; any other OSError is not one
+SOCKET_FAILURES = {
+    errno.ENETUNREACH: "upstream_failed", errno.EHOSTUNREACH: "upstream_failed",
+    errno.ENETDOWN: "upstream_failed", errno.EHOSTDOWN: "upstream_failed",
+    errno.ECONNREFUSED: "upstream_failed", errno.ECONNRESET: "upstream_failed",
+    errno.ECONNABORTED: "upstream_failed", errno.ETIMEDOUT: "timed_out",
+}
 
 
 def database_failure_kind(failed: BaseException) -> str | None:
@@ -40,6 +48,9 @@ def database_failure_kind(failed: BaseException) -> str | None:
     # now (socket.gaierror, twelfth review); not every OSError, which could be a bug
     if isinstance(failed, (ConnectionError, socket.gaierror, sqlalchemy_exc.InterfaceError)):
         return "upstream_failed"
+    # a socket that could not reach the database, known by its errno (thirteenth review)
+    if isinstance(failed, OSError) and failed.errno in SOCKET_FAILURES:
+        return SOCKET_FAILURES[failed.errno]
     if isinstance(failed, sqlalchemy_exc.DBAPIError):
         state = _sqlstate(failed) or ""
         if state == STATEMENT_TIMEOUT:

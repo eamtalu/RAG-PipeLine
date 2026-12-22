@@ -722,6 +722,8 @@ async def test_r10_an_unrelated_database_error_still_escapes(monkeypatch):
     lambda: ConnectionRefusedError("connection refused"),
     lambda: _driver_error("08006"),                      # the driver's wrapped disconnect
     lambda: __import__("socket").gaierror(-3, "Temporary failure in name resolution"),
+    lambda: OSError(__import__("errno").ENETUNREACH, "Network is unreachable"),
+    lambda: OSError(__import__("errno").EHOSTUNREACH, "No route to host"),
 ])
 async def test_r11_a_lost_metadata_connection_retries_only_that_read(monkeypatch, lost):
     from app.services.analytics_agent import metric_tools
@@ -745,3 +747,18 @@ async def test_r11_a_lost_metadata_connection_retries_only_that_read(monkeypatch
     result = await Orchestrator(AGENTS, runner, InMemoryWorkflowStore(),
                                 may_resume=_allowed).start(WEEKLY_REVIEW, week, customer_code=CC)
     assert calls == ["fill_rate", "short_lines", "short_lines"] and result.status == "done"
+
+
+# ---- Codex's thirteenth review of step J part 2, 22 Dec 2026 ----
+
+async def test_r13_an_unrelated_os_error_still_escapes(monkeypatch):
+    import errno
+
+    from app.services.analytics_agent import metric_tools
+
+    async def run(tool, scope, args):
+        raise OSError(errno.ENOENT, "No such file or directory")
+
+    monkeypatch.setattr(metric_tools, "run", run)
+    with pytest.raises(OSError):
+        await ScopedMetricReader(BRIGHTON).read(WEEK, KEY)

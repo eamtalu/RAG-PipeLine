@@ -109,3 +109,7 @@ Handhelds: not defined yet: handheld offline intervals are parked until their de
 ## Twelfth review of step J part 2 (Codex, 22 Dec 2026)
 
 - A database host name that could not be resolved for now (`socket.gaierror`) is a lost connection too: that metric's `upstream_failed` refusal, retried alone; other `OSError`s are not caught.
+
+## Thirteenth review of step J part 2 (Codex, 22 Dec 2026)
+
+- A socket that could not reach the database is known by its errno (`SOCKET_FAILURES`): unreachable network or host, network or host down, refused, reset or aborted connection are `upstream_failed`, a socket timeout `timed_out`; any other `OSError` (a missing file, say) escapes.
