@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
-from decimal import InvalidOperation
 from typing import Callable
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -95,14 +94,14 @@ async def run_spec(spec: AdapterSpec, request: SourceRequest) -> AdapterResult:
     except (ConnectionError, OSError, SQLAlchemyError) as failed:
         raise AdapterUnavailable("upstream_failed",
                                  f"{spec.name}: {type(failed).__name__}") from None
-    except (TypeError, ValueError, KeyError, AttributeError, InvalidOperation) as malformed:
+    except (TypeError, ValueError, KeyError, AttributeError, ArithmeticError) as malformed:
         raise AdapterUnavailable("contract_broken",
                                  f"{spec.name}: malformed ({type(malformed).__name__})") from None
     # Step 3: Check the canonical fields, because a changed schema or response must block the
     # mapping rather than give a wrong number.
     try:
         spec.contract.check(facts.record)
-    except (TypeError, ValueError, KeyError, InvalidOperation) as malformed:
+    except (TypeError, ValueError, KeyError, ArithmeticError) as malformed:
         # arithmetic on a malformed record stays inside the refusal path
         raise AdapterUnavailable("contract_broken",
                                  f"{spec.name}: malformed ({type(malformed).__name__})") from None

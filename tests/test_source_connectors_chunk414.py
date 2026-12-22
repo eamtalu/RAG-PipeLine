@@ -151,9 +151,9 @@ async def test_the_database_adapter_runs_its_approved_query_within_its_row_limit
 # ---- the vendor API adapter ----
 
 def _line(n: int, status: str, ordered, picked, *, site="V-BRI", at=None,
-          company="701") -> dict:
+          company="701", warehouse="BRI") -> dict:
     return {"line_id": f"L{n}", "status": status, "ordered_qty": ordered, "picked_qty": picked,
-            "site": site, "company": company,
+            "site": site, "company": company, "warehouse": warehouse,
             "completed_at": (at or START + timedelta(hours=2)).isoformat()}
 
 
@@ -186,12 +186,12 @@ def _recent() -> str:
 
 
 def _connect(monkeypatch, vendor: FakeVendor, account: str = "acct-bri", site: str = "V-BRI",
-             filters_by_company: bool = True):
+             filters_by_pair: bool = True):
     def connection_for(customer_code: str, site_id: str):
         assert (customer_code, site_id) == (CC, "BRI")
         return vendor_api.VendorConnection(client=vendor, account=account, vendor_site=site,
                                            warehouses=frozenset({"BRI"}),
-                                           filters_by_company=filters_by_company)
+                                           filters_by_pair=filters_by_pair)
 
     monkeypatch.setattr(vendor_api, "connection_for", connection_for)
 
@@ -355,7 +355,7 @@ async def test_n1_the_vendor_is_asked_for_the_site_and_companies_and_held_to_the
     vendor = FakeVendor([[_line(1, "PICKED_SHORT", 10, 8)]])
     _connect(monkeypatch, vendor)
     await _vendor()
-    assert vendor.asked[0][1]["site"] == "V-BRI" and vendor.asked[0][1]["companies"] == "701"
+    assert vendor.asked[0][1]["site"] == "V-BRI" and vendor.asked[0][1]["pairs"] == "701:BRI"
     _connect(monkeypatch, FakeVendor([[_line(1, "PICKED_SHORT", 10, 8, company="702")]]))
     with pytest.raises(AdapterUnavailable) as down:
         await _vendor()
@@ -364,7 +364,7 @@ async def test_n1_the_vendor_is_asked_for_the_site_and_companies_and_held_to_the
 
 async def test_n1_a_vendor_that_cannot_filter_companies_is_refused_before_reading(monkeypatch):
     vendor = FakeVendor([[_line(1, "PICKED_SHORT", 10, 8)]])
-    _connect(monkeypatch, vendor, filters_by_company=False)
+    _connect(monkeypatch, vendor, filters_by_pair=False)
     with pytest.raises(AdapterUnavailable) as down:
         await _vendor()
     assert down.value.reason == "scope_unenforceable" and vendor.asked == []
@@ -586,12 +586,12 @@ async def test_n2_the_response_size_is_capped_before_it_is_decoded(monkeypatch):
 
 async def test_n2_a_site_standing_for_another_warehouse_code_is_served(monkeypatch):
     # site BRI is warehouse BRX for company 911 (a trusted site mapping, chunk 223)
-    vendor = FakeVendor([[_line(1, "PICKED_SHORT", 10, 8, company="911")]])
+    vendor = FakeVendor([[_line(1, "PICKED_SHORT", 10, 8, company="911", warehouse="BRX")]])
 
     def connection_for(customer_code, site_id):
         return vendor_api.VendorConnection(client=vendor, account="acct", vendor_site="V-BRI",
                                            warehouses=frozenset({"BRX"}),
-                                           filters_by_company=True)
+                                           filters_by_pair=True)
 
     monkeypatch.setattr(vendor_api, "connection_for", connection_for)
     result = await source_adapters.run(vendor_api.PICK_LINES, CC, "BRI", (("911", "BRX"),),
@@ -603,3 +603,67 @@ async def test_n2_a_site_standing_for_another_warehouse_code_is_served(monkeypat
                                   START, END, now=END + timedelta(hours=1),
                                   session_factory=async_session)
     assert down.value.reason == "scope_unenforceable"
+
+
+# ---- Codex's third review of step N, 22 Dec 2026 ----
+
+def _two_warehouses(monkeypatch, vendor):
+    def connection_for(customer_code, site_id):
+        return vendor_api.VendorConnection(client=vendor, account="acct", vendor_site="V-B",
+                                           warehouses=frozenset({"BRX", "BRY"}),
+                                           filters_by_pair=True)
+
+    monkeypatch.setattr(vendor_api, "connection_for", connection_for)
+
+
+async def test_n3_the_vendor_is_asked_for_the_exact_pairs_and_held_to_them(monkeypatch):
+    one = FakeVendor([[_line(1, "PICKED_SHORT", 10, 8, site="V-B", warehouse="BRX")]])
+    _two_warehouses(monkeypatch, one)
+    await source_adapters.run(vendor_api.PICK_LINES, CC, "B", (("701", "BRX"),), START, END,
+                              now=END + timedelta(hours=1), session_factory=async_session)
+    both = FakeVendor([[_line(1, "PICKED_SHORT", 10, 8, site="V-B", warehouse="BRX")]])
+    _two_warehouses(monkeypatch, both)
+    await source_adapters.run(vendor_api.PICK_LINES, CC, "B", (("701", "BRX"), ("701", "BRY")),
+                              START, END, now=END + timedelta(hours=1),
+                              session_factory=async_session)
+    assert one.asked[0][1]["pairs"] == "701:BRX"
+    assert both.asked[0][1]["pairs"] == "701:BRX,701:BRY"
+    # a record of a pair the scope does not hold refuses the read
+    wider = FakeVendor([[_line(1, "PICKED_SHORT", 10, 8, site="V-B", warehouse="BRY")]])
+    _two_warehouses(monkeypatch, wider)
+    with pytest.raises(AdapterUnavailable) as down:
+        await source_adapters.run(vendor_api.PICK_LINES, CC, "B", (("701", "BRX"),), START, END,
+                                  now=END + timedelta(hours=1), session_factory=async_session)
+    assert down.value.reason == "contract_broken"
+
+
+@pytest.mark.parametrize("places", [
+    (("701", "BRI"), ("701", "BRI")),          # the same pair twice
+    ((None, "BRI"), ("701", "BRI")),           # every company and one of them
+])
+async def test_n3_overlapping_scope_entries_count_each_row_once(places):
+    query = database.ApprovedQuery(name="test:values", version="q1", sql=VALUES,
+                                   to_facts=database.pick_lines_to_fill_rate)
+    result = await _gate(database.spec_of(query, outputs=("fill_rate",)), places=places)
+    expected = 2 if places[0][0] == "701" else 3
+    assert result.record["pick_lines"] == expected
+
+
+async def test_n3_a_refusal_raised_by_the_transport_keeps_none_of_its_words(monkeypatch):
+    class Chatty:
+        async def get(self, endpoint, params, *, max_bytes):
+            raise AdapterUnavailable("refused", "internal host 10.0.0.9 said token=abc123")
+
+    _connect(monkeypatch, Chatty())
+    with pytest.raises(AdapterUnavailable) as down:
+        await _vendor()
+    assert down.value.reason == "upstream_failed"
+    assert "abc123" not in str(down.value) and "10.0.0.9" not in str(down.value)
+
+
+@pytest.mark.parametrize("huge", ["1e30", "123456789012345678", "0.0000001"])
+async def test_n3_quantities_outside_the_supported_range_are_refused(monkeypatch, huge):
+    _connect(monkeypatch, FakeVendor([[_line(1, "AWAITING", None, huge)]]))
+    with pytest.raises(AdapterUnavailable) as down:
+        await _vendor()
+    assert down.value.reason == "contract_broken"

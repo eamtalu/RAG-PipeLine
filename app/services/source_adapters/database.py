@@ -65,14 +65,16 @@ def bounded(sql: TextClause) -> TextClause:
     >>> "approved.customer_code = :customer_code" in sql, "scope.company IS NULL" in sql
     (True, True)
     """
+    # EXISTS tests membership without joining, so a pair listed twice, or a pair beside "every
+    # company" of the same warehouse, never counts a row twice (third review of step N)
     return text(
         f"SELECT approved.* FROM ({sql.text}) AS approved\n"
-        "JOIN unnest(CAST(:warehouses AS text[]), CAST(:companies AS text[])) "
-        "AS scope(warehouse, company)\n"
-        "ON approved.warehouse = scope.warehouse\n"
-        "AND (scope.company IS NULL OR approved.company = scope.company)\n"
         "WHERE approved.customer_code = :customer_code AND approved.at >= :start "
         "AND approved.at < :end\n"
+        "AND EXISTS (SELECT 1 FROM unnest(CAST(:warehouses AS text[]), "
+        "CAST(:companies AS text[])) AS scope(warehouse, company)\n"
+        "WHERE approved.warehouse = scope.warehouse\n"
+        "AND (scope.company IS NULL OR approved.company = scope.company))\n"
         "LIMIT :row_limit")
 
 

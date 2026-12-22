@@ -219,3 +219,10 @@ Every figure records what it rests on (C6): the metric version, the mapping vers
 - Any failure of the vendor's transport (an HTTP client error included) is `upstream_failed` naming only its kind; the metrics tool shows it as "its source cannot answer right now", with no host or credential.
 - The transport hands over at most `max_bytes` (5 MB by default) before anything is decoded; a larger body is partial.
 - A site may stand for a warehouse with another code (site B is warehouse BRI for company 911): the vendor connection lists the warehouses its account covers, and a scope pair of another warehouse is never read through it.
+
+## Third review of step N (Codex, 22 Dec 2026)
+
+- The vendor is asked for the scope's exact (company, warehouse) pairs (`pairs=701:BRX,701:BRY`, `*` for every company), and a record of any other pair refuses the read; a vendor that cannot filter by pair is read only when the scope is every company of every warehouse the account covers.
+- The database adapter tests scope membership with `EXISTS`, so a pair listed twice, or beside "every company" of the same warehouse, never counts a row twice.
+- A refusal raised by the vendor's transport keeps none of its words: it becomes `upstream_failed` naming only its kind.
+- Quantities are bounded (at most a trillion, in steps of a millionth), and any decimal arithmetic failure is `contract_broken`, never an error that escapes.

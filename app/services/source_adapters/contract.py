@@ -95,6 +95,8 @@ class FieldRule:
             return "not a quantity"
         if not quantity.is_finite():
             return "not a finite quantity"
+        if quantity > 10 ** 15:
+            return "a quantity outside the supported range"
         return None if quantity >= 0 else "a negative quantity"
 
 

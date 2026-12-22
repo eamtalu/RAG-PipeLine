@@ -15,6 +15,11 @@ from app.services.source_adapters.contract import AdapterUnavailable, FactContra
 
 #: how far a rate may differ from the one its supporting facts give (float rounding only)
 TOLERANCE = 1e-9
+#: the largest quantity a source may report, and its finest step (third review of step N): a
+#: warehouse line is never a trillion units or a millionth of one, and bounded quantities keep
+#: every sum inside decimal arithmetic's range
+MAX_QUANTITY = Decimal(10) ** 12
+QUANTUM = Decimal("0.000001")
 
 
 def _record_agrees(record: dict) -> str | None:
@@ -99,4 +104,6 @@ def _quantity(value) -> Decimal:
         raise AdapterUnavailable("contract_broken", "a quantity is not a number") from None
     if not quantity.is_finite() or quantity < 0:
         raise AdapterUnavailable("contract_broken", "a quantity is negative or not finite")
+    if quantity > MAX_QUANTITY or quantity != quantity.quantize(QUANTUM):
+        raise AdapterUnavailable("contract_broken", "a quantity is outside the supported range")
     return quantity

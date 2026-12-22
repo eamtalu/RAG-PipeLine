@@ -46,7 +46,7 @@ LIMITS = SourceLimits(timeout_seconds=20, max_pages=20, max_rows=20_000,
                       max_staleness=timedelta(hours=6))
 #: the vendor's statuses this mapping knows; any other refuses the read
 STATUSES = frozenset({"PICKED_FULL", "PICKED_SHORT", "PICKED_OVER", "AWAITING"})
-FIELDS = ("line_id", "status", "ordered_qty", "picked_qty", "site", "company",
+FIELDS = ("line_id", "status", "ordered_qty", "picked_qty", "site", "company", "warehouse",
           "completed_at")
 
 
@@ -68,9 +68,9 @@ class VendorConnection:
     #: the warehouse codes the account's data covers, from the trusted site mapping; a scope
     #: pair of another warehouse is never read through it (second review of step N)
     warehouses: frozenset[str] = frozenset()
-    #: whether the vendor filters by company; one that cannot is never read for a scope that
-    #: holds only some companies of a warehouse (first review of step N)
-    filters_by_company: bool = False
+    #: whether the vendor filters by exact (company, warehouse) pairs; one that cannot is read
+    #: only for a scope of every company of every warehouse the account covers (third review)
+    filters_by_pair: bool = False
 
 
 def connection_for(customer_code: str, site_id: str) -> VendorConnection | None:
@@ -93,13 +93,14 @@ async def _fetch(request: SourceRequest) -> SourceFacts:
     # Step 2: Bind the whole scope into the read before anything is fetched: the site, and the
     # companies when the scope holds only some of the warehouse's, because the vendor's data of
     # another company under the same warehouse must never be counted.
-    companies = _companies(request, connection)
-    if companies and not connection.filters_by_company:
+    pairs = _pairs(request, connection)
+    is_whole_account = pairs == {(None, warehouse) for warehouse in connection.warehouses}
+    if not is_whole_account and not connection.filters_by_pair:
         raise AdapterUnavailable("scope_unenforceable",
-                                 "the vendor cannot limit the read to the scope's companies")
+                                 "the vendor cannot limit the read to the scope's pairs")
     scope = {"account": connection.account, "site": connection.vendor_site,
              "from": request.start.isoformat(), "to": request.end.isoformat(),
-             **({"companies": ",".join(sorted(companies))} if companies else {})}
+             **({} if is_whole_account else {"pairs": _pair_text(pairs)})}
     # Step 3: Follow the pages to the end within the limits, all from one snapshot, otherwise a
     # cut read would be a smaller number and pages of two snapshots one wrong number.
     lines: dict[str, fill_rate.PickLineFact] = {}
@@ -115,7 +116,7 @@ async def _fetch(request: SourceRequest) -> SourceFacts:
         if records > LIMITS.max_rows:
             raise AdapterUnavailable("partial", f"more than {LIMITS.max_rows} records")
         for item in items:
-            line_id, fact = _normalise(item, connection.vendor_site, companies, request, as_of)
+            line_id, fact = _normalise(item, connection.vendor_site, pairs, request, as_of)
             _keep_once(lines, line_id, fact)
         if cursor is None:
             break
@@ -136,9 +137,8 @@ async def _get(connection: VendorConnection, params: Mapping[str, str]) -> bytes
     refusal naming only its kind, because its message could carry a host or a credential."""
     try:
         body = await connection.client.get(ENDPOINT, params, max_bytes=LIMITS.max_bytes)
-    except AdapterUnavailable:
-        raise
     except Exception as failed:  # noqa: BLE001 - the transport boundary: every failure refuses
+        # even a refusal the transport raised itself keeps none of its words (third review)
         raise AdapterUnavailable("upstream_failed", type(failed).__name__) from None
     if not isinstance(body, (bytes, bytearray)):
         raise AdapterUnavailable("contract_broken", "the transport did not return a body")
@@ -164,23 +164,39 @@ def _page(body: bytes) -> tuple[datetime, date, list, str | None]:
     return as_of, history_from, items, cursor
 
 
-def _companies(request: SourceRequest, connection: VendorConnection) -> frozenset[str]:
-    """The companies the scope limits the site to; empty when it reads every company. The scope's
-    warehouses must be ones the account covers, by the trusted site mapping, not by name.
+def _pairs(request: SourceRequest,
+           connection: VendorConnection) -> frozenset[tuple[str | None, str]]:
+    """The exact (company, warehouse) pairs the scope reads; a warehouse read for every company
+    replaces its company entries. The warehouses must be ones the account covers, by the
+    trusted site mapping, not by name.
 
-    (((701, BRI),), account of BRI) -> {701} ; (((None, BRI), (701, BRI))) -> {} ; (((701,
-    LON),), account of BRI) -> scope_unenforceable
+    (((701, BRX),), account of BRX and BRY) -> {(701, BRX)} ; (((None, BRX), (701, BRX))) ->
+    {(None, BRX)} ; (((701, LON),)) -> scope_unenforceable
     """
     if not request.places or any(warehouse not in connection.warehouses
                                  for _, warehouse in request.places):
         raise AdapterUnavailable("scope_unenforceable",
                                  "the scope's warehouses are not the account's")
-    if any(company is None for company, _ in request.places):
-        return frozenset()
-    return frozenset(str(company) for company, _ in request.places)
+    every_company = {warehouse for company, warehouse in request.places if company is None}
+    return frozenset((None if warehouse in every_company else str(company), warehouse)
+                     for company, warehouse in request.places)
 
 
-def _normalise(item, vendor_site: str, companies: frozenset[str], request: SourceRequest,
+def _pair_text(pairs) -> str:
+    """The pairs as the vendor's filter, "*" for every company.
+
+    >>> _pair_text({("701", "BRY"), ("701", "BRX"), (None, "LON")})
+    '*:LON,701:BRX,701:BRY'
+    """
+    return ",".join(sorted(f"{company or '*'}:{warehouse}" for company, warehouse in pairs))
+
+
+def _in_scope(pairs, company, warehouse) -> bool:
+    """Whether a record's company and warehouse are a pair of the scope."""
+    return (company, warehouse) in pairs or (None, warehouse) in pairs
+
+
+def _normalise(item, vendor_site: str, pairs: frozenset, request: SourceRequest,
                as_of: datetime) -> tuple[str, fill_rate.PickLineFact]:
     """One vendor record as a canonical pick line, or contract_broken.
 
@@ -198,8 +214,8 @@ def _normalise(item, vendor_site: str, companies: frozenset[str], request: Sourc
         raise AdapterUnavailable("contract_broken", "a record has an unknown status")
     if item["site"] != vendor_site:
         raise AdapterUnavailable("contract_broken", "a record of another site")
-    if companies and item["company"] not in companies:
-        raise AdapterUnavailable("contract_broken", "a record of a company outside the scope")
+    if not _in_scope(pairs, item["company"], item["warehouse"]):
+        raise AdapterUnavailable("contract_broken", "a record outside the scope's pairs")
     try:
         at = _instant(item["completed_at"])
     except (TypeError, ValueError):
