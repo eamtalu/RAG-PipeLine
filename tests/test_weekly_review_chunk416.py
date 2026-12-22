@@ -714,3 +714,33 @@ async def test_r10_an_unrelated_database_error_still_escapes(monkeypatch):
     monkeypatch.setattr(metric_tools, "run", run)
     with pytest.raises(DBAPIError):
         await ScopedMetricReader(BRIGHTON).read(WEEK, KEY)
+
+
+# ---- Codex's eleventh review of step J part 2, 22 Dec 2026 ----
+
+@pytest.mark.parametrize("lost", [
+    lambda: ConnectionRefusedError("connection refused"),
+    lambda: _driver_error("08006"),                      # the driver's wrapped disconnect
+])
+async def test_r11_a_lost_metadata_connection_retries_only_that_read(monkeypatch, lost):
+    from app.services.analytics_agent import metric_tools
+
+    calls = []
+
+    async def run(tool, scope, args):
+        metric = args["metric"]
+        calls.append(metric)
+        if metric == "short_lines" and calls.count("short_lines") == 1:
+            raise lost()
+        if metric == "fill_rate" and calls.count("fill_rate") > 1:
+            raise AssertionError("fill rate was read again")
+        return json.dumps(_figure(metric, value=0.9 if metric == "fill_rate" else 1))
+
+    monkeypatch.setattr(metric_tools, "run", run)
+    week = Week(customer_code=CC, site="BRI", start=str(DAY), end=str(DAY),
+                stock_metrics=("fill_rate", "short_lines"))
+    runner = WeeklyReviewRunner(reader_for=lambda _w: ScopedMetricReader(BRIGHTON),
+                                proposer=workers.NoRelations())
+    result = await Orchestrator(AGENTS, runner, InMemoryWorkflowStore(),
+                                may_resume=_allowed).start(WEEKLY_REVIEW, week, customer_code=CC)
+    assert calls == ["fill_rate", "short_lines", "short_lines"] and result.status == "done"

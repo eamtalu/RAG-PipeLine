@@ -100,3 +100,8 @@ Handhelds: not defined yet: handheld offline intervals are parked until their de
 ## Tenth review of step J part 2 (Codex, 22 Dec 2026)
 
 - A PostgreSQL statement timeout reaches the reader as the driver's generic error with SQLSTATE 57014; it is that metric's `timed_out` refusal too, so Stock retries only that read; any other database error (a unique violation, say) still escapes as the bug it is.
+
+## Eleventh review of step J part 2 (Codex, 22 Dec 2026)
+
+- One classifier at the reader's boundary decides which failures on the way to a figure are that metric's refusal (`database_failure_kind`): a timeout or SQLSTATE 57014 is `timed_out`; a refused or lost connection (a `ConnectionError`, SQLSTATE class 08, an invalidated connection, an operational error) is `upstream_failed`; anything else, and a cancellation, escapes.
+  Example: fill rate read (90%), short lines' lookup loses its connection: the retry reads short lines alone, both figures stand, and the run is `done`.

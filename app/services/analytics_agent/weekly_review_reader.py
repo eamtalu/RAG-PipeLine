@@ -20,32 +20,38 @@ from app.services.analytics_agent import metric_tools
 from app.services.scoped_data import DataScope
 
 
-#: the database failures that are a metric's refusal, never the whole step's error
-DATABASE_FAILURES = (TimeoutError, sqlalchemy_exc.TimeoutError, sqlalchemy_exc.OperationalError,
-                     sqlalchemy_exc.InterfaceError)
-
-
 #: PostgreSQL's "query canceled", the SQLSTATE of a statement timeout
 STATEMENT_TIMEOUT = "57014"
+#: the SQLSTATE class of a lost or refused connection
+CONNECTION_CLASS = "08"
+
+
+def database_failure_kind(failed: BaseException) -> str | None:
+    """How a failure on the way to a figure is that metric's refusal, or None when it is not
+    one (a bug, or a cancellation, which must escape) (ninth to eleventh reviews of step J).
+
+    (TimeoutError) -> "timed_out" ; (ConnectionRefusedError) -> "upstream_failed" ;
+    (KeyError) -> None
+    """
+    if isinstance(failed, (TimeoutError, sqlalchemy_exc.TimeoutError)):
+        return "timed_out"
+    if isinstance(failed, (ConnectionError, sqlalchemy_exc.InterfaceError)):
+        return "upstream_failed"
+    if isinstance(failed, sqlalchemy_exc.DBAPIError):
+        state = _sqlstate(failed) or ""
+        if state == STATEMENT_TIMEOUT:
+            return "timed_out"
+        if state.startswith(CONNECTION_CLASS) or failed.connection_invalidated:
+            return "upstream_failed"
+        if isinstance(failed, sqlalchemy_exc.OperationalError):
+            return "upstream_failed"
+    return None
 
 
 def _sqlstate(failed: Exception) -> str | None:
     """The SQLSTATE the driver gave, if any. (a wrapped statement timeout) -> "57014" """
     orig = getattr(failed, "orig", None)
     return getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
-
-
-def _refusal_of(failed: Exception) -> dict:
-    """A database failure as the metric's refusal, with its stable reason and no message.
-
-    (a pool or statement timeout) -> timed_out ; (a lost connection) -> upstream_failed
-    """
-    is_timeout = isinstance(failed, (TimeoutError, sqlalchemy_exc.TimeoutError)) or (
-        "timeout" in type(getattr(failed, "orig", None)).__name__.lower()
-        or "cancel" in type(getattr(failed, "orig", None)).__name__.lower())
-    kind = "timed_out" if is_timeout else "upstream_failed"
-    return {"error": "metric not available: source_unavailable",
-            "unsupported": "source_unavailable", "detail": f"{kind}: {type(failed).__name__}"}
 
 
 class ScopedMetricReader:
@@ -75,14 +81,13 @@ class ScopedMetricReader:
         # a cancellation or an unexpected error still escapes (ninth review of step J part 2).
         try:
             result = await metric_tools.run(metric_tools.GET_METRIC, self._scope, args)
-        except DATABASE_FAILURES as failed:
-            return _refusal_of(failed)
-        except sqlalchemy_exc.DBAPIError as failed:
-            # a statement timeout reaches us as the driver's generic error with SQLSTATE 57014
-            # (tenth review); any other database error is a bug and escapes
-            if _sqlstate(failed) != STATEMENT_TIMEOUT:
+        except Exception as failed:  # noqa: BLE001 - classified below; others re-raised
+            kind = database_failure_kind(failed)
+            if kind is None:
                 raise
-            return _refusal_of(TimeoutError("statement timeout"))
+            return {"error": "metric not available: source_unavailable",
+                    "unsupported": "source_unavailable",
+                    "detail": f"{kind}: {type(failed).__name__}"}
         return json.loads(checked_governed_result(RESOLVED, metric_tools.GET_METRIC, result))
 
     def _mismatch(self, week: Week) -> str | None:
