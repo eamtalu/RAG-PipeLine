@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Sequence, Mapping
 
+from app.agent.intent.bare_follow_up import is_bare_follow_up
 from app.agent.intent.classifier import SubjectOption
 from app.agent.intent.topic_switch import is_new_topic
 from app.agent.intent.scores import STANDALONE, WORK_KINDS, ClassifierScores
@@ -18,6 +19,9 @@ from app.agent.intent.scores import STANDALONE, WORK_KINDS, ClassifierScores
 IN_SCOPE, META, OUT_OF_SCOPE = "in_scope", "meta", "out_of_scope"
 UNKNOWN = "unknown"
 AMBIGUOUS = "ambiguous"
+#: why code overruled the model's subject: a new thing was named (chunk 403), or a bare
+#: follow-up was carried to a subject older than the latest one (chunk 406)
+TOPIC_SWITCH, OLDER_SUBJECT = "topic_switch", "older_subject"
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +57,8 @@ class IntentResult:
     is_unsupported_candidate: bool = False
     work_override: str | None = None
     thresholds_version: str = "untuned"
+    #: "" when the subject is the model's; else the rule that changed it
+    focus_rule: str = ""
 
     @property
     def needs_clarification(self) -> bool:
@@ -70,7 +76,8 @@ def decide(
     (two subjects at 0.48 and 0.44) -> focus "ambiguous", both offered ;
     (work_override "action") -> work "action" whatever the model scored ;
     (a carried subject, the question does not point back and names a thing the subject does not
-    hold: `question` and `subjects` given) -> focus "standalone"
+    hold: `question` and `subjects` given) -> focus "standalone" ;
+    ("and the day before?" carried to s1 while s2 is the latest subject) -> "ambiguous", s1 and s2
     """
     capabilities = frozenset(
         name for name, score in scores.capabilities.items()
@@ -88,9 +95,16 @@ def decide(
     # Step 2: A question that does not point back and names something new in its own words is a
     # new topic, whatever the model scored for an earlier subject (chunk 403).
     summaries = {subject.id: subject.summary for subject in subjects}
+    focus_rule = ""
     if (focus in summaries and scores.has_reference < thresholds.has_reference
             and is_new_topic(question, summaries[focus])):
-        focus, clarify_options = STANDALONE, ()
+        focus, clarify_options, focus_rule = STANDALONE, (), TOPIC_SWITCH
+    # Step 3: A follow-up that only says when ("and the day before?") and was carried to a subject
+    # older than the latest one is asked about, because the person more likely meant what they
+    # asked last and the model's confidence alone was shown to be wrong on dev (chunk 406).
+    elif _is_older_subject_carried(focus, scores, thresholds, question, subjects):
+        focus, focus_rule = AMBIGUOUS, OLDER_SUBJECT
+        clarify_options = tuple(sorted(summaries, key=lambda sid: -scores.focus.get(sid, 0.0)))
     return IntentResult(
         scope=_scope(scores, thresholds),
         work=work_override or _work(scores, thresholds),
@@ -100,7 +114,25 @@ def decide(
         is_unsupported_candidate=is_unsupported_candidate,
         work_override=work_override,
         thresholds_version=thresholds.version,
+        focus_rule=focus_rule,
     )
+
+
+def _is_older_subject_carried(
+    focus: str, scores: ClassifierScores, thresholds: Thresholds, question: str,
+    subjects: Sequence[SubjectOption],
+) -> bool:
+    """Whether a bare follow-up that points back is being carried to a subject that is not the
+    latest. Without a marked latest subject (an old caller) the rule stays out.
+
+    ("and the day before?", focus s1, latest s2) -> True ; (focus s2, latest s2) -> False ;
+    ("back to the short releases", focus s1, latest s2) -> False
+    """
+    latest = {subject.id for subject in subjects if subject.is_latest}
+    carried = {subject.id for subject in subjects}
+    return (focus in carried and bool(latest) and focus not in latest
+            and scores.has_reference >= thresholds.has_reference
+            and is_bare_follow_up(question))
 
 
 def _scope(scores: ClassifierScores, thresholds: Thresholds) -> str:

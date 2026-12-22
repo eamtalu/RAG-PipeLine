@@ -8,15 +8,14 @@ their own words, then the most recent.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import datetime
 from typing import Callable, Sequence
 
-from app.agent.context.subjects import ENTITY_ARGS, LABELS, STRONG, TOOL_ARGS, FocusSubject, confirmed
+from app.agent.context.subject_labels import card_labels, label_of
+from app.agent.context.subjects import STRONG, TOOL_ARGS, FocusSubject, confirmed
 from app.agent.intent.classifier import SubjectOption
 
 MAX_SUBJECTS = 4
-#: the frame arguments that still say what a subject is about, when no thing is named
-RECOGNISABLE_FRAME = ("where", "metric", "measure", "group_by")
 ALL_SITES = "all"
 
 
@@ -31,22 +30,21 @@ class Shortlist:
         return next((s for s in self.subjects if s.id == subject_id), None)
 
     def is_recognisable(self, subject_id: str) -> bool:
-        """Whether a person could tell what choosing this subject means (chunk 404).
+        """Whether a person could tell what choosing this subject means (chunks 404, 406).
 
-        (route BRI14 on a day) -> True ; (a filter such as shortfall<0) -> True ;
-        (only a day) -> False: its label would be "An earlier question on 21 Dec"
+        (route BRI14 on a day) -> True ; (short releases) -> True ; (only a day, or a filter
+        no words describe) -> False
         """
         subject = self.subject(subject_id)
-        return subject is not None and any(
-            key in subject.fields for key in (*ENTITY_ARGS, *RECOGNISABLE_FRAME))
+        return subject is not None and bool(label_of(subject))
 
-    def label(self, subject_id: str, now: datetime) -> str:
-        """What a person is shown for one offered subject (`label_of`); "" when not offered.
+    def labels(self, subject_ids: Sequence[str], now: datetime) -> dict[str, str]:
+        """The card's labels for these subjects, in this order, recognisable ones only.
 
-        ("s1" = route 14 on 17 Dec at BRI) -> "Route 14 on 17 Dec, BRI, 5 min ago"
+        (["s1", "s2"], route 14 and short items) -> {"s1": "Route 14 - 17 Dec", "s2": "Short items"}
         """
-        subject = self.subject(subject_id)
-        return "" if subject is None else label_of(subject, now)
+        chosen = [s for s in (self.subject(sid) for sid in subject_ids) if s is not None]
+        return card_labels(chosen, now)
 
 
 def shortlist(
@@ -71,10 +69,13 @@ def shortlist(
         visible,
         key=lambda s: (not _is_named(s, question), s.provenance not in STRONG, -s.asked_at.timestamp()),
     )[:limit]
-    return Shortlist(
-        options=tuple(SubjectOption(id=s.id, summary=summary_of(s, now)) for s in ranked),
-        subjects=tuple(ranked),
-    )
+    # Step 2: Mark the subject of the most recent turn, so that the decision can ask before a
+    # bare follow-up is carried to an older one (chunk 406). It is never shown to the model.
+    newest = max((s.asked_at for s in ranked), default=None)
+    options = tuple(
+        SubjectOption(id=s.id, summary=summary_of(s, now), is_latest=s.asked_at == newest)
+        for s in ranked)
+    return Shortlist(options=options, subjects=tuple(ranked))
 
 
 def _is_named(subject: FocusSubject, question: str) -> bool:
@@ -96,64 +97,6 @@ def summary_of(subject: FocusSubject, now: datetime) -> str:
         if fields:
             parts.append(f"{title}: " + " ".join(f"{k}={v}" for k, v in fields.items()))
     return " | ".join([*parts, _age(subject.asked_at, now)])
-
-
-def label_of(subject: FocusSubject, now: datetime) -> str:
-    """One line a person can choose on a card: the things named, the days, the site, how old.
-    `summary_of` is the same subject as fields, for the classifier.
-
-    (route=14, day=2026-12-17, at BRI, 12 minutes old) -> "Route 14 on 17 Dec, BRI, 12 min ago" ;
-    (where=shortfall<0, group_by=item_number, day=2026-09-18) -> "Shortfall<0 by item number
-    on 18 Sep, BRI, 12 min ago" ; (no field at all, every site) -> "An earlier question, all
-    sites, 12 min ago"
-    """
-    fields = subject.fields
-    # Step 1: Lead with the things the question was about, because a person recognises
-    # "route 14" sooner than the way its figures were cut.
-    things = [f"{(LABELS[key] or (key,))[0]} {fields[key]}" for key in ENTITY_ARGS if key in fields]
-    if not things:
-        measure = fields.get("where") or fields.get("metric") or fields.get("measure")
-        cut = fields.get("group_by")
-        things = [" by ".join(part.replace("_", " ") if part is cut else part
-                              for part in (measure, cut) if part)]
-    what = ", ".join(thing for thing in things if thing) or "an earlier question"
-    # Step 2: Say when the figures were for, so that two subjects about the same thing on
-    # different days can be told apart.
-    when = _when(fields)
-    site = subject.site_id if subject.site_id not in (None, ALL_SITES) else "all sites"
-    line = ", ".join([f"{what}{when}", site, _age(subject.asked_at, now)])
-    return line[0].upper() + line[1:]
-
-
-def _when(fields: dict[str, str]) -> str:
-    """The days a subject covered, as words to follow what it was about.
-
-    ({"day": "2026-12-17"}) -> " on 17 Dec" ; ({"start": "2026-12-01", "end": "2026-12-07"}) ->
-    " from 1 Dec to 7 Dec" ; ({"days": "10"}) -> " over 10 days" ; ({}) -> ""
-    """
-    day = fields.get("day") or fields.get("date")
-    if day:
-        return f" on {_day(day)}"
-    if fields.get("start") and fields.get("end"):
-        return f" from {_day(fields['start'])} to {_day(fields['end'])}"
-    if fields.get("days"):
-        return f" over {fields['days']} days"
-    return ""
-
-
-def _day(value: str) -> str:
-    """A stored day as a person writes it; anything that is not a date stays as it is.
-
-    >>> _day("2026-12-17")
-    '17 Dec'
-    >>> _day("yesterday")
-    'yesterday'
-    """
-    try:
-        parsed = date.fromisoformat(value[:10])
-    except ValueError:
-        return value
-    return f"{parsed.day} {parsed.strftime('%b')}"
 
 
 def _age(then: datetime, now: datetime) -> str:

@@ -66,6 +66,8 @@ class SubjectOption:
 
     id: str
     summary: str
+    #: whether this is the subject of the most recent turn; never shown to the model (chunk 406)
+    is_latest: bool = False
 
 
 class QuestionClassifier:

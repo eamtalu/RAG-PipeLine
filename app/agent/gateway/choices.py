@@ -64,8 +64,9 @@ async def open_choice(
     (two subjects on offer, a conversation, a store) -> a choice block with two buttons ;
     (no conversation, no store, nothing to offer, or the store fails) -> None
     """
-    offered = [o for o in listed.options
-               if o.id in intent.clarify_options and listed.is_recognisable(o.id)]
+    # the same labels, in the same order, as the question's own lines (chunk 406)
+    labels = listed.labels(intent.clarify_options, context.started_at)
+    offered = list(labels)
     if store is None or not request.conversation_id or not offered:
         return None
     choice_id = uuid.uuid4().hex
@@ -73,7 +74,7 @@ async def open_choice(
         "choice_id": choice_id, "tenant": context.tenant,
         "conversation_id": request.conversation_id, "partition": request.memory_partition,
         "user_id": context.principal.object_id, "site_id": request.site_id,
-        "question": question, "subject_ids": [*(option.id for option in offered), STANDALONE],
+        "question": question, "subject_ids": [*offered, STANDALONE],
         "decision": decision_of(intent, command_tool=request.command_tool),
         "created_at": context.started_at, "expires_at": context.started_at + OPEN_FOR,
     }
@@ -87,11 +88,11 @@ async def open_choice(
     return {
         "type": "choice", "question": replies.WHICH_ONE, "allow_typed": True,
         "options": [
-            {"id": option.id, "label": listed.label(option.id, context.started_at)[:MAX_LABEL], "detail": "",
+            {"id": subject_id, "label": label[:MAX_LABEL], "detail": "",
              "suggested": False,
              "command": {"kind": RESUME_COMMAND,
-                         "payload": {"choice_id": choice_id, "subject_id": option.id}}}
-            for option in offered
+                         "payload": {"choice_id": choice_id, "subject_id": subject_id}}}
+            for subject_id, label in labels.items()
         ] + [
             # the way out of a card: the question is about something new (chunk 404)
             {"id": STANDALONE, "label": replies.NEW_QUESTION, "detail": "", "suggested": False,

@@ -140,7 +140,8 @@ def _event_lines(event: Mapping[str, Any]) -> list[str]:
         return plain
     if kind == "intent":
         return [f"classifier: {d.get('scope')}, work {d.get('work')}, "
-                f"tools {', '.join(d.get('capabilities') or []) or 'none'}, focus {d.get('focus')} "
+                f"tools {', '.join(d.get('capabilities') or []) or 'none'}, focus {d.get('focus')}"
+                f"{' by rule ' + d['focus_rule'] if d.get('focus_rule') else ''} "
                 f"({d.get('classifier_model')}, thresholds {d.get('thresholds_version')}, "
                 f"instructions {d.get('instructions_version')})"]
     if kind == "context":
