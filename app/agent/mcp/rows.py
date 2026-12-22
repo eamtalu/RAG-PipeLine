@@ -49,6 +49,12 @@ class McpRows(Protocol):
     async def due(self, customer_code: str, *, now: datetime,
                   stale_before: datetime) -> list[str]: ...
 
+    async def replace_pending(self, approval: Mapping, *, was_payload_hash: str) -> bool: ...
+
+    async def postpone(self, customer_code: str, approval_id: str, *, now: datetime,
+                       stale_before: datetime, retry_at: datetime,
+                       max_failures: int) -> bool: ...
+
     async def refuse(self, customer_code: str, approval_id: str, *, status: str,
                      outcome: Mapping, now: datetime) -> bool: ...
 
@@ -120,6 +126,16 @@ class RowApprovalStore:
     async def due(self, tenant: str, *, now: datetime, stale_before: datetime) -> list[str]:
         return await self._rows.due(tenant, now=now, stale_before=stale_before)
 
+    async def replace_pending(self, approval: Approval, *, was_payload_hash: str) -> bool:
+        return await self._rows.replace_pending(approval_row(approval),
+                                                was_payload_hash=was_payload_hash)
+
+    async def postpone(self, tenant: str, approval_id: str, *, now: datetime,
+                       stale_before: datetime, retry_at: datetime, max_failures: int) -> bool:
+        return await self._rows.postpone(tenant, approval_id, now=now,
+                                         stale_before=stale_before, retry_at=retry_at,
+                                         max_failures=max_failures)
+
     async def refuse(self, tenant: str, approval_id: str, *, status: str,
                      outcome: Mapping[str, Any], now: datetime) -> bool:
         return await self._rows.refuse(tenant, approval_id, status=status, outcome=outcome,
@@ -132,7 +148,9 @@ def pin_row(pin: PinnedTool) -> dict:
             "input_schema": dict(pin.input_schema), "effect": pin.effect,
             "idempotency_argument": pin.idempotency_argument,
             "is_deduplicating": pin.is_deduplicating, "lookup_tool": pin.lookup_tool,
-            "site_argument": pin.site_argument, "version": pin.version}
+            "site_argument": pin.site_argument, "company_argument": pin.company_argument,
+            "result_site_field": pin.result_site_field,
+            "result_company_field": pin.result_company_field, "version": pin.version}
 
 
 def approval_row(approval: Approval) -> dict:
@@ -142,14 +160,13 @@ def approval_row(approval: Approval) -> dict:
     row["arguments"] = dict(approval.arguments)
     row["outcome"] = None if approval.outcome is None else dict(approval.outcome)
     row["recovery_policy"] = dict(approval.recovery_policy)
-    row["scope_sites"] = list(approval.scope_sites)
+    row["run_scope"] = dict(approval.run_scope)
     return row
 
 
 def _approval(row: Mapping) -> Approval:
     values = dict(row)
     values["tenant"] = values.pop("customer_code")
-    values["scope_sites"] = tuple(values["scope_sites"])
     return Approval(**values)
 
 
@@ -162,7 +179,10 @@ def _server(row: Mapping) -> ServerApproval:
                          idempotency_argument=pin_row_["idempotency_argument"],
                          is_deduplicating=bool(pin_row_["is_deduplicating"]),
                          lookup_tool=pin_row_["lookup_tool"],
-                         site_argument=pin_row_["site_argument"])
+                         site_argument=pin_row_["site_argument"],
+                         company_argument=pin_row_["company_argument"],
+                         result_site_field=pin_row_["result_site_field"],
+                         result_company_field=pin_row_["result_company_field"])
         if tool_version(pin.name, pin.description, pin.input_schema) != pin_row_["version"]:
             logger.warning("mcp.pin_mismatch tenant=%s server=%s tool=%s",
                            row["customer_code"], row["server"], pin.name)

@@ -9,6 +9,7 @@ The test can steer it the way a real destination misbehaves:
     has_key               create_task takes an idempotency key and keeps one task per key,
                           like a real API that de-duplicates, and find_task tells whether a
                           task with a key exists; without it, create_task takes a title only
+    site_records          what list_site_tasks returns, whatever site was asked
     a title "boom"        create_task writes the task, then fails while building its reply
     answer_after_seconds  create_task writes, then waits this long before answering, so the
                           client times out with the task already written
@@ -34,6 +35,8 @@ class TaskServerState:
     #: how many times list_tasks ran
     reads: int = 0
     reply_text: str = "T-1 check H-07 (open)"
+    #: what list_site_tasks answers, whatever site was asked, like a vendor that over-returns
+    site_records: list = field(default_factory=lambda: [{"task": "T-1", "site": "BRI"}])
     answer_after_seconds: float = 0.0
 
 
@@ -70,7 +73,12 @@ def build_task_server(state: TaskServerState, *, has_key: bool) -> MCPServer:
         state.reads += 1
         return {"exists": idempotency_key in keys}
 
+    def list_site_tasks(site_id: str) -> list[dict]:
+        state.reads += 1
+        return state.site_records
+
     server.add_tool(list_tasks, description="List the open tasks of the warehouse team.")
+    server.add_tool(list_site_tasks, description="List the open tasks of one site.")
     server.add_tool(create_task_with_key if has_key else create_task, name="create_task",
                     description="Open a task for the warehouse team.")
     if has_key:

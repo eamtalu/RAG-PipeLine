@@ -27,7 +27,8 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKeyConstraint, Index, String, UniqueConstraint
+from sqlalchemy import (
+    Boolean, DateTime, ForeignKeyConstraint, Index, Integer, String, UniqueConstraint)
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -86,6 +87,12 @@ class McpPinnedTool(Base):
     # the argument that names the site a call is about; NULL = the tool is not about one site,
     # so only a person who sees every site may use it
     site_argument: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # the argument that names the company a call is about; a run of one company may use only
+    # a tool that names it
+    company_argument: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # for a read about one site or company: the field of each returned record holding it
+    result_site_field: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    result_company_field: Mapped[str | None] = mapped_column(String(64), nullable=True)
     # sha256 of name, description and input schema, checked against the row on every read
     version: Mapped[str] = mapped_column(String(64), nullable=False)
     approved_by: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -116,9 +123,9 @@ class McpActionApproval(Base):
     # the pin's policy when proposed, as plain values: key argument, de-duplication, lookup
     # tool and its version, site argument
     recovery_policy: Mapped[dict] = mapped_column(JSONB, nullable=False)
-    # the sites the proposing run was limited to, ["all"] for every site; approval and
-    # recovery never go beyond them
-    scope_sites: Mapped[list] = mapped_column(JSONB, nullable=False)
+    # what the proposing run was limited to, {"sites": [...], "company": ...}; approval and
+    # recovery never go beyond it
+    run_scope: Mapped[dict] = mapped_column(JSONB, nullable=False)
     arguments: Mapped[dict] = mapped_column(JSONB, nullable=False)
     payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     # the one person who may approve, by Entra object id
@@ -143,3 +150,5 @@ class McpActionApproval(Base):
     # settle it, so it never fills the sweep's batch
     next_check_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True),
                                                            nullable=True)
+    # how often a sweep failed to look at it; after five it is left for a person
+    check_failures: Mapped[int] = mapped_column(Integer, nullable=False, default=0)

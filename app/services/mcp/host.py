@@ -7,8 +7,9 @@ a card was sent is refused at the press (plan test 11), and a read is checked at
 The site a call is about comes only from the argument the person who pinned the tool named
 (`site_argument`), never guessed from argument names. A tool pinned without one is not about
 one site, so only a person who sees every site may use it. The site must also be inside the
-run's own scope (`run_sites`): a Brighton-only workflow of a person who also sees London never
-reaches London.
+run's own scope (`run_scope`): a Brighton-only workflow of a person who also sees London never
+reaches London. A run limited to one company may use only a tool that names its company in a
+declared argument, and only for that company.
 
 Example: Sam is a supervisor of Brighton with run_actions.
     a task tool pinned with site_argument "site_id", a task for BRI -> allowed
@@ -56,32 +57,40 @@ def _site(pin: Any, arguments: Mapping[str, Any]) -> str:
     return access.ALL_SITES
 
 
-def run_sites(data_scope: Any) -> tuple[str, ...]:
-    """The sites a run is limited to, from its trusted data scope, as plain values.
+def run_scope(data_scope: Any) -> dict[str, Any]:
+    """What a run is limited to, from its trusted data scope, as plain values.
 
-    (scope of every site) -> ("all",) ; (scope cut to Brighton) -> ("BRI",) ;
-    (no scope, or a closed one) -> (), so nothing is reached
+    (scope of every site) -> {"sites": ["all"], "company": None} ; (scope cut to Brighton,
+    company 701) -> {"sites": ["BRI"], "company": "701"} ; (no scope, or a closed one) ->
+    {"sites": [], ...}, so nothing is reached
     """
     if data_scope is None or getattr(data_scope, "closed_reason", ""):
-        return ()
+        return {"sites": [], "company": None}
     if data_scope.all_sites and not data_scope.selected_site:
-        return (access.ALL_SITES,)
-    if data_scope.selected_site:
-        return (data_scope.selected_site,)
-    return tuple(data_scope.site_ids)
+        sites = [access.ALL_SITES]
+    elif data_scope.selected_site:
+        sites = [data_scope.selected_site]
+    else:
+        sites = list(data_scope.site_ids)
+    return {"sites": sites, "company": data_scope.company}
 
 
 def _is_allowed(record: Any, capability: str, pin: Any, arguments: Mapping[str, Any],
-                scope_sites: tuple[str, ...]) -> bool:
-    """Whether the record allows the capability at the call's site, within the run's sites.
+                scope: Mapping[str, Any]) -> bool:
+    """Whether the record allows the capability at the call's site, within the run's scope.
 
-    (a Brighton supervisor, a task for BRI, run limited to ("BRI",)) -> True ; (the same task,
-    run limited to ("LON",)) -> False ; (a tool with no site argument, run limited to BRI) ->
-    False, it would reach every site
+    (a Brighton supervisor, a task for BRI, run limited to BRI) -> True ; (the same task, run
+    limited to LON) -> False ; (a tool with no site argument, run limited to BRI) -> False, it
+    would reach every site ; (run of company 701, a tool for company 702 or with no company
+    argument) -> False
     """
+    sites = list(scope.get("sites") or ())
     site = _site(pin, arguments)
-    if tuple(scope_sites) != (access.ALL_SITES,) and (site == access.ALL_SITES
-                                                    or site not in scope_sites):
+    if sites != [access.ALL_SITES] and (site == access.ALL_SITES or site not in sites):
+        return False
+    company = scope.get("company")
+    if company is not None and (not pin.company_argument or str(
+            arguments.get(pin.company_argument)) != str(company)):
         return False
     return access.decide(record, capability, site).is_allowed
 
@@ -99,13 +108,13 @@ def approver_access(session_factory: Callable[[], AsyncSession]
         async with session_factory() as db:
             record = await access.access_record_for(db, approval.tenant, approval.approver)
         return _is_allowed(record, APPROVE_WRITE_CAPABILITY, pin, approval.arguments,
-                           approval.scope_sites)
+                           approval.run_scope)
 
     return may_approve
 
 
 def reader_access(session_factory: Callable[[], AsyncSession]
-                  ) -> Callable[[str, str, Any, Mapping[str, Any], tuple[str, ...]],
+                  ) -> Callable[[str, str, Any, Mapping[str, Any], Mapping[str, Any]],
                                 Awaitable[bool]]:
     """The check before a read through an MCP tool: ask at the call's declared site.
 
@@ -113,10 +122,10 @@ def reader_access(session_factory: Callable[[], AsyncSession]
     """
 
     async def may_read(tenant: str, object_id: str, pin: Any, arguments: Mapping[str, Any],
-                       scope_sites: tuple[str, ...]) -> bool:
+                       scope: Mapping[str, Any]) -> bool:
         async with session_factory() as db:
             record = await access.access_record_for(db, tenant, object_id)
-        return _is_allowed(record, READ_CAPABILITY, pin, arguments, scope_sites)
+        return _is_allowed(record, READ_CAPABILITY, pin, arguments, scope)
 
     return may_read
 

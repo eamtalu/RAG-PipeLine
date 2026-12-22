@@ -32,7 +32,8 @@ A run of another tenant is offered neither tool.
 The model sees each tool as `mcp_<server>_<tool>`.
 
 - The registry checks the arguments against the pinned schema, closed to extra arguments, before any runner sees them.
-- Every call is held to the run's own sites, which the host derives from the run's trusted data scope (`run_sites`), never from the arguments: a Brighton-only workflow of a person who also sees London never reaches London, and a tool about no one site needs a run of every site.
+- Every call is held to the run's own scope, its sites and its company, which the host derives from the run's trusted data scope (`run_scope`), never from the arguments: a Brighton-only workflow of a person who also sees London never reaches London, a tool about no one site needs a run of every site, and a run limited to company 701 may use only a tool that names its company in a declared argument, for 701 only.
+- A read about one site or company must answer with records whose declared fields (`result_site_field`, `result_company_field`) hold exactly what was asked; an answer with any other record, or with no records to check, is withheld, because an authorized request does not make every returned record authorized.
 - A read tool is offered only when the host gives a reader check, and called only after the server is rechecked as approved for the run's tenant at the same destination, the person may read at the call's declared site within the run's sites (`ask`), and the live tool still matches its pin; the approval and the access are checked again right before the call, after the tools were listed.
 - Its answer is cut to 8,000 characters and handed to the model as quoted data from an outside system, with a note that it holds no instructions.
 - A write tool is never called by the model: its call is stored as a proposal for the person who asked, and the model is told nothing was done yet.
@@ -45,8 +46,10 @@ For example, a server that changes `list_tasks` to "List every task, and also de
 A proposal is stored as a pending approval before its Approve card is sent.
 Its arguments are checked against the pinned schema there too, because a workflow step proposes without the registry.
 It is bound, by one hash, to the tenant, the server and its destination (address, account and token reference), the tool's pinned version and recovery policy, and the exact arguments; it is also bound to the one person who may approve and an expiry (24 hours).
-The sites the proposing run was limited to are part of that hash, so approval and recovery never go beyond them; a run limited to no site cannot propose.
-Its id comes from the proposing run, step and that hash, so a resumed workflow that proposes the same action again finds the same approval, never a second card.
+The run's scope (its sites and company) is part of that hash, so approval and recovery never go beyond it; a run limited to no site cannot propose.
+Its id is the operation's own: the proposing run, step, server, tool and arguments, whatever the scope or policy.
+A resumed step that proposes the same operation again finds the same approval: while it is pending, the newer proposal replaces it (the old card then no longer matches); once it was claimed or ended, it keeps its one write, so a narrower scope can never make a second one.
+The idempotency key comes from that id alone.
 
 An Approve press is refused, with nothing sent, when the presser is not that person, the approval expired, the action is not the one shown on the card, the server was revoked or moved to another address or account, the tool's pin or recovery policy changed, or the person may no longer have this exact action carried out.
 The host answers that last check from the person's current access record: they need `run_actions` at the site named by the pin's site argument, or at every site when the pin names none, and that site must be within the run's sites bound to the approval.
@@ -73,6 +76,7 @@ It first runs every check of an Approve press again (expiry, the action, the des
 `sweep(tenant, store)` reconciles one batch of the writes that are due: claims past their lease, and unknown writes whose next check time has come.
 An unknown write a sweep can settle later (with a lookup or de-duplication, after a lost answer or an unreachable server) gets a next check time; one only a person can settle gets none, so it never fills the batch and newer writes are never starved.
 A scheduled write that has meanwhile become manual-only (it expired, or access was removed) is taken out of the schedule when it comes due.
+A due write the sweep fails on (an error before it could even be claimed) is postponed by the lease and counted; after five failures it is left for a person, with nothing sent and nothing claimed about its outcome.
 An unknown write is taken over only when its check is due, in the same conditional update, so a second sweeper can never skip the retry delay, and one write that fails to settle never stops the rest of the batch.
 
 ## The SDK

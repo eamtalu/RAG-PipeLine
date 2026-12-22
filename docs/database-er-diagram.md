@@ -2570,7 +2570,8 @@ A revoked server keeps its row so the approvals that name it keep their history,
 `effect` (read or write) is decided by the person who pins the tool, never by the server; the write's recovery policy (`idempotency_argument`, `is_deduplicating`, `lookup_tool`) says how an unclear write may be settled, and `site_argument` names the argument that says which site a call is about (none means only a person who sees every site may use the tool).
 A set of pins that is not consistent (a lookup that is not a pinned read) is refused before it is saved, and a pin a stored row set makes inconsistent is not used.
 Its foreign key is `(customer_code, server)`, so a pin can only belong to a server of its own tenant, and it goes with its server.
-`mcp_action_approvals` has one row per proposed write, stored before its Approve card is sent; `payload_hash` binds the destination, the tool version, the recovery policy, the sites the proposing run was limited to (`scope_sites`) and the exact arguments, and `approval_id` comes from the proposing run, step and that hash, so a resumed workflow finds the same row.
+`mcp_action_approvals` has one row per proposed write, stored before its Approve card is sent; `payload_hash` binds the destination, the tool version, the recovery policy, the proposing run's scope (`run_scope`, its sites and company) and the exact arguments; `approval_id` is the operation's own id (run, step, server, tool and arguments), so a resumed workflow finds the same row, and a pending row is replaced by a newer proposal of the same operation only while nobody pressed Approve.
+`check_failures` counts the sweeps that failed on a due row; after five it is left for a person.
 The executor claims a row in one conditional UPDATE that also stores the idempotency key (the intent), renews the unexpired claim right before the call, then records `done`, `failed` or `unknown`; a pending row can end `refused` or `expired` without any call.
 An `unknown` row a later sweep can settle has a `next_check_at`; one only a person can settle has none, so it never fills the sweep's batch.
 `server` is a soft reference, so an approval outlives a revoked server, and a tenant purge deletes all three tables' rows.
@@ -2606,6 +2607,9 @@ erDiagram
         bool is_deduplicating "the destination keeps one write per key"
         string lookup_tool "nullable; a pinned read that finds a write by key"
         string site_argument "nullable; the argument naming the call's site"
+        string company_argument "nullable; the argument naming the call's company"
+        string result_site_field "nullable; the record field holding a read's site"
+        string result_company_field "nullable; the record field holding a read's company"
         string version "sha256 of name, description and schema"
         string approved_by
         datetime approved_at
@@ -2620,7 +2624,8 @@ erDiagram
         string tool
         string tool_version
         json recovery_policy "key argument, de-duplication, lookup and its version, site argument"
-        json scope_sites "the sites the proposing run was limited to"
+        json run_scope "the sites and company the proposing run was limited to"
+        int check_failures "sweeps that failed on it; five leave it for a person"
         json arguments
         string payload_hash
         string approver "the one person who may approve"

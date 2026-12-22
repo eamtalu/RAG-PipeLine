@@ -31,7 +31,7 @@ from app.persistence.models.tenant_site import TenantSite
 from app.services.access.people import users
 from app.services.logspace_cleanup import purge_logspace
 from app.services.mcp.host import (
-    MCP_TOKEN_KIND, approver_access, reader_access, run_sites, server_token, token_owner)
+    MCP_TOKEN_KIND, approver_access, reader_access, run_scope, server_token, token_owner)
 from app.services.scoped_data import DataScope
 from app.services.mcp.rows import PostgresMcpRows
 from tests.agent_helpers import context_for, request_for
@@ -98,7 +98,7 @@ async def _proposed(rows: PostgresMcpRows, title: str = "check H-07") -> str:
     """Sam's run proposes a task through the registry; the approval id."""
     catalog = RowMcpCatalog(rows)
     extra = await mcp_namespaces(CC, catalog=catalog, connector=SdkMcpConnector(),
-                                 run_sites=run_sites,
+                                 run_scope=run_scope,
                                  may_read=reader_access(async_session),
                                  proposer=_executor(rows))
     registry = ToolRegistry().with_namespaces(extra)
@@ -143,7 +143,7 @@ def _action_of(approval):
         tool=approval.tool, tool_version=approval.tool_version,
         recovery_policy=approval.recovery_policy, arguments=approval.arguments,
         approver=approval.approver, proposed_by=approval.proposed_by, step=approval.step,
-        summary=approval.summary, scope_sites=approval.scope_sites)
+        summary=approval.summary, run_scope=approval.run_scope)
 
 
 async def test_an_approval_id_never_reaches_another_tenant(tenant, served):
@@ -174,10 +174,10 @@ async def test_a_pin_edited_by_hand_is_not_offered_and_a_revoked_server_offers_n
     assert await RowMcpCatalog(rows).approved_server(CC, "tasks") is None
 
 
-def _action(approver: str, *, sites=("all",), **arguments):
+def _action(approver: str, *, scope=None, **arguments):
     from types import SimpleNamespace
     return SimpleNamespace(tenant=CC, approver=approver, arguments=arguments,
-                           scope_sites=sites)
+                           run_scope=scope or {"sites": ["all"], "company": None})
 
 
 SITED = PinnedTool("create_task", "Open", {"type": "object", "properties": {
@@ -207,7 +207,7 @@ async def test_the_approver_check_uses_the_declared_site_and_the_current_record(
 async def test_the_reader_check_uses_the_declared_site(tenant):
     may_read = reader_access(async_session)
     sited_read = PinnedTool("list_tasks", "List", {}, "read", site_argument="site_id")
-    every = ("all",)
+    every = {"sites": ["all"], "company": None}
     assert await may_read(CC, "u-bri", sited_read, {"site_id": "BRI"}, every) is True
     assert await may_read(CC, "u-bri", sited_read, {"site_id": "LON"}, every) is False
     assert await may_read(CC, "u-bri", PinnedTool("list_tasks", "List", {}), {}, every) is False
@@ -218,18 +218,19 @@ async def test_a_call_never_goes_beyond_the_runs_own_sites(tenant):
     """Sam sees every site, but a Brighton-only workflow of Sam's never reaches London."""
     may_read, may_approve = reader_access(async_session), approver_access(async_session)
     sited_read = PinnedTool("list_tasks", "List", {}, "read", site_argument="site_id")
-    brighton = run_sites(DataScope(CC, all_sites=True, selected_site="BRI"))
-    assert brighton == ("BRI",)
+    brighton = run_scope(DataScope(CC, all_sites=True, selected_site="BRI"))
+    assert brighton == {"sites": ["BRI"], "company": None}
     assert await may_read(CC, SAM, sited_read, {"site_id": "BRI"}, brighton) is True
     assert await may_read(CC, SAM, sited_read, {"site_id": "LON"}, brighton) is False
     # a tool about no one site would reach every site, which a Brighton-only run may not
     assert await may_read(CC, SAM, PinnedTool("list_tasks", "List", {}), {}, brighton) is False
-    assert await may_approve(_action(SAM, sites=brighton, title="x", site_id="LON"), None,
+    assert await may_approve(_action(SAM, scope=brighton, title="x", site_id="LON"), None,
                              SITED) is False
-    assert await may_approve(_action(SAM, sites=brighton, title="x", site_id="BRI"), None,
+    assert await may_approve(_action(SAM, scope=brighton, title="x", site_id="BRI"), None,
                              SITED) is True
-    assert run_sites(None) == () and run_sites(DataScope(CC, closed_reason="no sites")) == ()
-    assert run_sites(DataScope.for_system(CC)) == ("all",)
+    assert run_scope(None)["sites"] == []
+    assert run_scope(DataScope(CC, closed_reason="no sites"))["sites"] == []
+    assert run_scope(DataScope.for_system(CC)) == {"sites": ["all"], "company": None}
 
 
 async def test_a_server_token_is_revealed_only_for_its_own_server(tenant):
@@ -339,6 +340,33 @@ async def test_a_long_but_valid_policy_is_stored_and_proposed(tenant, served):
         tenant=CC, server="tasks", destination=stored.destination, tool="create_task",
         tool_version=write.version, recovery_policy=stored.recovery_policy(write),
         arguments={"title": "x", "s" * 50: "BRI"}, approver=SAM, proposed_by="run-1",
-        summary="x", scope_sites=("all",)))
+        summary="x", run_scope={"sites": ["all"], "company": None}))
     assert (await RowApprovalStore(rows).get(CC, approval.approval_id)).recovery_policy == (
         stored.recovery_policy(write))
+
+
+async def test_a_run_of_one_company_reaches_only_tools_that_name_that_company(tenant):
+    may_read = reader_access(async_session)
+    of_701 = {"sites": ["all"], "company": "701"}
+    no_company = PinnedTool("list_tasks", "List", {}, "read")
+    by_company = PinnedTool("list_tasks", "List", {}, "read", company_argument="company")
+    assert await may_read(CC, SAM, no_company, {}, of_701) is False
+    assert await may_read(CC, SAM, by_company, {"company": "702"}, of_701) is False
+    assert await may_read(CC, SAM, by_company, {"company": "701"}, of_701) is True
+    assert run_scope(DataScope(CC, all_sites=True, company="701")) == of_701
+
+
+async def test_postgres_postpones_a_failing_due_write_and_then_leaves_it(tenant, served):
+    rows = PostgresMcpRows(async_session)
+    await _approved(rows, served.url)
+    approval_id = await _proposed(rows)
+    store = RowApprovalStore(rows)
+    await store.try_claim(CC, approval_id, claimed_by="dead", idempotency_key="k", now=NOW)
+    later = NOW + timedelta(minutes=11)
+    for failures in range(1, 6):
+        assert await store.postpone(CC, approval_id, now=later,
+                                    stale_before=later - timedelta(minutes=10),
+                                    retry_at=later, max_failures=5)
+    row = await store.get(CC, approval_id)
+    assert (row.status, row.check_failures, row.next_check_at) == ("unknown", 5, None)
+    assert await rows.due(CC, now=later + timedelta(days=1), stale_before=later) == []

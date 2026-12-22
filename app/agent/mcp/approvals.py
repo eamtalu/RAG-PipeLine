@@ -47,7 +47,7 @@ DEFAULT_APPROVAL_TTL = timedelta(hours=24)
 
 def payload_hash(tenant: str, server: str, destination: str, tool: str, tool_version: str,
                  recovery_policy: Mapping[str, Any], arguments: Mapping[str, Any],
-                 scope_sites: tuple[str, ...] = ()) -> str:
+                 run_scope: Mapping[str, Any] | None = None) -> str:
     """The fingerprint of one exact action: any changed part gives another.
 
     >>> a = payload_hash("acme", "tasks", "d1", "create_task", "v1", "p", {"title": "H-07"})
@@ -59,30 +59,38 @@ def payload_hash(tenant: str, server: str, destination: str, tool: str, tool_ver
     text = json.dumps({"tenant": tenant, "server": server, "destination": destination,
                        "tool": tool, "tool_version": tool_version,
                        "recovery_policy": recovery_policy, "arguments": arguments,
-                       "scope_sites": sorted(scope_sites)},
+                       "run_scope": run_scope or {}},
                       sort_keys=True, separators=(",", ":"), ensure_ascii=True, default=str)
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def approval_id_of(tenant: str, proposed_by: str, step: str, payload: str) -> str:
-    """The approval's id: the same run, step and action always give the same one.
+def operation_id(tenant: str, proposed_by: str, step: str, server: str, tool: str,
+                 arguments: Mapping[str, Any]) -> str:
+    """The id of one external operation: the same run, step, tool and arguments always give
+    the same one, whatever the run's scope or the pin's policy, so a resumed step that
+    proposes it again under a narrower scope finds it instead of making a second write.
 
-    >>> approval_id_of("acme", "run-1", "review", "h") == approval_id_of("acme", "run-1",
-    ...                                                                  "review", "h")
+    >>> a = operation_id("acme", "run-1", "review", "tasks", "create_task", {"title": "H-07"})
+    >>> a == operation_id("acme", "run-1", "review", "tasks", "create_task", {"title": "H-07"})
     True
+    >>> a == operation_id("acme", "run-1", "review", "tasks", "create_task", {"title": "H-08"})
+    False
     """
-    return hashlib.sha256(f"{tenant}|{proposed_by}|{step}|{payload}".encode()).hexdigest()[:32]
+    text = json.dumps({"tenant": tenant, "proposed_by": proposed_by, "step": step,
+                       "server": server, "tool": tool, "arguments": arguments},
+                      sort_keys=True, separators=(",", ":"), ensure_ascii=True, default=str)
+    return hashlib.sha256(text.encode()).hexdigest()[:32]
 
 
-def idempotency_key(tenant: str, approval_id: str, payload: str) -> str:
-    """The key one approved write is sent with, the same on every retry of that write.
+def idempotency_key(tenant: str, approval_id: str) -> str:
+    """The key one operation is sent with, the same on every retry of it.
 
-    >>> idempotency_key("acme", "ap-1", "abc") == idempotency_key("acme", "ap-1", "abc")
+    >>> idempotency_key("acme", "ap-1") == idempotency_key("acme", "ap-1")
     True
-    >>> len(idempotency_key("acme", "ap-1", "abc"))
+    >>> len(idempotency_key("acme", "ap-1"))
     40
     """
-    return hashlib.sha256(f"{tenant}|{approval_id}|{payload}".encode()).hexdigest()[:40]
+    return hashlib.sha256(f"{tenant}|{approval_id}".encode()).hexdigest()[:40]
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,15 +114,16 @@ class ProposedAction:
     summary: str
     #: the workflow step that proposed it; "" for a person's own question
     step: str = ""
-    #: the sites the proposing run was limited to, from its trusted scope; ("all",) for every
-    #: site, () for none. Approval and recovery may never go beyond them.
-    scope_sites: tuple[str, ...] = ()
+    #: what the proposing run was limited to, from its trusted scope, as plain values:
+    #: {"sites": ["BRI"] or ["all"], "company": "701" or None}. Approval and recovery may
+    #: never go beyond it; no sites at all means the run may reach nothing.
+    run_scope: Mapping[str, Any] = field(default_factory=dict, hash=False)
 
     @property
     def payload_hash(self) -> str:
         return payload_hash(self.tenant, self.server, self.destination, self.tool,
                             self.tool_version, self.recovery_policy, self.arguments,
-                            self.scope_sites)
+                            self.run_scope)
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,8 +154,10 @@ class Approval:
     #: what the destination answered, or the refusal's reason, as plain values
     outcome: Mapping[str, Any] | None = field(default=None, hash=False)
     finished_at: datetime | None = None
-    #: the sites the proposing run was limited to ("all",) for every site
-    scope_sites: tuple[str, ...] = ()
+    #: what the proposing run was limited to: {"sites": [...], "company": ...}
+    run_scope: Mapping[str, Any] = field(default_factory=dict, hash=False)
+    #: how often a sweep failed to look at it; after a few it is left for a person
+    check_failures: int = 0
     #: when a reconcile sweep should look at an unknown write again; None = only a person can
     #: settle it, so the sweep never picks it up again
     next_check_at: datetime | None = None
@@ -154,15 +165,15 @@ class Approval:
     @classmethod
     def of(cls, action: ProposedAction, *, now: datetime,
            ttl: timedelta = DEFAULT_APPROVAL_TTL) -> Approval:
-        """The pending approval of a proposal, expiring after the ttl, its id from the
-        proposing run, step and action."""
+        """The pending approval of a proposal, expiring after the ttl, its id the operation's
+        own (`operation_id`)."""
         payload = action.payload_hash
-        return cls(approval_id=approval_id_of(action.tenant, action.proposed_by, action.step,
-                                              payload),
+        return cls(approval_id=operation_id(action.tenant, action.proposed_by, action.step,
+                                            action.server, action.tool, action.arguments),
                    tenant=action.tenant, server=action.server, destination=action.destination,
                    tool=action.tool, tool_version=action.tool_version,
                    recovery_policy=dict(action.recovery_policy),
-                   arguments=dict(action.arguments), scope_sites=tuple(action.scope_sites),
+                   arguments=dict(action.arguments), run_scope=dict(action.run_scope),
                    payload_hash=payload, approver=action.approver,
                    proposed_by=action.proposed_by, step=action.step, summary=action.summary,
                    created_at=now, expires_at=now + ttl)
@@ -172,7 +183,7 @@ class Approval:
         """Whether the stored action still hashes to the hash it was approved under."""
         return self.payload_hash == payload_hash(
             self.tenant, self.server, self.destination, self.tool, self.tool_version,
-            self.recovery_policy, self.arguments, self.scope_sites)
+            self.recovery_policy, self.arguments, self.run_scope)
 
 
 class ApprovalStore(Protocol):
@@ -200,6 +211,17 @@ class ApprovalStore(Protocol):
         (claimed at 06:00, stale_before 06:50) -> True, then False for a second process ;
         (claimed at 06:58) -> False ; (done) -> False
         """
+
+    async def replace_pending(self, approval: Approval, *, was_payload_hash: str) -> bool:
+        """Replace a pending approval of the same operation with its newer proposal, once; False
+        when it is no longer pending or already changed, so a claimed or ended operation is
+        never proposed a second time. The card of the old proposal then no longer matches."""
+
+    async def postpone(self, tenant: str, approval_id: str, *, now: datetime,
+                       stale_before: datetime, retry_at: datetime, max_failures: int) -> bool:
+        """After a sweep failed to look at a due write: count the failure and set it unknown,
+        due again at `retry_at`, or left for a person after `max_failures`; nothing is sent
+        and nothing about its outcome is claimed. False when it is no longer due."""
 
     async def renew_claim(self, tenant: str, approval_id: str, *, claimed_by: str,
                           now: datetime) -> bool:
@@ -268,6 +290,25 @@ class InMemoryApprovalStore:
                                                     claimed_at=now)
         return True
 
+    async def replace_pending(self, approval: Approval, *, was_payload_hash: str) -> bool:
+        key = (approval.tenant, approval.approval_id)
+        row = self._rows.get(key)
+        if row is None or row.status != PENDING or row.payload_hash != was_payload_hash:
+            return False
+        self._rows[key] = approval
+        return True
+
+    async def postpone(self, tenant: str, approval_id: str, *, now: datetime,
+                       stale_before: datetime, retry_at: datetime, max_failures: int) -> bool:
+        row = self._rows.get((tenant, approval_id))
+        if row is None or not _is_due(row, now, stale_before):
+            return False
+        failures = row.check_failures + 1
+        self._rows[(tenant, approval_id)] = replace(
+            row, status=UNKNOWN, claimed_by=None, check_failures=failures,
+            next_check_at=retry_at if failures < max_failures else None)
+        return True
+
     async def renew_claim(self, tenant: str, approval_id: str, *, claimed_by: str,
                           now: datetime) -> bool:
         row = self._rows.get((tenant, approval_id))
@@ -289,9 +330,8 @@ class InMemoryApprovalStore:
 
     async def due(self, tenant: str, *, now: datetime, stale_before: datetime) -> list[str]:
         """The writes a sweep should settle now: stale claims, and unknown ones that are due."""
-        rows = [r for (t, _), r in self._rows.items() if t == tenant and (
-            (r.status == CLAIMED and r.claimed_at is not None and r.claimed_at < stale_before)
-            or (r.status == UNKNOWN and r.next_check_at is not None and r.next_check_at <= now))]
+        rows = [r for (t, _), r in self._rows.items()
+                if t == tenant and _is_due(r, now, stale_before)]
         return [r.approval_id for r in sorted(rows, key=lambda r: r.next_check_at
                                               or r.claimed_at)]
 
@@ -303,3 +343,11 @@ class InMemoryApprovalStore:
         self._rows[(tenant, approval_id)] = replace(row, status=status, outcome=dict(outcome),
                                                     finished_at=now)
         return True
+
+
+def _is_due(row: Approval, now: datetime, stale_before: datetime) -> bool:
+    """Whether a sweep should look at the write now: a stale claim, or a scheduled unknown."""
+    return ((row.status == CLAIMED and row.claimed_at is not None
+             and row.claimed_at < stale_before)
+            or (row.status == UNKNOWN and row.next_check_at is not None
+                and row.next_check_at <= now))

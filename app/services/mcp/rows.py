@@ -12,7 +12,7 @@ import uuid
 from datetime import datetime
 from typing import Callable, Mapping
 
-from sqlalchemy import and_, delete, func, or_, select, update
+from sqlalchemy import and_, case, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -31,9 +31,11 @@ _APPROVAL_FIELDS = (
     "approval_id", "customer_code", "server", "destination", "tool", "tool_version",
     "recovery_policy", "arguments", "payload_hash", "approver", "proposed_by", "step",
     "summary", "status", "idempotency_key", "claimed_by", "claimed_at", "outcome",
-    "created_at", "expires_at", "finished_at", "next_check_at", "scope_sites")
+    "created_at", "expires_at", "finished_at", "next_check_at", "run_scope",
+    "check_failures")
 _PIN_FIELDS = ("tool_name", "description", "input_schema", "effect", "idempotency_argument",
-               "is_deduplicating", "lookup_tool", "site_argument", "version")
+               "is_deduplicating", "lookup_tool", "site_argument", "company_argument",
+               "result_site_field", "result_company_field", "version")
 
 
 class PostgresMcpRows:
@@ -165,6 +167,29 @@ class PostgresMcpRows:
                           McpActionApproval.next_check_at <= now)))),
             status=CLAIMED, claimed_by=claimed_by, claimed_at=now)
 
+    async def replace_pending(self, approval: Mapping, *, was_payload_hash: str) -> bool:
+        """Replace a pending approval of the same operation with its newer proposal, in one
+        conditional UPDATE; False once it is claimed, ended or already changed."""
+        values = {k: approval[k] for k in _APPROVAL_FIELDS
+                  if k not in ("approval_id", "customer_code")}
+        return await self._update(
+            (McpActionApproval.customer_code == approval["customer_code"],
+             McpActionApproval.approval_id == approval["approval_id"],
+             McpActionApproval.status == PENDING,
+             McpActionApproval.payload_hash == was_payload_hash),
+            **values)
+
+    async def postpone(self, customer_code: str, approval_id: str, *, now: datetime,
+                       stale_before: datetime, retry_at: datetime, max_failures: int) -> bool:
+        """Count a sweep's failure on a due write, in one conditional UPDATE: unknown, due
+        again at `retry_at`, or left for a person after `max_failures`."""
+        failures = McpActionApproval.check_failures + 1
+        return await self._update(
+            (McpActionApproval.customer_code == customer_code,
+             McpActionApproval.approval_id == approval_id, _due(now, stale_before)),
+            status=UNKNOWN, claimed_by=None, check_failures=failures,
+            next_check_at=case((failures < max_failures, retry_at), else_=None))
+
     async def renew_claim(self, customer_code: str, approval_id: str, *, claimed_by: str,
                           now: datetime) -> bool:
         """Move this token's unexpired claim on; False when it no longer holds it or the
@@ -209,10 +234,7 @@ class PostgresMcpRows:
             ids = (await db.execute(
                 select(McpActionApproval.approval_id)
                 .where(McpActionApproval.customer_code == customer_code,
-                       or_(and_(McpActionApproval.status == CLAIMED,
-                                McpActionApproval.claimed_at < stale_before),
-                           and_(McpActionApproval.status == UNKNOWN,
-                                McpActionApproval.next_check_at <= now)))
+                       _due(now, stale_before))
                 .order_by(waiting_since).limit(SWEEP_BATCH))).scalars().all()
         return list(ids)
 
@@ -223,6 +245,15 @@ class PostgresMcpRows:
                                       .values(**values))
             await db.commit()
         return result.rowcount == 1
+
+
+def _due(now: datetime, stale_before: datetime):
+    """The condition that a sweep should look at a write now: a stale claim, or a scheduled
+    unknown whose check has come."""
+    return or_(and_(McpActionApproval.status == CLAIMED,
+                    McpActionApproval.claimed_at < stale_before),
+               and_(McpActionApproval.status == UNKNOWN,
+                    McpActionApproval.next_check_at <= now))
 
 
 def _server_row(server: McpServer, pins) -> dict:

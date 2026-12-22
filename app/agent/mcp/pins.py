@@ -91,6 +91,13 @@ class PinnedTool:
     #: the argument that names the site a call is about, as the person who pinned it said;
     #: None = the tool is not about one site, so only a person who sees every site may use it
     site_argument: str | None = None
+    #: the argument that names the company a call is about; a run limited to one company
+    #: may use only a tool that names it, so the company boundary is enforced, not assumed
+    company_argument: str | None = None
+    #: for a read about one site or company: the field of each returned record that holds its
+    #: site and its company, so a record outside the request is withheld, never shown
+    result_site_field: str | None = None
+    result_company_field: str | None = None
 
     @property
     def version(self) -> str:
@@ -168,7 +175,7 @@ class ServerApproval:
         lookup = self.tool(pin.lookup_tool) if pin.lookup_tool else None
         return {"key": pin.idempotency_argument, "dedup": pin.is_deduplicating,
                 "lookup": pin.lookup_tool, "lookup_version": lookup.version if lookup else None,
-                "site": pin.site_argument}
+                "site": pin.site_argument, "company": pin.company_argument}
 
     def without_invalid_pins(self) -> ServerApproval:
         """This approval without the pins its problems name, so a misconfigured row is never
@@ -191,12 +198,19 @@ class ServerApproval:
         """
         problems = []
         for pin in self.tools:
-            if pin.site_argument is not None:
-                rule = (pin.input_schema.get("properties") or {}).get(pin.site_argument) or {}
-                if rule.get("type") != "string" or pin.site_argument not in (
+            for kind, argument, field_ in (("site", pin.site_argument, pin.result_site_field),
+                                           ("company", pin.company_argument,
+                                            pin.result_company_field)):
+                if argument is None:
+                    continue
+                rule = (pin.input_schema.get("properties") or {}).get(argument) or {}
+                if rule.get("type") != "string" or argument not in (
                         pin.input_schema.get("required") or ()):
-                    problems.append(f"{pin.name} names its site in {pin.site_argument}, which "
-                                    "must be a required text argument")
+                    problems.append(f"{pin.name} names its {kind} in {argument}, which must be "
+                                    "a required text argument")
+                if pin.effect == "read" and not field_:
+                    problems.append(f"{pin.name} reads one {kind} but names no field of the "
+                                    f"records that holds the {kind}")
             if pin.lookup_tool is None:
                 continue
             lookup = self.tool(pin.lookup_tool)
@@ -307,7 +321,9 @@ def _rule_problems(name: str, rule: Any) -> list[str]:
 
 def pin_tool(tool: LiveTool, effect: Effect, idempotency_argument: str | None = None, *,
              is_deduplicating: bool = False, lookup_tool: str | None = None,
-             site_argument: str | None = None) -> PinnedTool:
+             site_argument: str | None = None, company_argument: str | None = None,
+             result_site_field: str | None = None,
+             result_company_field: str | None = None) -> PinnedTool:
     """The pin of a listed tool, as a person approves it; ValueError when it cannot be pinned.
 
     >>> pin_tool(LiveTool("list_tasks", "List open tasks", {"type": "object", "properties": {}}),
@@ -325,4 +341,6 @@ def pin_tool(tool: LiveTool, effect: Effect, idempotency_argument: str | None = 
                       input_schema=dict(tool.input_schema), effect=effect,
                       idempotency_argument=idempotency_argument,
                       is_deduplicating=is_deduplicating, lookup_tool=lookup_tool,
-                      site_argument=site_argument)
+                      site_argument=site_argument, company_argument=company_argument,
+                      result_site_field=result_site_field,
+                      result_company_field=result_company_field)

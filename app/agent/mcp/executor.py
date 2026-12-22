@@ -62,6 +62,8 @@ ApproverAccess = Callable[[Approval, ServerApproval, PinnedTool], Awaitable[bool
 DEFAULT_CLAIM_LEASE = timedelta(minutes=10)
 #: the most characters of a destination's answer kept on the approval
 MAX_OUTCOME_TEXT = 2000
+#: how often a sweep may fail to look at one write before it is left for a person
+MAX_SWEEP_FAILURES = 5
 #: unknown endings a later sweep may settle, given a lookup or de-duplication: the
 #: destination or the network may answer next time. Any other reason (access removed, a
 #: changed pin or destination) waits for a person.
@@ -142,7 +144,7 @@ class ApprovedActionExecutor:
         if (pin.version, server.recovery_policy(pin), server.destination) != (
                 action.tool_version, dict(action.recovery_policy), action.destination):
             raise ProposalRefused("the tool or its server changed")
-        if not action.scope_sites:
+        if not (action.run_scope or {}).get("sites"):
             raise ProposalRefused("the run is limited to no site")
         # Step 2: Check the arguments against the pinned schema here too, because a workflow
         # proposes without the registry's check; the key is the executor's to set.
@@ -150,13 +152,22 @@ class ApprovedActionExecutor:
         if problems or clean != dict(action.arguments):
             raise ProposalRefused("the arguments do not fit: " + "; ".join(problems or
                                                                          ["they were changed"]))
-        # Step 3: Store it pending before any card is sent, once per run, step and action, so
-        # that an Approve press always finds the exact action and a resumed run adds no card.
+        # Step 3: Store it pending before any card is sent, once per operation (run, step,
+        # tool and arguments), so an Approve press always finds the exact action and a resumed
+        # step never makes a second write of the same operation.
         approval = Approval.of(action, now=self._clock(), ttl=ttl)
         was_new = await self._store.create(approval)
+        existing = await self._store.get(action.tenant, approval.approval_id)
+        # Step 4: The same operation proposed again with another binding (a narrower scope, a
+        # new policy) replaces it only while nobody pressed Approve; once claimed or ended,
+        # the operation keeps its one write and the old binding.
+        if (not was_new and existing is not None and existing.status == PENDING
+                and existing.payload_hash != approval.payload_hash):
+            await self._store.replace_pending(approval, was_payload_hash=existing.payload_hash)
+            existing = await self._store.get(action.tenant, approval.approval_id)
         logger.info("mcp.proposed tenant=%s approval=%s server=%s tool=%s new=%s",
                     action.tenant, approval.approval_id, action.server, action.tool, was_new)
-        return await self._store.get(action.tenant, approval.approval_id)
+        return existing
 
     async def approve(self, tenant: str, approval_id: str, *, approver: str,
                       seen_payload_hash: str) -> ExecutionResult:
@@ -185,7 +196,7 @@ class ApprovedActionExecutor:
         # Step 3: Claim it in one conditional update, the stored intent with its key, so that
         # two presses (or two processes) write once.
         token = self._new_token()
-        key = idempotency_key(tenant, approval_id, approval.payload_hash)
+        key = idempotency_key(tenant, approval_id)
         if not await self._store.try_claim(tenant, approval_id, claimed_by=token,
                                            idempotency_key=key, now=self._clock()):
             latest = await self._store.get(tenant, approval_id)
@@ -250,8 +261,23 @@ class ApprovedActionExecutor:
             except Exception as exc:  # noqa: BLE001 - logged, the sweep goes on
                 logger.warning("mcp.sweep_failed tenant=%s approval=%s error=%s", tenant,
                                approval_id, type(exc).__name__)
+                # a write that keeps failing is put back with a later check, and left for a
+                # person after a few, so it can never crowd newer work out of every batch
+                await self._postpone(tenant, approval_id)
                 results.append(ExecutionResult("not_settled", type(exc).__name__))
         return results
+
+    async def _postpone(self, tenant: str, approval_id: str) -> None:
+        """Count a sweep's failure on a due write and push its next check back; never raises."""
+        now = self._clock()
+        try:
+            await self._store.postpone(tenant, approval_id, now=now,
+                                       stale_before=now - self._lease,
+                                       retry_at=now + self._lease,
+                                       max_failures=MAX_SWEEP_FAILURES)
+        except Exception as exc:  # noqa: BLE001 - the row stays due; logged
+            logger.warning("mcp.postpone_failed tenant=%s approval=%s error=%s", tenant,
+                           approval_id, type(exc).__name__)
 
     async def _gate(self, approval: Approval) -> tuple[_Cleared | None, str | None]:
         """What may carry this write now, or the reason it may not run at all."""
