@@ -634,3 +634,46 @@ async def test_r8_a_finalized_section_gives_the_real_reason():
     assert "short_lines could not be read: the source did not respond in time" in timed_out.reason
     stopped = workers.stock_from_progress(progress, failure="interrupted")
     assert "short_lines could not be read: the step was interrupted" in stopped.reason
+
+
+# ---- Codex's ninth review of step J part 2, 22 Dec 2026 ----
+
+async def test_r9_a_metadata_timeout_is_a_per_metric_refusal_so_progress_is_kept(monkeypatch):
+    from sqlalchemy.exc import TimeoutError as PoolTimeout
+
+    from app.services.analytics_agent import metric_tools
+
+    calls = []
+
+    async def run(tool, scope, args):
+        metric = args["metric"]
+        calls.append(metric)
+        if metric == "short_lines" and calls.count("short_lines") == 1:
+            raise PoolTimeout("the metadata pool timed out")
+        if metric == "fill_rate" and calls.count("fill_rate") > 1:
+            raise AssertionError("fill rate was read again")
+        return json.dumps(_figure(metric, value=0.9 if metric == "fill_rate" else 1))
+
+    monkeypatch.setattr(metric_tools, "run", run)
+    week = Week(customer_code=CC, site="BRI", start=str(DAY), end=str(DAY),
+                stock_metrics=("fill_rate", "short_lines"))
+    runner = WeeklyReviewRunner(reader_for=lambda _w: ScopedMetricReader(BRIGHTON),
+                                proposer=workers.NoRelations())
+    result = await Orchestrator(AGENTS, runner, InMemoryWorkflowStore(),
+                                may_resume=_allowed).start(WEEKLY_REVIEW, week, customer_code=CC)
+    assert calls == ["fill_rate", "short_lines", "short_lines"]
+    assert [f.metric for f in result.outcomes["stock"].output.facts] == ["fill_rate",
+                                                                        "short_lines"]
+    assert result.status == "done"
+
+
+async def test_r9_unexpected_errors_and_cancellation_still_escape_the_reader(monkeypatch):
+    from app.services.analytics_agent import metric_tools
+
+    for error in (KeyError("a bug"), asyncio.CancelledError()):
+        async def run(tool, scope, args, error=error):
+            raise error
+
+        monkeypatch.setattr(metric_tools, "run", run)
+        with pytest.raises(type(error)):
+            await ScopedMetricReader(BRIGHTON).read(WEEK, KEY)

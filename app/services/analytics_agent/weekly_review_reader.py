@@ -12,10 +12,30 @@ from __future__ import annotations
 import json
 from typing import Any, Mapping
 
+from sqlalchemy import exc as sqlalchemy_exc
+
 from app.agent.capabilities.governed import RESOLVED, checked_governed_result
 from app.agent.workflows.weekly_review import Week
 from app.services.analytics_agent import metric_tools
 from app.services.scoped_data import DataScope
+
+
+#: the database failures that are a metric's refusal, never the whole step's error
+DATABASE_FAILURES = (TimeoutError, sqlalchemy_exc.TimeoutError, sqlalchemy_exc.OperationalError,
+                     sqlalchemy_exc.InterfaceError)
+
+
+def _refusal_of(failed: Exception) -> dict:
+    """A database failure as the metric's refusal, with its stable reason and no message.
+
+    (a pool or statement timeout) -> timed_out ; (a lost connection) -> upstream_failed
+    """
+    is_timeout = isinstance(failed, (TimeoutError, sqlalchemy_exc.TimeoutError)) or (
+        "timeout" in type(getattr(failed, "orig", None)).__name__.lower()
+        or "cancel" in type(getattr(failed, "orig", None)).__name__.lower())
+    kind = "timed_out" if is_timeout else "upstream_failed"
+    return {"error": "metric not available: source_unavailable",
+            "unsupported": "source_unavailable", "detail": f"{kind}: {type(failed).__name__}"}
 
 
 class ScopedMetricReader:
@@ -39,8 +59,14 @@ class ScopedMetricReader:
         refusal = metric_tools.authorize(self._scope, args)
         if refusal is not None:
             return refusal
-        # Step 3: The governed tool, then the executor's check of its declared definition.
-        result = await metric_tools.run(metric_tools.GET_METRIC, self._scope, args)
+        # Step 3: The governed tool, then the executor's check of its declared definition. A
+        # known database timeout or lost connection on the way (the dictionary lookup included)
+        # is this metric's refusal, so the step keeps what it read and retries only this read;
+        # a cancellation or an unexpected error still escapes (ninth review of step J part 2).
+        try:
+            result = await metric_tools.run(metric_tools.GET_METRIC, self._scope, args)
+        except DATABASE_FAILURES as failed:
+            return _refusal_of(failed)
         return json.loads(checked_governed_result(RESOLVED, metric_tools.GET_METRIC, result))
 
     def _mismatch(self, week: Week) -> str | None:

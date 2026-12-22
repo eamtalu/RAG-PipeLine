@@ -91,3 +91,8 @@ Handhelds: not defined yet: handheld offline intervals are parked until their de
 - A week may not name a saved metric twice (`Week` refuses it when made or loaded).
 - An ordinary error while finalizing saved progress is a step failure: Review still runs and the brief names Stock "not available this week"; a cancellation still stops the run.
 - A finalized section gives the real reason of the last attempt ("the source did not respond in time" for a timeout), keeping "the step was interrupted" for a stopped run.
+
+## Ninth review of step J part 2 (Codex, 22 Dec 2026)
+
+- A known database failure on the way to a figure (a pool or statement timeout, or a lost connection, during the dictionary lookup too) is that metric's refusal (`timed_out` or `upstream_failed`), so Stock keeps what it read and retries only that read; a cancellation or an unexpected error still escapes.
+  Example: fill rate read (90%), short lines' lookup times out: the retry reads short lines alone, both figures stand, and the run is `done`.
