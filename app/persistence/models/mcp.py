@@ -113,8 +113,12 @@ class McpActionApproval(Base):
     destination: Mapped[str] = mapped_column(String(64), nullable=False)
     tool: Mapped[str] = mapped_column(String(36), nullable=False)
     tool_version: Mapped[str] = mapped_column(String(64), nullable=False)
-    # the pin's recovery policy when proposed (key argument, de-duplication, lookup)
-    recovery_policy: Mapped[str] = mapped_column(String(200), nullable=False)
+    # the pin's policy when proposed, as plain values: key argument, de-duplication, lookup
+    # tool and its version, site argument
+    recovery_policy: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    # the sites the proposing run was limited to, ["all"] for every site; approval and
+    # recovery never go beyond them
+    scope_sites: Mapped[list] = mapped_column(JSONB, nullable=False)
     arguments: Mapped[dict] = mapped_column(JSONB, nullable=False)
     payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     # the one person who may approve, by Entra object id

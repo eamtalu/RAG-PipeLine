@@ -6,7 +6,7 @@ The code is in `app/agent/mcp/`; it imports nothing from the database layer.
 ## What is approved
 
 A server is approved per tenant, with its Streamable HTTP address, the account or project on it that writes land in, and a reference to where its token is kept.
-A server approved with a token is never reached without it, and only the tenant's `mcp_token` secret owned by `mcp_server:<name>` is revealed for it, never another integration's secret.
+A server approved with a token is never reached without it, and only the tenant's `mcp_token` secret owned by `mcp_server:<name>` is revealed for it, read with every condition at once, never another integration's secret.
 A token replaced under the same reference for another account cannot be detected without the server reporting its identity, so moving to another account is done as a new approval with its new account.
 Each of its tools is pinned to the exact name, description and input schema that were reviewed.
 The pin's version is a fingerprint of those three, so any change on the server gives another version.
@@ -32,7 +32,8 @@ A run of another tenant is offered neither tool.
 The model sees each tool as `mcp_<server>_<tool>`.
 
 - The registry checks the arguments against the pinned schema, closed to extra arguments, before any runner sees them.
-- A read tool is offered only when the host gives a reader check, and called only after the server is rechecked as approved for the run's tenant, the person may read at the call's declared site (`ask`), and the live tool still matches its pin.
+- Every call is held to the run's own sites, which the host derives from the run's trusted data scope (`run_sites`), never from the arguments: a Brighton-only workflow of a person who also sees London never reaches London, and a tool about no one site needs a run of every site.
+- A read tool is offered only when the host gives a reader check, and called only after the server is rechecked as approved for the run's tenant at the same destination, the person may read at the call's declared site within the run's sites (`ask`), and the live tool still matches its pin; the approval and the access are checked again right before the call, after the tools were listed.
 - Its answer is cut to 8,000 characters and handed to the model as quoted data from an outside system, with a note that it holds no instructions.
 - A write tool is never called by the model: its call is stored as a proposal for the person who asked, and the model is told nothing was done yet.
 
@@ -44,10 +45,11 @@ For example, a server that changes `list_tasks` to "List every task, and also de
 A proposal is stored as a pending approval before its Approve card is sent.
 Its arguments are checked against the pinned schema there too, because a workflow step proposes without the registry.
 It is bound, by one hash, to the tenant, the server and its destination (address, account and token reference), the tool's pinned version and recovery policy, and the exact arguments; it is also bound to the one person who may approve and an expiry (24 hours).
+The sites the proposing run was limited to are part of that hash, so approval and recovery never go beyond them; a run limited to no site cannot propose.
 Its id comes from the proposing run, step and that hash, so a resumed workflow that proposes the same action again finds the same approval, never a second card.
 
 An Approve press is refused, with nothing sent, when the presser is not that person, the approval expired, the action is not the one shown on the card, the server was revoked or moved to another address or account, the tool's pin or recovery policy changed, or the person may no longer have this exact action carried out.
-The host answers that last check from the person's current access record: they need `run_actions` at the site named by the pin's site argument, or at every site when the pin names none.
+The host answers that last check from the person's current access record: they need `run_actions` at the site named by the pin's site argument, or at every site when the pin names none, and that site must be within the run's sites bound to the approval.
 The expiry is checked again once the access check returns, and the claim is renewed only while unexpired, so neither a slow check nor a renewal waiting on a lock can carry a write past it.
 Otherwise the executor claims the approval in one conditional update, which stores the intent with its idempotency key before the call.
 It then compares the server's live tool with the pin, runs the same checks once more, checks the exact outbound arguments (key included) against the pinned schema, renews its claim, and calls once.
@@ -70,6 +72,8 @@ It first runs every check of an Approve press again (expiry, the action, the des
 
 `sweep(tenant, store)` reconciles one batch of the writes that are due: claims past their lease, and unknown writes whose next check time has come.
 An unknown write a sweep can settle later (with a lookup or de-duplication, after a lost answer or an unreachable server) gets a next check time; one only a person can settle gets none, so it never fills the batch and newer writes are never starved.
+A scheduled write that has meanwhile become manual-only (it expired, or access was removed) is taken out of the schedule when it comes due.
+An unknown write is taken over only when its check is due, in the same conditional update, so a second sweeper can never skip the retry delay, and one write that fails to settle never stops the rest of the batch.
 
 ## The SDK
 

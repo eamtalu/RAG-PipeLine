@@ -46,7 +46,8 @@ DEFAULT_APPROVAL_TTL = timedelta(hours=24)
 
 
 def payload_hash(tenant: str, server: str, destination: str, tool: str, tool_version: str,
-                 recovery_policy: str, arguments: Mapping[str, Any]) -> str:
+                 recovery_policy: Mapping[str, Any], arguments: Mapping[str, Any],
+                 scope_sites: tuple[str, ...] = ()) -> str:
     """The fingerprint of one exact action: any changed part gives another.
 
     >>> a = payload_hash("acme", "tasks", "d1", "create_task", "v1", "p", {"title": "H-07"})
@@ -57,7 +58,8 @@ def payload_hash(tenant: str, server: str, destination: str, tool: str, tool_ver
     """
     text = json.dumps({"tenant": tenant, "server": server, "destination": destination,
                        "tool": tool, "tool_version": tool_version,
-                       "recovery_policy": recovery_policy, "arguments": arguments},
+                       "recovery_policy": recovery_policy, "arguments": arguments,
+                       "scope_sites": sorted(scope_sites)},
                       sort_keys=True, separators=(",", ":"), ensure_ascii=True, default=str)
     return hashlib.sha256(text.encode()).hexdigest()
 
@@ -93,8 +95,8 @@ class ProposedAction:
     destination: str
     tool: str
     tool_version: str
-    #: the pin's approved recovery policy when proposed (`PinnedTool.recovery_policy`)
-    recovery_policy: str
+    #: the pin's approved policy when proposed (`ServerApproval.recovery_policy`)
+    recovery_policy: Mapping[str, Any] = field(hash=False)
     arguments: Mapping[str, Any] = field(hash=False)
     #: the one person who may approve it, by object id
     approver: str
@@ -104,11 +106,15 @@ class ProposedAction:
     summary: str
     #: the workflow step that proposed it; "" for a person's own question
     step: str = ""
+    #: the sites the proposing run was limited to, from its trusted scope; ("all",) for every
+    #: site, () for none. Approval and recovery may never go beyond them.
+    scope_sites: tuple[str, ...] = ()
 
     @property
     def payload_hash(self) -> str:
         return payload_hash(self.tenant, self.server, self.destination, self.tool,
-                            self.tool_version, self.recovery_policy, self.arguments)
+                            self.tool_version, self.recovery_policy, self.arguments,
+                            self.scope_sites)
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,7 +127,7 @@ class Approval:
     destination: str
     tool: str
     tool_version: str
-    recovery_policy: str
+    recovery_policy: Mapping[str, Any] = field(hash=False)
     arguments: Mapping[str, Any] = field(hash=False)
     payload_hash: str
     approver: str
@@ -139,6 +145,8 @@ class Approval:
     #: what the destination answered, or the refusal's reason, as plain values
     outcome: Mapping[str, Any] | None = field(default=None, hash=False)
     finished_at: datetime | None = None
+    #: the sites the proposing run was limited to ("all",) for every site
+    scope_sites: tuple[str, ...] = ()
     #: when a reconcile sweep should look at an unknown write again; None = only a person can
     #: settle it, so the sweep never picks it up again
     next_check_at: datetime | None = None
@@ -153,7 +161,8 @@ class Approval:
                                               payload),
                    tenant=action.tenant, server=action.server, destination=action.destination,
                    tool=action.tool, tool_version=action.tool_version,
-                   recovery_policy=action.recovery_policy, arguments=dict(action.arguments),
+                   recovery_policy=dict(action.recovery_policy),
+                   arguments=dict(action.arguments), scope_sites=tuple(action.scope_sites),
                    payload_hash=payload, approver=action.approver,
                    proposed_by=action.proposed_by, step=action.step, summary=action.summary,
                    created_at=now, expires_at=now + ttl)
@@ -163,7 +172,7 @@ class Approval:
         """Whether the stored action still hashes to the hash it was approved under."""
         return self.payload_hash == payload_hash(
             self.tenant, self.server, self.destination, self.tool, self.tool_version,
-            self.recovery_policy, self.arguments)
+            self.recovery_policy, self.arguments, self.scope_sites)
 
 
 class ApprovalStore(Protocol):
@@ -186,7 +195,7 @@ class ApprovalStore(Protocol):
     async def try_reclaim(self, tenant: str, approval_id: str, *, claimed_by: str,
                           now: datetime, stale_before: datetime) -> bool:
         """Take over a write whose outcome is unclear, once: claimed by a process that stopped
-        renewing before `stale_before`, or unknown.
+        renewing before `stale_before`, or unknown with its next check due (or none set).
 
         (claimed at 06:00, stale_before 06:50) -> True, then False for a second process ;
         (claimed at 06:58) -> False ; (done) -> False
@@ -251,7 +260,9 @@ class InMemoryApprovalStore:
         row = self._rows.get((tenant, approval_id))
         is_stale = (row is not None and row.status == CLAIMED and row.claimed_at is not None
                     and row.claimed_at < stale_before)
-        if row is None or not (is_stale or row.status == UNKNOWN):
+        is_due = (row is not None and row.status == UNKNOWN
+                  and (row.next_check_at is None or row.next_check_at <= now))
+        if row is None or not (is_stale or is_due):
             return False
         self._rows[(tenant, approval_id)] = replace(row, status=CLAIMED, claimed_by=claimed_by,
                                                     claimed_at=now)

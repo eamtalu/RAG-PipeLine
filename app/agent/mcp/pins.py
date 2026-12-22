@@ -156,19 +156,19 @@ class ServerApproval:
                            "account": self.account}, sort_keys=True)
         return hashlib.sha256(text.encode()).hexdigest()
 
-    def recovery_policy(self, pin: PinnedTool) -> str:
-        """The pin's approved policy: how an unclear write is settled (with the lookup tool's
-        version) and which argument names its site; bound to each approval, so any change
-        refuses it.
+    def recovery_policy(self, pin: PinnedTool) -> dict[str, Any]:
+        """The pin's approved policy as plain values: how an unclear write is settled (with
+        the lookup tool's version) and which argument names its site; bound to each approval,
+        so any change refuses it.
 
         >>> ServerApproval("acme", "tasks", "u").recovery_policy(
-        ...     PinnedTool("t", "d", {}, "write", "key", True))
-        'key=key;dedup=True;lookup=None@None;site=None'
+        ...     PinnedTool("t", "d", {}, "write", "key", True))["dedup"]
+        True
         """
         lookup = self.tool(pin.lookup_tool) if pin.lookup_tool else None
-        return (f"key={pin.idempotency_argument};dedup={pin.is_deduplicating};"
-                f"lookup={pin.lookup_tool}@{lookup.version if lookup else None};"
-                f"site={pin.site_argument}")
+        return {"key": pin.idempotency_argument, "dedup": pin.is_deduplicating,
+                "lookup": pin.lookup_tool, "lookup_version": lookup.version if lookup else None,
+                "site": pin.site_argument}
 
     def without_invalid_pins(self) -> ServerApproval:
         """This approval without the pins its problems name, so a misconfigured row is never

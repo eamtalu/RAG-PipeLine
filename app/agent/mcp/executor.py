@@ -69,18 +69,17 @@ RETRYABLE_REASONS = frozenset({"no_answer", "destination_error", "server_unreach
                                "lookup_unreachable", "lookup_unclear", "lookup_not_found"})
 
 
-def has_recovery(policy: str) -> bool:
+def has_recovery(policy: Mapping[str, Any]) -> bool:
     """Whether an approval's bound policy gives a sweep any way to settle an unclear write.
 
-    >>> has_recovery("key=k;dedup=True;lookup=None@None;site=None")
+    >>> has_recovery({"key": "k", "dedup": True, "lookup": None})
     True
-    >>> has_recovery("key=k;dedup=False;lookup=find_task@abc;site=None")
+    >>> has_recovery({"key": "k", "dedup": False, "lookup": "find_task"})
     True
-    >>> has_recovery("key=None;dedup=False;lookup=None@None;site=None")
+    >>> has_recovery({"key": None, "dedup": False, "lookup": None})
     False
     """
-    parts = dict(part.split("=", 1) for part in policy.split(";") if "=" in part)
-    return parts.get("dedup") == "True" or not parts.get("lookup", "None").startswith("None@")
+    return bool(policy.get("dedup")) or bool(policy.get("lookup"))
 
 
 class ProposalRefused(Exception):
@@ -141,8 +140,10 @@ class ApprovedActionExecutor:
         if pin is None or pin.effect != "write":
             raise ProposalRefused("it is not an approved write")
         if (pin.version, server.recovery_policy(pin), server.destination) != (
-                action.tool_version, action.recovery_policy, action.destination):
+                action.tool_version, dict(action.recovery_policy), action.destination):
             raise ProposalRefused("the tool or its server changed")
+        if not action.scope_sites:
+            raise ProposalRefused("the run is limited to no site")
         # Step 2: Check the arguments against the pinned schema here too, because a workflow
         # proposes without the registry's check; the key is the executor's to set.
         clean, problems = checked_arguments(pin.proposal_schema(), action.arguments)
@@ -211,9 +212,12 @@ class ApprovedActionExecutor:
         # removed, the destination moved or the approval expired could be its first write.
         cleared, reason = await self._gate(approval)
         has_way = reason is None and (cleared.pin.lookup_tool or cleared.pin.is_deduplicating)
-        if not has_way and approval.status == UNKNOWN:
+        # an unknown write already left for a person stays as it is; one still scheduled is
+        # taken over below only to clear its schedule, so it can never fill a sweep's batch
+        if not has_way and approval.status == UNKNOWN and approval.next_check_at is None:
             return ExecutionResult(UNKNOWN, reason or "no_idempotency_guarantee", approval)
-        # Step 2: Take the write over once, so that two sweeps never both act on it.
+        # Step 2: Take the write over once, and an unknown one only when its check is due, so
+        # two sweeps never both act on it and a sweep never skips the retry delay.
         token = self._new_token()
         if not await self._store.try_reclaim(tenant, approval_id, claimed_by=token, now=now,
                                              stale_before=now - self._lease):
@@ -237,7 +241,17 @@ class ApprovedActionExecutor:
         """
         now = self._clock()
         ids = await due.due(tenant, now=now, stale_before=now - self._lease)
-        return [await self.reconcile(tenant, approval_id) for approval_id in ids]
+        results = []
+        for approval_id in ids:
+            # one write that fails to settle (a database hiccup, a secret replaced mid-way)
+            # never stops the rest of the batch; it stays due and is tried again later
+            try:
+                results.append(await self.reconcile(tenant, approval_id))
+            except Exception as exc:  # noqa: BLE001 - logged, the sweep goes on
+                logger.warning("mcp.sweep_failed tenant=%s approval=%s error=%s", tenant,
+                               approval_id, type(exc).__name__)
+                results.append(ExecutionResult("not_settled", type(exc).__name__))
+        return results
 
     async def _gate(self, approval: Approval) -> tuple[_Cleared | None, str | None]:
         """What may carry this write now, or the reason it may not run at all."""
@@ -255,7 +269,7 @@ class ApprovedActionExecutor:
             return None, "tool_not_approved"
         if pin.version != approval.tool_version:
             return None, "tool_changed"
-        if server.recovery_policy(pin) != approval.recovery_policy:
+        if server.recovery_policy(pin) != dict(approval.recovery_policy):
             return None, "policy_changed"
         if not await self._may_approve(approval, server, pin):
             return None, "access_removed"

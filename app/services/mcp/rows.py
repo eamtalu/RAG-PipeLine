@@ -31,7 +31,7 @@ _APPROVAL_FIELDS = (
     "approval_id", "customer_code", "server", "destination", "tool", "tool_version",
     "recovery_policy", "arguments", "payload_hash", "approver", "proposed_by", "step",
     "summary", "status", "idempotency_key", "claimed_by", "claimed_at", "outcome",
-    "created_at", "expires_at", "finished_at", "next_check_at")
+    "created_at", "expires_at", "finished_at", "next_check_at", "scope_sites")
 _PIN_FIELDS = ("tool_name", "description", "input_schema", "effect", "idempotency_argument",
                "is_deduplicating", "lookup_tool", "site_argument", "version")
 
@@ -153,13 +153,16 @@ class PostgresMcpRows:
 
     async def try_reclaim(self, customer_code: str, approval_id: str, *, claimed_by: str,
                           now: datetime, stale_before: datetime) -> bool:
-        """A stale claim or an unknown outcome -> claimed by this token, in one UPDATE."""
+        """A stale claim, or an unknown outcome whose next check is due (or not set) ->
+        claimed by this token, in one UPDATE, so a second sweep cannot skip the retry delay."""
         return await self._update(
             (McpActionApproval.customer_code == customer_code,
              McpActionApproval.approval_id == approval_id,
              or_(and_(McpActionApproval.status == CLAIMED,
                       McpActionApproval.claimed_at < stale_before),
-                 McpActionApproval.status == UNKNOWN)),
+                 and_(McpActionApproval.status == UNKNOWN,
+                      or_(McpActionApproval.next_check_at.is_(None),
+                          McpActionApproval.next_check_at <= now)))),
             status=CLAIMED, claimed_by=claimed_by, claimed_at=now)
 
     async def renew_claim(self, customer_code: str, approval_id: str, *, claimed_by: str,

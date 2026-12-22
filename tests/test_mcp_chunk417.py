@@ -90,20 +90,32 @@ async def _world(served, *, recovery: str = "none", timeout: float = 20.0):
     return catalog, store, clock, access, executor
 
 
+def ALL(_data_scope):
+    """The run's sites as the host gives them: every site, for the test runs."""
+    return ("all",)
+
+
 class Readers:
     """Who may read through MCP tools now, as the host would answer."""
 
     def __init__(self) -> None:
         self.allowed = {(ACME, SAM)}
+        #: what happens while the host checks, such as a revocation
+        self.while_checking = None
+        self.checks = 0
 
-    async def __call__(self, tenant, object_id, _pin, _args) -> bool:
-        return (tenant, object_id) in self.allowed
+    async def __call__(self, tenant, object_id, _pin, _args, sites) -> bool:
+        self.checks += 1
+        if self.while_checking is not None:
+            self.while_checking(self.checks)
+        return (tenant, object_id) in self.allowed and sites == ("all",)
 
 
 async def _bound(catalog, executor, tenant=ACME, readers=None):
     """The tools a run of the tenant is offered, through the real registry and executor."""
     extra = await mcp_namespaces(tenant, catalog=catalog, connector=SdkMcpConnector(),
-                                 may_read=readers or Readers(), proposer=executor)
+                                 run_sites=ALL, may_read=readers or Readers(),
+                                 proposer=executor)
     registry = ToolRegistry().with_namespaces(extra)
     tools = registry.bind(context_for(tenant), request_for(tenant, "q"),
                           registry.namespaces())
@@ -128,10 +140,10 @@ async def test_17_a_server_approved_for_one_tenant_offers_nothing_to_another(ser
     assert await _bound(catalog, executor, GLOBEX) == {}
     # without a place to keep proposals, a run is offered the read tool only; without a
     # reader check, no read tool at all
-    reads = await mcp_namespaces(ACME, catalog=catalog, connector=SdkMcpConnector(),
+    reads = await mcp_namespaces(ACME, catalog=catalog, connector=SdkMcpConnector(), run_sites=ALL,
                                  may_read=Readers())
     assert [spec.name for spec in reads[0].specs] == ["mcp_tasks_list_tasks"]
-    writes = await mcp_namespaces(ACME, catalog=catalog, connector=SdkMcpConnector(),
+    writes = await mcp_namespaces(ACME, catalog=catalog, connector=SdkMcpConnector(), run_sites=ALL,
                                   proposer=executor)
     assert [spec.name for spec in writes[0].specs] == ["mcp_tasks_create_task"]
 
@@ -311,7 +323,8 @@ def _typed(approval, tool, version, arguments, *, step="review") -> ProposedActi
         tenant=ACME, server="tasks", destination=approval.destination, tool=tool,
         tool_version=version,
         recovery_policy=approval.recovery_policy(approval.tool("create_task")),
-        arguments=arguments, approver=SAM, proposed_by="run-1", step=step, summary="x")
+        arguments=arguments, approver=SAM, proposed_by="run-1", step=step, summary="x",
+        scope_sites=("all",))
 
 
 async def test_a_resumed_workflow_proposing_the_same_action_gets_the_same_approval(served):
@@ -726,3 +739,81 @@ async def test_the_sweep_settles_due_writes_and_skips_those_only_a_person_can_se
         assert result.status == UNKNOWN and result.approval.next_check_at is None
         clock.now = NOW + timedelta(days=1)
         assert await executor.sweep(ACME, store) == [] and len(served.state.calls) == 1
+
+
+async def test_a_read_revoked_while_the_tools_are_listed_is_not_called(served):
+    catalog, *_rest, executor = await _world(served)
+    readers = Readers()
+    tools = await _bound(catalog, executor, readers=readers)
+
+    def revoke_on_second_check(checks):
+        if checks == 2:  # the check right before the call, after the listing
+            readers.allowed.clear()
+
+    readers.while_checking = revoke_on_second_check
+    out = json.loads(await tools["mcp_tasks_list_tasks"].ainvoke({}))
+    assert "you may not read" in out["error"] and served.state.reads == 0
+
+
+async def test_a_proposal_from_a_run_limited_to_no_site_is_refused(served):
+    catalog, store, *_rest, executor = await _world(served)
+    approval = await catalog.approved_server(ACME, "tasks")
+    from dataclasses import replace
+    action = replace(_typed(approval, "create_task", approval.tool("create_task").version,
+                            {"title": "x"}), scope_sites=())
+    with pytest.raises(ProposalRefused, match="no site"):
+        await executor.propose(action)
+    assert store._rows == {}
+
+
+async def test_a_second_sweeper_cannot_skip_the_retry_delay():
+    async with RunningTaskServer(has_key=True) as served:
+        catalog, store, clock, access, executor = await _world(served, recovery="dedup",
+                                                              timeout=0.5)
+        served.state.answer_after_seconds = 3.0
+        approval_id = await _proposal(catalog, executor)
+        seen = (await store.get(ACME, approval_id)).payload_hash
+        await executor.approve(ACME, approval_id, approver=SAM, seen_payload_hash=seen)
+        # a sweeper that read the row as due earlier still finds it scheduled for later
+        assert not await store.try_reclaim(ACME, approval_id, claimed_by="late-sweeper",
+                                           now=clock.now, stale_before=clock.now)
+        assert (await executor.reconcile(ACME, approval_id)).status == "already_handled"
+        assert len(served.state.calls) == 1
+
+
+async def test_a_scheduled_write_that_became_manual_leaves_the_queue():
+    async with RunningTaskServer(has_key=True) as served:
+        catalog, store, clock, access, executor = await _world(served, recovery="dedup",
+                                                              timeout=0.5)
+        served.state.answer_after_seconds = 3.0
+        approval_id = await _proposal(catalog, executor)
+        seen = (await store.get(ACME, approval_id)).payload_hash
+        await executor.approve(ACME, approval_id, approver=SAM, seen_payload_hash=seen)
+        # by the next check the approval expired: no resend, and no further schedule
+        clock.now = NOW + timedelta(hours=25)
+        settled = await executor.sweep(ACME, store)
+        assert [(r.status, r.reason) for r in settled] == [(UNKNOWN, "expired")]
+        assert (await store.get(ACME, approval_id)).next_check_at is None
+        assert await store.due(ACME, now=clock.now + timedelta(days=1),
+                               stale_before=clock.now) == []
+        assert len(served.state.calls) == 1
+
+
+async def test_one_failing_write_does_not_stop_the_sweep(served):
+    catalog, store, clock, access, executor = await _world(served)
+    approval_id = await _proposal(catalog, executor)
+    await store.try_claim(ACME, approval_id, claimed_by="dead", idempotency_key="k", now=NOW)
+
+    class Due:
+        async def due(self, tenant, *, now, stale_before):
+            return ["missing-row-that-breaks", approval_id]
+
+    async def broken_get(tenant, approval_id_, _get=store.get):
+        if approval_id_ == "missing-row-that-breaks":
+            raise RuntimeError("database hiccup")
+        return await _get(tenant, approval_id_)
+
+    store.get = broken_get
+    clock.now = NOW + timedelta(minutes=11)
+    results = await executor.sweep(ACME, Due())
+    assert [r.status for r in results] == ["not_settled", UNKNOWN]

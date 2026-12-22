@@ -6,7 +6,9 @@ a card was sent is refused at the press (plan test 11), and a read is checked at
 
 The site a call is about comes only from the argument the person who pinned the tool named
 (`site_argument`), never guessed from argument names. A tool pinned without one is not about
-one site, so only a person who sees every site may use it.
+one site, so only a person who sees every site may use it. The site must also be inside the
+run's own scope (`run_sites`): a Brighton-only workflow of a person who also sees London never
+reaches London.
 
 Example: Sam is a supervisor of Brighton with run_actions.
     a task tool pinned with site_argument "site_id", a task for BRI -> allowed
@@ -25,7 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.persistence.models.tenant_secret import TenantSecret
 from app.services import access
-from app.services.secrets.secret_store import reveal
+from app.services.secrets import envelope
 
 #: the capability a person needs to approve a write to an outside system
 APPROVE_WRITE_CAPABILITY = "run_actions"
@@ -54,6 +56,36 @@ def _site(pin: Any, arguments: Mapping[str, Any]) -> str:
     return access.ALL_SITES
 
 
+def run_sites(data_scope: Any) -> tuple[str, ...]:
+    """The sites a run is limited to, from its trusted data scope, as plain values.
+
+    (scope of every site) -> ("all",) ; (scope cut to Brighton) -> ("BRI",) ;
+    (no scope, or a closed one) -> (), so nothing is reached
+    """
+    if data_scope is None or getattr(data_scope, "closed_reason", ""):
+        return ()
+    if data_scope.all_sites and not data_scope.selected_site:
+        return (access.ALL_SITES,)
+    if data_scope.selected_site:
+        return (data_scope.selected_site,)
+    return tuple(data_scope.site_ids)
+
+
+def _is_allowed(record: Any, capability: str, pin: Any, arguments: Mapping[str, Any],
+                scope_sites: tuple[str, ...]) -> bool:
+    """Whether the record allows the capability at the call's site, within the run's sites.
+
+    (a Brighton supervisor, a task for BRI, run limited to ("BRI",)) -> True ; (the same task,
+    run limited to ("LON",)) -> False ; (a tool with no site argument, run limited to BRI) ->
+    False, it would reach every site
+    """
+    site = _site(pin, arguments)
+    if tuple(scope_sites) != (access.ALL_SITES,) and (site == access.ALL_SITES
+                                                    or site not in scope_sites):
+        return False
+    return access.decide(record, capability, site).is_allowed
+
+
 def approver_access(session_factory: Callable[[], AsyncSession]
                     ) -> Callable[[Any, Any, Any], Awaitable[bool]]:
     """The executor's check that the bound approver may have this exact action carried out
@@ -66,24 +98,25 @@ def approver_access(session_factory: Callable[[], AsyncSession]
     async def may_approve(approval: Any, _server: Any, pin: Any) -> bool:
         async with session_factory() as db:
             record = await access.access_record_for(db, approval.tenant, approval.approver)
-        return access.decide(record, APPROVE_WRITE_CAPABILITY,
-                             _site(pin, approval.arguments)).is_allowed
+        return _is_allowed(record, APPROVE_WRITE_CAPABILITY, pin, approval.arguments,
+                           approval.scope_sites)
 
     return may_approve
 
 
 def reader_access(session_factory: Callable[[], AsyncSession]
-                  ) -> Callable[[str, str, Any, Mapping[str, Any]], Awaitable[bool]]:
+                  ) -> Callable[[str, str, Any, Mapping[str, Any], tuple[str, ...]],
+                                Awaitable[bool]]:
     """The check before a read through an MCP tool: ask at the call's declared site.
 
     (Sam, list tasks for BRI) -> True ; (Sam, a tool with no site argument) -> False
     """
 
-    async def may_read(tenant: str, object_id: str, pin: Any,
-                       arguments: Mapping[str, Any]) -> bool:
+    async def may_read(tenant: str, object_id: str, pin: Any, arguments: Mapping[str, Any],
+                       scope_sites: tuple[str, ...]) -> bool:
         async with session_factory() as db:
             record = await access.access_record_for(db, tenant, object_id)
-        return access.decide(record, READ_CAPABILITY, _site(pin, arguments)).is_allowed
+        return _is_allowed(record, READ_CAPABILITY, pin, arguments, scope_sites)
 
     return may_read
 
@@ -102,13 +135,15 @@ def server_token(session_factory: Callable[[], AsyncSession]
             secret_id = uuid.UUID(secret_ref)
         except ValueError:
             return None
+        # one read with every condition, so a token rotated in between is simply not found
         async with session_factory() as db:
-            row = (await db.execute(select(TenantSecret.id).where(
+            row = (await db.execute(select(TenantSecret).where(
                 TenantSecret.id == secret_id, TenantSecret.customer_code == tenant,
                 TenantSecret.kind == MCP_TOKEN_KIND,
                 TenantSecret.owner == token_owner(server)))).scalar_one_or_none()
-            if row is None:
-                return None
-            return await reveal(db, secret_id, customer_code=tenant)
+        if row is None:
+            return None
+        sealed = envelope.Sealed(row.key_id, row.wrapped_key, row.ciphertext)
+        return envelope.open_sealed(sealed, envelope.MasterKeys.from_settings()).decode("utf-8")
 
     return token_for

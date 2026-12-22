@@ -2570,7 +2570,7 @@ A revoked server keeps its row so the approvals that name it keep their history,
 `effect` (read or write) is decided by the person who pins the tool, never by the server; the write's recovery policy (`idempotency_argument`, `is_deduplicating`, `lookup_tool`) says how an unclear write may be settled, and `site_argument` names the argument that says which site a call is about (none means only a person who sees every site may use the tool).
 A set of pins that is not consistent (a lookup that is not a pinned read) is refused before it is saved, and a pin a stored row set makes inconsistent is not used.
 Its foreign key is `(customer_code, server)`, so a pin can only belong to a server of its own tenant, and it goes with its server.
-`mcp_action_approvals` has one row per proposed write, stored before its Approve card is sent; `payload_hash` binds the destination, the tool version, the recovery policy and the exact arguments, and `approval_id` comes from the proposing run, step and that hash, so a resumed workflow finds the same row.
+`mcp_action_approvals` has one row per proposed write, stored before its Approve card is sent; `payload_hash` binds the destination, the tool version, the recovery policy, the sites the proposing run was limited to (`scope_sites`) and the exact arguments, and `approval_id` comes from the proposing run, step and that hash, so a resumed workflow finds the same row.
 The executor claims a row in one conditional UPDATE that also stores the idempotency key (the intent), renews the unexpired claim right before the call, then records `done`, `failed` or `unknown`; a pending row can end `refused` or `expired` without any call.
 An `unknown` row a later sweep can settle has a `next_check_at`; one only a person can settle has none, so it never fills the sweep's batch.
 `server` is a soft reference, so an approval outlives a revoked server, and a tenant purge deletes all three tables' rows.
@@ -2619,7 +2619,8 @@ erDiagram
         string destination "sha256 of address and token reference"
         string tool
         string tool_version
-        string recovery_policy
+        json recovery_policy "key argument, de-duplication, lookup and its version, site argument"
+        json scope_sites "the sites the proposing run was limited to"
         json arguments
         string payload_hash
         string approver "the one person who may approve"

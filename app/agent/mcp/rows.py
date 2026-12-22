@@ -141,12 +141,15 @@ def approval_row(approval: Approval) -> dict:
     row["customer_code"] = row.pop("tenant")
     row["arguments"] = dict(approval.arguments)
     row["outcome"] = None if approval.outcome is None else dict(approval.outcome)
+    row["recovery_policy"] = dict(approval.recovery_policy)
+    row["scope_sites"] = list(approval.scope_sites)
     return row
 
 
 def _approval(row: Mapping) -> Approval:
     values = dict(row)
     values["tenant"] = values.pop("customer_code")
+    values["scope_sites"] = tuple(values["scope_sites"])
     return Approval(**values)
 
 
