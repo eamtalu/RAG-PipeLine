@@ -7,7 +7,9 @@ client, so every test exercises the real connection. It never leaves the test pr
 The test can steer it the way a real destination misbehaves:
     reply_text            what list_tasks answers, such as text that tries to give orders
     has_key               create_task takes an idempotency key and keeps one task per key,
-                          like a real API that de-duplicates; without it, it takes a title only
+                          like a real API that de-duplicates, and find_task tells whether a
+                          task with a key exists; without it, create_task takes a title only
+    a title "boom"        create_task writes the task, then fails while building its reply
     answer_after_seconds  create_task writes, then waits this long before answering, so the
                           client times out with the task already written
     change_description()  the server changes create_task's text after it was pinned
@@ -52,6 +54,8 @@ def build_task_server(state: TaskServerState, *, has_key: bool) -> MCPServer:
         state.tasks[task_id] = title
         if key is not None:
             keys[key] = task_id
+        if title == "boom":
+            raise RuntimeError("the reply could not be built")
         if state.answer_after_seconds:
             await asyncio.sleep(state.answer_after_seconds)
         return f"task {task_id} opened"
@@ -62,9 +66,15 @@ def build_task_server(state: TaskServerState, *, has_key: bool) -> MCPServer:
     async def create_task(title: str) -> str:
         return await open_task(title, None)
 
+    def find_task(idempotency_key: str) -> dict:
+        state.reads += 1
+        return {"exists": idempotency_key in keys}
+
     server.add_tool(list_tasks, description="List the open tasks of the warehouse team.")
     server.add_tool(create_task_with_key if has_key else create_task, name="create_task",
                     description="Open a task for the warehouse team.")
+    if has_key:
+        server.add_tool(find_task, description="Tell whether a task with this key exists.")
     return server
 
 

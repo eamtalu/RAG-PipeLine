@@ -2,10 +2,12 @@
 
 An agent never writes: it proposes (`ProposedAction`), and the proposal is stored as a pending
 `Approval` before any Approve card is sent (plan C5). The approval is bound to the tenant, the
-server, the tool's pinned version, the exact arguments (by their hash), the one person who may
-approve, and an expiry. The executor (`executor.py`) runs it at most once: it claims the
-approval atomically, and the claim is the stored intent, with the idempotency key, written
-before the call.
+server and its destination (address and account), the tool's pinned version and its approved
+recovery policy, the exact arguments (all of these by one hash), the one person who may
+approve, and an expiry. Its id comes from the proposing run, step and hash, so a resumed
+workflow that proposes the same action again finds the same approval, never a second one.
+The executor (`executor.py`) runs it at most once: it claims the approval atomically, and the
+claim is the stored intent, with the idempotency key, written before the call.
 
 Example: Review proposes "open a task: check H-07" for the weekly brief's reader Sam.
     stored pending, expires in 24 h  -> the card shows the task and its hash
@@ -43,18 +45,31 @@ ENDED = frozenset({DONE, FAILED, REFUSED, EXPIRED})
 DEFAULT_APPROVAL_TTL = timedelta(hours=24)
 
 
-def payload_hash(tenant: str, server: str, tool: str, tool_version: str,
-                 arguments: Mapping[str, Any]) -> str:
+def payload_hash(tenant: str, server: str, destination: str, tool: str, tool_version: str,
+                 recovery_policy: str, arguments: Mapping[str, Any]) -> str:
     """The fingerprint of one exact action: any changed part gives another.
 
-    >>> a = payload_hash("acme", "tasks", "create_task", "v1", {"title": "check H-07"})
-    >>> a == payload_hash("acme", "tasks", "create_task", "v1", {"title": "check H-08"})
+    >>> a = payload_hash("acme", "tasks", "d1", "create_task", "v1", "p", {"title": "H-07"})
+    >>> a == payload_hash("acme", "tasks", "d1", "create_task", "v1", "p", {"title": "H-08"})
+    False
+    >>> a == payload_hash("acme", "tasks", "d2", "create_task", "v1", "p", {"title": "H-07"})
     False
     """
-    text = json.dumps({"tenant": tenant, "server": server, "tool": tool,
-                       "tool_version": tool_version, "arguments": arguments},
+    text = json.dumps({"tenant": tenant, "server": server, "destination": destination,
+                       "tool": tool, "tool_version": tool_version,
+                       "recovery_policy": recovery_policy, "arguments": arguments},
                       sort_keys=True, separators=(",", ":"), ensure_ascii=True, default=str)
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+def approval_id_of(tenant: str, proposed_by: str, step: str, payload: str) -> str:
+    """The approval's id: the same run, step and action always give the same one.
+
+    >>> approval_id_of("acme", "run-1", "review", "h") == approval_id_of("acme", "run-1",
+    ...                                                                  "review", "h")
+    True
+    """
+    return hashlib.sha256(f"{tenant}|{proposed_by}|{step}|{payload}".encode()).hexdigest()[:32]
 
 
 def idempotency_key(tenant: str, approval_id: str, payload: str) -> str:
@@ -74,8 +89,12 @@ class ProposedAction:
 
     tenant: str
     server: str
+    #: the server's destination fingerprint when proposed (`ServerApproval.destination`)
+    destination: str
     tool: str
     tool_version: str
+    #: the pin's approved recovery policy when proposed (`PinnedTool.recovery_policy`)
+    recovery_policy: str
     arguments: Mapping[str, Any] = field(hash=False)
     #: the one person who may approve it, by object id
     approver: str
@@ -83,11 +102,13 @@ class ProposedAction:
     proposed_by: str
     #: one line for the card, such as "Open a task: check H-07"
     summary: str
+    #: the workflow step that proposed it; "" for a person's own question
+    step: str = ""
 
     @property
     def payload_hash(self) -> str:
-        return payload_hash(self.tenant, self.server, self.tool, self.tool_version,
-                            self.arguments)
+        return payload_hash(self.tenant, self.server, self.destination, self.tool,
+                            self.tool_version, self.recovery_policy, self.arguments)
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,12 +118,15 @@ class Approval:
     approval_id: str
     tenant: str
     server: str
+    destination: str
     tool: str
     tool_version: str
+    recovery_policy: str
     arguments: Mapping[str, Any] = field(hash=False)
     payload_hash: str
     approver: str
     proposed_by: str
+    step: str
     summary: str
     created_at: datetime
     expires_at: datetime
@@ -117,27 +141,33 @@ class Approval:
     finished_at: datetime | None = None
 
     @classmethod
-    def of(cls, action: ProposedAction, *, approval_id: str, now: datetime,
+    def of(cls, action: ProposedAction, *, now: datetime,
            ttl: timedelta = DEFAULT_APPROVAL_TTL) -> Approval:
-        """The pending approval of a proposal, expiring after the ttl."""
-        return cls(approval_id=approval_id, tenant=action.tenant, server=action.server,
+        """The pending approval of a proposal, expiring after the ttl, its id from the
+        proposing run, step and action."""
+        payload = action.payload_hash
+        return cls(approval_id=approval_id_of(action.tenant, action.proposed_by, action.step,
+                                              payload),
+                   tenant=action.tenant, server=action.server, destination=action.destination,
                    tool=action.tool, tool_version=action.tool_version,
-                   arguments=dict(action.arguments), payload_hash=action.payload_hash,
-                   approver=action.approver, proposed_by=action.proposed_by,
-                   summary=action.summary, created_at=now, expires_at=now + ttl)
+                   recovery_policy=action.recovery_policy, arguments=dict(action.arguments),
+                   payload_hash=payload, approver=action.approver,
+                   proposed_by=action.proposed_by, step=action.step, summary=action.summary,
+                   created_at=now, expires_at=now + ttl)
 
     @property
     def is_intact(self) -> bool:
         """Whether the stored action still hashes to the hash it was approved under."""
-        return self.payload_hash == payload_hash(self.tenant, self.server, self.tool,
-                                                 self.tool_version, self.arguments)
+        return self.payload_hash == payload_hash(
+            self.tenant, self.server, self.destination, self.tool, self.tool_version,
+            self.recovery_policy, self.arguments)
 
 
 class ApprovalStore(Protocol):
     """Where approvals are kept; every change is one conditional update, never read-then-write."""
 
-    async def create(self, approval: Approval) -> None:
-        """Store a new pending approval. (ap-1) -> stored ; ap-1 again -> error"""
+    async def create(self, approval: Approval) -> bool:
+        """Store a new pending approval once. (ap-1) -> True ; ap-1 again -> False, unchanged"""
 
     async def get(self, tenant: str, approval_id: str) -> Approval | None:
         """The tenant's approval. ("acme", "ap-1") -> approval ; another tenant's id -> None"""
@@ -174,11 +204,12 @@ class InMemoryApprovalStore:
     def __init__(self) -> None:
         self._rows: dict[tuple[str, str], Approval] = {}
 
-    async def create(self, approval: Approval) -> None:
+    async def create(self, approval: Approval) -> bool:
         key = (approval.tenant, approval.approval_id)
         if key in self._rows:
-            raise ValueError(f"approval {approval.approval_id!r} exists")
+            return False
         self._rows[key] = approval
+        return True
 
     async def get(self, tenant: str, approval_id: str) -> Approval | None:
         return self._rows.get((tenant, approval_id))

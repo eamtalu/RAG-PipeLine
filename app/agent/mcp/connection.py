@@ -1,9 +1,13 @@
 """The port to a live MCP server, and its adapter over the official `mcp` SDK.
 
 A connection is opened for one piece of work (a check and a call) and closed after it, so no
-process holds a connection per tenant while it waits. The adapter tells three endings apart,
+process holds a connection per tenant while it waits. The adapter tells these endings apart,
 because a write's safety depends on it (plan C5):
-    the server answered, even with an error      -> ToolCallResult, the outcome is known
+    the tool ran and answered                    -> ToolCallResult; is_error when the tool
+                                                    reported an error, which does not prove
+                                                    that nothing was written
+    the protocol refused the call before any tool ran (bad arguments, no such tool)
+                                                 -> ToolCallResult(is_rejected=True): not done
     the call was never sent (no connection)      -> McpUnavailable, safe to say "not done"
     the call may have reached the server, no answer (timeout, dropped stream)
                                                  -> McpOutcomeUnknown, never resent blindly
@@ -25,6 +29,9 @@ MAX_LISTED_TOOLS = 200
 #: the most pages one listing follows
 MAX_LIST_PAGES = 10
 
+#: JSON-RPC errors a server returns before running any tool: the call was not carried out
+REJECTED_BEFORE_RUNNING = frozenset({-32700, -32600, -32601, -32602})
+
 #: Gives the token for a server from its secret reference: (tenant, secret_ref) -> token.
 SecretLookup = Callable[[str, str], Awaitable["str | None"]]
 
@@ -41,11 +48,14 @@ class McpOutcomeUnknown(Exception):
 class ToolCallResult:
     """What a server answered to one call."""
 
+    #: the tool ran and reported an error; it may still have written something
     is_error: bool
     #: the text blocks of the answer, joined
     text: str
     #: the answer's structured value, when the tool returns one
     structured: Mapping[str, Any] | None = field(default=None, hash=False)
+    #: the protocol refused the call before any tool ran, so nothing was done
+    is_rejected: bool = False
 
 
 class McpConnection(Protocol):
@@ -151,8 +161,11 @@ class _SdkConnection:
             # the SDK says of both: the peer may still have acted on the request
             raise McpOutcomeUnknown(f"{name} on {self._server}: no answer") from exc
         except MCPError as exc:
-            # an error response: the server answered, so the outcome is known
-            return ToolCallResult(is_error=True, text=exc.message)
+            if exc.code in REJECTED_BEFORE_RUNNING:
+                # parse, request, method or argument errors come before any tool runs
+                return ToolCallResult(is_error=True, text=exc.message, is_rejected=True)
+            # any other error response may come after the tool did something
+            raise McpOutcomeUnknown(f"{name} on {self._server}: error {exc.code}") from exc
         except Exception as exc:  # noqa: BLE001 - anything else after sending is unclear too
             raise McpOutcomeUnknown(f"{name} on {self._server}: {type(exc).__name__}") from exc
         text = "\n".join(block.text for block in result.content

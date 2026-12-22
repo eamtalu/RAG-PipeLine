@@ -67,7 +67,7 @@ def _namespace(server: ServerApproval, pins: list[PinnedTool], catalog: McpCatal
                   args: Mapping[str, Any]) -> str:
         pin = by_name[name]
         if pin.effect == "write":
-            return await _proposed(proposer, context, request, server.server, pin, args)
+            return await _proposed(proposer, context, request, server, pin, args)
         return await _read(catalog, connector, context.tenant, server.server, pin, args)
 
     return Namespace(
@@ -83,21 +83,15 @@ def _spec(server: str, pin: PinnedTool) -> ToolSpec:
     (tasks, create_task write keyed on idempotency_key) -> "mcp_tasks_create_task", write,
     its schema without idempotency_key, which only the executor sets
     """
-    schema = pin.closed_schema()
     if pin.effect == "read":
         return ToolSpec(namespace=f"mcp.{server}", name=model_name(server, pin.name),
-                        description=pin.description, input_schema=schema,
+                        description=pin.description, input_schema=pin.closed_schema(),
                         timeout_seconds=READ_TIMEOUT_SECONDS)
-    if pin.idempotency_argument:
-        properties = dict(schema.get("properties") or {})
-        properties.pop(pin.idempotency_argument, None)
-        required = [r for r in schema.get("required") or () if r != pin.idempotency_argument]
-        schema = {**schema, "properties": properties, "required": required}
     return ToolSpec(
         namespace=f"mcp.{server}", name=model_name(server, pin.name),
         description=("Proposes this action for the person to approve; nothing is done until "
                      f"they press Approve. {pin.description}"),
-        input_schema=schema, side_effects=True, cost_class="write")
+        input_schema=pin.proposal_schema(), side_effects=True, cost_class="write")
 
 
 async def _read(catalog: McpCatalog, connector: McpConnector, tenant: str, server_name: str,
@@ -137,7 +131,7 @@ async def _read(catalog: McpCatalog, connector: McpConnector, tenant: str, serve
 
 
 async def _proposed(proposer: Proposer | None, context: ExecutionContext,
-                    request: AgentRequest, server: str, pin: PinnedTool,
+                    request: AgentRequest, server: ServerApproval, pin: PinnedTool,
                     args: Mapping[str, Any]) -> str:
     """Store the model's write call as a proposal for the asking person, and say so.
 
@@ -146,10 +140,15 @@ async def _proposed(proposer: Proposer | None, context: ExecutionContext,
     """
     if proposer is None:  # pragma: no cover - a write spec exists only with a proposer
         return _error(f"{pin.name} cannot be proposed here")
+    # the action is bound to the server and pin the model was offered; the executor refuses
+    # it if either changed since
     action = ProposedAction(
-        tenant=context.tenant, server=server, tool=pin.name, tool_version=pin.version,
+        tenant=context.tenant, server=server.server, destination=server.destination,
+        tool=pin.name, tool_version=pin.version, recovery_policy=pin.recovery_policy,
         arguments=dict(args), approver=context.principal.object_id,
-        proposed_by=request.request_id, summary=_summary(pin.name, args))
+        proposed_by=context.parent_run_id or request.request_id,
+        step=request.profile if context.parent_run_id else "",
+        summary=_summary(pin.name, args))
     try:
         approval = await proposer.propose(action)
     except ProposalRefused as exc:

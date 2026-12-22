@@ -30,6 +30,10 @@ SERVER_NAME = re.compile(r"^[a-z][a-z0-9_]{0,23}$")
 TOOL_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,35}$")
 #: the longest description a pinned tool may carry; the model reads it on every run
 MAX_DESCRIPTION = 2000
+#: the keywords an input schema may use at its top; any other constraint (anyOf,
+#: minProperties, ...) is one the executor could not enforce, so such a tool is not pinned
+ROOT_KEYWORDS = frozenset({"type", "properties", "required", "additionalProperties", "title",
+                           "description"})
 
 
 def tool_version(name: str, description: str, input_schema: Mapping[str, Any]) -> str:
@@ -76,14 +80,28 @@ class PinnedTool:
     description: str
     input_schema: Mapping[str, Any] = field(hash=False)
     effect: Effect = "read"
-    #: the argument the destination de-duplicates writes on, when the person who pinned the
-    #: tool confirmed it does: a write lost in a crash is then retried with the same key.
-    #: None = no such guarantee, so an unclear write is never sent again (plan C5).
+    #: the argument the executor puts each write's idempotency key in; None = no key is sent
     idempotency_argument: str | None = None
+    #: the person who pinned the tool confirmed the destination keeps one write per key: a
+    #: write whose outcome is unclear may then be sent again with the same key (plan C5)
+    is_deduplicating: bool = False
+    #: a read tool of the same server that tells, from the key alone, whether the write
+    #: exists ({"exists": true|false}); a write whose outcome is unclear is checked with it
+    lookup_tool: str | None = None
 
     @property
     def version(self) -> str:
         return tool_version(self.name, self.description, self.input_schema)
+
+    @property
+    def recovery_policy(self) -> str:
+        """How an unclear write of this tool is settled, as approved; bound to each approval.
+
+        >>> PinnedTool("t", "d", {}, "write", "key", True).recovery_policy
+        'key=key;dedup=True;lookup=None'
+        """
+        return (f"key={self.idempotency_argument};dedup={self.is_deduplicating};"
+                f"lookup={self.lookup_tool}")
 
     def closed_schema(self) -> dict[str, Any]:
         """The schema the executor checks arguments against: no argument outside the pin.
@@ -92,6 +110,22 @@ class PinnedTool:
         {'type': 'object', 'properties': {}, 'additionalProperties': False}
         """
         return {**dict(self.input_schema), "additionalProperties": False}
+
+    def proposal_schema(self) -> dict[str, Any]:
+        """The closed schema without the idempotency key, which only the executor sets.
+
+        >>> schema = PinnedTool("t", "d", {"type": "object", "properties": {"title": {}, "key": {}},
+        ...                     "required": ["title", "key"]}, "write", "key").proposal_schema()
+        >>> schema["properties"], schema["required"], schema["additionalProperties"]
+        ({'title': {}}, ['title'], False)
+        """
+        schema = self.closed_schema()
+        if not self.idempotency_argument:
+            return schema
+        properties = {k: v for k, v in (schema.get("properties") or {}).items()
+                      if k != self.idempotency_argument}
+        required = [k for k in schema.get("required") or () if k != self.idempotency_argument]
+        return {**schema, "properties": properties, "required": required}
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,6 +143,35 @@ class ServerApproval:
     def tool(self, name: str) -> PinnedTool | None:
         """The pinned tool by its server-side name. ("create_task") -> pin ; ("drop") -> None"""
         return next((tool for tool in self.tools if tool.name == name), None)
+
+    @property
+    def destination(self) -> str:
+        """The fingerprint of where writes go: the address and the account's token reference.
+
+        >>> a = ServerApproval("acme", "tasks", "https://a/mcp", "s1")
+        >>> a.destination == ServerApproval("acme", "tasks", "https://b/mcp", "s1").destination
+        False
+        """
+        text = json.dumps({"url": self.url, "secret_ref": self.secret_ref}, sort_keys=True)
+        return hashlib.sha256(text.encode()).hexdigest()
+
+    def problems(self) -> list[str]:
+        """Why this approval is not consistent; empty when it is.
+
+        (create_task looking up with find_task, a pinned read) -> [] ;
+        (lookup_tool naming a write, or a tool not pinned) -> one problem
+        """
+        problems = []
+        for pin in self.tools:
+            if pin.lookup_tool is None:
+                continue
+            lookup = self.tool(pin.lookup_tool)
+            if lookup is None or lookup.effect != "read":
+                problems.append(f"{pin.name} looks up with {pin.lookup_tool}, which is not a "
+                                "pinned read tool")
+            elif pin.idempotency_argument not in (lookup.input_schema.get("required") or ()):
+                problems.append(f"{pin.lookup_tool} must take {pin.idempotency_argument}")
+        return problems
 
 
 class McpCatalog(Protocol):
@@ -130,6 +193,9 @@ class InMemoryMcpCatalog:
             self.approve(approval)
 
     def approve(self, approval: ServerApproval) -> None:
+        problems = approval.problems()
+        if problems:
+            raise ValueError("; ".join(problems))
         self._approvals[(approval.tenant, approval.server)] = approval
 
     def revoke(self, tenant: str, server: str) -> None:
@@ -169,6 +235,10 @@ def pin_problems(tool: LiveTool, effect: str, idempotency_argument: str | None =
     schema = tool.input_schema
     if schema.get("type") != "object" or not isinstance(schema.get("properties", {}), Mapping):
         return problems + ["the input schema must be an object with named properties"]
+    unknown_root = sorted(set(schema) - ROOT_KEYWORDS)
+    if unknown_root:
+        problems.append(f"the schema uses {', '.join(unknown_root)}, which the executor "
+                        "cannot check")
     for name, rule in (schema.get("properties") or {}).items():
         problems += _rule_problems(str(name), rule)
     if idempotency_argument is not None:
@@ -200,8 +270,8 @@ def _rule_problems(name: str, rule: Any) -> list[str]:
     return []
 
 
-def pin_tool(tool: LiveTool, effect: Effect, idempotency_argument: str | None = None
-             ) -> PinnedTool:
+def pin_tool(tool: LiveTool, effect: Effect, idempotency_argument: str | None = None, *,
+             is_deduplicating: bool = False, lookup_tool: str | None = None) -> PinnedTool:
     """The pin of a listed tool, as a person approves it; ValueError when it cannot be pinned.
 
     >>> pin_tool(LiveTool("list_tasks", "List open tasks", {"type": "object", "properties": {}}),
@@ -209,8 +279,13 @@ def pin_tool(tool: LiveTool, effect: Effect, idempotency_argument: str | None = 
     'read'
     """
     problems = pin_problems(tool, effect, idempotency_argument)
+    if (is_deduplicating or lookup_tool) and idempotency_argument is None:
+        problems.append("de-duplication and a lookup need the argument that carries the key")
+    if (is_deduplicating or lookup_tool) and effect != "write":
+        problems.append("only a write is de-duplicated or looked up")
     if problems:
         raise ValueError(f"{tool.name} cannot be pinned: " + "; ".join(problems))
     return PinnedTool(name=tool.name, description=tool.description,
                       input_schema=dict(tool.input_schema), effect=effect,
-                      idempotency_argument=idempotency_argument)
+                      idempotency_argument=idempotency_argument,
+                      is_deduplicating=is_deduplicating, lookup_tool=lookup_tool)
