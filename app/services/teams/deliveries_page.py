@@ -240,19 +240,16 @@ async def compute(db: AsyncSession, customer_code: str, site: Site | None = None
 
 async def _performance(db: AsyncSession, customer_code: str, site: Site | None,
                        today: date) -> dict:
-    """On time and went for today, yesterday and the page's week, by departure day.
+    """On time and went for today, yesterday and the page's week, by departure day, from one
+    read, so today never disagrees with the week it is part of.
 
     (BRI, 21 Dec) -> {"today": {"on_time_rate": 0.5, ...}, "yesterday": {...}, "week": {...}}
     """
-    site_id = site.site_id if site else None
     spans = {"today": (today, today), "yesterday": (today - timedelta(days=1),) * 2,
              "week": (today - timedelta(days=WINDOW_DAYS - 1), today)}
-    bands = {}
-    for name, (start, end) in spans.items():
-        report = await delivery_performance.read_in(db, customer_code, start=start, end=end,
-                                                    site_id=site_id)
-        bands[name] = delivery_performance.band_of(report)
-    return bands
+    reports = await delivery_performance.read_windows_in(
+        db, customer_code, windows=spans, site_id=site.site_id if site else None)
+    return {name: delivery_performance.band_of(report) for name, report in reports.items()}
 
 
 async def compute_customers(db: AsyncSession, customer_code: str, site: Site | None = None, *,

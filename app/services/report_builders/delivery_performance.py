@@ -28,6 +28,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, timedelta
+from typing import Mapping
 from decimal import Decimal
 
 from sqlalchemy import func, select
@@ -158,6 +159,16 @@ async def read_in(db, customer_code: str, *, start: date, end: date,
                              places=distinct_places(places))
 
 
+async def read_windows_in(db, customer_code: str, *, windows: Mapping[str, tuple[date, date]],
+                          site_id: str | None = None) -> dict[str, DeliveryPerformanceReport]:
+    """Several windows' reports from one snapshot and one read, for a page that shows them side
+    by side (the Deliveries band). (BRI, today, yesterday, the week) -> three reports"""
+    places = await site_places(db, customer_code, site_id)
+    async with snapshot_like(db) as snapshot:
+        return await _reports(snapshot, customer_code, windows=windows, site_id=site_id,
+                              places=distinct_places(places))
+
+
 async def build(customer_code: str, *, start: date, end: date, site_id: str | None = None,
                 places: tuple[tuple[str | None, str], ...] | None = None,
                 session_factory=async_session) -> DeliveryPerformanceReport:
@@ -177,27 +188,51 @@ async def build(customer_code: str, *, start: date, end: date, site_id: str | No
 
 async def _report(db, customer_code: str, *, start: date, end: date, site_id: str | None,
                   places) -> DeliveryPerformanceReport:
-    """The report read inside the caller's snapshot."""
+    """The report of one window read inside the caller's snapshot."""
+    reports = await _reports(db, customer_code, windows={"window": (start, end)},
+                             site_id=site_id, places=places)
+    return reports["window"]
+
+
+async def _reports(db, customer_code: str, *, windows: Mapping[str, tuple[date, date]],
+                   site_id: str | None, places) -> dict[str, DeliveryPerformanceReport]:
+    """Each named window's report from one grouped read by departure day, inside the caller's
+    snapshot, so today never disagrees with the week it is part of (review of chunk 422 part 2).
+
+    ({"today": (21 Dec, 21 Dec), "week": (15 Dec, 21 Dec)}) -> {"today": ..., "week": ...}
+    """
     # Step 1: The site's own held allowance, because "held" means late by at least that much
     # and the at-risk board judges with the same setting.
     held_after = timedelta(minutes=(await settings_store.effective(db, customer_code)).held_after_min)
     category = delivery_store.category_expr(held_after).label("category")
     d = AnalyticsAtRiskDelivery
-    counts: dict[tuple, dict[str, int]] = {}
-    # Step 2: One grouped read per place, by route and word, over closed deliveries only.
+    first = min(start for start, _end in windows.values())
+    last = max(end for _start, end in windows.values())
+    counted: list[tuple] = []
+    # Step 2: One grouped read per place over every window's days, by day, route and word, over
+    # closed deliveries only, so each window is cut from the same rows.
     for company, warehouse in places:
-        query = (select(d.warehouse, d.company, d.route, category, func.count()).where(
-            d.customer_code == customer_code, d.status == "closed",
-            d.departure_date >= start, d.departure_date <= end)
-            .group_by(d.warehouse, d.company, d.route, category))
+        query = (select(d.departure_date, d.warehouse, d.company, d.route, category, func.count())
+                 .where(d.customer_code == customer_code, d.status == "closed",
+                        d.departure_date >= first, d.departure_date <= last)
+                 .group_by(d.departure_date, d.warehouse, d.company, d.route, category))
         if warehouse:
             query = query.where(d.warehouse == warehouse)
         if company:
             query = query.where(d.company == company)
-        for row_warehouse, row_company, route, word, n in (await db.execute(query)).all():
+        counted.extend((await db.execute(query)).all())
+    # Step 3: Each window's figures per route; an open word never appears on a closed row.
+    return {name: _report_of(counted, site_id=site_id, start=start, end=end)
+            for name, (start, end) in windows.items()}
+
+
+def _report_of(counted, *, site_id: str | None, start: date, end: date) -> DeliveryPerformanceReport:
+    """One window cut from the grouped rows. (rows of 15-21 Dec, 21 Dec) -> 21 Dec's routes"""
+    counts: dict[tuple, dict[str, int]] = {}
+    for day, row_warehouse, row_company, route, word, n in counted:
+        if start <= day <= end:
             per_route = counts.setdefault((row_warehouse, row_company, route), {})
             per_route[word] = per_route.get(word, 0) + int(n)
-    # Step 3: One figure set per route; an open word never appears on a closed row.
     routes = tuple(RouteFigures(route=route, warehouse=place, company=company,
                                 fine=c.get("fine", 0), held=c.get("held", 0),
                                 missed=c.get("missed", 0), unknown=c.get(UNKNOWN, 0))

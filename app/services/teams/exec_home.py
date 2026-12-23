@@ -13,7 +13,7 @@ table (step 9).
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 
@@ -108,6 +108,26 @@ async def site_fill_rate(db: AsyncSession, cc: str, site: Site | None, start: da
     return None if report is None else report.fill_rate
 
 
+def departure_days(start: datetime, end: datetime, tz: ZoneInfo) -> tuple[date, date]:
+    """The local departure days a window holds: a day the window starts part-way through belongs
+    to the window before, and an end at midnight closes the day before.
+
+    >>> london = ZoneInfo("Europe/London")
+    >>> departure_days(datetime(2026, 12, 21, tzinfo=london), datetime(2026, 12, 21, 15, tzinfo=london), london)
+    (datetime.date(2026, 12, 21), datetime.date(2026, 12, 21))
+    >>> departure_days(datetime(2026, 12, 16, 15, tzinfo=london), datetime(2026, 12, 23, 15, tzinfo=london), london)
+    (datetime.date(2026, 12, 17), datetime.date(2026, 12, 23))
+    >>> departure_days(datetime(2026, 12, 9, 15, tzinfo=london), datetime(2026, 12, 16, 15, tzinfo=london), london)
+    (datetime.date(2026, 12, 10), datetime.date(2026, 12, 16))
+    >>> departure_days(datetime(2026, 12, 14, tzinfo=london), datetime(2026, 12, 21, tzinfo=london), london)
+    (datetime.date(2026, 12, 14), datetime.date(2026, 12, 20))
+    """
+    local_start, local_end = start.astimezone(tz), end.astimezone(tz)
+    is_midnight = local_start == local_start.replace(hour=0, minute=0, second=0, microsecond=0)
+    first = local_start.date() if is_midnight else local_start.date() + timedelta(days=1)
+    return first, (local_end - timedelta(microseconds=1)).date()
+
+
 async def window_metrics(db: AsyncSession, cc: str, site: Site | None, start: datetime, end: datetime, *,
                    with_pickers: bool) -> dict:
     """One site's (or the customer's) figures over a window: fill rate, on-time dispatch, lines,
@@ -123,11 +143,12 @@ async def window_metrics(db: AsyncSession, cc: str, site: Site | None, start: da
         by_picker = await aggregate_releases(
             db, with_site({**args, "group_by": ["user_name"], "limit": PICKERS_CAP}, site), cc)
         pickers = len(by_picker.get("rows") or [])
-    # on time from the one delivery builder with the site's held allowance, over the departure
-    # days the window touches; an end at midnight is the day before's end (chunk 422 part 2)
+    # on time from the one delivery builder with the site's held allowance, over the whole
+    # departure days the window holds, so two windows split at the same instant never count a
+    # day twice (chunk 422 part 2)
+    first_day, last_day = departure_days(start, end, ZoneInfo(await get_customer_timezone(db, cc)))
     delivered = await delivery_performance.read_in(
-        db, cc, start=start.date(), end=(end - timedelta(microseconds=1)).date(),
-        site_id=site.site_id if site else None)
+        db, cc, start=first_day, end=last_day, site_id=site.site_id if site else None)
     band = delivery_performance.band_of(delivered)
     return {
         "fill_rate": await site_fill_rate(db, cc, site, start, end),

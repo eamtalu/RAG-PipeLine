@@ -78,3 +78,45 @@ async def test_a_window_ending_at_midnight_does_not_take_the_next_day(week):
         metrics = await exec_home.window_metrics(db, CC, BRIGHTON, end - timedelta(days=7), end,
                                                  with_pickers=False)
     assert metrics["on_time"] is None and metrics["departures"] == 0
+
+
+# ---- review 1 of part 2 ----
+
+async def test_p1_the_three_windows_come_from_one_snapshot(week, monkeypatch):
+    from app.services.report_builders import delivery_performance as dp
+
+    opened = []
+    real = dp.snapshot_like
+
+    def counting(db):
+        opened.append(db)
+        return real(db)
+
+    monkeypatch.setattr(dp, "snapshot_like", counting)
+    async with async_session() as db:
+        row = await deliveries_page.compute(db, CC, BRIGHTON, now=NOW)
+    assert len(opened) == 1
+    # today is part of the week, so the week never has fewer judged deliveries
+    assert row["performance"]["today"]["judged"] == row["performance"]["week"]["judged"] == 4
+
+
+async def test_p1_two_rolling_weeks_never_count_the_boundary_day_twice(week):
+    # the planted day is the boundary: a week ending at its 15:00 and the week starting then
+    boundary = NOW
+    async with async_session() as db:
+        cur = await exec_home.window_metrics(db, CC, BRIGHTON, boundary, boundary + timedelta(days=7),
+                                             with_pickers=False)
+        prev = await exec_home.window_metrics(db, CC, BRIGHTON, boundary - timedelta(days=7), boundary,
+                                              with_pickers=False)
+    assert cur["departures"] + prev["departures"] == 4
+    assert prev["departures"] == 4 and cur["departures"] == 0
+
+
+def test_p1_all_sites_writes_a_near_perfect_on_time_as_more_than_99_9():
+    from app.services.teams import all_sites
+
+    week = {"fill_rate": None, "fill_rate_prev": None, "on_time": 1999 / 2000, "on_time_prev": 0.9,
+            "left_behind": 1, "departures": 2000, "lines": 0, "lines_prev": 0, "pickers": 0,
+            "pickers_prev": 0}
+    titles = [line["title"] for _d, line in all_sites._site_lines("Brighton", week, [], 0.98)]
+    assert any(">99.9%" in title for title in titles) and not any("100.0%" in t for t in titles)

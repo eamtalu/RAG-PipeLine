@@ -113,7 +113,7 @@ def _site_lines(name: str, m: dict, days: list[float | None], target: float) -> 
         d = (m["on_time"] - m["on_time_prev"]) * 100
         if abs(d) >= ON_TIME_STEP_PTS:
             out.append((abs(d), {"direction": "down" if d < 0 else "up",
-                                 "title": f"{name} on-time dispatch {'fell' if d < 0 else 'rose'} to {m['on_time']:.1%}.",
+                                 "title": f"{name} on-time dispatch {'fell' if d < 0 else 'rose'} to {fill_rate_builder.percent_text(m['on_time'])}.",
                                  "detail": f"{m['left_behind']} left behind in {m['departures']} departures.",
                                  "delta_text": _pts(d)}))
     return out
@@ -141,7 +141,7 @@ def what_changed(sites: list[tuple[str, str, dict | None, list[float | None]]], 
             moves += lines
         else:
             fill = fill_rate_builder.percent_text(m["fill_rate"])
-            on_time = "–" if m["on_time"] is None else f"{m['on_time']:.1%}"
+            on_time = fill_rate_builder.percent_text(m["on_time"])
             d = 0.0 if m["fill_rate"] is None or m["fill_rate_prev"] is None else (m["fill_rate"] - m["fill_rate_prev"]) * 100
             steady.append({"direction": "steady", "title": f"{name} held steady on every measure.",
                            "detail": f"Fill rate {fill} · on time {on_time}.", "delta_text": _pts(d)})
