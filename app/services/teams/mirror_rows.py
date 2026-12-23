@@ -142,6 +142,8 @@ Row types so far:
   [{id, title, kind, query_text, note, show_as, when, when_text, company, site_ids (null = every
   site), scope_label, published_by_name, published_at}]}. Rewritten after every template command
   and by the sweep. A template is not a routine: nothing in the row runs.
+  3.63 (backend chunk 424): reviews: [{period: day | week, title, sections, has_weekday}], the
+  published reviews a person schedules with review_create; empty with no company in use.
 - user_triggers (Phase 4, 3.47): one person's check triggers and what they may choose, {as_of,
   can_post, checks: [{id, name, area}], channels: [{id, name, scope_label}] (only the channels the
   person may post to now), triggers: [{id, check_id, check_name, min_severity, days, all_sites,

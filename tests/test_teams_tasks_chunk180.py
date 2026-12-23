@@ -334,9 +334,10 @@ async def test_the_suggestions_come_from_the_persons_own_habit():
 
 
 async def test_c423_a_review_cannot_be_made_through_the_routine_form():
-    """Codex P6: review setup stays on the server for now, so a Teams create naming a workflow
-    is refused instead of saving a Weekly review that fires every day."""
-    with pytest.raises(access_commands.Refused, match="set up on the server"):
+    """Codex P6, chunk 424: a review is scheduled through its own Library command only, so a
+    Teams create naming a workflow is refused instead of saving a Weekly review that fires
+    every day."""
+    with pytest.raises(access_commands.Refused, match="from the Library"):
         await commands.run(_command("u-sup", "task_create", {
             "kind": "schedule", "title": "Weekly review", "source": {"workflow": "weekly_review", "period": "week"},
             "when": {"kind": "recurring", "weekdays": [0, 1, 2, 3, 4, 5, 6], "time": "07:00"}}),

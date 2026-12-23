@@ -1825,6 +1825,7 @@
                 "task_proposal_withdraw",
                 "template_publish",
                 "template_retire",
+                "review_create",
                 "group_set",
                 "group_delete",
                 "group_join",
@@ -2016,5 +2017,5 @@
       "type": "object"
     }
   },
-  "revision": "3.62"
+  "revision": "3.63"
 }

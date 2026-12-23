@@ -7,9 +7,9 @@ The routine's `source` names the workflow and what it reads, never a question to
                    "site_argument": "site_id"}}
 `run_weekly_review` is what the tasks runner calls instead of the agent's question (it is handed
 over by the Teams consumer, so the tasks service imports nothing from the agent package). The
-workflow reads only the frozen scope of the firing: one site, one company. Deliveries and
-Handhelds stay parked ("not defined yet"), so in a normal week there is no fact a task could
-rest on and no card. Nothing waits for an approval: the proposals are stored, the brief goes
+workflow reads only the frozen scope of the firing: one site, one company. A person schedules a
+published review from the Library (chunk 424, `tasks.reviews`); a card comes only from a
+scanner whose own check is due. Nothing waits for an approval: the proposals are stored, the brief goes
 out, and an Approve press later runs the write through the executor (`mcp_approvals.py`).
 
 Example: Monday 07:00, Brighton, routine of Sam -> the week 15-21 Dec, Stock reads fill rate,
@@ -44,14 +44,14 @@ from app.services.mcp.host import approver_access, server_token
 from app.services.mcp.rows import PostgresMcpRows
 from app.services.tasks import scope as tasks_scope
 from app.services.tasks.delivery import owner_refusal
-from app.services.tasks import store as tasks_store
+from app.services.tasks import reviews as tasks_reviews
 from app.services.tasks.runner import FiringPostponed, RunRefused
 
 logger = logging.getLogger(__name__)
 
 #: the routine source key that makes a routine a workflow routine
-WORKFLOW_KEY = "workflow"
-WEEKLY_REVIEW_NAME = "weekly_review"
+WORKFLOW_KEY = tasks_reviews.WORKFLOW_KEY
+WEEKLY_REVIEW_NAME = tasks_reviews.WORKFLOW
 
 #: Builds the step runner for one firing from the scope it may read (tests swap in theirs).
 StepRunnerFactory = Callable[[scoped_data.DataScope], StepRunner]
@@ -68,7 +68,7 @@ def is_weekly_review(source: Mapping[str, Any] | None) -> bool:
 
 #: the periods a review routine may cover, and what Teams calls each (owner, 23 Dec 2026): the
 #: same workflow underneath, with the device-health limits applied per period
-PERIOD_TITLES = {"day": "Daily review", "week": "Weekly review"}
+PERIOD_TITLES = {review.period: review.title for review in tasks_reviews.PUBLISHED}
 
 
 def period_before(planned: datetime, tz: ZoneInfo, period: str) -> tuple[str, str]:
@@ -284,7 +284,8 @@ async def save_weekly_review(db: AsyncSession, customer_code: str, *, owner_obje
                              at: str = "07:00", title: str | None = None,
                              period: str = "week") -> Any:
     """Save a daily or weekly review routine with its first firing booked; ValueError for wrong
-    fields. The supported way to set one up until the Routines page offers it.
+    fields. The server-side setup, for a review with its own saved metrics or task tool; a
+    person schedules a published one from the Library (chunk 424, `tasks.reviews`).
 
     (Sam, Brighton, ["fill_rate"], Monday 07:00) -> a "Weekly review" due next Monday 07:00
     London ; (period "day") -> a "Daily review" every day at 07:00 ; (a task tool without its
@@ -307,16 +308,10 @@ async def save_weekly_review(db: AsyncSession, customer_code: str, *, owner_obje
     company, sites = await tasks_scope.saved_for(db, owner, customer_code, site_id)
     if company is None:
         raise ValueError("a weekly review needs the data space's one enabled company")
-    source: dict[str, Any] = {WORKFLOW_KEY: WEEKLY_REVIEW_NAME, "stock_metrics": metrics,
-                              "period": period}
-    if task_tool is not None:
-        source["task_tool"] = dict(task_tool)
-    # Step 2: Store it through the routines' own store, so it is booked, rebooked, paused and
-    # listed exactly like every other routine.
-    return await tasks_store.create(
+    # Step 2: Store it through the same path as a review picked in Teams, so it is booked,
+    # rebooked, paused and listed exactly like every other routine.
+    return await tasks_reviews.create(
         db, customer_code, owner_object_id=owner_object_id, owner_name=owner_name,
-        kind="schedule", title=title or PERIOD_TITLES[period],
-        when={"kind": "recurring", "weekdays": list(range(7)) if period == "day" else [weekday],
-              "time": at},
-        tz=tz, now=now, site_id=site_id, source=source, created_via="setup",
-        company=company, site_ids=sites)
+        period=period, site_id=site_id, at=at, weekday=None if period == "day" else weekday,
+        tz=tz, now=now, company=company, site_ids=sites, created_via="setup",
+        stock_metrics=metrics, task_tool=task_tool, title=title)

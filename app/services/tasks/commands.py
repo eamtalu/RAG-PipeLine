@@ -13,6 +13,10 @@ allows, whichever way a routine would become active.
 Since chunk 299 an Admin publishes a routine as a template (`template_publish`) and retires one
 (`template_retire`); a template never runs. A person adopts one with `task_create` naming it,
 which makes their own routine in their own scope, shown to them.
+
+Since chunk 424 a person schedules a published review for themselves (`review_create`): the
+Daily or the Weekly review, a site they can access, the time and, for a Weekly review, the
+weekday. What it reads is the published review's (`reviews.py`), never the person's.
 """
 
 from __future__ import annotations
@@ -25,9 +29,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config.database import async_session
 from app.persistence.repositories.customer_repository import get_customer_timezone
+from app.persistence.repositories.site_repository import SiteRepository
 from app.services import access, preferences, scoped_data
 from app.services.teams.command_outcome import CommandOutcome, Refused, receipt
-from app.services.tasks import delivery, forms, proposals, runner, specs, store, templates
+from app.services.tasks import delivery, forms, proposals, reviews, runner, specs, store, templates
 from app.services.tasks import mirror as tasks_mirror
 from app.services.tasks import scope as routine_scope
 from app.services.teams.contracts import QuestionJob
@@ -41,7 +46,8 @@ FORM_IDS = ("new_reminder", "new_schedule")
 OWN_KINDS = ("task_create", "task_update")
 PROPOSAL_KINDS = ("task_propose", "task_proposal_answer", "task_proposal_withdraw")
 TEMPLATE_KINDS = ("template_publish", "template_retire")
-KINDS = OWN_KINDS + PROPOSAL_KINDS + TEMPLATE_KINDS
+REVIEW_KINDS = ("review_create",)
+KINDS = OWN_KINDS + PROPOSAL_KINDS + TEMPLATE_KINDS + REVIEW_KINDS
 ADMIN_ROLE = "admin"
 
 
@@ -83,6 +89,8 @@ async def run(job: QuestionJob, *, session_factory=None, mirror: MirrorWriter | 
             text, task, undo = await _update(db, job, record, actor, payload, now, tz, run_query=run_query)
         elif command.kind in TEMPLATE_KINDS:
             text, task, undo = await _template(db, job, record, actor, payload, now)
+        elif command.kind in REVIEW_KINDS:
+            text, task, undo = await _review(db, job, record, actor, payload, now, tz)
         else:
             text, task, undo, others = await _proposal(db, job, record, actor, payload, now, tz)
             touched += others
@@ -335,10 +343,10 @@ async def _create(db: AsyncSession, job: QuestionJob, record: access.AccessRecor
     if payload.get("target_channel_id"):
         await _check_channel(db, job.customer_code, actor.object_id, payload["target_channel_id"], kind=kind,
                              company=company, site_ids=site_ids)
-    # Step 4c (chunk 423): A review is set up on the server for now (owner), so a form that names
-    # a workflow is refused, otherwise the generic form could save a review on any clock
+    # Step 4c (chunks 423, 424): A review is scheduled from the Library's own command only, so a
+    # form that names a workflow is refused, otherwise it could save a review on any clock
     if (payload.get("source") or {}).get("workflow"):
-        raise Refused("a review is set up on the server for now, not from this form")
+        raise Refused("a review is scheduled from the Library, not from this form")
     try:
         task = await store.create(
             db, job.customer_code, owner_object_id=actor.object_id, owner_name=actor.name, kind=kind,
@@ -360,6 +368,47 @@ async def _create(db: AsyncSession, job: QuestionJob, record: access.AccessRecor
         db, job.customer_code, actor_object_id=actor.object_id, actor_name=actor.name, action=f"task.created.{kind}",
         decision="allowed", subject_kind="task", subject_id=str(task.id), site_id=site_id, request_id=job.job_id,
         text=f"{actor.name or actor.object_id} set {text}", detail={"when": task.when, "via": task.created_via}, at=now)
+    return text, task, {"task_id": str(task.id), "action": "delete"}
+
+
+async def _review(db: AsyncSession, job: QuestionJob, record: access.AccessRecord, actor: access.Actor,
+                  payload: dict, now: datetime, tz: ZoneInfo):
+    """Schedule a published review for the sender; the line, the routine and its undo (chunk 424).
+
+    (Sam, week, BRI, 16:00, Friday) -> "added to your routines · Every Friday at 16:00 · Weekly
+    review" ; (a site outside Sam's) -> Refused ; (a person with no ask at the site) -> Refused
+    """
+    # Step 1: One site the person can access now, otherwise the review would read a site
+    # outside their access or a whole company at once
+    site_id = str(payload.get("site_id") or "")
+    if not site_id or site_id == access.ALL_SITES:
+        raise Refused("a review is about one site: pick one")
+    active = {s.site_id for s in await SiteRepository(db).list_active(job.customer_code)}
+    if site_id not in active or not record.may_see(site_id):
+        raise Refused(f"site {site_id} is outside your sites")
+    # Step 2: A review reads figures as its owner, so it needs ask at that site, as every run
+    # checks again; and it counts toward the person's routines
+    decision = access.decide(record, "ask", site_id)
+    if not decision.is_allowed:
+        raise Refused(decision.reason or "you cannot schedule a review")
+    await _check_room(db, record)
+    # Step 3: Save it with the scope of that one site and the published review's own reading
+    company, site_ids = await routine_scope.saved_for(db, record, job.customer_code, site_id)
+    try:
+        task = await reviews.create(
+            db, job.customer_code, owner_object_id=actor.object_id, owner_name=actor.name,
+            period=str(payload.get("period") or ""), site_id=site_id, at=payload.get("time"),
+            weekday=payload.get("weekday"), tz=tz, now=now, company=company, site_ids=site_ids)
+    except ValueError as exc:
+        raise Refused(str(exc))
+    text = f"added to your routines · {store.task_payload(task, tz)['when_text']} · {task.title}"
+    await access.record_audit_event(
+        db, job.customer_code, actor_object_id=actor.object_id, actor_name=actor.name,
+        action="task.created.review", decision="allowed", subject_kind="task",
+        subject_id=str(task.id), site_id=site_id, request_id=job.job_id,
+        text=f"{actor.name or actor.object_id} set {text}",
+        detail={"when": task.when, "via": task.created_via, "period": task.source.get("period")},
+        at=now)
     return text, task, {"task_id": str(task.id), "action": "delete"}
 
 

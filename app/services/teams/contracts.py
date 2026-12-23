@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, model_validator
 #: Logged by both sides at start-up, so an operator can see which revision each runs. The
 #: schema_version fields below stay: every addition since v2 is optional, so an older side
 #: ignores what it does not know and a newer side fills in defaults.
-CONTRACT_REVISION = "3.62"
+CONTRACT_REVISION = "3.63"
 
 
 def _now() -> datetime:
@@ -74,6 +74,10 @@ def _now() -> datetime:
 #:   routine: it never runs and never carries an owner, a destination or a schedule in force. A
 #:   person adopts one with task_create {..., template_id}, which makes their own routine in
 #:   their own scope. The ROUTINE_TEMPLATES row lists the company's live templates.)
+#: review_create {period: day | week, site_id, time: "HH:MM", weekday?: 0..6} (3.63, backend
+#:   chunk 424, edge step 180: a person schedules a published review for themselves from the
+#:   Library, about one site they can access; weekday, Monday 0, only for a Weekly review. What
+#:   it reads is the published review's. It becomes the person's own routine, with Undo.)
 #:   preference_set / preference_reset with `customer: true` also take area `routines`
 #:   {max_active: 1..100}, how many active routines one person may have.
 #: group_set {group_id?, name, topics, min_severity, channel_ids, members, max_per_hour?} (step 12;
@@ -181,6 +185,7 @@ ACCESS_COMMAND_KINDS = (
     "task_proposal_withdraw",
     "template_publish",
     "template_retire",
+    "review_create",
     "group_set",
     "group_delete",
     "group_join",
@@ -247,6 +252,7 @@ class Command(BaseModel):
         "task_proposal_withdraw",
         "template_publish",
         "template_retire",
+        "review_create",
         "group_set",
         "group_delete",
         "group_join",
