@@ -17,8 +17,11 @@ import math
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
+
+from app.services.report_builders import fill_rate as fill_rate_builder
 
 OUTCOMES = ("exact", "over", "zeroPick", "partial")
 TX_ORDER = ("stock", "jit", "milk", "frz", "other")
@@ -259,16 +262,46 @@ def share(n: float, total: float) -> float:
     return 0 if total == 0 else n / total
 
 
-def units_short(rows: list[Release]) -> float:
-    """Units the customer did not get: the negative shortfalls, as a positive number."""
-    return sum(-r.shortfall for r in rows if r.shortfall < 0)
+def units_short(rows: list[Release]) -> dict[str, float]:
+    """Units the customer did not get, per unit kind, never added across kinds (chunk 420); an
+    item with no known unit is "unknown".
+
+    >>> r = to_release({"key": ["R1"], "attributes": {"expected": "4", "picked": "1"},
+    ...                 "looked_up": {"item description.basic_uom": "kg"}})
+    >>> units_short([r])
+    {'KG': 3.0}
+    """
+    out: dict[str, float] = {}
+    for r in rows:
+        if r.shortfall < 0:
+            unit = fill_rate_builder.unit_name(r.uom)
+            out[unit] = out.get(unit, 0.0) - r.shortfall
+    return dict(sorted(out.items()))
+
+
+def units_short_order(totals: dict[str, float]) -> float:
+    """How to order rows by their shortages without adding kinds: the largest single unit's.
+
+    >>> units_short_order({"EA": 2, "KG": 30}), units_short_order({})
+    (30, 0)
+    """
+    return max(totals.values(), default=0)
 
 
 def fill_rate(rows: list[Release]) -> float | None:
-    expected = sum(r.expected for r in rows)
-    if expected == 0:
+    """The builder's fill rate of these lines: each line's share filled, averaged (chunk 420).
+
+    >>> r = [to_release({"key": [k], "attributes": {"expected": "10", "picked": p}})
+    ...      for k, p in (("M", "12"), ("B", "8"))]
+    >>> fill_rate(r)
+    0.9
+    """
+    judged = [r for r in rows if r.expected > 0]
+    if not judged:
         return None
-    return sum(min(r.picked, r.expected) for r in rows) / expected
+    shares = sum(float(fill_rate_builder.line_share(Decimal(str(r.expected)),
+                                                    Decimal(str(r.picked)))) for r in judged)
+    return shares / len(judged)
 
 
 def per_day(n: float, days: int) -> float:
@@ -388,7 +421,7 @@ def deliveries(rows: list[Release]) -> list[dict]:
 
 def deliveries_incomplete(rows: list[Release]) -> list[dict]:
     """The deliveries with a short line, the most units short first (deliveriesIncomplete)."""
-    return sorted([d for d in deliveries(rows) if d["shortLines"] > 0], key=lambda d: -d["unitsShort"])
+    return sorted([d for d in deliveries(rows) if d["shortLines"] > 0], key=lambda d: -units_short_order(d["unitsShort"]))
 
 
 def duration_stats(rows: list[Release]) -> dict:
@@ -415,7 +448,7 @@ def customer_shortfall(rows: list[Release]) -> list[dict]:
         out.append({"customer": customer, "unitsShort": units_short(rs), "shortLines": split["zeroPick"] + split["partial"],
                     "zeroPicks": split["zeroPick"], "partials": split["partial"], "fillRate": fill_rate(rs),
                     "lines": len(rs)})
-    return sorted([c for c in out if c["shortLines"] > 0], key=lambda c: (-c["unitsShort"], -c["shortLines"]))
+    return sorted([c for c in out if c["shortLines"] > 0], key=lambda c: (-units_short_order(c["unitsShort"]), -c["shortLines"]))
 
 
 def customer_volume(rows: list[Release]) -> list[dict]:

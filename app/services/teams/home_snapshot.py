@@ -37,7 +37,7 @@ from app.persistence.repositories.teams_repository import TeamsBindingRepository
 from app.services.analytics.settle_reads import ReadProblem, UnknownSettlement
 from app.services.analytics_agent.tools import aggregate_releases, list_releases
 from app.services.teams import freshness as freshness_rules
-from app.services.teams import home_at_risk, home_forecast, home_shape
+from app.services.teams import exec_home, home_at_risk, home_forecast, home_shape
 from app.services import scoped_data
 from app.services.teams.mirror import ChangeTracker, envelope, MirrorWriter, write_company_row, write_if_changed
 from app.services.teams.sites import ALL_SITES_ID, Site, company_reader, list_sites, with_site
@@ -101,12 +101,14 @@ async def compute(db: AsyncSession, customer_code: str, site: Site | None = None
     baseline = _at_this_time(by_hour_yesterday, local_now)
     total_row = (totals.get("rows") or [{}])[0]
     deliveries = int(total_row.get("deliveries") or 0)
-    expected = _dec(total_row.get("expected"))
-    units_short = -_dec(((short.get("rows") or [{}])[0]).get("shortfall"))
     short_lines = int(short.get("total_rows") or 0)
     zero_picks = int(zero.get("total_rows") or 0)
     partial = max(0, short_lines - zero_picks)
-    fill = None if expected <= 0 else max(Decimal(0), (expected - units_short) / expected)
+    # the one fill-rate builder over today, so the tile and the watches show the Stock page's
+    # figure: each line's share filled, never an over-pick covering a shortage (chunk 420)
+    midnight = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+    report = await exec_home.site_fill_report(db, customer_code, site, midnight, now)
+    fill = None if report is None or report.fill_rate is None else Decimal(str(report.fill_rate))
 
     kpis = [
         {"id": "releases", "label": "Picklists today", "value": _int(releases),
@@ -132,7 +134,8 @@ async def compute(db: AsyncSession, customer_code: str, site: Site | None = None
     if company:
         _LATEST_FILL_RATES[(customer_code, company, site.site_id if site is not None else ALL_SITES_ID)] = {
             "fill_rate": float(fill) if fill is not None else None, "as_of": now.isoformat(),
-            "provisional": bool(fresh.as_dict().get("provisional")), "expected": int(expected)}
+            "provisional": bool(fresh.as_dict().get("provisional")),
+            "lines": report.pick_lines if report is not None else 0}
     return {
         "customer_code": customer_code,
         "site": site_name,

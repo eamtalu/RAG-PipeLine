@@ -60,4 +60,3 @@ def test_the_windows_and_the_shaping():
     assert end == friday and start == friday.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=30)
     assert prev_start == start - timedelta(days=30) and prev_end == end - timedelta(days=30)
     assert exec_home.on_time({"fine": 3, "held": 1, "missed": 0}) == (0.75, 4, 0)
-    assert exec_home.fill_rate("100", "-150") == 0.0

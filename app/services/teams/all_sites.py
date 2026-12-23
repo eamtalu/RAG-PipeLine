@@ -174,9 +174,9 @@ async def _site_today(db: AsyncSession, cc: str, site: Site, midnight: datetime,
 
 
 async def _weekly(db: AsyncSession, cc: str, site: Site | None, start: datetime, end: datetime) -> dict[str, float | None]:
-    result = await _count(db, cc, site, start, end, group_by=["week"], limit=100)
-    return {str((r.get("dimensions") or [""])[0])[:10]: exec_home.fill_rate(r.get("expected"), r.get("shortfall"))
-            for r in result.get("rows") or []}
+    # the one fill-rate builder, per week in one read, so the panel agrees with the Stock page
+    # (chunk 420)
+    return await exec_home.fill_rate_series(db, cc, site, start, end, "week")
 
 
 async def compute(db: AsyncSession, customer_code: str, *, now: datetime | None = None, target: float = 0.98,

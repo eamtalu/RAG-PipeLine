@@ -24,6 +24,7 @@ from app.services import access
 from app.services.analytics.settle_reads import ReadProblem, UnknownSettlement
 from app.services.analytics_agent.tools import aggregate_releases
 from app.services.analytics_at_risk import delivery_store
+from app.services.report_builders import fill_rate as fill_rate_builder
 from app.services import scoped_data
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, write_company_row
 from app.services.teams.sites import ALL_SITES_ID, Site, company_reader, list_sites, with_site
@@ -83,17 +84,28 @@ def _dec(value) -> Decimal:
         return Decimal(0)
 
 
-def fill_rate(expected, shortfall) -> float | None:
-    """The share of expected units that were picked; None when nothing was expected.
+async def site_fill_report(db: AsyncSession, cc: str, site: Site | None, start: datetime,
+                           end: datetime) -> fill_rate_builder.FillRateReport | None:
+    """The fill-rate report of one site (or every site) over the window, read from the one
+    fill-rate builder in the caller's session (chunk 420); None when the rules were edited.
 
-    >>> fill_rate(1000, -29), fill_rate(0, 0)
-    (0.971, None)
+    (BRI today: milk 10/12, bread 10/8, cheese 1/0.5 KG) -> report with fill 0.767
     """
-    exp = _dec(expected)
-    if exp <= 0:
+    try:
+        return await fill_rate_builder.read_in(db, cc, start=start, end=end,
+                                               site_id=site.site_id if site else None)
+    except fill_rate_builder.DefinitionChanged as edited:
+        logger.warning("home.fill_rate_refused customer=%s problems=%s", cc, edited.problems)
         return None
-    short = -_dec(shortfall)
-    return float(round(max(Decimal(0), (exp - short) / exp), 4))
+
+
+async def site_fill_rate(db: AsyncSession, cc: str, site: Site | None, start: datetime,
+                         end: datetime) -> float | None:
+    """The builder's fill rate of one site (or every site), so Home, the all-sites view and the
+    site checks show the Stock page's figure; None when nothing was ordered or the rules were
+    edited. (BRI today) -> 0.767 ; (no pick lines) -> None"""
+    report = await site_fill_report(db, cc, site, start, end)
+    return None if report is None else report.fill_rate
 
 
 def on_time(counts: dict) -> tuple[float | None, int, int]:
@@ -131,7 +143,7 @@ async def window_metrics(db: AsyncSession, cc: str, site: Site | None, start: da
         db, cc, start=start.date(), end=end.date(), warehouse=site.site_id if site else None)
     rate, departures, missed = on_time(counts["counts"])
     return {
-        "fill_rate": fill_rate(row.get("expected"), row.get("shortfall")),
+        "fill_rate": await site_fill_rate(db, cc, site, start, end),
         "on_time": rate,
         "departures": departures,
         "left_behind": missed,
@@ -142,15 +154,25 @@ async def window_metrics(db: AsyncSession, cc: str, site: Site | None, start: da
 
 
 async def daily_fill_rates(db: AsyncSession, cc: str, site: Site | None, start: datetime, end: datetime) -> dict[str, float | None]:
-    """Fill rate per day over the window: {"2026-11-07": 0.971, ...}; a day with no rows is absent."""
-    result = await aggregate_releases(
-        db, with_site({"start": start.isoformat(), "end": end.isoformat(), "group_by": ["day"], "limit": 100}, site), cc)
-    out: dict[str, float | None] = {}
-    for row in result.get("rows") or []:
-        day = str((row.get("dimensions") or [""])[0])[:10]
-        if day:
-            out[day] = fill_rate(row.get("expected"), row.get("shortfall"))
-    return out
+    """Fill rate per day over the window from the one fill-rate builder, in one read (chunk 420):
+    {"2026-11-07": 0.971, ...}; a day with no rows is absent."""
+    return await fill_rate_series(db, cc, site, start, end, "day")
+
+
+async def fill_rate_series(db: AsyncSession, cc: str, site: Site | None, start: datetime,
+                           end: datetime, bucket: str) -> dict[str, float | None]:
+    """Fill rate per local day or week from the builder; {} when the rules were edited, so the
+    chart says nothing rather than a figure by other rules.
+
+    (BRI, 14 days, "day") -> {"2026-12-08": 0.97, ...} ; (edited rules) -> {}
+    """
+    try:
+        reports = await fill_rate_builder.series_in(
+            db, cc, start=start, end=end, site_id=site.site_id if site else None, bucket=bucket)
+    except fill_rate_builder.DefinitionChanged as edited:
+        logger.warning("home.fill_series_refused customer=%s problems=%s", cc, edited.problems)
+        return {}
+    return {label: report.fill_rate for label, report in reports.items()}
 
 
 async def compute(db: AsyncSession, customer_code: str, *, now: datetime | None = None,

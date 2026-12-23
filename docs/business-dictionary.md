@@ -322,3 +322,11 @@ Examples:
 
 - Every list, short-only or not, cut or complete, adds up to no more than its figure in any count or quantity: a short line of 25 ordered beside a figure of 20 ordered in all is refused.
 - An empty short flag is valid only for a line with no expected quantity; on a known line it must be the flag its quantities give.
+
+### Chunk 420: every page reads the one fill rate (owner, 22 and 23 Dec 2026)
+
+Home, the all-sites view, the site checks, the Home snapshot (and so the fill-rate watches) and Releases no longer work out fill rate themselves.
+They read the fill-rate builder in their own company-limited session (`fill_rate.read_in`, and `fill_rate.series_in` for a figure per day or week in one read), through `exec_home.site_fill_report`, `site_fill_rate` and `fill_rate_series`.
+Releases weighs its listed lines with the builder's `line_share` and lists units short per unit kind from each line's own unit.
+Example: Brighton orders 10 milk, 10 bread and 1 KG of cheese and picks 12 milk, 8 bread and 0.5 KG; every page now shows 76.7%, where Home showed 97.6% because the extra milk covered the missing bread and the kilograms were added to the eaches.
+A page whose settlement rules were edited shows no fill rate rather than one by other rules, and the snapshot a watch reads remembers the pick lines it counted, not a sum of units.

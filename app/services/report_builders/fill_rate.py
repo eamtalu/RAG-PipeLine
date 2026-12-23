@@ -261,25 +261,77 @@ async def build(
                              places=places)
 
 
+async def read_in(db, customer_code: str, *, start: datetime, end: datetime,
+                  site_id: str | None = None) -> FillRateReport:
+    """The report read in the caller's own session, for the pages that already hold one limited
+    to a company (chunk 420: Home, the all-sites view, the site checks); one site, or every site.
+
+    (a 701 session, BRI, today) -> the report of 701's Brighton lines ; (no site) -> every site
+    """
+    places = ((None, site_id),) if site_id else ((None, None),)
+    return await _report(db, customer_code, start=start, end=end, site_id=site_id,
+                         places=places)
+
+
+async def series_in(db, customer_code: str, *, start: datetime, end: datetime,
+                    site_id: str | None, bucket: str) -> dict[str, FillRateReport]:
+    """One report per local day or week of the window, from one read, in the caller's session:
+    {"2026-12-21": report, ...}; a bucket with no pick lines is absent (chunk 420).
+
+    (BRI, last 14 days, "day") -> {"2026-12-08": report, ..., "2026-12-21": report}
+    """
+    if bucket not in ("day", "week"):
+        raise ValueError(f"a fill-rate series is by day or week, not {bucket!r}")
+    places = ((None, site_id),) if site_id else ((None, None),)
+    groups = await _groups(db, customer_code, start, end, places, buckets=[bucket])
+    by_label: dict[str, list[dict]] = {}
+    for group in groups:
+        label = str(group["dimensions"][0])[:10]
+        by_label.setdefault(label, []).append({**group, "dimensions": group["dimensions"][1:]})
+    return {label: _from_groups(rows, site_id=site_id, start=start, end=end)
+            for label, rows in sorted(by_label.items())}
+
+
 async def _report(db, customer_code: str, *, start: datetime, end: datetime,
                   site_id: str | None, places) -> FillRateReport:
-    """The report read inside the caller's snapshot (`build` and `build_with_rows`)."""
+    """The report read inside the caller's session (`build`, `build_with_rows`, `read_in`)."""
+    groups = await _groups(db, customer_code, start, end, places)
+    return _from_groups(groups, site_id=site_id, start=start, end=end)
+
+
+async def _groups(db, customer_code: str, start: datetime, end: datetime, places, *,
+                  buckets: list[str] = ()) -> list[dict]:
+    """The settled pick lines of the places grouped by any time buckets, the short flag and the
+    unit each line's item had when it was picked, after checking the approved definition.
+
+    (BRI, 21 Dec) -> [{"dimensions": ["1"], "attribute": "EA", "rows": 1, ...}, ...]
+    """
     # Step 1: Check the settlement still has the approved source and rules, because the
     # grouping below trusts its short flag.
     row, _settlement = await settle_reads.declared(db, customer_code, SETTLEMENT)
     check_definition(row.definition or {})
     # Step 2: Read each place's lines grouped by the short flag and by the unit their item had
-    # when each line was picked, in this snapshot: one read per place, whatever the window
-    # holds, with each line's share filled added up in the database (fourth review).
+    # when each line was picked: one read per place, whatever the window holds, with each
+    # line's share filled added up in the database (fourth review of chunk 419).
     groups: list[dict] = []
     for company, warehouse in places:
         read = await settle_reads.grouped_at(
-            db, customer_code, SETTLEMENT, group_by=["is_short"],
+            db, customer_code, SETTLEMENT, group_by=[*buckets, "is_short"],
             lookup=item_units.DESCRIPTION_LOOKUP, attribute=item_units.UNIT_ATTRIBUTE,
             key_field="item_number", start=start, end=end, where=_place(company, warehouse),
             shares={"share": ("picked", "expected")})
         groups += read.get("rows") or []
-    # Step 3: Apply the one formula: an unknown line is in neither figure, a line in full
+    return groups
+
+
+def _from_groups(groups: list[dict], *, site_id: str | None, start: datetime,
+                 end: datetime) -> FillRateReport:
+    """The report of grouped lines (short flag first in each group's dimensions).
+
+    ([short EA 1 line share 0.8 expected 10 shortfall -2, full EA 1 line expected 10 shortfall
+    2]) -> fill 0.9, lines in full 0.5, units short {EA: 2}
+    """
+    # Step 1: Apply the one formula: an unknown line is in neither figure, a line in full
     # shares 100% and a short line its own share, and quantities are added per unit kind only.
     short_lines = full_lines = unknown = 0
     share_sum = Decimal(0)
