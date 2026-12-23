@@ -74,7 +74,10 @@ async def main(args: argparse.Namespace) -> None:
         for metric in await dictionary.published_metrics():
             print(f"{metric.key} v{metric.version} published by {metric.published_by}")
             if args.customer:
+                # only the mappings bound to this version cover it (Codex P14)
                 for view in await mappings.published_views(args.customer, metric.key):
+                    if view.metric_version != metric.version:
+                        continue
                     print(f"  {args.customer}: from {view.source_key} ({view.adapter}), "
                           f"mapping v{view.version}, precedence {view.precedence}")
     elif args.command in ("approve", "publish"):

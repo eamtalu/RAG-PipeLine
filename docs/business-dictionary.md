@@ -70,7 +70,10 @@ PYTHONPATH=. venv/bin/python scripts/business_dictionary.py list --customer <spa
 
 `map` finds the one builder in this build that computes the definition's formula and its source, recording the source once (one source per adapter), then drafts, approves and publishes a mapping for each data space named: every site, precedence 1, bound to that definition version.
 A space where that mapping is already published is left as it is, and a draft or approved mapping a stopped run left behind is finished, never doubled.
-A person without a Data Publisher grant for every space named changes nothing.
+Every space is checked before any is changed, and the run stops with the reason, writing nothing, where a person must decide:
+a person without a Data Publisher grant for every space named, a blocked mapping from the builder (a rerun never undoes a block), a live mapping from another source (an all-sites precedence 1 mapping beside it would clash), or a mapping of the builder with its own sites, period or precedence.
+A source key that already names another adapter is refused too, so a mapping never reads the wrong source.
+`list --customer` shows only the mappings bound to the version listed, so a newly published version with no mapping shows none.
 Mapping an approved version beside the served one stages it, so publishing the definition afterwards has no gap in coverage.
 
 - Example: `map fill_rate 2 <live space> <test space> --as <owner>` serves fill rate version 2 from the fill-rate builder in both spaces; `list --customer <live space>` then shows "from report_builder_fill_rate (report_builder:fill_rate), mapping v1, precedence 1".

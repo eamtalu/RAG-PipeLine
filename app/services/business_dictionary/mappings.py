@@ -14,7 +14,7 @@ if the WMS mapping is blocked.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from typing import Callable
 
@@ -201,27 +201,9 @@ async def builder_source(metric_key: str, metric_version: int, *, by: str, now: 
     (fill_rate v2, builder fill_rate.2) -> the fill-rate builder's source, "report_builder_fill_rate"
     when none is recorded yet ; (no builder, or two, compute it) -> DictionaryError
     """
-    # Step 1: The definition names its formula, so exactly one builder may compute it; otherwise
-    # the mapping would pick a reading nobody chose
-    metric = await _bindable(metric_key, metric_version, session_factory)
-    adapters = [name for name in source_adapters.ADAPTERS
-                if "builder" in source_adapters.ADAPTER_KINDS.get(name, ())
-                and source_adapters.supplies(name, metric.output, metric.builder)]
-    if len(adapters) != 1:
-        raise DictionaryError(f"{len(adapters)} builders compute {metric_key} v{metric_version} "
-                              f"({metric.builder}); a mapping needs exactly one")
-    adapter = adapters[0]
-    # Step 2: Reuse the source that already backs the builder, because one adapter has one source
-    async with session_factory() as db:
-        recorded = await db.scalar(select(DictionarySource.source_key).where(
-            DictionarySource.adapter == adapter))
-    if recorded is not None:
-        return recorded
-    source_key = adapter.replace(":", "_")
-    await add_source(source_key, kind="builder", adapter=adapter,
-                     description=f"the {metric.builder} builder", by=by, now=now,
-                     session_factory=session_factory)
-    return source_key
+    adapter = await _builder_of(metric_key, metric_version, session_factory)
+    return await _record_source(adapter, metric_key, metric_version, by=by, now=now,
+                                session_factory=session_factory)
 
 
 async def map_to_builder(metric_key: str, metric_version: int, customer_codes: list[str], *,
@@ -231,51 +213,137 @@ async def map_to_builder(metric_key: str, metric_version: int, customer_codes: l
     one line per space. The server command `business_dictionary.py map` (chunk 425).
 
     (fill_rate v2, [acme, acme-test]) -> ["fill_rate v2 in acme: published from ...", ...] ;
-    (run again) -> "... already published" ; (no grant for a space) -> NotAPublisher, nothing kept
+    (run again) -> "... already published" ; (no grant, a blocked mapping, another source or a
+    scoped mapping in any space) -> refused, nothing written in any space
     """
     # Step 1: Refuse a person without a grant for every space before anything is written,
     # otherwise a refused run would leave a source or drafts behind
     async with session_factory() as db:
         for customer_code in customer_codes:
             await _require_publisher(db, by, customer_code)
-    # Step 2: The builder's source, then each space's mapping through the usual lifecycle
-    source_key = await builder_source(metric_key, metric_version, by=by, now=now,
-                                      session_factory=session_factory)
-    return [await _map_one(customer_code, metric_key, metric_version, source_key, by=by, now=now,
-                           session_factory=session_factory)
-            for customer_code in customer_codes]
-
-
-async def _map_one(customer_code: str, metric_key: str, metric_version: int, source_key: str, *,
-                   by: str, now: datetime, session_factory: Callable) -> str:
-    """One space's mapping drafted, approved and published, finishing one a cut-short run left.
-
-    (none yet) -> "... published from <source>" ; (published already) -> "... already published"
-    """
-    label = f"{metric_key} v{metric_version} in {customer_code}"
-    # Step 1: A published mapping of this version stays as it is; a draft or approved one left by
-    # a run that stopped is finished, so a second run never makes a second mapping
+    # Step 2: Choose the builder and plan every space read-only, so one space that must be
+    # mapped by hand (Codex P14) stops the whole run before any space is changed
+    adapter = await _builder_of(metric_key, metric_version, session_factory)
     async with session_factory() as db:
-        rows = list((await db.execute(select(DictionaryMapping).where(
-            *_identity(customer_code, metric_key, source_key),
-            DictionaryMapping.metric_version == metric_version)
-            .order_by(DictionaryMapping.version.desc()))).scalars())
+        recorded = await db.scalar(select(DictionarySource.source_key).where(
+            DictionarySource.adapter == adapter))
+        plans = [await _plan(db, customer_code, metric_key, metric_version, recorded)
+                 for customer_code in customer_codes]
+    # Step 3: Record the source, then each space's mapping through the usual lifecycle
+    source_key = await _record_source(adapter, metric_key, metric_version, by=by, now=now,
+                                      session_factory=session_factory)
+    return [await _carry_out(plan, source_key, by=by, now=now, session_factory=session_factory)
+            for plan in plans]
+
+
+@dataclass(frozen=True)
+class _Plan:
+    """What `map` will do in one space: nothing, finish a left mapping, or start one."""
+
+    customer_code: str
+    metric_key: str
+    metric_version: int
+    is_published: bool = False
+    left_version: int | None = None
+    left_status: str | None = None
+
+
+async def _builder_of(metric_key: str, metric_version: int, session_factory: Callable) -> str:
+    """The one builder adapter in this build that computes the definition's formula.
+
+    (fill_rate v2, builder fill_rate.2) -> "report_builder:fill_rate" ; (none or two) -> error
+    """
+    metric = await _bindable(metric_key, metric_version, session_factory)
+    adapters = [name for name in source_adapters.ADAPTERS
+                if "builder" in source_adapters.ADAPTER_KINDS.get(name, ())
+                and source_adapters.supplies(name, metric.output, metric.builder)]
+    if len(adapters) != 1:
+        raise DictionaryError(f"{len(adapters)} builders compute {metric_key} v{metric_version} "
+                              f"({metric.builder}); a mapping needs exactly one")
+    return adapters[0]
+
+
+async def _record_source(adapter: str, metric_key: str, metric_version: int, *, by: str,
+                         now: datetime, session_factory: Callable) -> str:
+    """The source backing the adapter, recorded under the adapter's own name when there is none.
+
+    ("report_builder:fill_rate", none recorded) -> "report_builder_fill_rate" ; (that key already
+    names another adapter) -> DictionaryError, never a mapping to the wrong read
+    """
+    async with session_factory() as db:
+        recorded = await db.scalar(select(DictionarySource.source_key).where(
+            DictionarySource.adapter == adapter))
+        source_key = recorded or adapter.replace(":", "_")
+        taken = await db.get(DictionarySource, source_key)
+    if taken is not None and taken.adapter != adapter:
+        raise DictionaryError(f"source {source_key!r} already names adapter {taken.adapter!r}, "
+                              f"not {adapter!r}; record the builder's source by hand")
+    if taken is None:
+        await add_source(source_key, kind="builder", adapter=adapter,
+                         description=f"the builder of {metric_key} v{metric_version}", by=by,
+                         now=now, session_factory=session_factory)
+    return source_key
+
+
+async def _plan(db: AsyncSession, customer_code: str, metric_key: str, metric_version: int,
+                source_key: str | None) -> _Plan:
+    """What `map` may do in one space, read-only; DictionaryError where a person must decide.
+
+    (no mapping) -> start ; (the builder's all-sites mapping published) -> nothing ; (blocked, or
+    another source, or a scoped mapping of the builder) -> DictionaryError with the reason
+    """
+    plan = _Plan(customer_code, metric_key, metric_version)
+    label = f"{metric_key} v{metric_version} in {customer_code}"
+    rows = list((await db.execute(select(DictionaryMapping).where(
+        DictionaryMapping.customer_code == customer_code,
+        DictionaryMapping.metric_key == metric_key,
+        DictionaryMapping.metric_version == metric_version,
+        DictionaryMapping.status != RETIRED)
+        .order_by(DictionaryMapping.version.desc()))).scalars())
+    for row in rows:
+        # Step 1: A blocked mapping of the builder stays blocked: a rerun must never undo a block
+        if row.source_key == source_key and row.status == BLOCKED:
+            raise DictionaryError(f"{label}: the mapping from {source_key} v{row.version} is "
+                                  f"blocked ({row.blocked_reason}); unblock it deliberately")
+        # Step 2: Another live source, or the builder on its own terms, is a choice a person made;
+        # an all-sites precedence 1 mapping beside it would clash or widen it
+        if row.status == BLOCKED:
+            continue
+        if row.source_key != source_key:
+            raise DictionaryError(f"{label} is mapped from {row.source_key}; map it by hand")
+        if (row.sites is not None or row.covers_from is not None or row.covers_to is not None
+                or row.precedence != 1 or row.identity_rule is not None):
+            raise DictionaryError(f"{label} has a mapping from {source_key} with its own sites, "
+                                  f"period or precedence; map it by hand")
+    # Step 3: The builder's all-sites mapping: published, or left half-way by a stopped run
     if any(row.status == PUBLISHED for row in rows):
-        return f"{label}: already published"
+        return replace(plan, is_published=True)
     left = next((row for row in rows if row.status in (DRAFT, APPROVED)), None)
-    # Step 2: Draft, approve and publish, each with its own checks and locks
-    if left is None:
+    if left is not None:
+        return replace(plan, left_version=left.version, left_status=left.status)
+    return plan
+
+
+async def _carry_out(plan: _Plan, source_key: str, *, by: str, now: datetime,
+                     session_factory: Callable) -> str:
+    """One space's plan: draft, approve and publish, each with its own checks and locks.
+
+    (start) -> "... published from <source>" ; (published already) -> "... already published"
+    """
+    label = f"{plan.metric_key} v{plan.metric_version} in {plan.customer_code}"
+    if plan.is_published:
+        return f"{label}: already published"
+    version, status = plan.left_version, plan.left_status
+    if version is None:
         version = await create_draft(
-            MappingDraft(metric_key=metric_key, source_key=source_key,
-                         customer_code=customer_code, precedence=1),
-            by=by, now=now, metric_version=metric_version, session_factory=session_factory)
+            MappingDraft(metric_key=plan.metric_key, source_key=source_key,
+                         customer_code=plan.customer_code, precedence=1),
+            by=by, now=now, metric_version=plan.metric_version, session_factory=session_factory)
         status = DRAFT
-    else:
-        version, status = left.version, left.status
     if status == DRAFT:
-        await approve(customer_code, metric_key, source_key, version, by=by, now=now,
+        await approve(plan.customer_code, plan.metric_key, source_key, version, by=by, now=now,
                       session_factory=session_factory)
-    await publish(customer_code, metric_key, source_key, version, by=by, now=now,
+    await publish(plan.customer_code, plan.metric_key, source_key, version, by=by, now=now,
                   session_factory=session_factory)
     return f"{label}: published from {source_key}"
 
@@ -295,7 +363,8 @@ async def published_views(customer_code: str, metric_key: str, *,
                         customer_code=m.customer_code,
                         sites=tuple(m.sites) if m.sites is not None else None,
                         covers_from=m.covers_from, covers_to=m.covers_to,
-                        precedence=m.precedence, version=m.version, adapter=adapter)
+                        precedence=m.precedence, version=m.version, adapter=adapter,
+                        metric_version=m.metric_version)
             for m, adapter in rows]
 
 

@@ -4,9 +4,13 @@ Owner, 23 Dec 2026: publishing the release's figures needs a command for mapping
 `business_dictionary.py map <key> <version> <space>... --as <object id>` finds the one builder
 source that computes the definition (recording it once), then drafts, approves and publishes a
 mapping for each data space, for every site, precedence 1. Run again, it changes nothing.
+Every space is checked before any is changed (Codex P14): no grant, a blocked mapping, another
+source or the builder on its own terms stops the run, and nothing is written anywhere.
 
 Example: `map fill_rate 2 acme acme-test --as <owner>` -> fill rate version 2 is served from the
 fill-rate builder in both spaces; a person without a Data Publisher grant changes nothing.
+
+The tests use a builder and adapters of their own, so no shared source is ever touched.
 """
 
 from dataclasses import replace
@@ -31,26 +35,36 @@ KEY = "test_fill_425"
 SPACES = ["dict425a", "dict425b"]
 OWNER, STRANGER = "owner-425", "stranger-425"
 NOW = datetime(2026, 12, 23, 23, 30, tzinfo=timezone.utc)
-ADAPTER = "report_builder:fill_rate"
+BUILDER, ADAPTER, OTHER = "test_builder.425", "test:builder425", "test:vendor425"
+SOURCE = "test_builder425"
+SOURCES = [SOURCE, "vendor_425"]
 METRIC = MetricDraft(key=KEY, name="Fill rate 425", counts="share of each line filled",
                      grain="pick line", window="event time", missing_data="left out",
-                     unit="share", builder="fill_rate.2", output="fill_rate",
+                     unit="share", builder=BUILDER, output="fill_rate",
                      aliases=("fill rate 425",))
 
 
-async def _source_of_adapter() -> str | None:
-    async with async_session() as db:
-        return await db.scalar(select(DictionarySource.source_key).where(
-            DictionarySource.adapter == ADAPTER))
+@pytest.fixture(autouse=True)
+def test_builder(monkeypatch):
+    """A builder of the tests' own and its adapter, plus a vendor adapter for "another source"."""
+    from app.services import source_adapters
+    from app.services.business_dictionary import metrics
+
+    fill = source_adapters.ADAPTERS["report_builder:fill_rate"]
+    monkeypatch.setattr(metrics, "BUILDERS", {**metrics.BUILDERS, BUILDER: ("fill_rate",)})
+    monkeypatch.setattr(source_adapters, "ADAPTERS", {
+        **source_adapters.ADAPTERS, ADAPTER: replace(fill, name=ADAPTER, computes=BUILDER),
+        OTHER: replace(fill, name=OTHER, computes=BUILDER)})
+    monkeypatch.setattr(source_adapters, "ADAPTER_KINDS", {
+        **source_adapters.ADAPTER_KINDS, ADAPTER: ("builder",), OTHER: ("api",)})
+    monkeypatch.setattr(source_adapters, "ADAPTER_OUTPUTS", {
+        **source_adapters.ADAPTER_OUTPUTS, ADAPTER: ("fill_rate",), OTHER: ("fill_rate",)})
 
 
-async def _wipe(made_source: str | None) -> None:
+async def _wipe() -> None:
     async with async_session() as db:
-        await db.execute(delete(DictionaryMapping).where(
-            DictionaryMapping.customer_code.in_(SPACES)))
-        if made_source is not None:
-            await db.execute(delete(DictionarySource).where(
-                DictionarySource.source_key == made_source))
+        await db.execute(delete(DictionaryMapping).where(DictionaryMapping.metric_key == KEY))
+        await db.execute(delete(DictionarySource).where(DictionarySource.source_key.in_(SOURCES)))
         await db.execute(delete(DictionaryTerm).where(DictionaryTerm.metric_key == KEY))
         await db.execute(delete(DictionaryMetric).where(DictionaryMetric.metric_key == KEY))
         await db.execute(delete(DictionaryRoleGrant).where(
@@ -59,39 +73,48 @@ async def _wipe(made_source: str | None) -> None:
 
 
 @pytest.fixture
-async def published_metric():
-    """KEY v1 published by the owner; the builder's source is removed afterwards only when this
-    test recorded it, so another space's source is never touched."""
-    before = await _source_of_adapter()
-    await _wipe(None)
+async def published_metric(test_builder):
+    await _wipe()
     await dictionary.grant_publisher(OWNER, scope="*", granted_by="server operator", now=NOW)
     await dictionary.create_draft(METRIC, by=OWNER, now=NOW)
     await dictionary.approve(KEY, 1, by=OWNER, now=NOW)
     await dictionary.publish(KEY, 1, by=OWNER, now=NOW)
     yield
-    after = await _source_of_adapter()
-    await _wipe(after if before is None else None)
+    await _wipe()
 
 
 async def _mappings() -> list[DictionaryMapping]:
     async with async_session() as db:
         return list((await db.execute(select(DictionaryMapping).where(
-            DictionaryMapping.customer_code.in_(SPACES)).order_by(
+            DictionaryMapping.metric_key == KEY).order_by(
             DictionaryMapping.customer_code, DictionaryMapping.version))).scalars())
+
+
+async def _sources() -> list[str]:
+    async with async_session() as db:
+        return sorted((await db.execute(select(DictionarySource.source_key).where(
+            DictionarySource.source_key.in_(SOURCES)))).scalars())
+
+
+async def _other_source_mapping(space: str, **terms) -> None:
+    await mappings.add_source("vendor_425", kind="api", adapter=OTHER, description="a vendor",
+                              by=OWNER, now=NOW)
+    version = await mappings.create_draft(mappings.MappingDraft(
+        metric_key=KEY, source_key="vendor_425", customer_code=space, precedence=1, **terms),
+        by=OWNER, now=NOW)
+    await mappings.approve(space, KEY, "vendor_425", version, by=OWNER, now=NOW)
+    await mappings.publish(space, KEY, "vendor_425", version, by=OWNER, now=NOW)
 
 
 async def test_a_definition_is_mapped_to_its_builder_for_each_space(published_metric):
     lines = await mappings.map_to_builder(KEY, 1, SPACES, by=OWNER, now=NOW)
     rows = await _mappings()
-    assert [(r.customer_code, r.status, r.metric_version, r.precedence, r.sites) for r in rows] == [
-        ("dict425a", "published", 1, 1, None), ("dict425b", "published", 1, 1, None)]
-    assert len({r.source_key for r in rows}) == 1
-    assert await _source_of_adapter() == rows[0].source_key
-    assert lines == [f"{KEY} v1 in {space}: published from {rows[0].source_key}"
-                     for space in SPACES]
-    # what the resolver reads: one published view per space, from the fill-rate builder
+    assert [(r.customer_code, r.source_key, r.status, r.metric_version, r.precedence, r.sites)
+            for r in rows] == [("dict425a", SOURCE, "published", 1, 1, None),
+                               ("dict425b", SOURCE, "published", 1, 1, None)]
+    assert lines == [f"{KEY} v1 in {space}: published from {SOURCE}" for space in SPACES]
     [view] = await mappings.published_views("dict425a", KEY)
-    assert view.adapter == ADAPTER
+    assert (view.adapter, view.metric_version) == (ADAPTER, 1)
 
 
 async def test_run_again_it_changes_nothing(published_metric):
@@ -104,28 +127,34 @@ async def test_run_again_it_changes_nothing(published_metric):
 async def test_someone_without_a_grant_changes_nothing(published_metric):
     with pytest.raises(NotAPublisher):
         await mappings.map_to_builder(KEY, 1, SPACES, by=STRANGER, now=NOW)
-    assert await _mappings() == []
+    assert await _mappings() == [] and await _sources() == []
+
+
+async def test_a_grant_for_one_space_only_changes_no_space(published_metric):
+    """Codex P14: the grant is checked for every space before the source or any mapping."""
+    await dictionary.grant_publisher(STRANGER, scope=SPACES[0], granted_by="server operator",
+                                     now=NOW)
+    with pytest.raises(NotAPublisher):
+        await mappings.map_to_builder(KEY, 1, SPACES, by=STRANGER, now=NOW)
+    assert await _mappings() == [] and await _sources() == []
 
 
 async def test_a_draft_definition_is_not_mapped(published_metric):
-    await dictionary.create_draft(replace(METRIC, name="Fill rate 425b"),
-                                  by=OWNER, now=NOW)
+    await dictionary.create_draft(replace(METRIC, name="Fill rate 425b"), by=OWNER, now=NOW)
     with pytest.raises(DictionaryError, match="draft"):
         await mappings.map_to_builder(KEY, 2, SPACES, by=OWNER, now=NOW)
-    assert await _mappings() == []
+    assert await _mappings() == [] and await _sources() == []
 
 
 async def test_an_approved_next_version_is_staged_beside_the_served_one(published_metric):
     """Mapping v2 while v1 is served stages v2's mapping and keeps v1's, so publishing v2 later
     has no gap in coverage (docs/business-dictionary.md)."""
     await mappings.map_to_builder(KEY, 1, SPACES[:1], by=OWNER, now=NOW)
-    await dictionary.create_draft(replace(METRIC, name="Fill rate 425b"),
-                                  by=OWNER, now=NOW)
+    await dictionary.create_draft(replace(METRIC, name="Fill rate 425b"), by=OWNER, now=NOW)
     await dictionary.approve(KEY, 2, by=OWNER, now=NOW)
     await mappings.map_to_builder(KEY, 2, SPACES[:1], by=OWNER, now=NOW)
-    rows = await _mappings()
-    assert sorted((r.metric_version, r.status) for r in rows) == [(1, "published"),
-                                                                  (2, "published")]
+    assert sorted((r.metric_version, r.status) for r in await _mappings()) == [
+        (1, "published"), (2, "published")]
 
 
 async def test_a_mapping_left_as_a_draft_is_finished_not_duplicated(published_metric):
@@ -137,10 +166,53 @@ async def test_a_mapping_left_as_a_draft_is_finished_not_duplicated(published_me
     await mappings.map_to_builder(KEY, 1, ["dict425a"], by=OWNER, now=NOW)
     async with async_session() as db:
         count = await db.scalar(select(func.count()).select_from(DictionaryMapping).where(
-            DictionaryMapping.customer_code == "dict425a"))
+            DictionaryMapping.metric_key == KEY))
     assert count == 1
     [row] = await _mappings()
     assert row.status == "published"
+
+
+async def test_a_blocked_mapping_stays_blocked(published_metric):
+    """Codex P14: rerunning map after a block must never publish a fresh mapping to that builder."""
+    await mappings.map_to_builder(KEY, 1, SPACES[:1], by=OWNER, now=NOW)
+    await mappings.block(SPACES[0], KEY, SOURCE, 1, reason="contract check failed", by=OWNER,
+                         now=NOW)
+    with pytest.raises(DictionaryError, match="blocked"):
+        await mappings.map_to_builder(KEY, 1, SPACES[:1], by=OWNER, now=NOW)
+    assert [(r.version, r.status) for r in await _mappings()] == [(1, "blocked")]
+
+
+async def test_a_space_mapped_from_another_source_stops_the_whole_run(published_metric):
+    """Codex P14: an all-sites precedence 1 mapping beside another source's would clash, so the
+    space is left to a person, and no other space is changed either."""
+    await _other_source_mapping(SPACES[1])
+    with pytest.raises(DictionaryError, match="vendor_425"):
+        await mappings.map_to_builder(KEY, 1, SPACES, by=OWNER, now=NOW)
+    assert [(r.customer_code, r.source_key) for r in await _mappings()] == [
+        (SPACES[1], "vendor_425")]
+    assert await _sources() == ["vendor_425"]
+
+
+async def test_the_builder_on_its_own_terms_is_left_to_a_person(published_metric):
+    """Codex P14: a Brighton-only mapping of the builder is not the command's all-sites one."""
+    source = await mappings.builder_source(KEY, 1, by=OWNER, now=NOW)
+    await mappings.create_draft(mappings.MappingDraft(
+        metric_key=KEY, source_key=source, customer_code=SPACES[0], precedence=1,
+        sites=("BRI",)), by=OWNER, now=NOW)
+    with pytest.raises(DictionaryError, match="own sites"):
+        await mappings.map_to_builder(KEY, 1, SPACES[:1], by=OWNER, now=NOW)
+    assert [(r.status, r.sites) for r in await _mappings()] == [("draft", ["BRI"])]
+
+
+async def test_a_source_key_held_by_another_adapter_is_refused(published_metric):
+    """Codex P14: the generated key naming another adapter would map the wrong read."""
+    async with async_session() as db:
+        db.add(DictionarySource(source_key=SOURCE, kind="api", adapter=OTHER,
+                                description="a vendor", created_by=OWNER, created_at=NOW))
+        await db.commit()
+    with pytest.raises(DictionaryError, match="already names adapter"):
+        await mappings.map_to_builder(KEY, 1, SPACES, by=OWNER, now=NOW)
+    assert await _mappings() == []
 
 
 def test_the_script_reads_the_map_and_list_commands():
