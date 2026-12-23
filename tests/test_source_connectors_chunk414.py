@@ -65,7 +65,9 @@ async def _gate(spec: AdapterSpec, **request):
 
 def test_lines_give_the_builders_figures():
     assert (GOOD["fill_rate"], GOOD["lines_in_full_rate"]) == (0.9, 0.5)
-    assert (GOOD["short_lines"], GOOD["units_short"], GOOD["units_over"]) == (1, "2", "2")
+    # no unit was given for either line, so both quantities are "unknown" (chunk 419)
+    assert (GOOD["short_lines"], GOOD["units_short"], GOOD["units_over"]) == (
+        1, {"unknown": "2"}, {"unknown": "2"})
     unknown = fill_rate.report_from_lines(
         [fill_rate.PickLineFact(expected=None, picked=Decimal(3))],
         site_id="BRI", start=START, end=END)
@@ -151,9 +153,9 @@ async def test_the_database_adapter_runs_its_approved_query_within_its_row_limit
 # ---- the vendor API adapter ----
 
 def _line(n: int, status: str, ordered, picked, *, site="V-BRI", at=None,
-          company="701", warehouse="BRI") -> dict:
+          company="701", warehouse="BRI", uom=None) -> dict:
     return {"line_id": f"L{n}", "status": status, "ordered_qty": ordered, "picked_qty": picked,
-            "site": site, "company": company, "warehouse": warehouse,
+            "uom": uom, "site": site, "company": company, "warehouse": warehouse,
             "completed_at": (at or START + timedelta(hours=2)).isoformat()}
 
 
@@ -702,7 +704,8 @@ async def test_n4_numeric_json_quantities_keep_their_precision(monkeypatch):
 
     _connect(monkeypatch, Raw([[]]))
     result = await _vendor()
-    assert result.record["short_lines"] == 1 and result.record["units_short"] == "0.000001"
+    assert result.record["short_lines"] == 1
+    assert result.record["units_short"] == {"unknown": "0.000001"}
 
 
 async def test_n4_the_same_line_id_in_two_warehouses_is_two_lines(monkeypatch):
@@ -719,15 +722,15 @@ async def test_n4_the_same_line_id_in_two_warehouses_is_two_lines(monkeypatch):
 # ---- Codex's fifth review of step N, 22 Dec 2026 ----
 
 def test_n5_a_rate_is_one_only_when_nothing_was_short():
-    fill, in_full = fill_rate.figures(units_expected=Decimal("999999999999.999999"),
-                                      units_short=Decimal("0.000001"), lines=1, short_lines=1)
+    # a line a millionth short of a trillion units: its share is just under 1 (chunk 419)
+    share = fill_rate.line_share(Decimal("999999999999.999999"), Decimal("999999999999.999998"))
+    fill, in_full = fill_rate.figures(line_share_sum=share, lines=1, short_lines=1)
     assert fill < 1.0 and in_full == 0.0
-    nearly_none, _ = fill_rate.figures(units_expected=Decimal("999999999999.999999"),
-                                       units_short=Decimal("999999999999.999998"), lines=1,
-                                       short_lines=1)
+    nearly_none, _ = fill_rate.figures(
+        line_share_sum=fill_rate.line_share(Decimal("999999999999.999999"), Decimal("0.000001")),
+        lines=1, short_lines=1)
     assert nearly_none > 0.0
-    assert fill_rate.figures(units_expected=Decimal(10), units_short=Decimal(0), lines=1,
-                             short_lines=0) == (1.0, 1.0)
+    assert fill_rate.figures(line_share_sum=Decimal(1), lines=1, short_lines=0) == (1.0, 1.0)
 
 
 async def test_n5_the_ask_reply_never_says_100_percent_after_a_shortage(monkeypatch,
@@ -772,9 +775,9 @@ def test_n6_zero_percent_is_only_shown_for_exactly_nothing():
 
 
 def test_n6_the_contract_holds_the_endpoints_exactly():
-    one_short = {**GOOD, "units_expected": "10000000000", "units_short": "1",
-                 "fill_rate": 1.0}
+    # a short line is in GOOD, so 100% is wrong however tiny the shortage, and so is 0%
+    # while a line was picked in full (chunk 419: the rate follows the lines' shares)
+    one_short = {**GOOD, "fill_rate": 1.0}
     assert FILL_RATE_CONTRACT.consistency(one_short) is not None
-    one_picked = {**GOOD, "units_expected": "10000000000", "units_short": "9999999999",
-                  "fill_rate": 0.0}
+    one_picked = {**GOOD, "fill_rate": 0.0}
     assert FILL_RATE_CONTRACT.consistency(one_picked) is not None

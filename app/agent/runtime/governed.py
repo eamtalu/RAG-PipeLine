@@ -132,9 +132,15 @@ def _value(value, unit: str) -> str:
     ('91.2%', '>99.9%', '100%')
     >>> _value(7, "lines"), _value(1234567, "lines")
     ('7', '1,234,567')
+    >>> _value({"EA": "2", "KG": "3"}, "units per kind"), _value({}, "units per kind")
+    ('2 EA, 3 KG', 'none')
     """
     if value is None:
         return "no figure (nothing to count in that period)"
+    # quantities of different kinds are listed side by side, never added (chunk 419)
+    if isinstance(value, dict):
+        return ", ".join(f"{quantity} {unit}" for unit, quantity in sorted(value.items())) \
+            or "none"
     if unit.startswith("share"):
         percent = round(float(value) * 1000) / 10
         if percent >= 100 and float(value) < 1:

@@ -43,12 +43,14 @@ class ApprovedQuery:
 
 
 def pick_lines_to_fill_rate(rows: Sequence[Mapping], request: SourceRequest) -> SourceFacts:
-    """Rows of (expected, picked) as the fill-rate facts, by the builder's one formula.
+    """Rows of (expected, picked, unit) as the fill-rate facts, by the builder's one formula; a
+    row without a unit is "unknown" (chunk 419).
 
-    ([{expected 10, picked 8}, {expected 10, picked 12}]) -> fill 0.9, lines in full 0.5
+    ([{expected 10, picked 8, EA}, {expected 10, picked 12, EA}]) -> fill 0.9, lines in full
+    0.5, units short {EA: 2}
     """
     # each quantity must be finite and not negative, or the read is refused (second review)
-    lines = [pick_line(row["expected"], row["picked"]) for row in rows]
+    lines = [pick_line(row["expected"], row["picked"], row.get("unit")) for row in rows]
     report = fill_rate.report_from_lines(lines, site_id=request.site, start=request.start,
                                          end=request.end, source="database")
     # the query keeps no watermark, so the data's age is not claimed (first review of step N)

@@ -22,7 +22,7 @@ from sqlalchemy.orm import aliased
 from app.persistence.models.analytics_fact import AnalyticsFact
 from app.services.advisories import kinds, level_settings, levels, not_raised
 from app.services.advisories.registry import Finding, Findings
-from app.services.analytics import lookup_store
+from app.services.analytics import item_units, lookup_store
 from app.services.analytics.settle_reads import ReadProblem, UnknownSettlement
 from app.services.analytics_agent.tools import aggregate_releases
 
@@ -298,21 +298,7 @@ async def units_of(db: AsyncSession, customer_code: str, counts: list[dict], at:
 
     (counts of 104568 at 915 and at 920, lookup knows 915's 104568 = KG) -> {("915", "104568"): "KG"}
     """
-    out: dict[tuple, str] = {}
-    by_company: dict[str | None, set[str]] = {}
-    for c in counts:
-        by_company.setdefault(c["company"], set()).add(str(c["item"]))
-    # Step 1: Ask per company, because an item number is a company's own and another company's
-    # unit for the same number would judge the gap in the wrong unit (chunk 292)
-    for company, items in by_company.items():
-        resolver = await lookup_store.resolver(db, customer_code, {DESCRIPTION_LOOKUP: items},
-                                               attributes=[(DESCRIPTION_LOOKUP, UNIT_ATTRIBUTE)],
-                                               company=company)
-        for item in items:
-            unit = resolver.value(DESCRIPTION_LOOKUP, item, UNIT_ATTRIBUTE, at)
-            if unit:
-                out[(company, item)] = unit.strip().upper()
-    return out
+    return await item_units.units_of(db, customer_code, [(c["company"], c["item"]) for c in counts], at)
 
 
 async def run(db: AsyncSession, customer_code: str, now: datetime, tz: ZoneInfo, *,

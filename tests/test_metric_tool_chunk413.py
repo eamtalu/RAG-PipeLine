@@ -97,7 +97,9 @@ async def test_the_tool_returns_the_figure_with_its_source_versions_window_and_e
                                      "rule": "precedence 1 of 1 covering mappings",
                                      "adapter": "report_builder:fill_rate",
                                      "adapter_version": "fill_rate.1"}.items()
-    assert out["evidence"]["units_expected"] == "20" and out["evidence"]["pick_lines"] == 2
+    # units ordered per unit kind; these items are not in the item list (chunk 419)
+    assert out["evidence"]["units_expected"] == {"unknown": "20"}
+    assert out["evidence"]["pick_lines"] == 2
     assert out["is_complete"] is True
     assert out["window"]["from"] == str(DAY) and out["window"]["to"] == str(DAY)
 

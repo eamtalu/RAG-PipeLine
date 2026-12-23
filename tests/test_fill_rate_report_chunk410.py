@@ -2,9 +2,10 @@
 
 One backend calculation of two figures, with the window and the evidence behind them:
 
-- fill rate: the share of expected units that were picked. Over-picks never cancel shortages
-  (owner, 22 Dec 2026, Q1 a): Brighton orders 10 milk and 10 bread and picks 12 milk and 8
-  bread, so the customer still lacks 2 bread and the fill rate is 90%, not 100%;
+- fill rate: since chunk 419 the average of each line's share filled, each capped at 100%.
+  Over-picks never cancel shortages (owner, 22 Dec 2026, Q1 a): Brighton orders 10 milk and 10
+  bread and picks 12 milk and 8 bread, so the customer still lacks 2 bread and the fill rate is
+  90% (milk 100%, bread 80%), not 100%;
 - lines fulfilled in full: the share of order lines picked in full (owner Q2 a). In the same
   order 1 of 2 lines was picked in full, so 50%. Neither figure proves the bread was out of
   stock; it may have been missed for another reason.
@@ -36,20 +37,17 @@ SETTLEMENT = {**BODY, "carry": [*BODY["carry"], "warehouse"]}
 
 def test_over_picks_never_cancel_a_shortage():
     # 10 milk ordered, 12 picked; 10 bread ordered, 8 picked: 2 units short of 20
-    fill, in_full = figures(units_expected=Decimal(20), units_short=Decimal(2), lines=2,
-                            short_lines=1)
+    fill, in_full = figures(line_share_sum=Decimal("1.8"), lines=2, short_lines=1)
     assert (fill, in_full) == (0.9, 0.5)
 
 
 def test_a_partial_pick_is_a_line_not_fulfilled_in_full():
-    fill, in_full = figures(units_expected=Decimal(10), units_short=Decimal(3), lines=1,
-                            short_lines=1)
+    fill, in_full = figures(line_share_sum=Decimal("0.7"), lines=1, short_lines=1)
     assert (fill, in_full) == (0.7, 0.0)
 
 
 def test_a_window_with_no_orders_has_no_figures_rather_than_100_percent():
-    assert figures(units_expected=Decimal(0), units_short=Decimal(0), lines=0,
-                   short_lines=0) == (None, None)
+    assert figures(line_share_sum=Decimal(0), lines=0, short_lines=0) == (None, None)
 
 
 async def _plant(lines: list[tuple[str, int, int]]) -> None:
@@ -65,24 +63,25 @@ async def _plant(lines: list[tuple[str, int, int]]) -> None:
 async def test_the_report_reads_the_settled_picks_with_its_window_and_evidence():
     await _plant([("MILK", 10, 12), ("BREAD", 10, 8)])
     start, end = T0 - timedelta(hours=1), T0 + timedelta(hours=1)
-    async with async_session() as db:
+    async with async_session():
         report = await build(CC, start=start, end=end, site_id="BRI")
 
     assert isinstance(report, FillRateReport)
     assert (report.fill_rate, report.lines_in_full_rate) == (0.9, 0.5)
     assert (report.pick_lines, report.lines_in_full, report.lines_unknown) == (2, 1, 0)
+    # neither item is in the item list here, so both quantities are "unknown" (chunk 419)
     assert (report.units_expected, report.units_short, report.units_over) == (
-        Decimal(20), Decimal(2), Decimal(2))
+        {"unknown": Decimal(20)}, {"unknown": Decimal(2)}, {"unknown": Decimal(2)})
     record = report.to_record()
     assert record["window"] == {"start": start.isoformat(), "end": end.isoformat()}
     assert record["site_id"] == "BRI" and record["source"] == "pick_release"
-    assert record["fill_rate"] == 0.9 and record["units_short"] == "2"
+    assert record["fill_rate"] == 0.9 and record["units_short"] == {"unknown": "2"}
     await wipe_analytics(CC)
 
 
 async def test_another_site_or_an_empty_window_reads_no_figures():
     await _plant([("MILK", 10, 12), ("BREAD", 10, 8)])
-    async with async_session() as db:
+    async with async_session():
         london = await build(CC, start=T0 - timedelta(hours=1), end=T0 + timedelta(hours=1),
                              site_id="LON")
         before = await build(CC, start=T0 - timedelta(days=2), end=T0 - timedelta(days=1))
@@ -139,7 +138,7 @@ async def _plant_with_unknown() -> None:
 
 async def test_review_a_line_without_an_expected_quantity_is_unknown_not_fulfilled_in_full():
     await _plant_with_unknown()
-    async with async_session() as db:
+    async with async_session():
         report = await build(CC, start=T0 - timedelta(hours=1), end=T0 + timedelta(hours=1))
     assert (report.pick_lines, report.lines_in_full, report.lines_unknown) == (2, 0, 1)
     assert report.is_complete is False
@@ -176,9 +175,11 @@ async def test_review_the_counts_come_from_one_read_so_they_always_reconcile(mon
 
     monkeypatch.setattr(module.settle_reads, "grouped", counting)
     await _plant([("MILK", 10, 12), ("BREAD", 10, 8)])
-    async with async_session() as db:
+    async with async_session():
         report = await build(CC, start=T0 - timedelta(hours=1), end=T0 + timedelta(hours=1))
-    assert len(reads) == 1
+    # one read counts the lines; the short lines and over-picks are read after it in the same
+    # snapshot, and the short lines read must be exactly the short lines counted (chunk 419)
+    assert reads[0] == ["is_short"] and len(reads) == 3
     assert report.lines_in_full + (report.pick_lines - report.lines_in_full) == report.pick_lines
     await wipe_analytics(CC)
 
@@ -205,7 +206,7 @@ async def test_review2_a_settlement_whose_short_rule_was_edited_is_refused_not_t
     from app.services.report_builders.fill_rate import DefinitionChanged
 
     await _plant_body(_with_value("is_short", right_value="-5"), [("BREAD", 10, 8)])
-    async with async_session() as db:
+    async with async_session():
         with pytest.raises(DefinitionChanged, match="is_short"):
             await build(CC, start=T0 - timedelta(hours=1), end=T0 + timedelta(hours=1))
     await wipe_analytics(CC)
@@ -223,10 +224,10 @@ async def test_review2_the_stock_page_shows_no_band_rather_than_a_wrong_one_afte
 
 
 def test_review2_one_unit_short_in_25000_is_not_rounded_up_to_100_percent():
-    fill, in_full = figures(units_expected=Decimal(25000), units_short=Decimal(1), lines=25000,
-                            short_lines=1)
+    # 25,000 lines, one of them a unit short of 25,000 ordered (chunk 419: line-weighted)
+    fill, in_full = figures(line_share_sum=Decimal("24999.99996"), lines=25000, short_lines=1)
     assert fill < 1 and in_full < 1
-    assert fill == pytest.approx(0.99996) and in_full == pytest.approx(0.99996)
+    assert in_full == pytest.approx(0.99996)
 
 
 # ---- third review, 22 Dec 2026 ----

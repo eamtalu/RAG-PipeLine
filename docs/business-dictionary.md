@@ -56,8 +56,19 @@ PYTHONPATH=. venv/bin/python scripts/business_dictionary.py publish fill_rate 1 
 
 ### What the code proposes
 
-`app/services/business_dictionary/seed.py` holds two drafts, `fill_rate` and `lines_in_full`, both computed by the fill-rate builder (chunk 410).
-They stay drafts: whether fill rate may add units of different kinds (EA, KG, CS) is the owner's open question, parked on 22 Dec 2026.
+`app/services/business_dictionary/seed.py` holds the drafts `fill_rate`, `lines_in_full`, `short_lines` and `units_short`, all computed by the fill-rate builder (chunk 410).
+They stay drafts until a Data Publisher approves and publishes them.
+
+### Chunk 419: fill rate version 2 (owner, 23 Dec 2026)
+
+Fill rate is the average of each judged pick line's share filled, each line capped at 100%.
+Brighton orders 10 milk and 10 bread and picks 12 milk and 8 bread: milk counts 100%, bread 80%, so the fill rate is 90%, and the extra milk never hides the missing bread.
+Every line weighs the same: 1 KG of cheese half picked beside 40 tins picked in full is (50% + 100%) / 2 = 75%, never 40.5 of 41 "units".
+"Pick lines fulfilled in full" stays a separate figure, 50% in the milk and bread example.
+Units expected, short and over are reported per unit kind from the item list (`basic_uom` of the `item description` lookup, `app/services/analytics/item_units.py`), such as "short 2 EA, 3 KG", never summed into "5 units".
+An item with no known unit is reported as "unknown", never counted as EA.
+The builder counts the lines in one grouped read, then reads each short line and the lines in full by item in the same snapshot, and refuses the report when the lines read are not the lines counted.
+The canonical record every source returns carries `line_share_sum` (the fill rate's numerator) and the per-unit quantities, and the contract holds the rate to its lines' shares.
 
 ## Chunk 412: sources, mappings and the resolver
 

@@ -46,8 +46,8 @@ LIMITS = SourceLimits(timeout_seconds=20, max_pages=20, max_rows=20_000,
                       max_staleness=timedelta(hours=6))
 #: the vendor's statuses this mapping knows; any other refuses the read
 STATUSES = frozenset({"PICKED_FULL", "PICKED_SHORT", "PICKED_OVER", "AWAITING"})
-FIELDS = ("line_id", "status", "ordered_qty", "picked_qty", "site", "company", "warehouse",
-          "completed_at")
+FIELDS = ("line_id", "status", "ordered_qty", "picked_qty", "uom", "site", "company",
+          "warehouse", "completed_at")
 
 
 class VendorClient(Protocol):
@@ -232,7 +232,8 @@ def _normalise(item, vendor_site: str, pairs: frozenset, request: SourceRequest,
     # Step 2: Normalise the quantities and hold the status to them, so a vendor record that
     # says "picked in full" with 8 of 10 never counts as fulfilled.
     is_unknown = item["status"] == "AWAITING" or item["ordered_qty"] is None
-    fact = pick_line(None if is_unknown else item["ordered_qty"], item["picked_qty"])
+    fact = pick_line(None if is_unknown else item["ordered_qty"], item["picked_qty"],
+                     item["uom"])
     if fact.expected is not None and not _status_fits(item["status"], fact.expected,
                                                       fact.picked):
         raise AdapterUnavailable("contract_broken", "a record's status contradicts its quantities")

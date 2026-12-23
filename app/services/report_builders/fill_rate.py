@@ -1,12 +1,15 @@
-"""The fill-rate report: units picked of units expected, and order lines fulfilled in full.
+"""The fill-rate report: each pick line's share filled, and order lines fulfilled in full.
 
-The rules (owner, 22 Dec 2026):
+The rules (owner, 22 and 23 Dec 2026):
 
-- fill rate = (units expected - units short) / units expected. Over-picks never cancel
-  shortages: Brighton orders 10 milk and 10 bread and picks 12 milk and 8 bread, so the fill
-  rate is 90%, because the extra milk does not replace the missing bread;
+- fill rate = the average of each judged pick line's share filled, each line capped at 100%.
+  Brighton orders 10 milk and 10 bread and picks 12 milk and 8 bread: milk counts 100%, bread
+  80%, so the fill rate is 90%; the extra milk never hides the missing bread. Every line weighs
+  the same, so 1 KG of cheese and 40 tins are never added as units;
 - lines fulfilled in full = lines picked in full / lines ordered: 1 of those 2 lines, 50%. A line
-  picked over its order counts as fulfilled in full; a partial pick does not.
+  picked over its order counts as fulfilled in full; a partial pick does not;
+- units short and units over are reported per unit kind from the item list ("2 EA, 3 KG"), never
+  summed across kinds; an item with no known unit is "unknown", never counted as EA.
 
 Neither figure proves stock was missing: a line can be short for another reason, so the report
 says what happened, not why. A window with no orders has no figures (None), never 100%.
@@ -16,8 +19,10 @@ with `expected`, `shortfall` (picked minus expected, negative when short) and th
 A line nobody confirmed is not in it, so both figures are over the pick lines the handhelds
 confirmed, not every order line.
 
-One grouped read per window (by `is_short`), so the counts come from one snapshot and always
-add up: short lines, lines in full, and unknown lines, whose expected quantity never arrived.
+The counts come from one grouped read per place (by `is_short`), so they always add up: short
+lines, lines in full, and unknown lines, whose expected quantity never arrived. The short lines
+are then read one by one (their share and unit) and the over-picks by item, in the same snapshot,
+and the short lines read must be exactly the short lines counted (chunk 419).
 An unknown line is never counted as fulfilled in full: it is left out of both figures, counted
 in `lines_unknown`, and makes the report incomplete (review, 22 Dec 2026).
 
@@ -46,9 +51,13 @@ from typing import Iterable
 
 
 from app.config.database import async_session
-from app.services.analytics import settle_reads
+from app.services.analytics import item_units, settle_reads
 
 SETTLEMENT = "pick_release"
+#: the unit of a line whose item has no known unit (the Stock page's word for it)
+UNKNOWN_UNIT = "unknown"
+#: the most short lines one window may hold; more refuses the report rather than cut it
+MAX_SHORT_LINES = 50_000
 
 #: what the settlement reads and how it keys a row: one row per confirmed pick line
 APPROVED_SOURCE = {"reads": ["ConfirmPickLine"], "key": ["attr:ReportingNumber"]}
@@ -78,11 +87,15 @@ class FillRateReport:
     lines_in_full: int
     #: lines whose expected quantity never arrived; in neither figure
     lines_unknown: int
-    #: units expected on the lines that can be judged
-    units_expected: Decimal
-    units_short: Decimal
-    #: units picked over the order; shown as evidence, never netted against units short
-    units_over: Decimal
+    #: the judged lines' shares filled, added up: the fill rate's numerator
+    line_share_sum: Decimal
+    #: units ordered on the judged lines per unit kind
+    units_expected: dict[str, Decimal]
+    #: units short per unit kind, over short lines only
+    units_short: dict[str, Decimal]
+    #: units picked over the order per unit kind; shown as evidence, never netted against
+    #: units short
+    units_over: dict[str, Decimal]
     fill_rate: float | None
     lines_in_full_rate: float | None
     source: str = SETTLEMENT
@@ -100,26 +113,40 @@ class FillRateReport:
             "pick_lines": self.pick_lines, "lines_in_full": self.lines_in_full,
             "lines_unknown": self.lines_unknown, "is_complete": self.is_complete,
             "short_lines": self.pick_lines - self.lines_in_full - self.lines_unknown,
-            "units_expected": _text(self.units_expected), "units_short": _text(self.units_short),
-            "units_over": _text(self.units_over),
+            "line_share_sum": _text(self.line_share_sum),
+            "units_expected": _per_unit_text(self.units_expected),
+            "units_short": _per_unit_text(self.units_short),
+            "units_over": _per_unit_text(self.units_over),
         }
 
 
 def figures(
-    *, units_expected: Decimal, units_short: Decimal, lines: int, short_lines: int
+    *, line_share_sum: Decimal, lines: int, short_lines: int
 ) -> tuple[float | None, float | None]:
     """The fill rate and the share of lines fulfilled in full; None for a window with no orders.
 
-    >>> figures(units_expected=Decimal(20), units_short=Decimal(2), lines=2, short_lines=1)
+    >>> figures(line_share_sum=Decimal("1.8"), lines=2, short_lines=1)
     (0.9, 0.5)
-    >>> figures(units_expected=Decimal(0), units_short=Decimal(0), lines=0, short_lines=0)
+    >>> figures(line_share_sum=Decimal(0), lines=0, short_lines=0)
     (None, None)
     """
-    fill = None
-    if units_expected > 0:
-        fill = _strict(max(Decimal(0), (units_expected - units_short) / units_expected))
-    in_full = None if lines <= 0 else _strict(Decimal(lines - short_lines) / lines)
-    return fill, in_full
+    if lines <= 0:
+        return None, None
+    fill = _strict(min(Decimal(1), max(Decimal(0), line_share_sum / lines)))
+    return fill, _strict(Decimal(lines - short_lines) / lines)
+
+
+def line_share(expected: Decimal, picked: Decimal) -> Decimal:
+    """One judged line's share filled, capped at 100%; a line of nothing ordered is filled.
+
+    >>> line_share(Decimal(10), Decimal(8)), line_share(Decimal(10), Decimal(12))
+    (Decimal('0.8'), Decimal('1'))
+    >>> line_share(Decimal(0), Decimal(0))
+    Decimal('1')
+    """
+    if expected <= 0 or picked >= expected:
+        return Decimal(1)
+    return max(Decimal(0), picked) / expected
 
 
 def _strict(share: Decimal) -> float:
@@ -145,6 +172,8 @@ class PickLineFact:
 
     expected: Decimal | None
     picked: Decimal
+    #: the line's unit kind from the item list (EA, KG, CS); None when the item has none
+    unit: str | None = None
 
 
 def report_from_lines(lines: Iterable[PickLineFact], *, site_id: str | None, start: datetime,
@@ -152,38 +181,57 @@ def report_from_lines(lines: Iterable[PickLineFact], *, site_id: str | None, sta
     """The report of canonical pick lines, by the same rules as `build` (chunk 414): another
     source supplies lines, never its own formula.
 
-    >>> r = report_from_lines([PickLineFact(Decimal(10), Decimal(8)),
-    ...                        PickLineFact(Decimal(10), Decimal(12))],
+    >>> r = report_from_lines([PickLineFact(Decimal(10), Decimal(8), "EA"),
+    ...                        PickLineFact(Decimal(10), Decimal(12), "EA")],
     ...                       site_id="BRI", start=datetime(2026, 12, 21),
     ...                       end=datetime(2026, 12, 22))
     >>> r.fill_rate, r.lines_in_full_rate, r.units_short, r.units_over
-    (0.9, 0.5, Decimal('2'), Decimal('2'))
+    (0.9, 0.5, {'EA': Decimal('2')}, {'EA': Decimal('2')})
     """
     # Step 1: Sort each line into short, in full or unknown, so a line with no expected quantity
-    # is in neither figure, and sum units short over short lines only, otherwise an over-pick
-    # would cancel a shortage.
+    # is in neither figure, and add each judged line's own share, otherwise a big line would
+    # outweigh a small one and units of different kinds would be added.
     short_lines = full_lines = unknown = 0
-    units_expected = units_short = units_over = Decimal(0)
+    share_sum = Decimal(0)
+    units_expected: dict[str, Decimal] = {}
+    units_short: dict[str, Decimal] = {}
+    units_over: dict[str, Decimal] = {}
     for line in lines:
         if line.expected is None:
             unknown += 1
             continue
-        units_expected += line.expected
+        share_sum += line_share(line.expected, line.picked)
+        unit = unit_name(line.unit)
+        if line.expected > 0:
+            units_expected[unit] = units_expected.get(unit, Decimal(0)) + line.expected
         if line.picked < line.expected:
             short_lines += 1
-            units_short += line.expected - line.picked
+            units_short[unit] = units_short.get(unit, Decimal(0)) + line.expected - line.picked
         else:
             full_lines += 1
-            units_over += line.picked - line.expected
+            if line.picked > line.expected:
+                units_over[unit] = units_over.get(unit, Decimal(0)) + line.picked - line.expected
     # Step 2: Apply the one approved formula, so that every source gives the same figure for
     # the same lines.
-    fill, in_full = figures(units_expected=units_expected, units_short=units_short,
-                            lines=short_lines + full_lines, short_lines=short_lines)
+    fill, in_full = figures(line_share_sum=share_sum, lines=short_lines + full_lines,
+                            short_lines=short_lines)
     return FillRateReport(
         site_id=site_id, window_start=start, window_end=end,
         pick_lines=short_lines + full_lines + unknown, lines_in_full=full_lines,
-        lines_unknown=unknown, units_expected=units_expected, units_short=units_short,
-        units_over=units_over, fill_rate=fill, lines_in_full_rate=in_full, source=source)
+        lines_unknown=unknown, line_share_sum=share_sum, units_expected=units_expected,
+        units_short=units_short, units_over=units_over, fill_rate=fill,
+        lines_in_full_rate=in_full, source=source)
+
+
+def unit_name(unit: str | None) -> str:
+    """A line's unit kind as reported: upper case, or "unknown" when the item has none; naming
+    a unit twice gives the same name, so a listed row's unit reads back as it was written.
+
+    >>> unit_name(" kg"), unit_name(None), unit_name(""), unit_name(unit_name(None))
+    ('KG', 'unknown', 'unknown', 'unknown')
+    """
+    name = (unit or "").strip().upper()
+    return UNKNOWN_UNIT if name in ("", UNKNOWN_UNIT.upper()) else name
 
 
 async def build(
@@ -197,9 +245,10 @@ async def build(
     given, only those rows count, so another company's history under the same warehouse code
     never does (review of step M). Without them, `site_id` is read as one warehouse.
 
-    (BRI, 21 Dec: milk 10 ordered 12 picked, bread 10 ordered 8 picked) -> fill 0.9, lines in
-    full 0.5, units short 2, units over 2 ; (a line with no expected quantity) -> unknown,
-    in neither figure, report incomplete ; (edited rules) -> DefinitionChanged
+    (BRI, 21 Dec: milk 10 ordered 12 picked, bread 10 ordered 8 picked, both EA) -> fill 0.9,
+    lines in full 0.5, units short {EA: 2}, units over {EA: 2} ; (a line with no expected
+    quantity) -> unknown, in neither figure, report incomplete ; (edited rules) ->
+    DefinitionChanged
     """
     if places is None:
         places = ((None, site_id),) if site_id else ((None, None),)
@@ -232,20 +281,93 @@ async def _report(db, customer_code: str, *, start: datetime, end: datetime,
         for row in out.get("rows") or []:
             _add(totals.setdefault(_flag(row["dimensions"][0]), {}), row)
     short, full, unknown = totals.get(True, {}), totals.get(False, {}), totals.get(None, {})
-    # Step 3: Judge only the lines with an expected quantity, because a missing one can be
-    # neither short nor fulfilled in full; units short are summed over short lines only, so an
-    # over-pick never cancels a shortage.
     short_lines, full_lines = int(short.get("rows") or 0), int(full.get("rows") or 0)
-    units_expected = _dec(short.get("expected")) + _dec(full.get("expected"))
-    units_short = -_dec(short.get("shortfall"))
-    fill, in_full = figures(units_expected=units_expected, units_short=units_short,
-                            lines=short_lines + full_lines, short_lines=short_lines)
+    # Step 3: Read each short line's quantities and the lines in full by item in the same
+    # snapshot, because the fill rate weighs every line alike and quantities are per unit.
+    shorts = await _short_lines(db, customer_code, start, end, places)
+    fulls = await _full_lines_by_item(db, customer_code, start, end, places)
+    if len(shorts) != short_lines or sum(row["lines"] for row in fulls) != full_lines:
+        raise settle_reads.ReadProblem(["the lines read one by one are not the lines counted"])
+    units = await item_units.units_of(
+        db, customer_code, {(row["company"], row["item"]) for row in [*shorts, *fulls]}, end)
+    # Step 4: Apply the one formula: a line in full shares 100%, a short line its own share,
+    # and quantities are added per unit kind only.
+    share_sum = Decimal(full_lines)
+    units_expected: dict[str, Decimal] = {}
+    units_short: dict[str, Decimal] = {}
+    units_over: dict[str, Decimal] = {}
+    for row in shorts:
+        share_sum += line_share(row["expected"], row["picked"])
+        unit = unit_name(units.get((row["company"], row["item"])))
+        _add_to(units_expected, unit, row["expected"])
+        _add_to(units_short, unit, row["expected"] - row["picked"])
+    for row in fulls:
+        unit = unit_name(units.get((row["company"], row["item"])))
+        _add_to(units_expected, unit, row["expected"])
+        _add_to(units_over, unit, row["over"])
+    fill, in_full = figures(line_share_sum=share_sum, lines=short_lines + full_lines,
+                            short_lines=short_lines)
     return FillRateReport(
         site_id=site_id, window_start=start, window_end=end,
         pick_lines=short_lines + full_lines + int(unknown.get("rows") or 0),
         lines_in_full=full_lines, lines_unknown=int(unknown.get("rows") or 0),
-        units_expected=units_expected, units_short=units_short,
-        units_over=_dec(full.get("shortfall")), fill_rate=fill, lines_in_full_rate=in_full)
+        line_share_sum=share_sum, units_expected=units_expected, units_short=units_short,
+        units_over=units_over, fill_rate=fill, lines_in_full_rate=in_full)
+
+
+def _add_to(totals: dict[str, Decimal], unit: str, quantity: Decimal) -> None:
+    """Add a positive quantity to its unit's total; nothing is added for zero."""
+    if quantity > 0:
+        totals[unit] = totals.get(unit, Decimal(0)) + quantity
+
+
+async def _short_lines(db, customer_code: str, start, end, places) -> list[dict]:
+    """Each short line of the places, one group per line: its company, item and quantities.
+
+    (BRI: bread 10 ordered 8 picked) -> [{company None, item "item-BREAD", expected 10,
+    picked 8}] ; (more than MAX_SHORT_LINES) -> ReadProblem, never a cut list
+    """
+    out: list[dict] = []
+    for company, warehouse in places:
+        where = ["is_short==1", *_place(company, warehouse)]
+        read = await settle_reads.grouped(
+            db, customer_code, SETTLEMENT, group_by=["key", "company", "item_number"],
+            start=start, end=end, where=where, limit=MAX_SHORT_LINES)
+        if read.get("truncated"):
+            raise settle_reads.ReadProblem(["too many short lines to weigh one by one"])
+        for row in read.get("rows") or []:
+            _key, row_company, item = row["dimensions"]
+            out.append({"company": row_company, "item": item,
+                        "expected": _dec(row.get("expected")), "picked": _dec(row.get("picked"))})
+    return out
+
+
+async def _full_lines_by_item(db, customer_code: str, start, end, places) -> list[dict]:
+    """The lines in full by company and item: how many, units ordered and units over.
+
+    (BRI: milk 10 ordered 12 picked) -> [{company None, item "item-MILK", lines 1, expected 10,
+    over 2}]
+    """
+    out: list[dict] = []
+    for company, warehouse in places:
+        where = ["is_short==0", *_place(company, warehouse)]
+        read = await settle_reads.grouped(
+            db, customer_code, SETTLEMENT, group_by=["company", "item_number"],
+            start=start, end=end, where=where, limit=MAX_SHORT_LINES)
+        if read.get("truncated"):
+            raise settle_reads.ReadProblem(["too many items picked in full to read"])
+        for row in read.get("rows") or []:
+            row_company, item = row["dimensions"]
+            out.append({"company": row_company, "item": item, "lines": int(row.get("rows") or 0),
+                        "expected": _dec(row.get("expected")),
+                        "over": _dec(row.get("shortfall"))})
+    return out
+
+
+def _place(company: str | None, warehouse: str | None) -> list[str]:
+    """The filters of one place. ("701", "BRI") -> ["warehouse==BRI", "company==701"]"""
+    return ([f"warehouse=={warehouse}"] if warehouse else []) + (
+        [f"company=={company}"] if company else [])
 
 
 #: which rows support each figure: the short lines, or every pick line
@@ -288,7 +410,14 @@ async def build_with_rows(
                                             where=where, limit=limit)
             total += int(out.get("total") or 0)
             rows += [_line_of(row) for row in out.get("rows") or []]
-    return report, rows[:limit], total
+        # Step 3: Name each listed line's unit as the report does, so a list's shortages per
+        # unit can be checked against the figure's (chunk 419).
+        rows = rows[:limit]
+        units = await item_units.units_of(
+            db, customer_code, {(row["company"], row["item"]) for row in rows}, end)
+    for row in rows:
+        row["unit"] = unit_name(units.get((row["company"], row["item"])))
+    return report, rows, total
 
 
 def _line_of(row: dict) -> dict:
@@ -399,3 +528,8 @@ def _dec(value) -> Decimal:
 def _text(value: Decimal) -> str:
     """A unit total as text without trailing zeros. (Decimal('2.000')) -> '2'"""
     return format(value.normalize(), "f")
+
+
+def _per_unit_text(totals: dict[str, Decimal]) -> dict[str, str]:
+    """Per-unit totals as text, in unit order. ({"KG": 3, "EA": 2}) -> {"EA": "2", "KG": "3"}"""
+    return {unit: _text(totals[unit]) for unit in sorted(totals)}
