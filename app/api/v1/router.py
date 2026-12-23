@@ -12,6 +12,7 @@ from app.api.v1.saved_views import router as saved_views_router
 from app.api.v1.customers import router as customers_router
 from app.api.v1.notifications import router as notifications_router
 from app.api.v1.analytics import router as analytics_router
+from app.api.v1.pick_releases import router as pick_releases_router
 from app.api.v1.teams import router as teams_router
 from app.api.v1.teams_access import router as teams_access_router
 from app.api.v1.analytics_agent import router as analytics_agent_router
@@ -30,6 +31,7 @@ api_router.include_router(saved_views_router)
 api_router.include_router(customers_router)
 api_router.include_router(notifications_router)
 api_router.include_router(analytics_router)
+api_router.include_router(pick_releases_router)
 api_router.include_router(analytics_agent_router)
 api_router.include_router(analytics_forecast_router)
 api_router.include_router(analytics_at_risk_router)
