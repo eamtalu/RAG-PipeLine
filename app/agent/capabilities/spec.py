@@ -12,6 +12,11 @@ from app.agent.contracts import AgentRequest, ExecutionContext
 
 #: Runs one tool call: the tenant is joined from the context inside, never taken from the args.
 ToolRunner = Callable[[ExecutionContext, AgentRequest, str, Mapping[str, Any]], Awaitable[str]]
+#: Checks a governed call against the caller's effective scope before it runs: None to allow,
+#: else the refusal's fields ("error", and the stable "unsupported" reason and "detail") (Gate 2
+#: step J: the executor checks access, not only the tool).
+Authorizer = Callable[[ExecutionContext, AgentRequest, str, Mapping[str, Any]],
+                      Awaitable["Mapping[str, Any] | None"]]
 #: Says what the records a namespace reads are, for the question frame; may refuse the context.
 Describer = Callable[[ExecutionContext, AgentRequest], "str | None"]
 
@@ -42,6 +47,11 @@ class ToolSpec:
     #: The permission a person needs to be shown this tool (chunk 384), in the host's own
     #: words, e.g. "manage_users". None = shown to everyone; the tool still checks for itself.
     needs: str | None = None
+    #: The dictionary definition a governed tool serves (Gate 2 step J): "resolved" when it
+    #: resolves a published key from its input, a fixed key otherwise; None for a tool that
+    #: gives no governed business answer, such as a lookup by id. The executor checks every
+    #: successful result of a governed tool names its definition (`governed.py`).
+    governed_definition: str | None = None
 
     @classmethod
     def from_dict(cls, namespace: str, raw: Mapping[str, Any]) -> ToolSpec:
@@ -55,6 +65,7 @@ class ToolSpec:
             name=raw["name"],
             description=raw["description"],
             input_schema=raw["input_schema"],
+            governed_definition=raw.get("governed_definition"),
         )
 
     def as_dict(self) -> dict:
@@ -75,6 +86,9 @@ class Namespace:
     runner: ToolRunner
     tool_text: str = ""
     describe: Describer | None = None
+    #: The scope check the executor runs before any governed tool of this namespace; a namespace
+    #: with a governed tool and no check has its governed calls refused (`registry.py`).
+    authorize: Authorizer | None = None
 
     def __post_init__(self) -> None:
         if not _NAMESPACE.match(self.name):

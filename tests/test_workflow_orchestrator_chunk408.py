@@ -100,7 +100,8 @@ class FakeRunner:
         self.behaviours = behaviours
         self.calls: list[str] = []
 
-    async def run(self, agent, given, *, customer_code, run_id):
+    async def run(self, agent, given, *, customer_code, run_id, is_last_attempt=True,
+                  progress=None):
         if not accepts(agent.input_type, given):
             pytest.fail(f"{agent.name} was given {type(given).__name__}")
         self.calls.append(agent.name)

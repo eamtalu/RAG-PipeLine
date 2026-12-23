@@ -136,8 +136,9 @@ def analytics_namespace(session_factory: SessionFactory = async_session) -> Name
             if name in story_tools.STORY_TOOL_NAMES:
                 return await story_tools.run_story_tool(db, space, name, args)
             if name in metric_tools.METRIC_TOOL_NAMES:
-                # the published metrics tool (chunk 413): the resolver checks the scope's sites
-                return await metric_tools.run_metric_tool(_scope(context, request), args)
+                # the governed metrics tools (chunks 413, 415): the scope is checked before any
+                # read, and each result names its published definition
+                return await metric_tools.run(name, _scope(context, request), args)
             return await run_release_tool(name, dict(args), db, space)
 
     specs = tuple(
@@ -146,7 +147,14 @@ def analytics_namespace(session_factory: SessionFactory = async_session) -> Name
                   *forecast_tools.FORECAST_TOOLS, *usage_tools.USAGE_TOOLS, *activity_tools.ACTIVITY_TOOLS,
                   *story_tools.STORY_TOOLS, *metric_tools.METRIC_TOOLS)
     )
-    return Namespace(name="analytics", specs=specs, runner=run, tool_text=ANALYTICS_TOOL_TEXT)
+    async def authorize(
+        context: ExecutionContext, request: AgentRequest, name: str, args: Mapping[str, Any]
+    ) -> str | None:
+        # the executor's own scope check before any governed read (Gate 2 step J)
+        return metric_tools.authorize(_scope(context, request), args)
+
+    return Namespace(name="analytics", specs=specs, runner=run, tool_text=ANALYTICS_TOOL_TEXT,
+                     authorize=authorize)
 
 
 def presentation_namespace(enabled: bool) -> Namespace:

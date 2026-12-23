@@ -10,6 +10,7 @@ from app.services.source_adapters.contract import (
     SourceFacts,
     SourceLimits,
     SourceRequest,
+    SourceRows,
 )
 
 NAME = "report_builder:fill_rate"
@@ -35,6 +36,24 @@ async def _fetch(request: SourceRequest) -> SourceFacts:
     return SourceFacts(record=report.to_record(), is_complete=report.is_complete)
 
 
+async def _rows(request: SourceRequest, which: str, limit: int) -> SourceRows:
+    """The report and its supporting pick lines from one snapshot of the builder.
+
+    (BRI 21 Dec, "short", 50) -> the facts and [the bread line 10/8], total 1
+    """
+    try:
+        report, rows, total = await fill_rate.build_with_rows(
+            request.customer_code, start=request.start, end=request.end, site_id=request.site,
+            places=request.places, which=which, limit=limit,
+            session_factory=request.session_factory)
+    except (fill_rate.settle_reads.ReadProblem, fill_rate.settle_reads.UnknownSettlement) as no:
+        raise AdapterUnavailable("refused", str(no)) from None
+    return SourceRows(facts=SourceFacts(record=report.to_record(),
+                                        is_complete=report.is_complete),
+                      rows=tuple(rows), total=total)
+
+
 FILL_RATE = AdapterSpec(
     name=NAME, version=VERSION, kinds=("builder", "database"), outputs=FILL_RATE_OUTPUTS,
-    contract=FILL_RATE_CONTRACT, limits=SourceLimits(timeout_seconds=30), fetch=_fetch)
+    contract=FILL_RATE_CONTRACT, limits=SourceLimits(timeout_seconds=30), fetch=_fetch,
+    rows=_rows)

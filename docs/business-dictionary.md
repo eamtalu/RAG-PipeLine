@@ -242,3 +242,62 @@ Every figure records what it rests on (C6): the metric version, the mapping vers
 
 - The answer shows "0%" only for exactly nothing: 1 unit picked of 10,000 is "<0.1%", as a millionth short is ">99.9%".
 - The contract holds 0.0 and 1.0 exactly: a record claiming 1.0 with one unit short of 10 billion, or 0.0 with one unit picked, is refused; the rounding allowance applies between the endpoints only.
+
+## Chunk 415 (Gate 2 step J, part 1): every governed tool declares its definition
+
+The owner's rule (22 Dec 2026): any tool that produces a governed business answer - a KPI, a count, a list or breakdown, or a business status - declares the dictionary definition it uses.
+The classifier proposes what the person wants; the tool resolves and enforces the published definition and refuses when it cannot serve it, with no substitute of its own; the executor checks the tenant, company and site before any source read.
+
+- A tool declares it on its spec (`ToolSpec.governed_definition`): `"resolved"` when it resolves a published key from its input, or a fixed key.
+- The executor checks every successful result of a governed tool (`app/agent/capabilities/governed.py`): it must name the definition key and exact published version, and its provenance (source and mapping version); a fixed-key tool must name its own key.
+  A result that does not is withheld as an error before the model reads it, so a governed-looking figure without a definition never reaches a person.
+- A refusal passes as it is, and a tool that interprets no governed term, such as `get_transaction` (a raw lookup by id), declares nothing and is not checked.
+
+The governed tools today:
+
+- `get_metric`: a published metric's figure.
+- `list_metric_rows`: the rows behind a published metric's figure, read with the figure in one snapshot of the same source (`source_adapters.run_rows`, through the same gate as a figure), so the list reconciles to the count at the same grain: the short pick lines behind the short-line count, every pick line behind a rate.
+  A source that cannot list is "unavailable" (`rows_not_supported`); no other source or tool is asked in its place.
+  The answer for a metric question (step M) is still written from `get_metric` alone; the list tool serves ordinary analytics questions and the weekly review's workers.
+
+Both name the same `definition`, `grain`, `site`, `window` and `provenance` (source, mapping version, adapter, adapter version, data or read time).
+
+Examples:
+
+- Brighton, 18 September: the short-line count is 1, and the list holds that one line (bread, 10 ordered, 8 picked), both naming `short_lines` v1 from the WMS source, mapping v1.
+- A person whose company holds no place at the selected site, or a tenant with no covering mapping, is refused before any source is read, although the definition is published: publishing a definition grants no access.
+
+## Review of step J part 1 (Codex, 22 Dec 2026)
+
+- The executor checks the caller's scope itself before a governed tool's code runs: a namespace that serves governed tools declares a check (`Namespace.authorize`), and a governed call in a namespace without one is refused unrun.
+  The analytics namespace's check is `metric_tools.authorize` (closed scope, operations data closed, All sites, a site other than the selected one, no warehouse); the tools run the same check again (`_scope_refusal`).
+  Example: a future Stock worker tool that forgot the scoped reader still never runs for a London read asked in a Brighton scope.
+- The result check takes only a real published version (a whole number from 1, never `true` or "draft") for the definition and the mapping, and a refusal reaches the model with its `error`, `unsupported` and `detail` only: a figure or rows inside a refusal are dropped.
+- A list keeps two flags apart: `is_complete` is the source's own (lines with no expected quantity make it false), `is_list_complete` says whether every row is shown.
+- The gate checks the rows reconcile with their figure before success: the total is the figure's own count (short lines, or pick lines), no more rows than the total or the limit, and each row a record.
+
+## Second review of step J part 1 (Codex, 22 Dec 2026)
+
+- The executor refuses a scope not cut down to the selected site: a selected site the person does not hold (`not_in_scope`), or a scope still holding other sites with one selected (`scope_not_narrowed`), so two sites' warehouse pairs are never read under one site's label.
+  Tested through the real analytics namespace: the tool's code never runs.
+- A refusal is known by its `error` key wherever it stands in the result, and always leaves with a non-empty `error` and its `unsupported` reason and `detail` only.
+- The executor's refusal keeps its stable reason, so the answer explains it: "That figure is not available: it is asked for another site than the one selected."
+- Each listed row must fit its figure, not only the total: a short line must have both quantities and be picked under its order; any line needs a valid picked quantity.
+
+## Third review of step J part 1 (Codex, 22 Dec 2026)
+
+- A complete list must give its figure by the one approved formula (`canonical.rows_problems`): the rows are run through `fill_rate.report_from_lines` and must give the record's short lines and units short (short rows), or every count, quantity and rate (all rows).
+  Example: a 90% fill rate beside a complete list of two lines picked in full is refused, and so is a two-unit shortage beside a list showing one unit short.
+- Each row is one line of the scope inside the window: unique by (company, warehouse, key), its company and warehouse a pair of the scope, its time with a zone in [start, end).
+- A missing row collection is `contract_broken`, never an error that escapes.
+
+## Fourth review of step J part 1 (Codex, 22 Dec 2026)
+
+- A cut list may show no count or quantity above its figure: a one-row preview with three units short beside a figure of two units short is refused.
+- Flags must be the ones the facts give: a row's `is_short` must match its quantities (10 ordered, 8 picked is short), and a source's `is_complete` must match its counts (`FactContract.completeness`: no line without an expected quantity).
+- A row whose key, company or warehouse is not text (a list as a key) is refused, never an error.
+
+## Fifth review of step J part 1 (Codex, 22 Dec 2026)
+
+- Every list, short-only or not, cut or complete, adds up to no more than its figure in any count or quantity: a short line of 25 ordered beside a figure of 20 ordered in all is refused.
+- An empty short flag is valid only for a line with no expected quantity; on a known line it must be the flag its quantities give.

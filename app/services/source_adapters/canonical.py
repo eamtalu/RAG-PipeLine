@@ -8,6 +8,7 @@ that do not add up make the source unavailable, never a number.
 
 from __future__ import annotations
 
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
 from app.services.report_builders import fill_rate
@@ -81,9 +82,17 @@ FILL_RATE_CONTRACT = FactContract(
         "units_over": FieldRule("quantity"),
     },
     consistency=_record_agrees,
+    # complete means no line without an expected quantity (fourth review of step J part 1)
+    completeness=lambda record: record["lines_unknown"] == 0,
 )
 #: the fill-rate figures a fill-rate source supplies
 FILL_RATE_OUTPUTS = ("fill_rate", "lines_in_full_rate", "units_short", "short_lines")
+#: the rows that support each figure, so a list reconciles to its count at the same grain: the
+#: short lines for the short counts, every pick line for the rates (Gate 2 step J)
+SUPPORTING_ROWS = {"short_lines": "short", "units_short": "short", "fill_rate": "all",
+                   "lines_in_full_rate": "all"}
+#: the count each kind of supporting rows must reconcile to: the rows' total is that count
+ROWS_RECONCILE = {"short": "short_lines", "all": "pick_lines"}
 
 
 def pick_line(expected, picked) -> fill_rate.PickLineFact:
@@ -112,3 +121,129 @@ def _quantity(value) -> Decimal:
     if quantity > MAX_QUANTITY or quantity != quantity.quantize(QUANTUM):
         raise AdapterUnavailable("contract_broken", "a quantity is outside the supported range")
     return quantity
+
+
+def row_problem(which: str, row: dict) -> str | None:
+    """Why a listed row cannot support its figure, or None (second review of step J part 1):
+    a short line must have an expected and a picked quantity, picked under expected; any line
+    must have a picked quantity and an expected one or none (unknown).
+
+    >>> row_problem("short", {"expected": "10", "picked": "8"})
+    >>> row_problem("short", {"expected": "10", "picked": "10"})
+    'a listed short line was picked in full'
+    >>> row_problem("all", {"expected": None, "picked": "3"})
+    """
+    try:
+        line = pick_line(row.get("expected"), row.get("picked"))
+    except AdapterUnavailable as broken:
+        return broken.detail
+    if which == "short":
+        if line.expected is None:
+            return "a listed short line has no expected quantity"
+        if line.picked >= line.expected:
+            return "a listed short line was picked in full"
+    # a short flag the row carries must be the one its quantities give, an empty one only for a
+    # line with no expected quantity (fourth and fifth reviews)
+    if "is_short" in row:
+        is_short = None if line.expected is None else line.picked < line.expected
+        if row["is_short"] is not is_short:
+            return "a row's short flag contradicts its quantities"
+    return None
+
+
+def rows_problems(rows, total, record: dict, which: str, limit: int, *, places, start,
+                  end) -> list[str]:
+    """Why the listed rows cannot support the record's figure; empty when they can.
+
+    (one bread line 10/8 for one short line) -> [] ; (the bread line twice) -> ["a line is
+    listed twice"] ; (a complete list of two lines in full for a 90% fill) -> ["the complete
+    list gives ..."]
+    """
+    # Step 1: Check the collection and each row on its own, because a row of another place or
+    # time, or one listed twice, would make a list that only looks like the figure's.
+    if not isinstance(rows, (tuple, list)) or not all(isinstance(row, dict) for row in rows):
+        return ["the rows are not a list of records"]
+    problems: list[str] = []
+    seen: set = set()
+    for row in rows:
+        identity = (row.get("company"), row.get("warehouse"), row.get("key"))
+        # an identity is text (a company may be none): anything else refuses, never raises
+        if not (isinstance(row.get("key"), str) and row["key"]) or not all(
+                part is None or isinstance(part, str) for part in identity[:2]):
+            problems.append("a row has no valid key, company or warehouse")
+            continue
+        if identity in seen:
+            problems.append("a line is listed twice")
+        seen.add(identity)
+        if not _in_places(row, places):
+            problems.append("a row is outside the scope's places")
+        if not _in_window(row.get("at"), start, end):
+            problems.append("a row is outside the window")
+        problem = row_problem(which, row)
+        if problem:
+            problems.append(problem)
+    # Step 2: Hold the total to the figure's own count, and the rows to the total and limit.
+    expected = record.get(ROWS_RECONCILE[which])
+    if not isinstance(total, int) or isinstance(total, bool) or total != expected:
+        problems.append(f"the rows' total {total!r} is not the count {expected!r}")
+    if len(rows) > min(total if isinstance(total, int) else 0, limit):
+        problems.append("more rows than the total or the limit")
+    # Step 3: A complete list must give the same figure by the one approved formula, and a cut
+    # one may show no more than it, otherwise it contradicts the figure it is shown beside.
+    if not problems:
+        problems += _recomputed(rows, record, which, start, end,
+                                is_complete=len(rows) == total)
+    return sorted(set(problems))
+
+
+#: the counts and quantities a list adds up to, so a cut list can be held below them
+ADDITIVE = ("short_lines", "units_short", "pick_lines", "lines_in_full", "lines_unknown",
+            "units_expected", "units_over")
+
+
+def _recomputed(rows, record: dict, which: str, start, end, *, is_complete: bool) -> list[str]:
+    """Why the list's own figures contradict the record's; empty when they agree: a complete
+    list gives the same figures, a cut one no count or quantity above the record's (fourth
+    review of step J part 1)."""
+    lines = [pick_line(row.get("expected"), row.get("picked")) for row in rows]
+    own = fill_rate.report_from_lines(lines, site_id=None, start=start, end=end).to_record()
+    fields = (("short_lines", "units_short") if which == "short" else
+              ("pick_lines", "lines_in_full", "lines_unknown", "units_expected", "units_short",
+               "units_over", "fill_rate", "lines_in_full_rate"))
+    # every list, short-only or not, cut or complete, adds up to no more than the record in
+    # any count or quantity (fifth review: a short line of 25 ordered beside 20 in all)
+    above = [name for name in ADDITIVE
+             if Decimal(str(own[name])) > Decimal(str(record.get(name)))]
+    problems = [f"the list shows more {', '.join(above)} than its figure"] if above else []
+    if is_complete:
+        differ = [name for name in fields if not _same(own[name], record.get(name))]
+        problems += [f"the complete list gives other {', '.join(differ)}"] if differ else []
+    return problems
+
+
+def _same(own, given) -> bool:
+    """Whether two figures agree: quantities as decimals, rates exactly or within rounding."""
+    if isinstance(own, str) or isinstance(given, str):
+        try:
+            return Decimal(str(own)) == Decimal(str(given))
+        except InvalidOperation:
+            return False
+    if isinstance(own, float) and isinstance(given, (int, float)):
+        return abs(own - given) <= TOLERANCE
+    return own == given
+
+
+def _in_places(row: dict, places) -> bool:
+    """Whether the row's company and warehouse are a pair of the scope (no company: any)."""
+    return any(row.get("warehouse") == warehouse
+               and (company is None or row.get("company") == company)
+               for company, warehouse in places)
+
+
+def _in_window(at, start, end) -> bool:
+    """Whether a row's time with a zone is in [start, end)."""
+    try:
+        instant = datetime.fromisoformat(str(at))
+    except ValueError:
+        return False
+    return instant.tzinfo is not None and start <= instant < end

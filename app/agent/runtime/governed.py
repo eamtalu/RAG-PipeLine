@@ -29,6 +29,8 @@ REASONS = {
     "source_unavailable": "its source cannot answer right now",
     "source_no_history": "its source has no history for that period",
     "future_window": "that period has not started yet",
+    "scope_not_narrowed": "the request was not limited to the selected site",
+    "scope_mismatch": "the request is not the scope it was made for",
     "ambiguous_precedence": "two sources claim it equally, which needs fixing by a data owner",
 }
 
@@ -116,6 +118,11 @@ def _read_by(source: dict) -> str:
 def _period(args: dict) -> str:
     start, end = args.get("start", "?"), args.get("end", "?")
     return start if start == end else f"{start} to {end}"
+
+
+def format_value(value, unit: str) -> str:
+    """A figure as a person reads it (shared with the weekly review's brief)."""
+    return _value(value, unit)
 
 
 def _value(value, unit: str) -> str:

@@ -8,6 +8,7 @@ import logging
 import time
 from typing import Any, Iterable, Mapping, Sequence
 
+from app.agent.capabilities.governed import bare_refusal, checked_governed_result
 from app.agent.capabilities.arguments import checked_arguments
 from app.agent.capabilities.spec import Namespace, ToolSet, ToolSpec
 from app.agent.contracts import AgentRequest, ExecutionContext, ToolPlan
@@ -264,6 +265,17 @@ class ToolRegistry:
                                       result=refusal, ms=0, ok=False,
                                       sensitive_args=spec.sensitive_args)
                 return refusal
+            # Step 0b: Check a governed call against the caller's scope before its code runs, so
+            # that access never rests on each tool remembering to check it (Gate 2 step J): a
+            # namespace that declares no check has its governed calls refused.
+            if spec.governed_definition is not None:
+                refusal = await _authorized(namespace, context, request, name, args)
+                if refusal is not None:
+                    if trace is not None:
+                        trace.record_tool(namespace=namespace.name, name=name, args=args,
+                                          result=refusal, ms=0, ok=False,
+                                          sensitive_args=spec.sensitive_args)
+                    return refusal
             # The runner may leave notes beside its call (the tables it read); they are collected
             # per call here, so two calls of one run never share them.
             with collecting_call_notes() as notes:
@@ -288,6 +300,9 @@ class ToolRegistry:
                             )
                     else:
                         result = await call
+                    # a governed tool's success must name its published definition, otherwise
+                    # it is withheld before the model reads it (Gate 2 step J)
+                    result = checked_governed_result(spec.governed_definition, name, result)
                     ok = not result.lstrip().startswith('{"error"')
                     # a data result whose picture the page draws itself is remembered, so a table
                     # or chart of it is refused at once; the next data read forgets it
@@ -320,3 +335,18 @@ class ToolRegistry:
                         )
 
         return run
+
+
+async def _authorized(namespace: Namespace, context: ExecutionContext, request: AgentRequest,
+                      name: str, args: Mapping[str, Any]) -> str | None:
+    """None when the governed call may run, else its refusal as a tool error.
+
+    (a namespace whose check allows) -> None ; (a check that refuses with site_mismatch) ->
+    '{"error": ..., "unsupported": "site_mismatch", "detail": ...}' ; (no check) -> refusal
+    """
+    if namespace.authorize is None:
+        return json.dumps({"error": f"{name} is governed and no scope check is declared for "
+                                    f"{namespace.name}; it was not run"})
+    refusal = await namespace.authorize(context, request, name, args)
+    # the refusal keeps its stable reason, so the answer can say why (second review of step J)
+    return None if refusal is None else bare_refusal(dict(refusal))
