@@ -441,3 +441,31 @@ async def test_r8_a_cut_read_is_marked_even_when_the_rule_is_refused(monkeypatch
         week = (await releases_detail.compute(db, CC, now=T0 + timedelta(hours=1)))["windows"]["week"]
     assert week["tiles"]["sampled"] is True
     await wipe_analytics(CC)
+
+
+# ---- Codex's fifth review of chunk 420 ----
+
+async def test_r9_today_is_marked_sampled_when_its_24_hour_chart_lost_a_line(monkeypatch):
+    from app.services.teams import releases_detail
+
+    # yesterday 18:44 and 22:44 local, and today: a cap of two keeps today's and 22:44, so
+    # today's own lines are all listed but its rolling 24-hour chart lost 18:44
+    await _plant_releases([("Y1", 10, 10, -720, "item-A"), ("Y2", 10, 10, -480, "item-B"),
+                           ("T1", 10, 10, 0, "item-C")])
+    monkeypatch.setattr(releases_detail, "PAGE", 1)
+    monkeypatch.setattr(releases_detail, "MAX_ROWS", 2)
+    async with async_session() as db:
+        page = await releases_detail.compute(db, CC, now=T0 + timedelta(hours=1))
+    assert page["windows"]["today"]["tiles"]["sampled"] is True
+    await wipe_analytics(CC)
+
+
+def test_r9_the_baseline_never_counts_an_unassessed_line_as_exact():
+    from app.services.teams import releases_stats as rs
+
+    hour = "2026-09-18T06:00:00+01:00"
+    # two lines with no expected quantity: neither short nor in full nor over
+    buckets = rs.merge_hour_buckets([{"dimensions": [hour], "rows": 2, "is_short": "0"}], [], [],
+                                    [])
+    base = rs.baseline_whole_days(buckets, 1)
+    assert base["exact"] == 0 and base["unassessed"] == 2

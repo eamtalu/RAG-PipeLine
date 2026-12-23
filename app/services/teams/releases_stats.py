@@ -484,10 +484,20 @@ class HourBucket:
     refused: float
     zero: int
     over: int
+    #: lines picked in full (known expected quantity); None before chunk 420's read, when every
+    #: line that is not short was taken as in full
+    full: int | None = None
+
+    @property
+    def in_full(self) -> float:
+        """Lines picked in full: read, or every line that is not short (an older caller)."""
+        return self.full if self.full is not None else self.rows - self.is_short
 
 
-def merge_hour_buckets(all_rows: list[dict], zero_rows: list[dict], over_rows: list[dict]) -> list[HourBucket]:
-    """The three grouped reads by hour merged on the hour (fetchBaselineBuckets).
+def merge_hour_buckets(all_rows: list[dict], zero_rows: list[dict], over_rows: list[dict],
+                       full_rows: list[dict] | None = None) -> list[HourBucket]:
+    """The grouped reads by hour merged on the hour (fetchBaselineBuckets); with the lines in full
+    read too, a line with no expected quantity is unassessed, never exact (chunk 420).
 
     >>> [b.zero for b in merge_hour_buckets([{"dimensions": ["2026-09-18T06:00:00+01:00"], "rows": 5, "is_short": "2", "refused": "1"}],
     ...     [{"dimensions": ["2026-09-18T06:00:00+01:00"], "rows": 1}], [])]
@@ -497,13 +507,17 @@ def merge_hour_buckets(all_rows: list[dict], zero_rows: list[dict], over_rows: l
     for r in all_rows:
         key = str(r["dimensions"][0])
         by[key] = {"start": _date(key), "rows": int(r["rows"]), "is_short": _num(r.get("is_short")),
-                   "refused": _num(r.get("refused")), "zero": 0, "over": 0}
+                   "refused": _num(r.get("refused")), "zero": 0, "over": 0,
+                   "full": None if full_rows is None else 0}
     for r in zero_rows:
         if str(r["dimensions"][0]) in by:
             by[str(r["dimensions"][0])]["zero"] = int(r["rows"])
     for r in over_rows:
         if str(r["dimensions"][0]) in by:
             by[str(r["dimensions"][0])]["over"] = int(r["rows"])
+    for r in full_rows or []:
+        if str(r["dimensions"][0]) in by:
+            by[str(r["dimensions"][0])]["full"] = int(r["rows"])
     return sorted((HourBucket(**b) for b in by.values() if b["start"] is not None), key=lambda b: b.start)
 
 
@@ -517,7 +531,8 @@ def baseline_at_this_time(hours: list[HourBucket], now: datetime, days: int, tz:
     local = now.astimezone(tz)
     h = local.hour
     frac = (local - local.replace(minute=0, second=0, microsecond=0)).total_seconds() / HOUR_S
-    acc = {"lines": 0.0, "exact": 0.0, "over": 0.0, "zeroPick": 0.0, "partial": 0.0}
+    acc = {"lines": 0.0, "exact": 0.0, "over": 0.0, "zeroPick": 0.0, "partial": 0.0,
+           "unassessed": 0.0}
     for b in hours:
         bh = b.start.astimezone(tz).hour
         w = 1 if bh < h else frac if bh == h else 0
@@ -527,18 +542,21 @@ def baseline_at_this_time(hours: list[HourBucket], now: datetime, days: int, tz:
         acc["over"] += b.over * w
         acc["zeroPick"] += b.zero * w
         acc["partial"] += max(0, b.is_short - b.zero) * w
-        acc["exact"] += max(0, b.rows - b.is_short - b.over) * w
+        acc["exact"] += max(0, b.in_full - b.over) * w
+        acc["unassessed"] += max(0, b.rows - b.is_short - b.in_full) * w
     return _scale(acc, days)
 
 
 def baseline_whole_days(hours: list[HourBucket], days: int) -> dict[str, float]:
-    acc = {"lines": 0.0, "exact": 0.0, "over": 0.0, "zeroPick": 0.0, "partial": 0.0}
+    acc = {"lines": 0.0, "exact": 0.0, "over": 0.0, "zeroPick": 0.0, "partial": 0.0,
+           "unassessed": 0.0}
     for b in hours:
         acc["lines"] += b.rows
         acc["over"] += b.over
         acc["zeroPick"] += b.zero
         acc["partial"] += max(0, b.is_short - b.zero)
-        acc["exact"] += max(0, b.rows - b.is_short - b.over)
+        acc["exact"] += max(0, b.in_full - b.over)
+        acc["unassessed"] += max(0, b.rows - b.is_short - b.in_full)
     return _scale(acc, days)
 
 

@@ -91,7 +91,8 @@ async def _baseline(db: AsyncSession, cc: str, w: rs.Window, tz: ZoneInfo, where
     hours = rs.merge_hour_buckets(
         await _grouped(db, cc, group_by=["hour_start"], start=start, end=end, where=where),
         await _grouped(db, cc, group_by=["hour_start"], start=start, end=end, where=[*where, "picked==0"]),
-        await _grouped(db, cc, group_by=["hour_start"], start=start, end=end, where=[*where, "shortfall>0"]))
+        await _grouped(db, cc, group_by=["hour_start"], start=start, end=end, where=[*where, "shortfall>0"]),
+        await _grouped(db, cc, group_by=["hour_start"], start=start, end=end, where=[*where, "is_short==0"]))
     try:
         by_item = await _grouped(db, cc, group_by=["item_number", ITEM_DESCRIPTION], start=start, end=w.end, where=where,
                                  limit=5000)
@@ -184,8 +185,10 @@ def window_panels(kind: str, rows: list[rs.Release], base: dict[str, Any], now: 
     rolling = kind == "today"
     if rolling:
         # the today view's chart reads the last 24 hours (fetchRangeFor)
-        chart_rows = rs.in_range(rows, now.astimezone(timezone.utc) - timedelta(hours=24), now)
+        chart_start = now.astimezone(timezone.utc) - timedelta(hours=24)
+        chart_rows = rs.in_range(rows, chart_start, now)
     else:
+        chart_start = w.start
         chart_rows = rs.in_range(rows, w.start, w.end)
     filtered = rs.in_range(rows, w.start, w.end)
     base_days = 1 if kind == "week" else 7
@@ -237,7 +240,8 @@ def window_panels(kind: str, rows: list[rs.Release], base: dict[str, Any], now: 
                                          if d.get("unassessed") and not d["shortLines"]),
             # the feed, the charts and the pickers come from the listed rows: say when they are
             # the newest part of the window only
-            "sampled": listed_from is not None and listed_from > w.start,
+            # a line at the oldest listed time may itself be left out, so that time counts too
+            "sampled": listed_from is not None and listed_from >= min(w.start, chart_start),
             "pickers_active": len(active), "pickers_in_window": len(in_window),
             "refusals": refused_now, "refusals_base": refused_base, "refusals_delta": rs.delta_pct(refused_now, refused_base),
         },
