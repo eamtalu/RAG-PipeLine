@@ -113,3 +113,56 @@ Handhelds: not defined yet: handheld offline intervals are parked until their de
 ## Thirteenth review of step J part 2 (Codex, 22 Dec 2026)
 
 - A socket that could not reach the database is known by its errno (`SOCKET_FAILURES`): unreachable network or host, network or host down, refused, reset or aborted connection are `upstream_failed`, a socket timeout `timed_out`; any other `OSError` (a missing file, say) escapes.
+
+## The weekly review as a routine (Gate 2 step L, chunk 418)
+
+The weekly review runs from the scheduler as a routine whose `source` names the workflow, the saved metric ids and the one task tool it may propose through:
+
+```json
+{"workflow": "weekly_review", "stock_metrics": ["fill_rate", "short_lines"],
+ "task_tool": {"server": "tasks", "tool": "create_site_task",
+               "title_argument": "title", "site_argument": "site_id"}}
+```
+
+The tasks runner fires it like any routine: one ledger row, the owner's scope frozen, then the workflow (`app/services/analytics_agent/weekly_review_routine.py`) instead of a question.
+The review is about one site and the full Monday-to-Sunday week before the firing, in the customer's own days.
+The workflow runs under the firing's own id, so a resumed firing reuses its finished steps and proposes the same operations, never a second set.
+
+After the brief is written, a fixed rule in code (`app/agent/workflows/weekly_review/actions.py`) reads its checked relations.
+For each correlation between a handheld that was offline and a route that left late, it proposes one task, "Check handheld <device>", through the routine's task tool, for the week's site.
+The proposal is stored by the step K executor before anything is delivered, bound to the routine's owner, and sent as an Approve card.
+Deliveries and Handhelds are still parked ("not defined yet"), so in a normal week there is no fact a task could rest on and no card.
+
+- The brief goes to the owner's Results at once, with its card; nothing waits for the approval.
+- A channel post carries the brief but never the card: an Approve card belongs to one person.
+- Pressing Approve sends `mcp_approve` with the card's approval id and revision (contract 3.61); the edge queues it on `POST /api/v2/approvals/commands` after checking `run_actions`, and the backend's executor decides.
+- Two presses create one task; someone else's press, an old card, lost access or a changed tool writes nothing and says why.
+- A routine that names no task tool, or a tool the tenant does not approve as a write about the same site argument, gives no card.
+
+A routine is saved with `save_weekly_review` (site, saved metric ids named once, optional task tool, Monday 07:00 by default), the supported way until the Routines page offers it; it is booked, rebooked and listed like every routine.
+
+Every firing checks its owner before anything is read, again when a stopped run is resumed, and again before the result is released: an active record, Ask at the site, and the run's company still enabled.
+A firing that fails this check is recorded as skipped with the reason, and nothing is read or delivered.
+
+The workflow run's id is the firing's own (the routine and its planned time), so the attempt after a crash resumes it.
+If another process still holds the run's claim, the attempt leaves no ledger row and books nothing; a later tick takes the firing up once the claim has lapsed (ten minutes), and only the unfinished steps run.
+
+A routine is saved with the scope of its moment (the company in use and the site), so a firing after the company changed is refused, and the week stored with a firing names its company: an attempt under another company or site never reuses the first attempt's figures.
+The ledger row's id is the firing's own too, so a channel post queued just before a crash still finds its run on the next attempt.
+
+At every send attempt the channel dispatcher checks the delivery's own destination: the group it was queued for, still holding the very channel it goes to, or for a direct post that channel itself; never the routine's target as edited since.
+For a workflow routine, the owner's Ask at the run's sites and the run's company are checked again at every delivery and whenever the result is shown.
+A group's channel is checked for its own company and sites at every send as well, whatever its group says.
+A post whose run is no longer kept is never sent: nothing is left to check it against.
+A routine queues one post per channel, and at the end of every attempt of a firing (also one that queued nothing: Results only, skipped or failed) the firing's unsent posts are made exactly this attempt's: whatever a dead attempt queued that this one did not is withheld, and a post of its own that an earlier attempt withheld comes back; each channel gets at most one post of a firing, whether a retry widened the group, moved to another group, changed the result or went to Results only.
+A kept post whose channel was switched off at the first attempt gets its one delivery when a later attempt finds the channel on.
+Every queued post carries the fingerprint of the exact result it was made for, and its key includes it and the channels it goes to, so a retry whose group now holds another channel queues for that channel: a post queued by an attempt that died is refused at sending once its run was made again with another result, and the new result queues its own post.
+A weekly review is saved and run only under one concrete company, the space's enabled company when it was saved; the routine's preview on the Routines page says "Ready in Results." and never shows the brief's figures.
+An owner who lost the run's scope loses the result; a destination that no longer takes it loses only that post, and the owner is told why while their own copy stays in Results (plan test 20).
+
+The reply to an Approve press is written from the approval's stored status: "Done" only for a confirmed write, "Being carried out now" while another press runs it, "not known" for an unclear one, saying whether it is checked automatically or needs a person; an out-of-date card says to use the newest card.
+Anyone but the bound person, and any approval that does not exist, reads only "That approval is not available.", with nothing about the action.
+The consumer's loop also runs step K's recovery sweep every minute for every tenant with a due write.
+
+Not in step L: a model that proposes relations through the gateway.
+With Deliveries and Handhelds parked, there are no observations to relate in a real week, so the routine runs with no proposer (`NoRelations`); a model-backed proposer waits for those definitions.

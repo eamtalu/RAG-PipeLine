@@ -97,7 +97,33 @@ async def channel_problem(db: AsyncSession, customer_code: str, object_id: str, 
         return f"{channel.name} is switched off"
     if not _may_post_by_list(record, await channel_scope.posters_of(db, channel.id)):
         return f"you are no longer allowed to post to {channel.name}"
-    # Step 3: Its scope covers the result: the same company and every site, because a card is one
+    return await _scope_problem(db, customer_code, channel, company=company, site_ids=site_ids)
+
+
+async def channel_scope_problem(db: AsyncSession, customer_code: str, channel_id, *,
+                                company: str | None, site_ids) -> str | None:
+    """Why this channel may not show a result about `company` and `site_ids` now, whoever posts
+    it, or None: there, switched on, the same company and every site (chunk 418: a group's
+    channel is checked for its own scope at every send).
+
+    (#stock for 915 BRI+LON, a 915 Brighton result) -> None ; (#stock narrowed to London) ->
+    "stock does not cover Brighton"
+    """
+    try:
+        channel = await db.get(CustomerNotificationChannel, uuid.UUID(str(channel_id)))
+    except (TypeError, ValueError):
+        channel = None
+    if channel is None or channel.customer_code != customer_code:
+        return "the channel is no longer connected"
+    if not channel.enabled:
+        return f"{channel.name} is switched off"
+    return await _scope_problem(db, customer_code, channel, company=company, site_ids=site_ids)
+
+
+async def _scope_problem(db: AsyncSession, customer_code: str, channel, *, company: str | None,
+                         site_ids) -> str | None:
+    """Why the channel's company and sites do not cover the result, or None."""
+    # Its scope covers the result: the same company and every site, because a card is one
     # whole that cannot be cut down for a channel's readers
     if not channel.company or channel.company != company:
         return f"{channel.name} is not for company {company}"

@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, model_validator
 #: Logged by both sides at start-up, so an operator can see which revision each runs. The
 #: schema_version fields below stay: every addition since v2 is optional, so an older side
 #: ignores what it does not know and a newer side fills in defaults.
-CONTRACT_REVISION = "3.60"
+CONTRACT_REVISION = "3.61"
 
 
 def _now() -> datetime:
@@ -153,6 +153,11 @@ def _now() -> datetime:
 #:   claims the card once, for the person it was shown to, in the view it was asked in; a card
 #:   that cannot be claimed answers "That choice is no longer available". It is sent to
 #:   POST /api/chat, never to a /commands route, so it is not in ACCESS_COMMAND_KINDS.)
+#: mcp_approve {approval_id, revision} (3.61, backend chunk 418, edge step 176: the Approve
+#:   button of an ApprovalBlock. The backend's executor runs the proposed write at most once, and
+#:   only for the one person the approval is bound to, the revision the card showed, and the
+#:   access that person holds at the press; a second press, an old card or lost access writes
+#:   nothing. Needs run_actions; refused in Test; sent to POST /api/v2/approvals/commands.)
 ACCESS_COMMAND_KINDS = (
     "access_set_user",
     "access_deactivate_user",
@@ -167,6 +172,7 @@ ACCESS_COMMAND_KINDS = (
     "access_self_request",
     "access_request_withdraw",
     "advisory_act",
+    "mcp_approve",
     "demo_act",
     "task_create",
     "task_update",
@@ -271,6 +277,7 @@ class Command(BaseModel):
         "delivery_explain",
         "delivery_explain_clear",
         "ask_focus",
+        "mcp_approve",
     ]
     #: The at-risk fields; required for the two at-risk kinds, checked by the backend's runner.
     delivery_number: str | None = Field(default=None, max_length=64)
@@ -476,6 +483,19 @@ class ReceiptBlock(BaseModel):
     undo: dict[str, Any] | None = None
 
 
+class ApprovalBlock(BaseModel):
+    """One proposed write to an outside system that waits for this person's Approve (3.61): what
+    it does, in one line, and the button. Pressing it sends `mcp_approve` with the approval id
+    and the revision shown, so a card of an earlier revision never approves a later one."""
+
+    type: Literal["approval"] = "approval"
+    approval_id: str = Field(..., pattern=r"^[0-9a-f]{32}$")
+    revision: str = Field(..., pattern=r"^[0-9a-f]{32}$")
+    title: str = Field(..., max_length=120)
+    summary: str = Field(default="", max_length=300)
+    approve_label: str = Field(default="Approve", max_length=40)
+
+
 class FollowupsBlock(BaseModel):
     type: Literal["followups"] = "followups"
     items: list[str] = Field(..., min_length=1, max_length=4)
@@ -668,6 +688,7 @@ Block = Annotated[
     | ChartBlock
     | FormBlock
     | ReceiptBlock
+    | ApprovalBlock
     | FollowupsBlock
     | EntitiesBlock
     | WatchSuggestionBlock

@@ -239,6 +239,51 @@
   "models": {
     "AnswerPayload": {
       "$defs": {
+        "ApprovalBlock": {
+          "description": "One proposed write to an outside system that waits for this person's Approve (3.61): what\nit does, in one line, and the button. Pressing it sends `mcp_approve` with the approval id\nand the revision shown, so a card of an earlier revision never approves a later one.",
+          "properties": {
+            "approval_id": {
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Approval Id",
+              "type": "string"
+            },
+            "approve_label": {
+              "default": "Approve",
+              "maxLength": 40,
+              "title": "Approve Label",
+              "type": "string"
+            },
+            "revision": {
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Revision",
+              "type": "string"
+            },
+            "summary": {
+              "default": "",
+              "maxLength": 300,
+              "title": "Summary",
+              "type": "string"
+            },
+            "title": {
+              "maxLength": 120,
+              "title": "Title",
+              "type": "string"
+            },
+            "type": {
+              "const": "approval",
+              "default": "approval",
+              "title": "Type",
+              "type": "string"
+            }
+          },
+          "required": [
+            "approval_id",
+            "revision",
+            "title"
+          ],
+          "title": "ApprovalBlock",
+          "type": "object"
+        },
         "ChartBlock": {
           "properties": {
             "kind": {
@@ -1485,6 +1530,7 @@
           "items": {
             "discriminator": {
               "mapping": {
+                "approval": "#/$defs/ApprovalBlock",
                 "chart": "#/$defs/ChartBlock",
                 "choice": "#/$defs/ChoiceBlock",
                 "entities": "#/$defs/EntitiesBlock",
@@ -1516,6 +1562,9 @@
               },
               {
                 "$ref": "#/$defs/ReceiptBlock"
+              },
+              {
+                "$ref": "#/$defs/ApprovalBlock"
               },
               {
                 "$ref": "#/$defs/FollowupsBlock"
@@ -1805,7 +1854,8 @@
                 "stock_levels_reset",
                 "delivery_explain",
                 "delivery_explain_clear",
-                "ask_focus"
+                "ask_focus",
+                "mcp_approve"
               ],
               "title": "Kind",
               "type": "string"
@@ -1966,5 +2016,5 @@
       "type": "object"
     }
   },
-  "revision": "3.60"
+  "revision": "3.61"
 }

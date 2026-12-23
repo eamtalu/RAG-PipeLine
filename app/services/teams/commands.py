@@ -57,7 +57,7 @@ def unwrap_form(job: QuestionJob) -> QuestionJob:
 #: chunk 306a: group, channel and trigger changes too (they slipped through before).
 DATA_ACTION_PREFIXES = ("watch_", "task_", "template_", "at_risk_", "group_", "channel_", "trigger_",
                         "stock_levels_", "delivery_")
-DATA_ACTIONS = ("advisory_act",)
+DATA_ACTIONS = ("advisory_act", "mcp_approve")
 IN_TEST = "Not available on test data: go back to Live to do this"
 
 
@@ -118,6 +118,12 @@ async def run_command(job: QuestionJob, *, run_query=None) -> str | CommandOutco
     # the Advisories tab's actions (step 9) live with the advisories service
     if command.kind == "advisory_act":
         return await advisory_actions.run(job)  # a CommandOutcome: the line and the receipt
+    # an Approve press on an Approval card (chunk 418) runs the backend executor, never a model
+    if command.kind == "mcp_approve":
+        from app.config.database import async_session
+        from app.services.analytics_agent.mcp_approvals import McpApprovals
+
+        return await McpApprovals(async_session).run(job)  # a CommandOutcome: the line, receipt
     # a confirmed demo form (step 18) is recorded as a demo and changes nothing
     if command.kind == "demo_act":
         return await demo_actions.run(job)  # a CommandOutcome: the demo line and its receipt

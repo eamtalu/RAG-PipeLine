@@ -31,6 +31,9 @@ class Week:
     #: the published metric ids the Stock section reads (plan C10: a saved metric id, never a
     #: question to classify again)
     stock_metrics: tuple[str, ...] = ()
+    #: the WMS company the firing was frozen with (chunk 418), stored with the run, so a resume
+    #: under another company never reuses this one's figures
+    company: str | None = None
 
     def __post_init__(self) -> None:
         # a metric named twice would be read, retried and stated twice (eighth review of J)
@@ -72,6 +75,9 @@ class Fact:
     read_at: str | None
     #: whether the source counted every line (none without an expected quantity)
     is_complete: bool = True
+    #: the one thing an observation is about, such as handheld "H-07" or route "14"; None for
+    #: a figure of a whole site (chunk 418: an action names it, so it must be a checked field)
+    entity: str | None = None
 
     def to_record(self) -> dict:
         return asdict(self)

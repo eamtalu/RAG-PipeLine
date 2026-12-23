@@ -68,7 +68,7 @@ def fact_problem(fact: Fact, result: Mapping) -> str | None:
     differ = [name for name in ("kind", "metric", "metric_version", "site", "start", "end",
                                 "value", "unit", "evidence_id", "source", "mapping_version",
                                 "adapter", "adapter_version", "fresh_at", "read_at",
-                                "is_complete")
+                                "is_complete", "entity")
               if getattr(fact, name) != getattr(own, name)]
     return f"the fact's {', '.join(differ)} differ from its evidence" if differ else None
 

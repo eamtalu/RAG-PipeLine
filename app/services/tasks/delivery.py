@@ -4,14 +4,19 @@ A result is made inside the scope its run was allowed to read. Between that mome
 delivery (at once, after the owner's quiet hours, or after a channel's retries) the owner's
 access or the channel's group can change. Nothing is delivered on a permission that no longer
 holds: the owner must still have the run's company and every one of its sites, and a channel's
-group must still be switched on and cover them. When a check fails the output is discarded and
-the owner is told, with the scope's label and the reason and none of the figures. Used by the
+group must still be switched on and cover them. When the owner's check fails the output is
+discarded and the owner is told, with the scope's label and the reason and none of the figures.
+When only the destination fails (a group narrowed or switched off, a channel the owner may no
+longer post to), only that post is withheld: the owner's own copy stays in Results and the owner
+is told why it was not posted (plan test 20, chunk 418). Used by the
 runner (before a post is queued), the bell and the channel dispatcher (before a delivery), the
 routines mirror (before a result is shown) and commands.py (before a destination is saved).
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import uuid
 from datetime import datetime
 
@@ -65,10 +70,54 @@ async def check_scope(db: AsyncSession, customer_code: str, object_id: str, *, c
 async def check_owner(db: AsyncSession, run: TeamsTaskRun, task: TeamsTask) -> str | None:
     """Why this run's result may no longer go to its owner, or None when it still may.
 
-    (a run for Brighton, its owner still has Brighton) -> None
+    (a run for Brighton, its owner still has Brighton) -> None ; (a weekly review whose owner
+    lost Ask at Brighton since it ran) -> "its owner may no longer ask about BRI"
     """
-    return await check_scope(db, task.customer_code, task.owner_object_id, company=run.company,
-                             site_ids=run.site_ids)
+    reason = await check_scope(db, task.customer_code, task.owner_object_id, company=run.company,
+                               site_ids=run.site_ids)
+    if reason or not (task.source or {}).get("workflow"):
+        return reason
+    # a workflow routine (chunk 418) answers as its owner asks: Ask must still hold at every
+    # site of the run, and the run's company must still be enabled, until the moment it is shown
+    for site in run.site_ids or ([task.site_id] if task.site_id else []):
+        reason = await owner_refusal(db, task.customer_code, task.owner_object_id, site=site,
+                                     company=run.company)
+        if reason:
+            return reason
+    return None
+
+
+def result_digest(run: TeamsTaskRun) -> str:
+    """The fingerprint of the result a run holds: its scope, text and blocks (chunk 418).
+
+    >>> from types import SimpleNamespace
+    >>> a = SimpleNamespace(company="701", site_ids=["BRI"], text="Stock: 90%", blocks=[])
+    >>> result_digest(a) == result_digest(SimpleNamespace(**{**vars(a), "site_ids": ["BRI", "LON"]}))
+    False
+    """
+    text = json.dumps({"company": run.company, "site_ids": run.site_ids, "text": run.text,
+                       "blocks": run.blocks}, sort_keys=True, default=str)
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+async def owner_refusal(db: AsyncSession, customer_code: str, object_id: str, *, site: str,
+                        company: str | None) -> str | None:
+    """Why a workflow routine's owner may no longer have its result, or None: an active record,
+    Ask at the site, and the run's company still enabled.
+
+    (Sam, supervisor of Brighton with Ask) -> None ; (Sam lost Ask) -> "its owner may no longer
+    ask about BRI" ; (company 701 disabled) -> "company 701 is no longer enabled"
+    """
+    record = await access.access_record_for(db, customer_code, object_id)
+    if record is None or not record.is_active:
+        return "its owner no longer has access"
+    if not access.decide(record, "ask", site).is_allowed:
+        return f"its owner may no longer ask about {site}"
+    if company is not None:
+        enabled, _recorded = await access.company_census(db, customer_code)
+        if company not in enabled:
+            return f"company {company} is no longer enabled"
+    return None
 
 
 async def check_destination(db: AsyncSession, customer_code: str, *, company: str | None, site_ids,
@@ -202,23 +251,103 @@ async def _watch_of(db: AsyncSession, subject_id: str) -> Watch | None:
     return await db.get(Watch, event.watch_id) if event is not None else None
 
 
-async def guard_card(db: AsyncSession, event_row) -> str | None:
-    """Why a channel card for a routine's run must not be sent now, or None. On a refusal the
-    result is discarded and its owner told. Registered with the channel dispatcher.
+async def guard_card(db: AsyncSession, event_row, channel_row=None) -> str | None:
+    """Why a channel card for a routine's run must not be sent now, or None. Registered with the
+    channel dispatcher and asked at every send attempt, for the very channel this delivery goes
+    to (`channel_row`) and the group it was queued for, never the routine's current target.
 
-    (a "schedule" event whose group no longer covers the run) -> "the group ... does not cover ..."
+    (the owner lost a site of the run) -> the reason, and the result is discarded ; (a group or
+    a chosen channel that no longer takes the run) -> the reason, the post alone is withheld and
+    the owner told, their own copy kept ; (all still holds) -> None
     """
     payload = dict(getattr(event_row, "payload", None) or {})
     found = await _run_of(db, str(payload.get("run_id") or ""))
     if found is None:
-        return None
+        # chunk 418: a post whose run is gone (purged, or never kept) has nothing left to vouch
+        # for it: no owner, channel or result check could pass, so it is not sent
+        return "its result is no longer kept"
     run, task = found
     if run.outcome != "sent":
         return run.text or "the result was not delivered"
-    reason = await check_post(db, run, task)
+    # Step 0 (chunk 418): the card must carry the very result now on its run; a card queued by
+    # an attempt that died, whose run was made again with another result, is never sent
+    if payload.get("result_digest") and payload["result_digest"] != result_digest(run):
+        return "the result was made again since this post was queued"
+    now = datetime.now(run.started_at.tzinfo)
+    # Step 1: The owner first: without the run's scope the result is not theirs to keep or send.
+    reason = await check_owner(db, run, task)
     if reason:
-        await discard(db, run, task, reason, now=datetime.now(run.started_at.tzinfo))
+        await discard(db, run, task, reason, now=now)
+        return reason
+    # Step 2: Then the destination this delivery is for: its group as it was when queued, and
+    # its own channel; a failure here withholds this post only.
+    reason = await delivery_refusal(db, run, task, group_id=payload.get("group_id"),
+                                    channel_row=channel_row)
+    if reason:
+        await not_posted(db, run, task, reason, now=now)
     return reason
+
+
+async def delivery_refusal(db: AsyncSession, run: TeamsTaskRun, task: TeamsTask, *,
+                           group_id, channel_row) -> str | None:
+    """Why this one delivery may not be sent now, or None: a group post needs its group still on,
+    still covering the run and still holding this channel; a direct post needs its owner still
+    allowed to post the run to this channel.
+
+    (queued for the Stock group, #stock still in it) -> None ; (#stock left the group) -> "the
+    channel is no longer in its group" ; (direct to #stock, the owner lost posting) -> the reason
+    """
+    from app.services.triggers import eligibility
+
+    if group_id:
+        reason = await check_destination(db, task.customer_code, company=run.company,
+                                         site_ids=run.site_ids, group_id=group_id)
+        if reason:
+            return reason
+        route = await groups_store.group_route(db, task.customer_code, group_id)
+        if channel_row is None:
+            return None
+        if str(channel_row.id) not in set(route.channel_ids):
+            return "the channel is no longer in its group"
+        # the channel itself must still cover the run too, whatever its group says
+        problem = await eligibility.channel_scope_problem(
+            db, task.customer_code, channel_row.id, company=run.company, site_ids=run.site_ids)
+        return eligibility.reason_for_owner(problem) if problem else None
+    if channel_row is None:
+        return None
+    problem = await eligibility.channel_problem(
+        db, task.customer_code, task.owner_object_id, channel_row.id, company=run.company,
+        site_ids=run.site_ids)
+    return eligibility.reason_for_owner(problem) if problem else None
+
+
+async def post_refusal(db: AsyncSession, run: TeamsTaskRun, task: TeamsTask) -> str | None:
+    """Why the routine's own destination may not take this run now, or None: its chosen channel
+    for a direct post, else its group.
+
+    (a direct #stock post, the owner may still post the run there) -> None ; (the group was
+    narrowed to Brighton, the run read Brighton and Bicester) -> "the group ... does not cover ..."
+    """
+    from app.services.triggers import eligibility
+
+    if task.target_channel_id is not None:
+        problem = await eligibility.channel_problem(
+            db, task.customer_code, task.owner_object_id, task.target_channel_id,
+            company=run.company, site_ids=run.site_ids)
+        return eligibility.reason_for_owner(problem) if problem else None
+    return await check_destination(db, task.customer_code, company=run.company,
+                                   site_ids=run.site_ids, group_id=task.target_group_id)
+
+
+async def not_posted(db: AsyncSession, run: TeamsTaskRun, task: TeamsTask, reason: str, *,
+                     now: datetime) -> None:
+    """Tell the owner once that this run was not posted, and why; their own copy stays. Does NOT
+    commit. (a narrowed group) -> one bell row "<title>: not posted to Teams" for the run"""
+    await bell.queue(db, task.customer_code, object_id=task.owner_object_id, kind=NOT_DELIVERED,
+                     subject_id=f"post:{run.id}", title=f"{task.title}: not posted to Teams",
+                     text=f"Not posted, because {reason}. The result is in Results.",
+                     tab="routines", now=now)
+    await db.flush()
 
 
 async def withheld_reason(db: AsyncSession, run: TeamsTaskRun, task: TeamsTask, names: dict[str, str]) -> str | None:
@@ -236,7 +365,9 @@ async def withheld_reason(db: AsyncSession, run: TeamsTaskRun, task: TeamsTask, 
 
 
 __all__ = ["CARRIES_RESULT", "NOT_DELIVERED", "check_destination", "check_owner", "check_post", "check_scope",
-           "discard", "for_bell", "guard_card", "withheld_reason"]
+           "delivery_refusal", "discard", "result_digest", "for_bell", "guard_card", "not_posted",
+           "owner_refusal",
+           "post_refusal", "withheld_reason"]
 
 # the channel dispatcher asks this module again at the moment a routine's card would be sent
 dispatcher.SEND_GUARDS["schedule"] = guard_card

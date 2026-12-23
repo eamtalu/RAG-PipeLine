@@ -21,7 +21,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.settings import settings
@@ -155,6 +155,79 @@ def _event_row(event: NotificationEvent) -> NotificationEventRow:
     )
 
 
+#: why a delivery was withheld by a later attempt of the same firing; such a delivery comes back
+#: when an attempt queues that very post again
+SUPERSEDED = "not sent: superseded by a newer attempt of the same firing"
+
+
+async def supersede(prefix: str, keep_keys: set[str]) -> int:
+    """Make the unsent posts of one firing exactly those of `keep_keys`: withhold every other
+    event's unsent deliveries whose key starts with `prefix`, and bring back the deliveries of a
+    kept event that an earlier attempt withheld this way; how many were withheld. A routine's
+    retry calls it for its firing (chunk 418), so each channel gets at most one post of it.
+
+    ("task:t1:2026-12-28T07:00:00+00:00:", {retry's keys}) -> the dead attempt's #a post
+    withheld ; (the retry queues a post an earlier retry withheld) -> that post back to queued
+    """
+    async with async_session() as db:
+        # Step 1: Withhold what a dead attempt queued that this attempt does not queue again.
+        stale = select(NotificationEventRow.id).where(
+            NotificationEventRow.dedup_key.startswith(prefix, autoescape=True),
+            NotificationEventRow.dedup_key.not_in(sorted(keep_keys)))
+        result = await db.execute(
+            update(NotificationDelivery)
+            .where(NotificationDelivery.event_id.in_(stale),
+                   NotificationDelivery.status.in_((DeliveryStatus.pending.value,
+                                                    DeliveryStatus.failed.value,
+                                                    DeliveryStatus.awaiting_source.value)))
+            .values(status=DeliveryStatus.suppressed.value, next_attempt_at=None,
+                    last_error=SUPERSEDED))
+        # Step 2: Bring back a kept post that an earlier attempt withheld, in the status a new
+        # post of it would start in, so the dedup key that finds it never leaves it unsent.
+        kept = (await db.execute(select(NotificationEventRow).where(
+            NotificationEventRow.dedup_key.in_(sorted(keep_keys))))).scalars().all()
+        for row in kept:
+            event = _event_from_row(row)
+            status = await _delivery_status_for(db, event)
+            if (status == DeliveryStatus.pending.value
+                    and signal_release.waits_for_source(event.event_type, event.payload)):
+                status = DeliveryStatus.awaiting_source.value
+            await db.execute(
+                update(NotificationDelivery)
+                .where(NotificationDelivery.event_id == row.id,
+                       NotificationDelivery.status == DeliveryStatus.suppressed.value,
+                       NotificationDelivery.last_error == SUPERSEDED)
+                .values(status=status, next_attempt_at=None, last_error=None))
+        await db.commit()
+    return int(result.rowcount or 0)
+
+
+async def _fill_missing_deliveries(db, existing, event: NotificationEvent) -> list[uuid.UUID]:
+    """The deliveries a kept routine post lacks for channels that can take it now; ids of the
+    new ones ready to send. (#a switched off at the first attempt, on now) -> one new delivery ;
+    (#a already has one) -> []"""
+    have = set((await db.execute(select(NotificationDelivery.channel_id).where(
+        NotificationDelivery.event_id == existing.id))).scalars().all())
+    channels = [ch for ch in await _resolve_channels(db, event) if ch.id not in have]
+    if not channels:
+        return []
+    stored = _event_from_row(existing)
+    status = await _delivery_status_for(db, stored)
+    if (status == DeliveryStatus.pending.value
+            and signal_release.waits_for_source(stored.event_type, stored.payload)):
+        status = DeliveryStatus.awaiting_source.value
+    ids = []
+    for ch in channels:
+        delivery = NotificationDelivery(event_id=existing.id, channel_id=ch.id,
+                                        channel_type=ch.channel_type, status=status, attempts=0)
+        db.add(delivery)
+        await db.flush()
+        if status == DeliveryStatus.pending.value:
+            ids.append(delivery.id)
+    await db.commit()
+    return ids
+
+
 async def enqueue(event: NotificationEvent) -> list[uuid.UUID]:
     """Persist the event + one delivery row per target channel. Returns those delivery ids.
 
@@ -174,6 +247,11 @@ async def enqueue(event: NotificationEvent) -> list[uuid.UUID]:
             select(NotificationEventRow).where(NotificationEventRow.dedup_key == event.dedup_key)
         )
         if existing is not None:
+            # chunk 418: a routine's post is one channel's, kept across the attempts of its
+            # firing; a channel that could not take it before (switched off) and can now gets its
+            # one delivery, never a second
+            if existing.event_type == "schedule":
+                return await _fill_missing_deliveries(db, existing, event)
             return []  # already published (and deliveries already created) — nothing to do
 
         # chunk 306b: the scope and attribution lines, written once here, the door both apps use,
@@ -270,8 +348,9 @@ def _record_success(delivery: NotificationDelivery) -> None:
     delivery.next_attempt_at = None
 
 
-#: Checks made again at the moment a card would be sent, by event type: async (db, event row) ->
-#: why it must not be sent, or None. The feature that makes the event registers its own.
+#: Checks made again at the moment a card would be sent, by event type: async (db, event row,
+#: channel_row=the delivery's own channel) -> why it must not be sent, or None. The feature that
+#: makes the event registers its own.
 SEND_GUARDS: dict[str, Callable[..., Awaitable[str | None]]] = {}
 
 
@@ -302,7 +381,9 @@ async def _attempt_delivery(delivery_id: uuid.UUID) -> None:
             # A card about something scoped is checked once more at the moment it would be sent
             # (chunk 298): a retry hours later must not post on a permission that has changed
             guard = SEND_GUARDS.get(getattr(event_row, "event_type", None))
-            refusal = await guard(db, event_row) if guard is not None else None
+            # the guard is asked about this delivery's own channel, the one it would go to
+            refusal = (await guard(db, event_row, channel_row=channel_row)
+                       if guard is not None else None)
             if refusal:
                 delivery.status = DeliveryStatus.suppressed.value
                 delivery.last_error = f"not sent: {refusal}"[:500]

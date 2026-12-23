@@ -22,6 +22,8 @@ from app.config.database import async_session, engine
 from app.services import access, preferences
 from app.services.advisories import runner as advisories_runner
 from app.services.agent_workflows.store import PostgresWorkflowRows
+from app.services.analytics_agent.mcp_approvals import sweep_due_writes
+from app.services.analytics_agent.weekly_review_routine import WeeklyReviewRoutine
 from app.services.ask import mirror as ask_mirror
 from app.services.checks import site_checks
 from app.services.groups import mirror as groups_mirror
@@ -366,9 +368,12 @@ async def _run_due_tasks_loop(stop: asyncio.Event) -> None:
                    if bell_url and settings.teams_edge_shared_secret else None)
     last_sweep = 0.0
     last_purge = 0.0
+    # a workflow routine (chunk 418, the weekly review) runs its workflow instead of a question
+    weekly_review_routine = WeeklyReviewRoutine(async_session)
     while not stop.is_set():
         try:
             fired = await tasks_runner.tick(mirror, run_query=steps.run_task_query, enqueue=notifications.enqueue,
+                                            run_workflow=weekly_review_routine,
                                             tracker=tracker, catch_up_hours=settings.teams_tasks_catch_up_hours)
             if any(fired.values()):
                 logger.info("tasks fired %s", fired)
@@ -377,6 +382,8 @@ async def _run_due_tasks_loop(stop: asyncio.Event) -> None:
                 await bell.deliver_pending(bell_poster)
             if asyncio.get_running_loop().time() - last_sweep >= 60:
                 await tasks_mirror.sweep_once(mirror, tracker=tracker)
+                # MCP writes left unclear by a stopped process or a lost answer (chunk 418)
+                await sweep_due_writes(async_session)
                 last_sweep = asyncio.get_running_loop().time()
             # step 15: the run ledger keeps 30 days; once an hour the older rows go
             if asyncio.get_running_loop().time() - last_purge >= 3600:
