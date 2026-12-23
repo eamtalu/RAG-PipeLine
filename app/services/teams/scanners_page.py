@@ -57,7 +57,11 @@ async def compute(db: AsyncSession, customer_code: str, site: Site | None, *, no
                               .where(HandheldEvent.customer_code == customer_code)) if has_data else None
     events, is_complete = await handheld_offline.read_events(db, customer_code, warehouses, start, end) if has_data else ([], True)
     # Step 3: The timelines off the event loop, because a busy site is thousands of lines
-    built = await asyncio.to_thread(scanner_timeline.build, events, start=start, end=end)
+    # the same site grouping as the handheld offline builder, so the page and the figures agree
+    # on what a site-wide outage is (review of chunk 423)
+    site_of = await handheld_offline.site_by_warehouse(db, customer_code)
+    built = await asyncio.to_thread(scanner_timeline.build, events, start=start, end=end,
+                                    site_of=site_of)
     row = {
         "available": True, "as_of": end.isoformat(), "site_id": site.site_id if site else ALL_SITES_ID,
         "scope": site.name if site else "all sites", "timezone": await get_customer_timezone(db, customer_code),

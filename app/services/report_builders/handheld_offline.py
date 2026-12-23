@@ -142,7 +142,7 @@ def report_of(timeline: dict, *, site_id: str | None, start: datetime, end: date
             # the configured site of the warehouse the scanner was at when it lost the WMS, so
             # Brighton's BRI and BRX scanners make one site (review of chunk 423)
             warehouse = cut.get("warehouse") or scanner.get("site")
-            by_site.setdefault((site_of or {}).get(warehouse, warehouse), []).append(
+            by_site.setdefault(scanner_timeline.site_key(warehouse, site_of), []).append(
                 (scanner["device"], datetime.fromisoformat(cut["from"]),
                  datetime.fromisoformat(cut["to"])))
     # Step 2: The outages of each site in one sweep over the gaps' ends, so a busy week stays
@@ -205,7 +205,8 @@ def _outside(start: datetime, end: datetime, outages: list[SiteWideOutage],
     (09:00-10:00, outage 09:55-10:05) -> 3300.0 ; (a one-call gap at 09:57 in that outage) ->
     None ; (no outage) -> its whole length"""
     inside, is_covered = 0.0, False
-    for outage in outages[bisect_left(ends, start):]:
+    for index in range(bisect_left(ends, start), len(outages)):
+        outage = outages[index]
         if outage.start > end:
             break
         inside += max(0.0, (min(end, outage.end) - max(start, outage.start)).total_seconds())
@@ -311,28 +312,34 @@ async def _report(db: AsyncSession, customer_code: str, *, start: datetime, end:
                            if has_data else ([], True))
     # Step 2: The timelines and the report off the event loop, because a busy site is
     # thousands of lines
-    site_of = await _site_by_warehouse(db, customer_code)
+    site_of = await site_by_warehouse(db, customer_code)
     return await asyncio.to_thread(_build_report, events, site_id=site_id, start=start,
                                    end=end, has_data=has_data, is_complete=is_complete,
                                    site_of=site_of)
 
 
-async def _site_by_warehouse(db: AsyncSession, customer_code: str) -> dict[str, str]:
+async def site_by_warehouse(db: AsyncSession, customer_code: str) -> dict[str, str]:
     """The configured site of each warehouse code, every company's pairs alike; a site with no
-    pairs is its own warehouse. (Brighton = 701/BRI, 702/BRX) -> {"BRI": "BRI", "BRX": "BRI"}"""
+    pairs is its own warehouse. A code two sites both list is left out, so it counts under its
+    own code and never under whichever site sorts first (review of chunk 423).
+
+    (Brighton = 701/BRI, 702/BRX) -> {"BRI": "BRI", "BRX": "BRI"} ; (Brighton and London both
+    list WH1) -> WH1 absent
+    """
     sites = [site.site_id for site in await SiteRepository(db).list_active(customer_code)]
     pairs = await SiteRepository(db).places_of(customer_code, sites)
-    found: dict[str, str] = {}
+    claims: dict[str, set[str]] = {}
     for site in sites:
-        for warehouse in sorted({w for _c, w in pairs.get(site, ())} or {site}):
-            found.setdefault(warehouse, site)
-    return found
+        for warehouse in {w for _c, w in pairs.get(site, ())} or {site}:
+            claims.setdefault(warehouse, set()).add(site)
+    return {warehouse: next(iter(owners)) for warehouse, owners in claims.items()
+            if len(owners) == 1}
 
 
 def _build_report(events: list[scanner_timeline.Event], *, site_id: str | None, start: datetime,
                   end: datetime, has_data: bool, is_complete: bool,
                   site_of: Mapping[str, str]) -> HandheldOfflineReport:
     """The timeline and the report in one call, run off the event loop."""
-    timeline = scanner_timeline.build(events, start=start, end=end)
+    timeline = scanner_timeline.build(events, start=start, end=end, site_of=site_of)
     return report_of(timeline, site_id=site_id, start=start, end=end, has_data=has_data,
                      is_complete=is_complete, site_of=site_of)

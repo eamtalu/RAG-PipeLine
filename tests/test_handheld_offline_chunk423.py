@@ -479,3 +479,33 @@ def test_r2_a_cut_telemetry_read_says_why_it_is_partial():
     result["is_complete"] = False
     line = _result({"result": json.dumps(result)})[1]
     assert "telemetry read was cut at its limit" in line and "expected quantity" not in line
+
+
+# ---- review 3 of chunk 423 ----
+
+def test_r3_the_page_and_the_builder_agree_three_sites_are_no_outage():
+    events = [Event(device=d, session=f"{d}-s1", at=_at(m), user="P", warehouse=w,
+                    is_call=True, is_cut=m < 860)
+              for d, w in (("A", "BRI"), ("B", "LON"), ("C", "BIC")) for m in (845, 855, 860)]
+    page = build(events, start=START, end=END)
+    assert page["summary"]["is_site_wide_outage"] is False
+    assert page["summary"]["most_cut_off_at_once"] == 1
+
+
+async def test_r3_a_warehouse_two_sites_list_belongs_to_neither():
+    from app.persistence.repositories.site_repository import SiteRepository
+
+    async with async_session() as db:
+        repo = SiteRepository(db)
+        if not (await db.execute(__import__("sqlalchemy").text(
+                "SELECT 1 FROM customers WHERE customer_code = :c"), {"c": "hh423b"})).first():
+            from app.persistence.models.customer import Customer
+            db.add(Customer(customer_code="hh423b", name="probe", timezone="Europe/London"))
+            await db.flush()
+        await repo.upsert("hh423b", "BRI", "Brighton")
+        await repo.upsert("hh423b", "LON", "London")
+        await repo.set_places("hh423b", "BRI", [("701", "WH1"), ("701", "BRI")])
+        await repo.set_places("hh423b", "LON", [("702", "WH1")])
+        found = await ho.site_by_warehouse(db, "hh423b")
+        await db.rollback()
+    assert found == {"BRI": "BRI"}

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Mapping
 
 #: How many scanners cut off at once make a site-wide outage rather than a local problem.
 SITE_WIDE_AT = 3
@@ -109,11 +110,22 @@ def _most_at_once(cuts_by_device: dict[str, list[dict]]) -> int:
     return most
 
 
+def site_key(warehouse: str | None, site_of: Mapping[str, str] | None) -> str | None:
+    """The site a warehouse code counts under for outages: its configured site, or the code
+    itself when it has none or more than one.
+
+    >>> site_key("BRX", {"BRI": "BRI", "BRX": "BRI"}), site_key("WH9", {}), site_key(None, None)
+    ('BRI', 'WH9', None)
+    """
+    return (site_of or {}).get(warehouse, warehouse) if warehouse else None
+
+
 def _length(cut: dict) -> float:
     return (datetime.fromisoformat(cut["to"]) - datetime.fromisoformat(cut["from"])).total_seconds()
 
 
-def build(events: list[Event], *, start: datetime, end: datetime, site_wide_at: int = SITE_WIDE_AT) -> dict:
+def build(events: list[Event], *, start: datetime, end: datetime, site_wide_at: int = SITE_WIDE_AT,
+          site_of: Mapping[str, str] | None = None) -> dict:
     """The page's summary and one row per scanner, for the events of one window.
 
     (DEV1 cut off 10:00-10:20, DEV2 fine) -> {"summary": {"scanners_cut_off": 1, ...},
@@ -166,7 +178,14 @@ def build(events: list[Event], *, start: datetime, end: datetime, site_wide_at: 
     # needs a look
     scanners.sort(key=lambda s: (-max((_length(c) for c in s["cuts"]), default=-1),
                                  -s["failed"], _reverse(s["last_at"])))
-    most = _most_at_once(cuts_by_device)
+    # three scanners are an outage only at one site: the cuts are grouped by the configured site
+    # of the warehouse each was at (review of chunk 423), the same grouping as the builder's
+    by_site: dict[str | None, dict[str, list[dict]]] = {}
+    for device, cuts in cuts_by_device.items():
+        for cut in cuts:
+            by_site.setdefault(site_key(cut.get("warehouse"), site_of), {}).setdefault(
+                device, []).append(cut)
+    most = max((_most_at_once(group) for group in by_site.values()), default=0)
     return {
         "window": {"start": start.isoformat(), "end": end.isoformat(),
                    "hours": round((end - start).total_seconds() / 3600)},
