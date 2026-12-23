@@ -41,6 +41,10 @@ async def pick_release_figures(start: datetime = Query(...), end: datetime = Que
     (BRI this week) -> {"withheld": False, "totals": {"fillRate": 0.9, "unitsShort": {"EA": 2},
     ...}, ...} ; (the fill-rate rule edited) -> {"withheld": True, "totals": None, ...}
     """
+    # an instant without a zone could be any site's local time, and cannot be compared with one
+    # that has a zone: refuse it plainly rather than fail the request (review of chunk 421)
+    if start.tzinfo is None or end.tzinfo is None:
+        raise HTTPException(400, detail="start and end need a time zone offset")
     if end <= start:
         raise HTTPException(400, detail="the window ends before it starts")
     where = _chips(site, transaction, picker, item)

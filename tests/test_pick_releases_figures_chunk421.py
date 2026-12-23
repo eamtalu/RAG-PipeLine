@@ -63,3 +63,14 @@ async def test_a_refused_rule_withholds_every_figure():
     out = await _figures()
     assert out["withheld"] is True and out["totals"] is None and out["customers"] == []
     await wipe_analytics(CC)
+
+
+async def test_r1_a_window_without_a_time_zone_is_refused_plainly():
+    from fastapi import HTTPException
+
+    async with async_session() as db:
+        with pytest.raises(HTTPException) as refused:
+            await api.pick_release_figures(start=T0.replace(tzinfo=None), end=WINDOW["end"],
+                                           site=None, transaction=None, picker=None, item=None,
+                                           customer_name=None, customer=CC, db=db)
+    assert refused.value.status_code == 400
