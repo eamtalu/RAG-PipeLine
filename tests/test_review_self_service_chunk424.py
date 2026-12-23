@@ -84,6 +84,17 @@ async def _tasks() -> list[TeamsTask]:
             TeamsTask.customer_code == CC))).scalars())
 
 
+def _refused_metrics(line: str, section: str) -> set[str]:
+    """The metrics a section line refuses, whatever their order and whether the line says "not
+    available" first (Codex P10); any other wording of a part fails the test."""
+    assert line.startswith(f"{section}: "), line
+    body = line[len(section) + 2:].removeprefix("not available: ")
+    parts = [re.fullmatch(r"(\w+) (?:is not defined yet|has no source for this period)", part)
+             for part in body.split("; ")]
+    assert all(parts), line
+    return {part.group(1) for part in parts}
+
+
 def test_the_published_reviews_are_a_daily_and_a_weekly_review_with_fixed_sections():
     assert reviews.catalog() == [
         {"period": "day", "title": "Daily review", "sections": ["Stock", "Deliveries", "Handhelds"],
@@ -191,12 +202,11 @@ async def test_a_review_scheduled_in_teams_fires_and_its_brief_is_in_results(ten
     # test_a_saved_weekly_review_reads_a_published_metric_through_tick.
     lines = run["text"].splitlines()
     assert lines[0] == "Daily review, BRI, 2026-12-23", run["text"]
-    refused = r"(is not defined yet|has no source for this period)"
+    assert len(lines) >= 4, run["text"]
     for line, section, metrics in zip(lines[1:4], ("Stock", "Deliveries", "Handhelds"), (
-            ("fill_rate", "short_lines"), ("deliveries_on_time", "deliveries_went"),
-            ("handhelds_offline_minutes", "handhelds_site_wide_outages"))):
-        assert re.fullmatch(f"{section}: " + "; ".join(f"{m} {refused}" for m in metrics),
-                            line), run["text"]
+            {"fill_rate", "short_lines"}, {"deliveries_on_time", "deliveries_went"},
+            {"handhelds_offline_minutes", "handhelds_site_wide_outages"})):
+        assert _refused_metrics(line, section) == metrics, run["text"]
     [task] = await _tasks()
     assert task.next_fire_at == datetime(2026, 12, 25, 6, 30, tzinfo=timezone.utc)
 
