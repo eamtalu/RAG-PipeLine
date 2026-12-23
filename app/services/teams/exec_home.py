@@ -23,7 +23,7 @@ from app.persistence.repositories.customer_repository import get_customer_timezo
 from app.services import access
 from app.services.analytics.settle_reads import ReadProblem, UnknownSettlement
 from app.services.analytics_agent.tools import aggregate_releases
-from app.services.analytics_at_risk import delivery_store
+from app.services.report_builders import delivery_performance
 from app.services.report_builders import fill_rate as fill_rate_builder
 from app.services import scoped_data
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, write_company_row
@@ -108,24 +108,38 @@ async def site_fill_rate(db: AsyncSession, cc: str, site: Site | None, start: da
     return None if report is None else report.fill_rate
 
 
-def on_time(counts: dict) -> tuple[float | None, int, int]:
-    """On-time dispatch from the history counts: the share of closed departures that were fine,
-    with the departures and the missed ones.
+async def on_time_bands(db: AsyncSession, cc: str, site: Site | None,
+                        spans: dict[str, tuple[datetime, datetime]]) -> dict[str, dict]:
+    """On time for windows compared side by side, from one read in one snapshot, so a held
+    allowance edited between them never makes a change (review of chunk 422 part 2); each window
+    holds the departures in [start, end).
 
-    >>> on_time({"fine": 93, "held": 5, "missed": 2, "unknown": 1})
-    (0.93, 100, 2)
-    >>> on_time({"fine": 0, "held": 0, "missed": 0, "unknown": 0})
-    (None, 0, 0)
+    (BRI, {"cur": this week, "prev": the week before}) -> {"cur": {"on_time_rate": 0.93, ...},
+    "prev": {...}} ; a departure at the split instant -> "cur" only
     """
-    fine, held, missed = (int(counts.get(k, 0)) for k in ("fine", "held", "missed"))
-    departures = fine + held + missed
-    if departures == 0:
-        return None, 0, 0
-    return round(fine / departures, 4), departures, missed
+    reports = await delivery_performance.read_windows_in(
+        db, cc, windows=spans, site_id=site.site_id if site else None)
+    return {name: delivery_performance.band_of(report) for name, report in reports.items()}
+
+
+async def compared_metrics(db: AsyncSession, cc: str, site: Site | None,
+                           current: tuple[datetime, datetime], previous: tuple[datetime, datetime], *,
+                           with_previous_pickers: bool) -> tuple[dict, dict]:
+    """A window's figures and the window before's, their on time read together so a change
+    between them is never made by a settings edit (review of chunk 422 part 2). Home, the
+    all-sites view and the Site Performance routine compare this way.
+
+    (BRI, this week, the week before) -> ({"on_time": 0.93, ...}, {"on_time": 0.91, ...})
+    """
+    bands = await on_time_bands(db, cc, site, {"cur": current, "prev": previous})
+    now_figures = await window_metrics(db, cc, site, *current, with_pickers=True, delivered=bands["cur"])
+    before = await window_metrics(db, cc, site, *previous, with_pickers=with_previous_pickers,
+                                  delivered=bands["prev"])
+    return now_figures, before
 
 
 async def window_metrics(db: AsyncSession, cc: str, site: Site | None, start: datetime, end: datetime, *,
-                   with_pickers: bool) -> dict:
+                   with_pickers: bool, delivered: dict | None = None) -> dict:
     """One site's (or the customer's) figures over a window: fill rate, on-time dispatch, lines,
     deliveries and, when asked, the distinct pickers. Also read by the all-sites view (step 34).
 
@@ -139,14 +153,15 @@ async def window_metrics(db: AsyncSession, cc: str, site: Site | None, start: da
         by_picker = await aggregate_releases(
             db, with_site({**args, "group_by": ["user_name"], "limit": PICKERS_CAP}, site), cc)
         pickers = len(by_picker.get("rows") or [])
-    counts = await delivery_store.history_counts(
-        db, cc, start=start.date(), end=end.date(), warehouse=site.site_id if site else None)
-    rate, departures, missed = on_time(counts["counts"])
+    # on time from the one delivery builder with the site's held allowance, over the departures
+    # in [start, end); a caller comparing two windows reads both at once and passes its band
+    # (chunk 422 part 2)
+    band = delivered or (await on_time_bands(db, cc, site, {"window": (start, end)}))["window"]
     return {
         "fill_rate": await site_fill_rate(db, cc, site, start, end),
-        "on_time": rate,
-        "departures": departures,
-        "left_behind": missed,
+        "on_time": band["on_time_rate"],
+        "departures": band["judged"],
+        "left_behind": band["missed"],
         "lines": int(totals.get("total_rows") or 0),
         "deliveries": int(row.get("deliveries") or 0),
         "pickers": pickers,
@@ -197,8 +212,9 @@ async def compute(db: AsyncSession, customer_code: str, *, now: datetime | None 
             start, end, prev_start, prev_end = period_windows(local_now, period)
             entry = {"label": PERIOD_LABELS[period], "range_text": range_text(start, end), "all": None, "sites": {}}
             for site_id, site in targets:
-                current = await window_metrics(db, customer_code, site, start, end, with_pickers=True)
-                previous = await window_metrics(db, customer_code, site, prev_start, prev_end, with_pickers=False)
+                current, previous = await compared_metrics(db, customer_code, site, (start, end),
+                                                           (prev_start, prev_end),
+                                                           with_previous_pickers=False)
                 metrics = {**current, "fill_rate_prev": previous["fill_rate"], "on_time_prev": previous["on_time"],
                            "lines_prev": previous["lines"]}
                 if site is None:

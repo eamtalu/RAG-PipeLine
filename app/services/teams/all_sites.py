@@ -113,7 +113,7 @@ def _site_lines(name: str, m: dict, days: list[float | None], target: float) -> 
         d = (m["on_time"] - m["on_time_prev"]) * 100
         if abs(d) >= ON_TIME_STEP_PTS:
             out.append((abs(d), {"direction": "down" if d < 0 else "up",
-                                 "title": f"{name} on-time dispatch {'fell' if d < 0 else 'rose'} to {m['on_time']:.1%}.",
+                                 "title": f"{name} on-time dispatch {'fell' if d < 0 else 'rose'} to {fill_rate_builder.percent_text(m['on_time'])}.",
                                  "detail": f"{m['left_behind']} left behind in {m['departures']} departures.",
                                  "delta_text": _pts(d)}))
     return out
@@ -141,7 +141,7 @@ def what_changed(sites: list[tuple[str, str, dict | None, list[float | None]]], 
             moves += lines
         else:
             fill = fill_rate_builder.percent_text(m["fill_rate"])
-            on_time = "–" if m["on_time"] is None else f"{m['on_time']:.1%}"
+            on_time = fill_rate_builder.percent_text(m["on_time"])
             d = 0.0 if m["fill_rate"] is None or m["fill_rate_prev"] is None else (m["fill_rate"] - m["fill_rate_prev"]) * 100
             steady.append({"direction": "steady", "title": f"{name} held steady on every measure.",
                            "detail": f"Fill rate {fill} · on time {on_time}.", "delta_text": _pts(d)})
@@ -207,8 +207,8 @@ async def compute(db: AsyncSession, customer_code: str, *, now: datetime | None 
         for site in sites:
             mine = [r for r in rows_today if r.warehouse == site.site_id]
             today = await _site_today(db, customer_code, site, midnight, now)
-            cur = await exec_home.window_metrics(db, customer_code, site, last7_start, now, with_pickers=True)
-            prev = await exec_home.window_metrics(db, customer_code, site, prev_start, last7_start, with_pickers=True)
+            cur, prev = await exec_home.compared_metrics(db, customer_code, site, (last7_start, now),
+                                                         (prev_start, last7_start), with_previous_pickers=True)
             days = await exec_home.daily_fill_rates(db, customer_code, site, day_start, now)
             by_day["sites"][site.site_id] = [days.get(d) for d in labels]
             by_day["week"][site.site_id] = cur["fill_rate"]
@@ -223,8 +223,8 @@ async def compute(db: AsyncSession, customer_code: str, *, now: datetime | None 
                        "lines_prev": prev["lines"], "pickers_prev": prev["pickers"]}
             change_inputs.append((site.site_id, site.name, metrics, by_day["sites"][site.site_id]))
         # Step 3: The whole customer beside the sites, for the chart's "all sites" line and the volume
-        cur_all = await exec_home.window_metrics(db, customer_code, None, last7_start, now, with_pickers=True)
-        prev_all = await exec_home.window_metrics(db, customer_code, None, prev_start, last7_start, with_pickers=True)
+        cur_all, prev_all = await exec_home.compared_metrics(db, customer_code, None, (last7_start, now),
+                                                             (prev_start, last7_start), with_previous_pickers=True)
         days_all = await exec_home.daily_fill_rates(db, customer_code, None, day_start, now)
         by_day["all"], by_day["week"]["all"] = [days_all.get(d) for d in labels], cur_all["fill_rate"]
         weeks_all = await _weekly(db, customer_code, None, week_start, now)

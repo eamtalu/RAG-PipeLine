@@ -3,8 +3,11 @@
 - Stock reads each saved metric id through a governed reader (`GovernedReader`: the executor's
   scope check, then the governed metrics tool) and keeps a fact only when it matches its
   evidence (`evidence.fact_problem`).
-- Deliveries and Handhelds have no published definition yet (owner, parked 22 Dec 2026): they
-  say "not defined yet" and read nothing; no rule or result is invented for them.
+- Deliveries reads the two delivery performance metrics the same way (chunk 422, owner 23 Dec
+  2026): on time and went, from the at-risk rules; until they are published it says "not
+  defined yet", as Stock does for an unpublished metric.
+- Handhelds has no published definition yet (owner, parked 22 Dec 2026): it says "not defined
+  yet" and reads nothing; no rule or result is invented for it.
 - Review is handed the sections and the steps that are missing. A proposer may suggest
   relations between facts by their ids, never a figure; the C6 validator keeps only the ones
   the facts prove; the brief is written here, by code, from validated facts and relations.
@@ -12,7 +15,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Mapping, Protocol, Sequence
 
@@ -32,9 +35,10 @@ from app.agent.workflows.weekly_review.contracts import (
 NOT_DEFINED_REASONS = frozenset({"no_published_metric", "no_coverage"})
 #: why each parked section has no definition (plan "Reports and KPIs: observations parked")
 PARKED = {
-    "deliveries": "delivery performance is parked until its definition is decided",
     "handhelds": "handheld offline intervals are parked until their definition is decided",
 }
+#: the metrics the Deliveries section reads, every week (chunk 422)
+DELIVERY_METRICS = ("deliveries_on_time", "deliveries_went")
 #: the sections of a brief, in the order a person reads them
 SECTIONS = ("stock", "deliveries", "handhelds")
 
@@ -70,22 +74,79 @@ class StockProgress:
     facts: tuple[Fact, ...]
     notes: Mapping[str, tuple[str, ...]]
     pending: tuple[str, ...]
+    #: the delivery counts each kept figure rests on, by metric (chunk 422), so a retry still
+    #: compares a figure it reads again with one an earlier attempt kept
+    counts: Mapping[str, tuple] = field(default_factory=dict)
 
     def to_record(self) -> dict:
         return {"facts": [fact.to_record() for fact in self.facts],
                 "notes": {key: list(value) for key, value in self.notes.items()},
-                "pending": list(self.pending)}
+                "pending": list(self.pending),
+                "counts": {metric: list(value) for metric, value in self.counts.items()}}
 
     @classmethod
     def from_record(cls, data: dict) -> "StockProgress":
         return cls(facts=tuple(Fact.from_record(f) for f in data.get("facts") or ()),
                    notes={k: tuple(v) for k, v in (data.get("notes") or {}).items()},
-                   pending=tuple(data.get("pending") or ()))
+                   pending=tuple(data.get("pending") or ()),
+                   counts={k: tuple(v) for k, v in (data.get("counts") or {}).items()})
 
 
 async def stock_section(week: Week, reader: GovernedReader, *, is_last_attempt: bool = True,
                         progress: StockProgress | None = None) -> StepResult:
-    """The Stock section: one checked fact per saved metric that could be read.
+    """The Stock section: one checked fact per saved metric that could be read (see
+    `metrics_section`)."""
+    return await metrics_section("stock", week.stock_metrics, week, reader,
+                                 is_last_attempt=is_last_attempt, progress=progress)
+
+
+async def deliveries_section(week: Week, reader: GovernedReader, *, is_last_attempt: bool = True,
+                             progress: StockProgress | None = None) -> StepResult:
+    """The Deliveries section: on time and went for the week's site, through the governed path
+    (chunk 422). Both figures must rest on the same deliveries: read at different moments (a
+    delivery closed between them), neither is stated (review of chunk 422).
+
+    (both published, Brighton 72.7% and 90.2%) -> ok with two facts ; (not published) ->
+    not_defined ; (on time over 10 deliveries, went over 14) -> failed
+    """
+    # the counts of the figures an earlier attempt kept, and of every figure read now
+    counts: dict[str, tuple] = dict(progress.counts) if progress else {}
+
+    class _Recording:
+        async def read(self, read_week: Week, metric: str) -> Mapping[str, Any]:
+            result = await reader.read(read_week, metric)
+            if isinstance(result, Mapping) and "value" in result:
+                counts[metric] = _counts_of(result)
+            return result
+
+    try:
+        section = await metrics_section("deliveries", DELIVERY_METRICS, week, _Recording(),
+                                        is_last_attempt=is_last_attempt, progress=progress)
+    except RetryWithProgress as retry:
+        # keep the counts with the saved figures, so the retry compares against them
+        retry.progress["counts"] = {metric: list(value) for metric, value in counts.items()}
+        raise
+    if len(set(counts.values())) > 1:
+        return StepResult(worker="deliveries", status="failed",
+                          reason="the delivery figures were read at different moments")
+    return section
+
+
+#: the counts two delivery figures of one week must share
+DELIVERY_COUNTS = ("fine", "held", "missed", "unknown")
+
+
+def _counts_of(result: Mapping[str, Any]) -> tuple:
+    """The delivery counts a figure rests on. ({evidence fine 9, held 0, missed 1, unknown 0})
+    -> (9, 0, 1, 0)"""
+    evidence = result.get("evidence") or {}
+    return tuple(evidence.get(key) for key in DELIVERY_COUNTS)
+
+
+async def metrics_section(worker: str, metrics: Sequence[str], week: Week, reader: GovernedReader,
+                          *, is_last_attempt: bool = True,
+                          progress: StockProgress | None = None) -> StepResult:
+    """A section of governed figures: one checked fact per metric that could be read.
 
     (fill rate published, 0.9 at BRI) -> ok with one fact ; (not published) -> not_defined ;
     (no source for the period, or only lines with no expected quantity) -> failed ; (nothing
@@ -97,10 +158,11 @@ async def stock_section(week: Week, reader: GovernedReader, *, is_last_attempt: 
     # that failed and never throws away a figure already read (sixth review of step J part 2).
     facts = list(progress.facts) if progress else []
     notes = {key: list((progress.notes if progress else {}).get(key, ()))
-             for key in ("undefined", "uncovered", "unreadable", "incomplete", "unassessable")}
-    to_read = set(progress.pending) if progress else set(week.stock_metrics)
+             for key in ("undefined", "uncovered", "unreadable", "incomplete", "unassessable",
+                         "beside")}
+    to_read = set(progress.pending) if progress else set(metrics)
     pending = []
-    for number, metric in enumerate(week.stock_metrics, start=1):
+    for number, metric in enumerate(metrics, start=1):
         if metric not in to_read:
             continue
         # Step 2: Read through the governed path only, so the executor's scope check and the
@@ -111,7 +173,7 @@ async def stock_section(week: Week, reader: GovernedReader, *, is_last_attempt: 
         if _is_retryable(result) and not is_last_attempt and not pending:
             pending.append(metric)
             continue
-        fact = _checked_fact(week, number, metric, result, notes)
+        fact = _checked_fact(worker, week, number, metric, result, notes)
         if fact is not None:
             facts.append(fact)
     # Step 3: A source that timed out or could not be reached is the step's one retry (C5,
@@ -122,7 +184,7 @@ async def stock_section(week: Week, reader: GovernedReader, *, is_last_attempt: 
             facts=tuple(facts), notes={k: tuple(v) for k, v in notes.items()},
             pending=tuple(pending)).to_record())
     facts.sort(key=lambda fact: int(fact.id.rsplit("-", 1)[1]))
-    return _section(facts, notes)
+    return _section(worker, facts, notes)
 
 
 #: why a step's last attempt ended, in safe fixed words, by its approved failure code
@@ -132,7 +194,8 @@ LAST_ATTEMPT_ENDED = {
 }
 
 
-def stock_from_progress(progress: StockProgress, *, failure: str) -> StepResult:
+def stock_from_progress(progress: StockProgress, *, failure: str,
+                        worker: str = "stock") -> StepResult:
     """The section a step leaves when its attempts ran out after saving progress: the figures
     already checked kept, the unfinished reads named with the real reason, and no source read
     again (seventh and eighth reviews of step J part 2).
@@ -142,16 +205,17 @@ def stock_from_progress(progress: StockProgress, *, failure: str) -> StepResult:
     interrupted"
     """
     notes = {key: list(progress.notes.get(key, ()))
-             for key in ("undefined", "uncovered", "unreadable", "incomplete", "unassessable")}
+             for key in ("undefined", "uncovered", "unreadable", "incomplete", "unassessable",
+                         "beside")}
     words = LAST_ATTEMPT_ENDED.get(failure, "it could not be read")
     notes["unreadable"] += [f"{metric} could not be read: {words}"
                             for metric in progress.pending]
     facts = sorted(progress.facts, key=lambda fact: int(fact.id.rsplit("-", 1)[1]))
-    return _section(list(facts), notes)
+    return _section(worker, list(facts), notes)
 
 
-def _checked_fact(week: Week, number: int, metric: str, result: Mapping[str, Any],
-                  notes: dict) -> Fact | None:
+def _checked_fact(worker: str, week: Week, number: int, metric: str,
+                  result: Mapping[str, Any], notes: dict) -> Fact | None:
     """The fact a result states when it can be kept, else None with the reason filed."""
     if "error" in result:
         _sort_refusal(metric, result, notes)
@@ -162,7 +226,7 @@ def _checked_fact(week: Week, number: int, metric: str, result: Mapping[str, Any
         return None
     # keep the fact only when it is the saved metric, matches its evidence and is the week
     # asked for, otherwise the brief could state another metric, site or window
-    fact = evidence.fact_of("stock", number, result)
+    fact = evidence.fact_of(worker, number, result)
     window = result.get("window") or {}
     if (fact.metric != metric or evidence.fact_problem(fact, result) or fact.site != week.site
             or (window.get("from"), window.get("to")) != (week.start, week.end)):
@@ -171,6 +235,10 @@ def _checked_fact(week: Week, number: int, metric: str, result: Mapping[str, Any
         return None
     if not fact.is_complete:
         notes["incomplete"].append(metric)
+    # deliveries the board lost sight of are counted beside the figure, never in it (chunk 422)
+    unknown = (result.get("evidence") or {}).get("unknown")
+    if isinstance(unknown, int) and not isinstance(unknown, bool) and unknown > 0:
+        notes["beside"].append(f"{metric}: {unknown} unknown, left out")
     return fact
 
 
@@ -223,7 +291,7 @@ def _sort_refusal(metric: str, result: Mapping[str, Any], notes: dict) -> None:
         notes["unreadable"].append(f"{metric} could not be read: {words}")
 
 
-def _section(facts: list, notes: dict) -> StepResult:
+def _section(worker: str, facts: list, notes: dict) -> StepResult:
     """The section's status and reason: no figure, nothing to count and could not check are
     kept apart (review of step J part 2)."""
     reason = "; ".join([f"{m} is not defined yet" for m in notes["undefined"]]
@@ -232,22 +300,23 @@ def _section(facts: list, notes: dict) -> StepResult:
                        + [f"{m} is incomplete: some lines had no expected quantity"
                           for m in notes["incomplete"]]
                        + [f"{m}: no lines could be assessed (none had an expected quantity)"
-                          for m in notes["unassessable"]])
+                          for m in notes["unassessable"]]
+                       + list(notes.get("beside", ())))
     valued = [fact for fact in facts if fact.value is not None]
     # a metric that could not be checked beside good figures: the figures stand, and the
     # section says it is not whole, so the run ends partial (third review of step J part 2)
     has_failures = bool(notes["uncovered"] or notes["unreadable"] or notes["unassessable"])
     if valued:
-        return StepResult(worker="stock", status="ok", reason=reason, facts=tuple(facts),
+        return StepResult(worker=worker, status="ok", reason=reason, facts=tuple(facts),
                           has_failures=has_failures)
     if (notes["uncovered"] or notes["unreadable"] or notes["incomplete"]
             or notes["unassessable"]):
-        return StepResult(worker="stock", status="failed", reason=reason, facts=tuple(facts))
+        return StepResult(worker=worker, status="failed", reason=reason, facts=tuple(facts))
     if notes["undefined"]:
-        return StepResult(worker="stock", status="not_defined", reason=reason)
+        return StepResult(worker=worker, status="not_defined", reason=reason)
     if facts:
-        return StepResult(worker="stock", status="empty", reason=reason, facts=tuple(facts))
-    return StepResult(worker="stock", status="empty", reason="no metrics are saved for Stock")
+        return StepResult(worker=worker, status="empty", reason=reason, facts=tuple(facts))
+    return StepResult(worker=worker, status="empty", reason=f"no metrics are saved for {worker}")
 
 
 async def undefined_section(worker: str, week: Week, reader: GovernedReader) -> StepResult:
@@ -299,6 +368,9 @@ def _section_lines(name: str, section: StepResult | None, missing) -> str:
         # C5: a section with no figure reads "not available this week", with its safe reason
         return f"{title}: not available this week: {section.reason}"
     if section.status == "empty":
+        # a week with only unknown deliveries has no figure, which is not an empty week
+        if section.facts and section.reason:
+            return f"{title}: no figure this week ({section.reason})"
         return f"{title}: nothing to count this week" + (
             f" ({section.reason})" if section.reason else "")
     facts = [f"- {_fact_line(fact)}" for fact in section.facts]

@@ -184,7 +184,9 @@ async def test_a_normal_week_delivers_the_brief_with_no_card(tenant, served):
     task = await _routine()
     run = await _fire(task, WeeklyReviewRoutine(async_session, clock=lambda: PLANNED))
     assert run.outcome == "sent", run.error
-    assert "Deliveries: not defined yet" in run.text and "Handhelds: not defined yet" in run.text
+    # the delivery metrics are not published here, so Deliveries says so (chunk 422)
+    assert "deliveries_on_time is not defined yet" in run.text
+    assert "Handhelds: not defined yet" in run.text
     assert [b for b in run.blocks if b.get("type") == "approval"] == []
     assert await _approvals() == 0 and served.state.calls == []
 
@@ -257,8 +259,10 @@ def test_the_routine_reviews_the_full_week_before_the_firing():
     assert week_before(PLANNED, LONDON) == ("2026-12-21", "2026-12-27")
 
 
-def test_the_real_runner_keeps_deliveries_and_handhelds_parked():
-    assert set(workers.PARKED) == {"deliveries", "handhelds"}
+def test_the_real_runner_keeps_handhelds_parked_and_reads_deliveries_governed():
+    # chunk 422: Deliveries reads its two published metrics; Handhelds stays parked
+    assert set(workers.PARKED) == {"handhelds"}
+    assert workers.DELIVERY_METRICS == ("deliveries_on_time", "deliveries_went")
     assert isinstance(default_step_runner(None), WeeklyReviewRunner)
 
 
@@ -421,7 +425,8 @@ async def test_a_saved_weekly_review_runs_through_tick_and_books_the_next_monday
     async with async_session() as db:
         runs = [run for run, _task in await tasks_store.list_runs(db, CC, SAM, since=sunday)]
         saved = await db.get(TeamsTask, task.id)
-    assert [r.outcome for r in runs] == ["sent"] and "Deliveries: not defined yet" in runs[0].text
+    assert [r.outcome for r in runs] == ["sent"]
+    assert "deliveries_on_time is not defined yet" in runs[0].text
     assert saved.next_fire_at == PLANNED + timedelta(days=7)
     with pytest.raises(ValueError):
         async with async_session() as db:

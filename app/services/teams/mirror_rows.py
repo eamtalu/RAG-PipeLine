@@ -114,6 +114,11 @@ Row types so far:
   explained: {reason, reason_text, note, by, at}; it is not in mismatched, and each window's totals
   carry explained. Every delivery that is not a short row carries packing_photos, the number of
   packing photos the warehouse took (the pictures are not kept).
+  3.62 (backend chunk 422, edge step 179): performance: {today, yesterday, week: {fine, held,
+  missed, unknown, judged, on_time_rate, went_rate, worst_route: {route, warehouse, held, missed}
+  or null}} from the delivery performance builder with the site's held allowance: on time = fine of
+  the judged (fine, held, missed), went = fine and held of them, unknown beside both and in
+  neither; a rate is null when nothing was judged. Absent from an older backend: no band.
 - site_delivery_customers (step 168, 3.57): 30 days per customer for the one-customer page.
   {as_of, site_id, scope, days, capabilities, incomplete, fresh_for_seconds, customers_total,
   customers: [{customer, routes, postcode, deliveries, mismatched, lines_picked, lines_missing,

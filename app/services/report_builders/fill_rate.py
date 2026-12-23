@@ -45,17 +45,14 @@ keeps "100%" for exact fulfilment.
 from __future__ import annotations
 
 import math
-from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
-from typing import AsyncIterator, Iterable
-
-from sqlalchemy.ext.asyncio import AsyncSession
+from typing import Iterable
 
 from app.config.database import async_session
-from app.services import scoped_data
 from app.services.analytics import item_units, settle_reads
+from app.services.report_builders.snapshot import site_places, snapshot_like
 
 SETTLEMENT = "pick_release"
 #: the unit of a line whose item has no known unit (the Stock page's word for it)
@@ -284,26 +281,6 @@ async def build(
                              places=places)
 
 
-@asynccontextmanager
-async def snapshot_like(db) -> AsyncIterator:
-    """A short read-only REPEATABLE READ session on the caller's database, with the caller's
-    data scope, so the definition check and the read see one snapshot while the page keeps its
-    own session (review of chunk 420: a rule edited and rows rebuilt between them never mix).
-
-    (a session limited to company 701) -> a snapshot session limited to 701 as well
-    """
-    snapshot = AsyncSession(bind=db.bind, expire_on_commit=False)
-    try:
-        scope = scoped_data.scope_in(db)
-        if scope is not None:
-            scoped_data.limit_session(snapshot, scope)
-        await snapshot.connection(execution_options={"isolation_level": "REPEATABLE READ",
-                                                     "postgresql_readonly": True})
-        yield snapshot
-    finally:
-        await snapshot.close()
-
-
 async def read_in(db, customer_code: str, *, start: datetime, end: datetime,
                   site_id: str | None = None) -> FillRateReport:
     """The report read with the caller's data scope in a snapshot of its own, for the pages that
@@ -311,7 +288,7 @@ async def read_in(db, customer_code: str, *, start: datetime, end: datetime,
 
     (a 701 session, BRI, today) -> the report of 701's Brighton lines ; (no site) -> every site
     """
-    places = ((None, site_id),) if site_id else ((None, None),)
+    places = distinct_places(await site_places(db, customer_code, site_id))
     async with snapshot_like(db) as snapshot:
         return await _report(snapshot, customer_code, start=start, end=end, site_id=site_id,
                              places=places)
@@ -326,7 +303,7 @@ async def series_in(db, customer_code: str, *, start: datetime, end: datetime,
     """
     if bucket not in ("day", "week"):
         raise ValueError(f"a fill-rate series is by day or week, not {bucket!r}")
-    places = ((None, site_id),) if site_id else ((None, None),)
+    places = distinct_places(await site_places(db, customer_code, site_id))
     async with snapshot_like(db) as snapshot:
         groups = await _groups(snapshot, customer_code, start, end, places, buckets=[bucket])
     by_label: dict[str, list[dict]] = {}

@@ -18,6 +18,8 @@ from app.agent.orchestration.run_plan import METRICS_TOOL
 
 #: the tool's refusal reasons in words a person reads
 REASONS = {
+    "read_at_different_moments": "the delivery figures for that site and period were read at "
+                                 "different moments; ask again",
     "no_coverage": "no published source covers that site and period",
     "no_published_metric": "it is not a published metric",
     "not_in_scope": "that site is not one of yours",
@@ -58,6 +60,11 @@ def governed_answer(answer: str, calls: Sequence[dict]) -> tuple[str, bool]:
     # Step 1: Read each call's result; a refusal keeps only its fixed reason, never the model's
     # own arguments, which could carry a figure ("yesterday (99.9% estimate)")
     results = [_result(call) for call in metric_calls]
+    # Step 1b: Two delivery figures of one site and period must rest on the same deliveries,
+    # or one read saw a delivery close that the other did not: neither is shown (review of
+    # chunk 422)
+    for index in _read_at_different_moments(metric_calls):
+        results[index] = (False, REASONS["read_at_different_moments"])
     served = [line for is_served, line in results if is_served]
     failed = [reason for is_served, reason in results if not is_served]
     refused = list(dict.fromkeys(failed))
@@ -86,10 +93,45 @@ def _result(call: dict) -> tuple[bool, str]:
     metric, window, source = out["metric"], out["window"], out["source"]
     period = _period({"start": window["from"], "end": window["to"]})
     note = "" if out.get("is_complete", True) else "; some lines had no expected quantity"
+    # deliveries the board lost sight of are counted beside the figure, never in it (chunk 422)
+    unknown = (out.get("evidence") or {}).get("unknown")
+    has_unknown = isinstance(unknown, int) and not isinstance(unknown, bool) and unknown > 0
+    value = _value(out["value"], metric["unit"])
+    if has_unknown:
+        value = (f"no figure: {unknown} unknown, none judged" if out["value"] is None
+                 else f"{value}, {unknown} unknown left out")
     return True, (f"{metric['name']} at {out['site']}, {period}: "
-                  f"{_value(out['value'], metric['unit'])} (source {source['key']}, "
+                  f"{value} (source {source['key']}, "
                   f"mapping v{source['mapping_version']}, metric v{metric['version']}"
                   f"{_read_by(source)}{note})")
+
+
+#: the counts two delivery figures of one site and period must share (chunk 422)
+DELIVERY_COUNTS = ("fine", "held", "missed", "unknown")
+
+
+def _read_at_different_moments(calls: Sequence[dict]) -> list[int]:
+    """The calls whose delivery figure disagrees in its counts with another of the same site and
+    period.
+
+    (on time over fine 9, went over fine 10, both BRI 21 Dec) -> [0, 1] ; (both fine 9) -> []
+    """
+    by_period: dict[tuple, dict[tuple, list[int]]] = {}
+    for index, call in enumerate(calls):
+        try:
+            out = json.loads(str(call.get("result", "")))
+        except ValueError:
+            continue
+        evidence = out.get("evidence") if isinstance(out, dict) else None
+        if not isinstance(evidence, dict) or "value" not in out or not all(
+                key in evidence for key in DELIVERY_COUNTS):
+            continue
+        window = out.get("window") or {}
+        period = (out.get("site"), window.get("from"), window.get("to"))
+        counts = tuple(evidence[key] for key in DELIVERY_COUNTS)
+        by_period.setdefault(period, {}).setdefault(counts, []).append(index)
+    return sorted(index for seen in by_period.values() if len(seen) > 1
+                  for indexes in seen.values() for index in indexes)
 
 
 def _read_by(source: dict) -> str:

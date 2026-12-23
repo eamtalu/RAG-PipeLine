@@ -345,3 +345,22 @@ Every fill-rate page and watch card words a share with `fill_rate.percent_text`:
 It reads every line of the window in one snapshot with the person's company scope, checks the fill-rate rule first, and takes each line's unit and customer as at its own time (`app/api/v1/pick_releases.py`, `app/services/teams/releases_figures.py`).
 A refused rule returns `withheld: true` and no figure, so the web page never shows a figure Teams refuses.
 The web page keeps its own feed, charts and filter chips; a customer chip filters by the customer each line was picked for, and leaves the item shortages empty because that read has no customer.
+
+### Chunk 422: delivery performance (owner, 22 and 23 Dec 2026)
+
+Each closed delivery takes the at-risk rules' plain word with the site's own held allowance (`analytics_at_risk.model.category_for`): fine (on the van before the route's usual ready time plus the allowance), held (on the van and complete, but later than that, or loaded or picked late), missed (the van went without it) or unknown (the board lost sight of it).
+Two figures are drafted over the judged deliveries, fine plus held plus missed: `deliveries_on_time` (fine of the judged) and `deliveries_went` (fine and held of the judged); unknown deliveries are counted beside them, never in them.
+Example: Brighton's week of 104 fine, 25 held and 14 missed, with 3 unknown, reads on time 72.7% and went 90.2%.
+The builder is `app/services/report_builders/delivery_performance.py` (`delivery_performance.1`), served through the adapter `report_builder:delivery_performance` (`app/services/source_adapters/delivery_builder.py`), whose contract holds each rate to its counts.
+To serve them, a Data Publisher publishes the two drafts and, per customer, a source with that adapter and a mapping for each, as for fill rate.
+
+Open follow-up from the review of chunk 422: the page site filter (`with_site` in `app/services/teams/sites.py`) takes a site's id for its warehouse code, while the report builders resolve the site's own pairs.
+They select the same rows while every site stands for one warehouse of the same code; check that on each installation before rollout, and make the page filters read the resolved pairs before any site stands for another code or several warehouses.
+
+### Chunk 422 part 2: the Deliveries band and Home's on time
+
+The Deliveries page row carries each window's delivery performance (`performance`, contract 3.62), drawn as a band above the tiles: on time, went, the counts, the unknown deliveries and the worst route.
+Home, the all-sites view and the site checks read their on-time figure from the same builder.
+Two release-note changes follow: on time now uses the site's held allowance (60 minutes unless set) instead of none, and Home and the all-sites view count a departure by its own time inside the window, so no departure is counted in both the last seven days and the seven before (at a 15:00 split, a 10:00 van falls in the earlier week and a 16:00 van in the later one).
+The two weeks compared are read together, so an allowance edited between them never shows as a change.
+Example: a Brighton delivery loaded 40 minutes after the route's usual ready time used to count as held on Home; it now counts as fine, as it already did on the at-risk board.

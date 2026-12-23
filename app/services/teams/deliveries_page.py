@@ -29,6 +29,7 @@ from app.persistence.repositories.customer_repository import get_customer_timezo
 from app.services import scoped_data
 from app.services.advisories.agents import stock as stock_agent
 from app.services.teams import delivery_stats as ds
+from app.services.report_builders import delivery_performance
 from app.services.teams import delivery_explanations, stock_page
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, write_company_row
 from app.services.teams.sites import ALL_SITES_ID, Site, company_reader, list_sites
@@ -225,13 +226,30 @@ async def compute(db: AsyncSession, customer_code: str, site: Site | None = None
     windows = {"today": ds.totals([d for d in rows if d["day"] == today]),
                "yesterday": ds.totals([d for d in rows if d["day"] == yesterday]),
                "week": ds.totals(rows)}
+    # Step 3: Each window's delivery performance from the one builder, so the band, Home and
+    # the weekly review state the same on time and went (chunk 422 part 2)
+    performance = await _performance(db, customer_code, site, now.date())
     return fit({
         "available": True, "as_of": now.isoformat(), "cutoff": stock_page._iso(newest, tz),
         "site_id": site.site_id if site else ALL_SITES_ID, "scope": site.name if site else "all sites",
         "timezone": tz.key, "today": today, "yesterday": yesterday, "window_days": WINDOW_DAYS,
         "late_load_hours": LATE_LOAD_HOURS, "capabilities": dict(CAPABILITIES), "incomplete": incomplete,
-        "windows": windows, "deliveries_total": len(rows), "deliveries": [_shown(d) for d in rows],
+        "windows": windows, "performance": performance, "deliveries_total": len(rows), "deliveries": [_shown(d) for d in rows],
     })
+
+
+async def _performance(db: AsyncSession, customer_code: str, site: Site | None,
+                       today: date) -> dict:
+    """On time and went for today, yesterday and the page's week, by departure day, from one
+    read, so today never disagrees with the week it is part of.
+
+    (BRI, 21 Dec) -> {"today": {"on_time_rate": 0.5, ...}, "yesterday": {...}, "week": {...}}
+    """
+    spans = {"today": (today, today), "yesterday": (today - timedelta(days=1),) * 2,
+             "week": (today - timedelta(days=WINDOW_DAYS - 1), today)}
+    reports = await delivery_performance.read_windows_in(
+        db, customer_code, windows=spans, site_id=site.site_id if site else None)
+    return {name: delivery_performance.band_of(report) for name, report in reports.items()}
 
 
 async def compute_customers(db: AsyncSession, customer_code: str, site: Site | None = None, *,

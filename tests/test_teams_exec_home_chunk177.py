@@ -59,4 +59,4 @@ def test_the_windows_and_the_shaping():
     start, end, prev_start, prev_end = exec_home.period_windows(friday, "month")
     assert end == friday and start == friday.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=30)
     assert prev_start == start - timedelta(days=30) and prev_end == end - timedelta(days=30)
-    assert exec_home.on_time({"fine": 3, "held": 1, "missed": 0}) == (0.75, 4, 0)
+    # on time comes from the delivery performance builder since chunk 422 (its own tests)

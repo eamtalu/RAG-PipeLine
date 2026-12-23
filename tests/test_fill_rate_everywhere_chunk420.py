@@ -30,10 +30,21 @@ LINES = [("MILK", 10, 12, "EA"), ("BREAD", 10, 8, "EA")]
 EXPECTED_FILL = (1 + 0.8 + 0.5) / 3
 
 
+async def _tenant() -> None:
+    """The tenant with its Brighton site, so a site's report reads its own warehouses (review 3
+    of chunk 422: a site the tenant does not have reads nothing)."""
+    from app.persistence.repositories.site_repository import SiteRepository
+
+    await register_analytics_tenant(CC)
+    async with async_session() as db:
+        await SiteRepository(db).upsert(CC, "BRI", "Brighton")
+        await db.commit()
+
+
 @pytest.fixture
 async def planted():
     await wipe_analytics(CC)
-    await register_analytics_tenant(CC)
+    await _tenant()
     async with async_session() as db:
         for at, (rep, expected, picked, _unit) in enumerate(LINES):
             db.add(fact(CC, at, expected, picked, rep=rep, item=f"item-{rep}"))
@@ -156,7 +167,7 @@ async def _plant_releases(lines, *, units=None, customer="Hotel Grand"):
     """Pick lines (rep, expected, picked, minute, item) of delivery 27907, the item list's units
     and the delivery's customer."""
     await wipe_analytics(CC)
-    await register_analytics_tenant(CC)
+    await _tenant()
     async with async_session() as db:
         for rep, expected, picked, minute, item in lines:
             db.add(fact(CC, minute, expected, picked, rep=rep, item=item))
@@ -242,7 +253,7 @@ async def test_r5_a_watch_between_the_old_and_the_new_figure_now_fires(monkeypat
 
     monkeypatch.setattr(home_snapshot, "datetime", _Frozen)
     await wipe_analytics(CC)
-    await register_analytics_tenant(CC)
+    await _tenant()
     async with async_session() as db:
         await db.execute(delete(TenantCompany).where(TenantCompany.customer_code == CC))
         db.add(enabled_company(CC, "701"))
@@ -356,7 +367,7 @@ async def test_r7_a_delivery_of_unassessed_lines_is_never_called_complete():
     unknown = fact(CC, 0, 10, 10, rep="ODD", item="item-ODD")
     unknown.attributes = {k: v for k, v in unknown.attributes.items() if k != "ExpectedQuantity"}
     await wipe_analytics(CC)
-    await register_analytics_tenant(CC)
+    await _tenant()
     async with async_session() as db:
         db.add(unknown)
         await db.commit()

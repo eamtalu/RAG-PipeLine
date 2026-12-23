@@ -13,6 +13,10 @@ figure: it asks for one through a tool, and the tool calls the builder.
 #: build no longer has and is refused, never served the new number under the old meaning.
 BUILDERS: dict[str, tuple[str, ...]] = {
     "fill_rate.2": ("fill_rate", "lines_in_full_rate", "units_short", "short_lines"),
+    # chunk 422: on time and went over the at-risk rules' judged deliveries
+    "delivery_performance.1": ("on_time_rate", "went_rate"),
 }
 #: the builder every fill-rate source computes, by the one formula of `fill_rate.py`
 FILL_RATE_BUILDER = "fill_rate.2"
+#: the builder of the delivery performance figures (`delivery_performance.py`)
+DELIVERY_PERFORMANCE_BUILDER = "delivery_performance.1"
