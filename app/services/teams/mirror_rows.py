@@ -135,6 +135,9 @@ Row types so far:
   site-wide. The telemetry carries no company, so the row is every company at the site (said in
   company_note), still written under the company's key. has_data false: the data space has no
   telemetry at all, so the page says "nothing collected" rather than "nothing used".
+  3.62 (backend chunk 423): each cut also names its warehouse (where the scanner was when it lost
+  the WMS, or null), and a cut ends where the person signs out, signs in or changes, so the time
+  between two people's work is never one gap.
 - routine_templates (step 85, 3.43): one company's live templates, {company, as_of, templates:
   [{id, title, kind, query_text, note, show_as, when, when_text, company, site_ids (null = every
   site), scope_label, published_by_name, published_at}]}. Rewritten after every template command

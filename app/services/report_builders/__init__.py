@@ -24,3 +24,6 @@ FILL_RATE_BUILDER = "fill_rate.2"
 DELIVERY_PERFORMANCE_BUILDER = "delivery_performance.1"
 #: the builder of the handheld offline figures (`handheld_offline.py`)
 HANDHELD_OFFLINE_BUILDER = "handheld_offline.1"
+#: the builders whose data carries no company and is read by site alone, whatever company the
+#: person has selected (owner, 23 Dec 2026: a scanner moves between companies, not sites)
+BY_SITE_ALONE = frozenset({HANDHELD_OFFLINE_BUILDER})

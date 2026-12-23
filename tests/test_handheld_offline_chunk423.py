@@ -433,3 +433,49 @@ def test_r1_a_site_reads_telemetry_of_every_warehouse_it_stands_for_whatever_the
     sql = str(registry.AtHandheldSite(HandheldEvent).condition(brighton).compile(
         compile_kwargs={"literal_binds": True}))
     assert "'BRX'" in sql and "'BRI'" in sql
+
+
+# ---- review 2 of chunk 423 ----
+
+def test_r2_the_same_person_signing_in_again_ends_a_gap():
+    sign_in = Event(device="H07", session="H07-s1", at=_at(785), user="PICKER1",
+                    warehouse="BRI", is_call=False, is_cut=False, is_sign_in=True)
+    page = build([_user_call("H07", 719, "PICKER1", cut=True), sign_in,
+                  _user_call("H07", 786, "PICKER1", cut=True), _user_call("H07", 787, "PICKER1")],
+                 start=START, end=END)
+    assert len(page["scanners"][0]["cuts"]) == 2
+
+
+def test_r2_two_warehouses_of_one_site_make_one_site_for_outages():
+    events = [Event(device=d, session=f"{d}-s1", at=_at(m), user="P", warehouse=w,
+                    is_call=True, is_cut=m < 860)
+              for d, w in (("A", "BRI"), ("B", "BRI"), ("C", "BRX")) for m in (845, 855, 860)]
+    split = ho.report_of(build(events, start=START, end=END), site_id="BRI", start=START,
+                         end=END, has_data=True, is_complete=True)
+    joined = ho.report_of(build(events, start=START, end=END), site_id="BRI", start=START,
+                          end=END, has_data=True, is_complete=True,
+                          site_of={"BRI": "BRI", "BRX": "BRI"})
+    assert split.outages == () and len(joined.outages) == 1
+
+
+def test_r2_the_gate_lets_a_site_alone_figure_through_another_company():
+    from app.services.analytics_agent import metric_tools
+    from app.services.scoped_data import DataScope
+    from app.services.scoped_data.scope import Place
+
+    # Brighton's only pair is 702/BRX, the person has company 701 selected
+    brighton = DataScope("hh", site_ids=("BRI",), selected_site="BRI", company="701",
+                         places=(Place("702", "BRX"),))
+    assert brighton.site_places == ()
+    assert metric_tools.authorize(brighton, {"metric": "handhelds_offline_minutes"}) is None
+
+
+def test_r2_a_cut_telemetry_read_says_why_it_is_partial():
+    import json
+
+    from app.agent.runtime.governed import _result
+
+    result = _figure("handhelds_offline_minutes", 40, devices=[H02])
+    result["is_complete"] = False
+    line = _result({"result": json.dumps(result)})[1]
+    assert "telemetry read was cut at its limit" in line and "expected quantity" not in line

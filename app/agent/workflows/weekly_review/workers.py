@@ -361,7 +361,9 @@ def _section(worker: str, facts: list, notes: dict) -> StepResult:
     reason = "; ".join([f"{m} is not defined yet" for m in notes["undefined"]]
                        + [f"{m} has no source for this period" for m in notes["uncovered"]]
                        + list(notes["unreadable"])
-                       + [f"{m} is incomplete: some lines had no expected quantity"
+                       + [f"{m} is incomplete: " + (
+                           "the telemetry read was cut at its limit" if m in HANDHELD_METRICS
+                           else "some lines had no expected quantity")
                           for m in notes["incomplete"]]
                        + [f"{m}: no lines could be assessed (none had an expected quantity)"
                           for m in notes["unassessable"]]

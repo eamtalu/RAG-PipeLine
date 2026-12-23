@@ -18,14 +18,17 @@ The telemetry carries no company, only a warehouse, so it is read by data space 
 from __future__ import annotations
 
 import asyncio
+from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Mapping
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config.database import async_session
 from app.persistence.models.handheld_telemetry import HandheldEvent
+from app.persistence.repositories.site_repository import SiteRepository
 from app.services.report_builders import scanner_timeline
 from app.services.source_ingestion.handheld_telemetry import reading
 
@@ -123,7 +126,8 @@ class HandheldOfflineReport:
 
 
 def report_of(timeline: dict, *, site_id: str | None, start: datetime, end: datetime,
-              has_data: bool, is_complete: bool) -> HandheldOfflineReport:
+              has_data: bool, is_complete: bool,
+              site_of: Mapping[str, str] | None = None) -> HandheldOfflineReport:
     """The report from the Scanners page's timeline of the window.
 
     (H07 alone cut off 28 min) -> H07 28 local minutes, 1 gap, no outage ; (A, B, C at one
@@ -135,7 +139,10 @@ def report_of(timeline: dict, *, site_id: str | None, start: datetime, end: date
     by_site: dict[str | None, list[tuple[str, datetime, datetime]]] = {}
     for scanner in timeline["scanners"]:
         for cut in scanner["cuts"]:
-            by_site.setdefault(scanner.get("site"), []).append(
+            # the configured site of the warehouse the scanner was at when it lost the WMS, so
+            # Brighton's BRI and BRX scanners make one site (review of chunk 423)
+            warehouse = cut.get("warehouse") or scanner.get("site")
+            by_site.setdefault((site_of or {}).get(warehouse, warehouse), []).append(
                 (scanner["device"], datetime.fromisoformat(cut["from"]),
                  datetime.fromisoformat(cut["to"])))
     # Step 2: The outages of each site in one sweep over the gaps' ends, so a busy week stays
@@ -145,8 +152,9 @@ def report_of(timeline: dict, *, site_id: str | None, start: datetime, end: date
     for gaps in by_site.values():
         found = _site_outages(gaps)
         outages += found
+        ends = [outage.end for outage in found]
         for device, a, b in gaps:
-            seconds = _outside(a, b, found)
+            seconds = _outside(a, b, found, ends)
             if seconds is not None:
                 own.setdefault(device, []).append(seconds)
     # Step 3: Each scanner's own figures, so its check rests on what only it went through
@@ -189,16 +197,22 @@ def _site_outages(gaps: list[tuple[str, datetime, datetime]]) -> list[SiteWideOu
     return found
 
 
-def _outside(start: datetime, end: datetime, outages: list[SiteWideOutage]) -> float | None:
+def _outside(start: datetime, end: datetime, outages: list[SiteWideOutage],
+             ends: list[datetime]) -> float | None:
     """The seconds of a gap outside the site's outages; None when nothing of it is outside, so
-    it is no gap of the scanner's own. (09:00-10:00, outage 09:55-10:05) -> 3300.0 ;
-    (a one-call gap at 09:57 in that outage) -> None ; (no outage) -> its whole length"""
-    inside = sum(max(0.0, (min(end, o.end) - max(start, o.start)).total_seconds())
-                 for o in outages if o.start <= end and start <= o.end)
+    it is no gap of the scanner's own. `outages` are the site's, in time order and apart, and
+    `ends` their ends, so only the outages the gap touches are looked at (review of chunk 423).
+    (09:00-10:00, outage 09:55-10:05) -> 3300.0 ; (a one-call gap at 09:57 in that outage) ->
+    None ; (no outage) -> its whole length"""
+    inside, is_covered = 0.0, False
+    for outage in outages[bisect_left(ends, start):]:
+        if outage.start > end:
+            break
+        inside += max(0.0, (min(end, outage.end) - max(start, outage.start)).total_seconds())
+        is_covered = is_covered or (outage.start <= start and end <= outage.end)
     seconds = (end - start).total_seconds() - inside
     if seconds > 0:
         return seconds
-    is_covered = any(o.start <= start and end <= o.end for o in outages)
     return None if is_covered else 0.0
 
 
@@ -232,7 +246,8 @@ async def read_events(db: AsyncSession, customer_code: str, warehouses: list[str
     events = [scanner_timeline.Event(device=r.device_name, session=r.session_id, at=r.device_at,
                                      user=r.user_name, warehouse=r.warehouse,
                                      is_call=r.event == "net.call",
-                                     is_cut=is_cut(r.event, r.failure, r.status))
+                                     is_cut=is_cut(r.event, r.failure, r.status),
+                                     is_sign_in=r.event == "session.login")
               for r in rows[:MAX_EVENTS]]
     return events, len(rows) <= MAX_EVENTS
 
@@ -296,13 +311,28 @@ async def _report(db: AsyncSession, customer_code: str, *, start: datetime, end:
                            if has_data else ([], True))
     # Step 2: The timelines and the report off the event loop, because a busy site is
     # thousands of lines
+    site_of = await _site_by_warehouse(db, customer_code)
     return await asyncio.to_thread(_build_report, events, site_id=site_id, start=start,
-                                   end=end, has_data=has_data, is_complete=is_complete)
+                                   end=end, has_data=has_data, is_complete=is_complete,
+                                   site_of=site_of)
+
+
+async def _site_by_warehouse(db: AsyncSession, customer_code: str) -> dict[str, str]:
+    """The configured site of each warehouse code, every company's pairs alike; a site with no
+    pairs is its own warehouse. (Brighton = 701/BRI, 702/BRX) -> {"BRI": "BRI", "BRX": "BRI"}"""
+    sites = [site.site_id for site in await SiteRepository(db).list_active(customer_code)]
+    pairs = await SiteRepository(db).places_of(customer_code, sites)
+    found: dict[str, str] = {}
+    for site in sites:
+        for warehouse in sorted({w for _c, w in pairs.get(site, ())} or {site}):
+            found.setdefault(warehouse, site)
+    return found
 
 
 def _build_report(events: list[scanner_timeline.Event], *, site_id: str | None, start: datetime,
-                  end: datetime, has_data: bool, is_complete: bool) -> HandheldOfflineReport:
+                  end: datetime, has_data: bool, is_complete: bool,
+                  site_of: Mapping[str, str]) -> HandheldOfflineReport:
     """The timeline and the report in one call, run off the event loop."""
     timeline = scanner_timeline.build(events, start=start, end=end)
     return report_of(timeline, site_id=site_id, start=start, end=end, has_data=has_data,
-                     is_complete=is_complete)
+                     is_complete=is_complete, site_of=site_of)

@@ -92,7 +92,11 @@ def _result(call: dict) -> tuple[bool, str]:
                                   "the metric could not be read")
     metric, window, source = out["metric"], out["window"], out["source"]
     period = _period({"start": window["from"], "end": window["to"]})
-    note = "" if out.get("is_complete", True) else "; some lines had no expected quantity"
+    # telemetry is cut at a read limit; pick lines lack an expected quantity (review of 423)
+    is_telemetry = "has_data" in (out.get("evidence") or {})
+    note = "" if out.get("is_complete", True) else (
+        "; the telemetry read was cut at its limit" if is_telemetry
+        else "; some lines had no expected quantity")
     # deliveries the board lost sight of are counted beside the figure, never in it (chunk 422)
     unknown = (out.get("evidence") or {}).get("unknown")
     has_unknown = isinstance(unknown, int) and not isinstance(unknown, bool) and unknown > 0

@@ -81,8 +81,8 @@ def test_a_cut_off_is_a_run_of_calls_with_no_answer_and_ends_with_the_next_call_
     row = _row(page, "DEV1")
 
     assert row["cuts"] == [
-        {"from": _at(10).isoformat(), "to": _at(31).isoformat(), "failed": 3, "is_recovered": True},
-        {"from": _at(40).isoformat(), "to": _at(40).isoformat(), "failed": 1, "is_recovered": False},
+        {"from": _at(10).isoformat(), "to": _at(31).isoformat(), "failed": 3, "is_recovered": True, "warehouse": "AAA"},
+        {"from": _at(40).isoformat(), "to": _at(40).isoformat(), "failed": 1, "is_recovered": False, "warehouse": "AAA"},
     ]
     assert (row["calls"], row["failed"]) == (6, 4)
 
@@ -94,7 +94,7 @@ def test_a_line_that_is_not_a_call_never_ends_a_cut_off():
                  start=START, end=END)
 
     assert _row(page, "DEV1")["cuts"] == [
-        {"from": _at(0).isoformat(), "to": _at(9).isoformat(), "failed": 2, "is_recovered": False}]
+        {"from": _at(0).isoformat(), "to": _at(9).isoformat(), "failed": 2, "is_recovered": False, "warehouse": "AAA"}]
 
 
 def test_two_scanners_cut_off_at_once_is_not_an_outage_three_is():

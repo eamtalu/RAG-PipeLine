@@ -32,6 +32,9 @@ class Event:
     warehouse: str | None
     is_call: bool
     is_cut: bool
+    #: a sign-in (session.login): someone starts work, so a gap never runs across it, even
+    #: when the same person signs in again (review of chunk 423)
+    is_sign_in: bool = False
 
 
 def _span(start: datetime, end: datetime) -> dict:
@@ -64,7 +67,8 @@ def _cuts(lines: list[Event]) -> list[dict]:
     person's lost work (review of chunk 423).
 
     (ok, cut, cut, ok) -> one cut of 2, recovered ; (cut) -> one cut of 1, not recovered ;
-    (P1 cut, sign-out, P2 cut, P2 ok) -> two cuts of 1
+    (P1 cut, sign-out, P2 cut, P2 ok) -> two cuts of 1 ; (P1 cut, P1 signs in again, P1 cut)
+    -> two cuts of 1
     """
     found: list[dict] = []
     run: list[Event] = []
@@ -72,11 +76,13 @@ def _cuts(lines: list[Event]) -> list[dict]:
     def close(is_recovered: bool) -> None:
         if run:
             found.append({**_span(run[0].at, run[-1].at), "failed": len(run),
-                          "is_recovered": is_recovered})
+                          "is_recovered": is_recovered,
+                          # where the scanner was when it lost the WMS, for its site
+                          "warehouse": next((x.warehouse for x in run if x.warehouse), None)})
             run.clear()
 
     for line in lines:
-        if run and line.user != run[0].user:
+        if run and (line.user != run[0].user or line.is_sign_in):
             close(False)
         if line.is_call and line.is_cut:
             run.append(line)
