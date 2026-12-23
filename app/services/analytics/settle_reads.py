@@ -174,7 +174,8 @@ async def grouped_at(db: AsyncSession, customer: str, name: str, *, group_by: li
         raise ReadProblem(problems)
     rows = await settle_store.read_grouped_at(
         db, customer, settlement, group_by=group_by, lookup=lookup, attribute=attribute,
-        key_field=key_field, since=start, until=end, filters=filters, shares=shares)
+        key_field=key_field, since=start, until=end, filters=filters, shares=shares,
+        tz=ZoneInfo(await get_customer_timezone(db, customer)))
     return {"settlement": name, "group_by": list(group_by), "rows": rows}
 
 

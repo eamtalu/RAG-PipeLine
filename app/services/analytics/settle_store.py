@@ -530,7 +530,8 @@ async def read_grouped_at(db: AsyncSession, customer_code: str, settlement: st.S
                           group_by: Sequence[str], lookup: str, attribute: str, key_field: str,
                           since: datetime | None, until: datetime | None,
                           filters: Sequence[sq.Filter] = (),
-                          shares: Mapping[str, tuple[str, str]] = ()) -> list[dict]:
+                          shares: Mapping[str, tuple[str, str]] = (),
+                          tz: tzinfo | None = None) -> list[dict]:
     """Settled rows grouped by fields and by a lookup attribute as it was at each row's own time
     (the item's unit when the line was picked), with every numeric value summed and, for each
     named share (part, whole), the rows' shares of the whole filled added up: part / whole capped
@@ -555,7 +556,7 @@ async def read_grouped_at(db: AsyncSession, customer_code: str, settlement: st.S
         .order_by(AnalyticsLookupValue.valid_from.desc()).limit(1).lateral("valued"))
     # Step 2: Group by the fields and that value, summing every number and each share.
     numeric = [v.name for v in settlement.values]
-    groups = [_group_expr(g).label(f"g{i}") for i, g in enumerate(group_by)]
+    groups = [_group_expr(g, tz).label(f"g{i}") for i, g in enumerate(group_by)]
     attribute_column = value.c.value.label("attribute_value")
     sums = [func.sum(_numeric_expr(n)).label(n) for n in numeric]
     share_sums = []
