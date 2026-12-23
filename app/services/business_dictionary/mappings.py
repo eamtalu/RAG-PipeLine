@@ -174,7 +174,8 @@ async def publish(customer_code: str, metric_key: str, source_key: str, version:
         _require_supplies(source.adapter, bound.output, bound.builder)
         # Step 2: Never serve two mappings of this version that cover one site and day at one
         # precedence: the resolver would refuse every such request (Codex P16); and run the
-        # caller's own recheck, both under the lock every publish and block of this version takes
+        # caller's own recheck, both under the lock every change of this version takes first
+        # (`_row`), so a block or a publish cannot land between these checks and the commit
         await _refuse_equal_precedence(db, row)
         if recheck is not None:
             await recheck(db)
@@ -199,11 +200,6 @@ async def block(customer_code: str, metric_key: str, source_key: str, version: i
     async with session_factory() as db:
         await _require_publisher(db, by, customer_code)
         row = await _row(db, customer_code, metric_key, source_key, version)
-        # the metric version's lock, as publish takes it, so a block and a publish of the same
-        # version never interleave between a publish's checks and its commit (Codex P16)
-        await db.execute(select(DictionaryMetric.version).where(
-            DictionaryMetric.metric_key == metric_key,
-            DictionaryMetric.version == row.metric_version).with_for_update())
         row.status, row.blocked_by, row.blocked_at, row.blocked_reason = BLOCKED, by, now, reason
         await db.commit()
 
@@ -475,13 +471,22 @@ async def _require_publisher(db: AsyncSession, principal: str, customer_code: st
 
 async def _row(db: AsyncSession, customer_code: str, metric_key: str, source_key: str,
                version: int) -> DictionaryMapping:
-    """The stored version, locked until the transaction ends so changes queue."""
-    row = await db.scalar(select(DictionaryMapping).where(
-        *_identity(customer_code, metric_key, source_key), DictionaryMapping.version == version)
-        .with_for_update())
-    if row is None:
+    """The stored version, locked until the transaction ends so changes queue.
+
+    (dict/fill_rate/wms v2) -> the row, after its metric version's lock ; (none) -> DictionaryError
+    """
+    where = (*_identity(customer_code, metric_key, source_key), DictionaryMapping.version == version)
+    # Step 1: Take the metric version's lock before any mapping row, in every change, so a
+    # publish retiring a row and a block of that row queue in one order and never deadlock
+    # (Codex P17); a mapping's metric version never changes, so reading it unlocked is safe
+    bound = await db.scalar(select(DictionaryMapping.metric_version).where(*where))
+    if bound is None:
         raise DictionaryError(f"no mapping {customer_code}/{metric_key}/{source_key} v{version}")
-    return row
+    await db.execute(select(DictionaryMetric.version).where(
+        DictionaryMetric.metric_key == metric_key, DictionaryMetric.version == bound)
+        .with_for_update())
+    # Step 2: Then the row itself
+    return await db.scalar(select(DictionaryMapping).where(*where).with_for_update())
 
 
 def _identity(customer_code: str, metric_key: str, source_key: str) -> tuple:

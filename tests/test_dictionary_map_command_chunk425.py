@@ -305,6 +305,34 @@ async def test_a_block_made_during_map_is_respected(published_metric, monkeypatc
     assert "published" not in {r.status for r in await _mappings()}
 
 
+async def test_publishing_a_replacement_and_blocking_the_current_one_never_deadlock(
+        published_metric):
+    """Codex P17: publish and block take the version lock before any mapping row. Held here:
+    the replacement's publish queues first, then the block of the current mapping; released,
+    both finish, where row-first locking made PostgreSQL abort one as a deadlock."""
+    import asyncio
+
+    await mappings.map_to_builder(KEY, 1, SPACES[:1], by=OWNER, now=NOW)
+    source = await mappings.builder_source(KEY, 1, by=OWNER, now=NOW)
+    replacement = await mappings.create_draft(mappings.MappingDraft(
+        metric_key=KEY, source_key=source, customer_code=SPACES[0], precedence=1),
+        by=OWNER, now=NOW, metric_version=1)
+    await mappings.approve(SPACES[0], KEY, source, replacement, by=OWNER, now=NOW)
+    async with async_session() as holder:
+        await holder.execute(select(DictionaryMetric.version).where(
+            DictionaryMetric.metric_key == KEY, DictionaryMetric.version == 1).with_for_update())
+        publishing = asyncio.create_task(mappings.publish(
+            SPACES[0], KEY, source, replacement, by=OWNER, now=NOW))
+        await asyncio.sleep(0.5)
+        blocking = asyncio.create_task(mappings.block(
+            SPACES[0], KEY, source, 1, reason="contract check failed", by=OWNER, now=NOW))
+        await asyncio.sleep(0.5)
+        await holder.rollback()
+    await asyncio.wait_for(asyncio.gather(publishing, blocking), timeout=20)
+    assert sorted((r.version, r.status) for r in await _mappings()) == [
+        (1, "blocked"), (replacement, "published")]
+
+
 def test_the_script_reads_the_map_and_list_commands():
     import sys
     from pathlib import Path
