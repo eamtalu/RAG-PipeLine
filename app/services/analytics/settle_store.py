@@ -387,8 +387,6 @@ async def resettle_all(db: AsyncSession, customer_code: str, settlement: st.Sett
 
 #: What a stored settled value must look like to be summed: a plain decimal, nothing else.
 NUMBER_SHAPE = r"^\s*-?[0-9]+(\.[0-9]+)?\s*$"
-#: what a stored time looks like (ISO 8601), so a blank or a word never fails the cast
-TIME_SHAPE = r"^\s*[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}"
 
 def _field_expr(name: str):
     """A field on a settled row as text: the key, a typed column, or a name in the bag."""
@@ -574,9 +572,11 @@ async def read_grouped_at(db: AsyncSession, customer_code: str, settlement: st.S
     last = row.event_time
     if latest is not None:
         text_value = _field_expr(latest)
-        last = func.coalesce(case((text_value.op("~")(TIME_SHAPE),
-                                   text_value.cast(DateTime(timezone=True))), else_=None),
-                             row.event_time)
+        # only a value PostgreSQL itself accepts as a time is cast, so one malformed value can
+        # never fail the read (PostgreSQL 16+: pg_input_is_valid)
+        is_time = func.pg_input_is_valid(text_value, "timestamptz")
+        last = func.coalesce(case((is_time, text_value.cast(DateTime(timezone=True))),
+                                  else_=None), row.event_time)
     q = (select(*groups, attribute_column, *extra_columns, func.count().label("rows"),
                 func.max(last).label("last_at"), *sums, *share_sums)
          .select_from(row).outerjoin(value, true()))

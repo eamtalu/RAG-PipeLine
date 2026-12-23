@@ -387,3 +387,57 @@ async def test_r7_an_incomplete_delivery_names_the_customer_whose_line_was_short
         week = (await releases_detail.compute(db, CC, now=T0 + timedelta(hours=1)))["windows"]["week"]
     assert week["incomplete"][0]["customer"] == "Hotel A"
     await wipe_analytics(CC)
+
+
+# ---- Codex's fourth review of chunk 420 ----
+
+@pytest.mark.parametrize("stored, expected_last", [
+    ("2026-09-18T09:20:00+00:00", "2026-09-18T09:20:00+00:00"),   # a valid finish time
+    (None, None),                                                  # none: the event time
+    ("2026-09-18T09:20junk", None),                                # malformed: the event time
+])
+async def test_r8_the_latest_finish_time_never_fails_on_a_malformed_value(stored, expected_last):
+    from sqlalchemy import select, update
+
+    from app.persistence.models.analytics_settlement import AnalyticsSettledRow
+    from app.services.analytics import settle_reads
+
+    await _plant_releases([("BREAD", 10, 8, 0, "item-BREAD")])
+    async with async_session() as db:
+        row = (await db.execute(select(AnalyticsSettledRow).where(
+            AnalyticsSettledRow.customer_code == CC))).scalar_one()
+        attributes = {k: v for k, v in row.attributes.items() if k != "picked"}
+        if stored is not None:
+            attributes["picked"] = stored
+        await db.execute(update(AnalyticsSettledRow).where(AnalyticsSettledRow.id == row.id)
+                         .values(attributes=attributes))
+        await db.commit()
+        event_time = row.event_time
+        read = await settle_reads.grouped_at(
+            db, CC, "pick_release", group_by=["is_short"], lookup="item description",
+            attribute="basic_uom", key_field="item_number", start=WINDOW[0], end=WINDOW[1],
+            latest="picked")
+    last = datetime.fromisoformat(read["rows"][0]["last_at"])
+    assert last == (datetime.fromisoformat(expected_last) if expected_last else event_time)
+    await wipe_analytics(CC)
+
+
+async def test_r8_a_cut_read_is_marked_even_when_the_rule_is_refused(monkeypatch):
+    from sqlalchemy import update
+
+    from app.persistence.models.analytics_settlement import AnalyticsSettlement
+    from app.services.teams import releases_detail
+    from tests import test_fill_rate_report_chunk410 as chunk410
+
+    await _plant_releases([("BREAD", 10, 8, 0, "item-BREAD"), ("MILK", 10, 10, 30, "item-MILK")])
+    async with async_session() as db:
+        await db.execute(update(AnalyticsSettlement).where(
+            AnalyticsSettlement.customer_code == CC).values(
+                definition=chunk410._with_value("picked", statuses=[])))
+        await db.commit()
+    monkeypatch.setattr(releases_detail, "PAGE", 1)
+    monkeypatch.setattr(releases_detail, "MAX_ROWS", 1)
+    async with async_session() as db:
+        week = (await releases_detail.compute(db, CC, now=T0 + timedelta(hours=1)))["windows"]["week"]
+    assert week["tiles"]["sampled"] is True
+    await wipe_analytics(CC)

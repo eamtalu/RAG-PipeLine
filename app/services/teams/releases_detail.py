@@ -59,10 +59,11 @@ WINDOW_WORD = {"today": "today", "yesterday": "yesterday", "week": "last 7 days"
 # ============================================================== reads
 
 
-async def _rows(db: AsyncSession, cc: str, start: datetime, end: datetime, where: list[str]) -> list[dict]:
-    """Every settled release whose first confirm fell in [start, end), in pages, as the web page reads them.
+async def _rows(db: AsyncSession, cc: str, start: datetime, end: datetime, where: list[str]) -> tuple[list[dict], bool]:
+    """Every settled release whose first confirm fell in [start, end), newest first, in pages, as the web page
+    reads them, and whether the read stopped at MAX_ROWS before the last one (chunk 420).
 
-    (acme, last 7 days) -> [{"key": [...], "event_time": ..., "attributes": {...}, "looked_up": {...}}, ...]
+    (acme, last 7 days) -> ([{"key": [...], "event_time": ..., "attributes": {...}, "looked_up": {...}}, ...], False)
     """
     out: list[dict] = []
     offset = 0
@@ -70,8 +71,10 @@ async def _rows(db: AsyncSession, cc: str, start: datetime, end: datetime, where
         page = await settle_reads.listed(db, cc, SETTLEMENT, start=start, end=end, where=list(where), limit=PAGE, offset=offset)
         out.extend(page["rows"])
         offset += len(page["rows"])
-        if len(page["rows"]) < PAGE or offset >= page["total"] or offset >= MAX_ROWS:
-            return out
+        if len(page["rows"]) < PAGE or offset >= page["total"]:
+            return out, False
+        if offset >= MAX_ROWS:
+            return out, True
 
 
 async def _grouped(db: AsyncSession, cc: str, *, group_by: list[str], start: datetime, end: datetime, where: list[str],
@@ -170,7 +173,8 @@ def _tables(filtered: list[rs.Release], tables: releases_figures.WindowTables | 
 
 
 def window_panels(kind: str, rows: list[rs.Release], base: dict[str, Any], now: datetime, tz: ZoneInfo,
-                  tables: releases_figures.WindowTables | None = None, has_figures: bool = False) -> dict:
+                  tables: releases_figures.WindowTables | None = None, has_figures: bool = False,
+                  listed_from: datetime | None = None) -> dict:
     """Every panel of the web page for one window, from the rows read and the baseline, with no chips.
 
     ("today", rows of the last 7 days, baseline, 15:30) -> {"tiles": {...}, "split": {...}, "chart": [...], ...}
@@ -233,7 +237,7 @@ def window_panels(kind: str, rows: list[rs.Release], base: dict[str, Any], now: 
                                          if d.get("unassessed") and not d["shortLines"]),
             # the feed, the charts and the pickers come from the listed rows: say when they are
             # the newest part of the window only
-            "sampled": len(filtered) < split["total"],
+            "sampled": listed_from is not None and listed_from > w.start,
             "pickers_active": len(active), "pickers_in_window": len(in_window),
             "refusals": refused_now, "refusals_base": refused_base, "refusals_delta": rs.delta_pct(refused_now, refused_base),
         },
@@ -291,7 +295,7 @@ async def compute(db: AsyncSession, customer_code: str, site: Site | None = None
     # missing settlement is said plainly
     try:
         async with fill_rate_builder.snapshot_like(db) as snapshot:
-            raw = await _rows(snapshot, customer_code, week.start, now, where)
+            raw, is_cut = await _rows(snapshot, customer_code, week.start, now, where)
             bases = {k: await _baseline(snapshot, customer_code, rs.window_for(k, now, tz), tz, where)
                      for k in WINDOWS}
             tables = {}
@@ -304,7 +308,10 @@ async def compute(db: AsyncSession, customer_code: str, site: Site | None = None
     # Step 3: The arithmetic off the event loop, which also answers Teams questions
     def build() -> dict:
         rows = [rs.to_release(r) for r in raw]
-        return {k: window_panels(k, rows, bases[k], now, tz, tables[k], has_figures=True) for k in WINDOWS}
+        # the oldest listed line, when the read was cut: a window starting before it is a sample
+        listed_from = min((r.released_at for r in rows), default=None) if is_cut else None
+        return {k: window_panels(k, rows, bases[k], now, tz, tables[k], has_figures=True, listed_from=listed_from)
+                for k in WINDOWS}
 
     windows = await asyncio.to_thread(build)
     return fit({"available": True, **head, "rows_read": len(raw), "windows": windows})
