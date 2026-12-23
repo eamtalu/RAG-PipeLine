@@ -104,6 +104,23 @@ class DeliveryPerformanceReport:
                 "routes": [r.to_record() for r in sorted(self.routes, key=_worst_first)]}
 
 
+def band_of(report: DeliveryPerformanceReport) -> dict:
+    """A page band's figures: the counts, both rates and the route that most needs a look, if
+    any route had a delivery held or missed (chunk 422 part 2, owner Q3 a).
+
+    (BRI today: fine 2, held 1, missed 1, unknown 1; BRI01 held 1 missed 1) -> {..., "on_time_rate":
+    0.5, "went_rate": 0.75, "worst_route": {"route": "BRI01", "warehouse": "BRI", "held": 1,
+    "missed": 1}} ; (every route on time) -> worst_route None
+    """
+    record = report.to_record()
+    worst = next((r for r in record["routes"] if r["held"] + r["missed"] > 0), None)
+    return {**{key: record[key] for key in ("fine", "held", "missed", "unknown", "judged",
+                                            "on_time_rate", "went_rate")},
+            "worst_route": None if worst is None else {
+                "route": worst["route"], "warehouse": worst["warehouse"],
+                "held": worst["held"], "missed": worst["missed"]}}
+
+
 def rates(*, fine: int, held: int, missed: int) -> tuple[float | None, float | None]:
     """The share on time and the share that went; None when nothing was judged.
 

@@ -356,3 +356,10 @@ To serve them, a Data Publisher publishes the two drafts and, per customer, a so
 
 Open follow-up from the review of chunk 422: the page site filter (`with_site` in `app/services/teams/sites.py`) takes a site's id for its warehouse code, while the report builders resolve the site's own pairs.
 They select the same rows while every site stands for one warehouse of the same code; check that on each installation before rollout, and make the page filters read the resolved pairs before any site stands for another code or several warehouses.
+
+### Chunk 422 part 2: the Deliveries band and Home's on time
+
+The Deliveries page row carries each window's delivery performance (`performance`, contract 3.62), drawn as a band above the tiles: on time, went, the counts, the unknown deliveries and the worst route.
+Home, the all-sites view and the site checks read their on-time figure from the same builder.
+Two release-note changes follow: on time now uses the site's held allowance (60 minutes unless set) instead of none, and a window that ends at midnight no longer takes in the next day's departures.
+Example: a Brighton delivery loaded 40 minutes after the route's usual ready time used to count as held on Home; it now counts as fine, as it already did on the at-risk board.

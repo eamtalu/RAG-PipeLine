@@ -23,7 +23,7 @@ from app.persistence.repositories.customer_repository import get_customer_timezo
 from app.services import access
 from app.services.analytics.settle_reads import ReadProblem, UnknownSettlement
 from app.services.analytics_agent.tools import aggregate_releases
-from app.services.analytics_at_risk import delivery_store
+from app.services.report_builders import delivery_performance
 from app.services.report_builders import fill_rate as fill_rate_builder
 from app.services import scoped_data
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, write_company_row
@@ -108,22 +108,6 @@ async def site_fill_rate(db: AsyncSession, cc: str, site: Site | None, start: da
     return None if report is None else report.fill_rate
 
 
-def on_time(counts: dict) -> tuple[float | None, int, int]:
-    """On-time dispatch from the history counts: the share of closed departures that were fine,
-    with the departures and the missed ones.
-
-    >>> on_time({"fine": 93, "held": 5, "missed": 2, "unknown": 1})
-    (0.93, 100, 2)
-    >>> on_time({"fine": 0, "held": 0, "missed": 0, "unknown": 0})
-    (None, 0, 0)
-    """
-    fine, held, missed = (int(counts.get(k, 0)) for k in ("fine", "held", "missed"))
-    departures = fine + held + missed
-    if departures == 0:
-        return None, 0, 0
-    return round(fine / departures, 4), departures, missed
-
-
 async def window_metrics(db: AsyncSession, cc: str, site: Site | None, start: datetime, end: datetime, *,
                    with_pickers: bool) -> dict:
     """One site's (or the customer's) figures over a window: fill rate, on-time dispatch, lines,
@@ -139,14 +123,17 @@ async def window_metrics(db: AsyncSession, cc: str, site: Site | None, start: da
         by_picker = await aggregate_releases(
             db, with_site({**args, "group_by": ["user_name"], "limit": PICKERS_CAP}, site), cc)
         pickers = len(by_picker.get("rows") or [])
-    counts = await delivery_store.history_counts(
-        db, cc, start=start.date(), end=end.date(), warehouse=site.site_id if site else None)
-    rate, departures, missed = on_time(counts["counts"])
+    # on time from the one delivery builder with the site's held allowance, over the departure
+    # days the window touches; an end at midnight is the day before's end (chunk 422 part 2)
+    delivered = await delivery_performance.read_in(
+        db, cc, start=start.date(), end=(end - timedelta(microseconds=1)).date(),
+        site_id=site.site_id if site else None)
+    band = delivery_performance.band_of(delivered)
     return {
         "fill_rate": await site_fill_rate(db, cc, site, start, end),
-        "on_time": rate,
-        "departures": departures,
-        "left_behind": missed,
+        "on_time": band["on_time_rate"],
+        "departures": band["judged"],
+        "left_behind": band["missed"],
         "lines": int(totals.get("total_rows") or 0),
         "deliveries": int(row.get("deliveries") or 0),
         "pickers": pickers,
