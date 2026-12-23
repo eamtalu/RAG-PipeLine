@@ -120,3 +120,31 @@ def test_p1_all_sites_writes_a_near_perfect_on_time_as_more_than_99_9():
             "pickers_prev": 0}
     titles = [line["title"] for _d, line in all_sites._site_lines("Brighton", week, [], 0.98)]
     assert any(">99.9%" in title for title in titles) and not any("100.0%" in t for t in titles)
+
+
+# ---- review 2 of part 2 ----
+
+async def test_p2_a_rolling_week_holds_a_departure_after_its_start_on_the_boundary_day(week):
+    # split at 11:00 on the planted day: the 11:30 departures are in the last seven days
+    split = fx.local_day(DAY, 11, 0)
+    async with async_session() as db:
+        bands = await exec_home.on_time_bands(db, CC, BRIGHTON, {
+            "cur": (split, split + timedelta(days=7)), "prev": (split - timedelta(days=7), split)})
+    assert bands["cur"]["judged"] == 4 and bands["prev"]["judged"] == 0
+
+
+async def test_p2_two_compared_weeks_are_read_in_one_snapshot(week, monkeypatch):
+    from app.services.report_builders import delivery_performance as dp
+
+    opened = []
+    real = dp.snapshot_like
+
+    def counting(db):
+        opened.append(db)
+        return real(db)
+
+    monkeypatch.setattr(dp, "snapshot_like", counting)
+    async with async_session() as db:
+        await exec_home.on_time_bands(db, CC, BRIGHTON, {
+            "cur": (NOW - timedelta(days=7), NOW), "prev": (NOW - timedelta(days=14), NOW - timedelta(days=7))})
+    assert len(opened) == 1

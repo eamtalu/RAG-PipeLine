@@ -13,7 +13,7 @@ table (step 9).
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 
@@ -108,28 +108,22 @@ async def site_fill_rate(db: AsyncSession, cc: str, site: Site | None, start: da
     return None if report is None else report.fill_rate
 
 
-def departure_days(start: datetime, end: datetime, tz: ZoneInfo) -> tuple[date, date]:
-    """The local departure days a window holds: a day the window starts part-way through belongs
-    to the window before, and an end at midnight closes the day before.
+async def on_time_bands(db: AsyncSession, cc: str, site: Site | None,
+                        spans: dict[str, tuple[datetime, datetime]]) -> dict[str, dict]:
+    """On time for windows compared side by side, from one read in one snapshot, so a held
+    allowance edited between them never makes a change (review of chunk 422 part 2); each window
+    holds the departures in [start, end).
 
-    >>> london = ZoneInfo("Europe/London")
-    >>> departure_days(datetime(2026, 12, 21, tzinfo=london), datetime(2026, 12, 21, 15, tzinfo=london), london)
-    (datetime.date(2026, 12, 21), datetime.date(2026, 12, 21))
-    >>> departure_days(datetime(2026, 12, 16, 15, tzinfo=london), datetime(2026, 12, 23, 15, tzinfo=london), london)
-    (datetime.date(2026, 12, 17), datetime.date(2026, 12, 23))
-    >>> departure_days(datetime(2026, 12, 9, 15, tzinfo=london), datetime(2026, 12, 16, 15, tzinfo=london), london)
-    (datetime.date(2026, 12, 10), datetime.date(2026, 12, 16))
-    >>> departure_days(datetime(2026, 12, 14, tzinfo=london), datetime(2026, 12, 21, tzinfo=london), london)
-    (datetime.date(2026, 12, 14), datetime.date(2026, 12, 20))
+    (BRI, {"cur": this week, "prev": the week before}) -> {"cur": {"on_time_rate": 0.93, ...},
+    "prev": {...}} ; a departure at the split instant -> "cur" only
     """
-    local_start, local_end = start.astimezone(tz), end.astimezone(tz)
-    is_midnight = local_start == local_start.replace(hour=0, minute=0, second=0, microsecond=0)
-    first = local_start.date() if is_midnight else local_start.date() + timedelta(days=1)
-    return first, (local_end - timedelta(microseconds=1)).date()
+    reports = await delivery_performance.read_windows_in(
+        db, cc, windows=spans, site_id=site.site_id if site else None)
+    return {name: delivery_performance.band_of(report) for name, report in reports.items()}
 
 
 async def window_metrics(db: AsyncSession, cc: str, site: Site | None, start: datetime, end: datetime, *,
-                   with_pickers: bool) -> dict:
+                   with_pickers: bool, delivered: dict | None = None) -> dict:
     """One site's (or the customer's) figures over a window: fill rate, on-time dispatch, lines,
     deliveries and, when asked, the distinct pickers. Also read by the all-sites view (step 34).
 
@@ -143,13 +137,10 @@ async def window_metrics(db: AsyncSession, cc: str, site: Site | None, start: da
         by_picker = await aggregate_releases(
             db, with_site({**args, "group_by": ["user_name"], "limit": PICKERS_CAP}, site), cc)
         pickers = len(by_picker.get("rows") or [])
-    # on time from the one delivery builder with the site's held allowance, over the whole
-    # departure days the window holds, so two windows split at the same instant never count a
-    # day twice (chunk 422 part 2)
-    first_day, last_day = departure_days(start, end, ZoneInfo(await get_customer_timezone(db, cc)))
-    delivered = await delivery_performance.read_in(
-        db, cc, start=first_day, end=last_day, site_id=site.site_id if site else None)
-    band = delivery_performance.band_of(delivered)
+    # on time from the one delivery builder with the site's held allowance, over the departures
+    # in [start, end); a caller comparing two windows reads both at once and passes its band
+    # (chunk 422 part 2)
+    band = delivered or (await on_time_bands(db, cc, site, {"window": (start, end)}))["window"]
     return {
         "fill_rate": await site_fill_rate(db, cc, site, start, end),
         "on_time": band["on_time_rate"],
@@ -205,8 +196,12 @@ async def compute(db: AsyncSession, customer_code: str, *, now: datetime | None 
             start, end, prev_start, prev_end = period_windows(local_now, period)
             entry = {"label": PERIOD_LABELS[period], "range_text": range_text(start, end), "all": None, "sites": {}}
             for site_id, site in targets:
-                current = await window_metrics(db, customer_code, site, start, end, with_pickers=True)
-                previous = await window_metrics(db, customer_code, site, prev_start, prev_end, with_pickers=False)
+                bands = await on_time_bands(db, customer_code, site,
+                                            {"cur": (start, end), "prev": (prev_start, prev_end)})
+                current = await window_metrics(db, customer_code, site, start, end, with_pickers=True,
+                                               delivered=bands["cur"])
+                previous = await window_metrics(db, customer_code, site, prev_start, prev_end,
+                                                with_pickers=False, delivered=bands["prev"])
                 metrics = {**current, "fill_rate_prev": previous["fill_rate"], "on_time_prev": previous["on_time"],
                            "lines_prev": previous["lines"]}
                 if site is None:

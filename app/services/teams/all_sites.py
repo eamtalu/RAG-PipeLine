@@ -207,8 +207,12 @@ async def compute(db: AsyncSession, customer_code: str, *, now: datetime | None 
         for site in sites:
             mine = [r for r in rows_today if r.warehouse == site.site_id]
             today = await _site_today(db, customer_code, site, midnight, now)
-            cur = await exec_home.window_metrics(db, customer_code, site, last7_start, now, with_pickers=True)
-            prev = await exec_home.window_metrics(db, customer_code, site, prev_start, last7_start, with_pickers=True)
+            bands = await exec_home.on_time_bands(db, customer_code, site, {
+                "cur": (last7_start, now), "prev": (prev_start, last7_start)})
+            cur = await exec_home.window_metrics(db, customer_code, site, last7_start, now, with_pickers=True,
+                                                 delivered=bands["cur"])
+            prev = await exec_home.window_metrics(db, customer_code, site, prev_start, last7_start,
+                                                  with_pickers=True, delivered=bands["prev"])
             days = await exec_home.daily_fill_rates(db, customer_code, site, day_start, now)
             by_day["sites"][site.site_id] = [days.get(d) for d in labels]
             by_day["week"][site.site_id] = cur["fill_rate"]
@@ -223,8 +227,12 @@ async def compute(db: AsyncSession, customer_code: str, *, now: datetime | None 
                        "lines_prev": prev["lines"], "pickers_prev": prev["pickers"]}
             change_inputs.append((site.site_id, site.name, metrics, by_day["sites"][site.site_id]))
         # Step 3: The whole customer beside the sites, for the chart's "all sites" line and the volume
-        cur_all = await exec_home.window_metrics(db, customer_code, None, last7_start, now, with_pickers=True)
-        prev_all = await exec_home.window_metrics(db, customer_code, None, prev_start, last7_start, with_pickers=True)
+        bands_all = await exec_home.on_time_bands(db, customer_code, None, {
+            "cur": (last7_start, now), "prev": (prev_start, last7_start)})
+        cur_all = await exec_home.window_metrics(db, customer_code, None, last7_start, now, with_pickers=True,
+                                                 delivered=bands_all["cur"])
+        prev_all = await exec_home.window_metrics(db, customer_code, None, prev_start, last7_start,
+                                                  with_pickers=True, delivered=bands_all["prev"])
         days_all = await exec_home.daily_fill_rates(db, customer_code, None, day_start, now)
         by_day["all"], by_day["week"]["all"] = [days_all.get(d) for d in labels], cur_all["fill_rate"]
         weeks_all = await _weekly(db, customer_code, None, week_start, now)

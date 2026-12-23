@@ -27,7 +27,7 @@ counts.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Mapping
 from decimal import Decimal
 
@@ -196,26 +196,36 @@ async def _report(db, customer_code: str, *, start: date, end: date, site_id: st
 
 async def _reports(db, customer_code: str, *, windows: Mapping[str, tuple[date, date]],
                    site_id: str | None, places) -> dict[str, DeliveryPerformanceReport]:
-    """Each named window's report from one grouped read by departure day, inside the caller's
-    snapshot, so today never disagrees with the week it is part of (review of chunk 422 part 2).
+    """Each named window's report from one grouped read, inside the caller's snapshot, so today
+    never disagrees with the week it is part of and two weeks compared are judged by the same
+    held allowance (review of chunk 422 part 2). A window of dates holds its departure days,
+    both ends included; a window of instants holds the departures in [start, end).
 
-    ({"today": (21 Dec, 21 Dec), "week": (15 Dec, 21 Dec)}) -> {"today": ..., "week": ...}
+    ({"today": (21 Dec, 21 Dec), "week": (15 Dec, 21 Dec)}) -> {"today": ..., "week": ...} ;
+    ({"cur": (16 Dec 15:00, 23 Dec 15:00), "prev": (9 Dec 15:00, 16 Dec 15:00)}) -> two reports,
+    a departure at 16 Dec 16:00 in "cur" only
     """
     # Step 1: The site's own held allowance, because "held" means late by at least that much
     # and the at-risk board judges with the same setting.
     held_after = timedelta(minutes=(await settings_store.effective(db, customer_code)).held_after_min)
     category = delivery_store.category_expr(held_after).label("category")
     d = AnalyticsAtRiskDelivery
-    first = min(start for start, _end in windows.values())
-    last = max(end for _start, end in windows.values())
+    # a window of instants reads the days around it, because a departure's day is its local
+    # day; the instants then cut it exactly
+    first = min(_day_of(start) - timedelta(days=1 if _is_instant(start) else 0)
+                for start, _end in windows.values())
+    last = max(_day_of(end) + timedelta(days=1 if _is_instant(end) else 0)
+               for _start, end in windows.values())
     counted: list[tuple] = []
     # Step 2: One grouped read per place over every window's days, by day, route and word, over
     # closed deliveries only, so each window is cut from the same rows.
     for company, warehouse in places:
-        query = (select(d.departure_date, d.warehouse, d.company, d.route, category, func.count())
+        query = (select(d.departure_date, d.departure_at, d.warehouse, d.company, d.route,
+                        category, func.count())
                  .where(d.customer_code == customer_code, d.status == "closed",
                         d.departure_date >= first, d.departure_date <= last)
-                 .group_by(d.departure_date, d.warehouse, d.company, d.route, category))
+                 .group_by(d.departure_date, d.departure_at, d.warehouse, d.company, d.route,
+                           category))
         if warehouse:
             query = query.where(d.warehouse == warehouse)
         if company:
@@ -226,15 +236,34 @@ async def _reports(db, customer_code: str, *, windows: Mapping[str, tuple[date, 
             for name, (start, end) in windows.items()}
 
 
+def _is_instant(value: date) -> bool:
+    """Whether a window end is an instant rather than a day. (datetime) -> True ; (date) -> False"""
+    return isinstance(value, datetime)
+
+
+def _day_of(value: date) -> date:
+    """The calendar day of a window end. (21 Dec 15:00Z) -> 21 Dec ; (21 Dec) -> 21 Dec"""
+    return value.date() if isinstance(value, datetime) else value
+
+
+def _holds(start: date, end: date, day: date, departed_at: datetime) -> bool:
+    """Whether a departure falls in a window: its day for a window of dates, its instant in
+    [start, end) for a window of instants. ((21 Dec, 21 Dec), 21 Dec) -> True"""
+    if _is_instant(start):
+        return start <= departed_at < end
+    return start <= day <= end
+
+
 def _report_of(counted, *, site_id: str | None, start: date, end: date) -> DeliveryPerformanceReport:
     """One window cut from the grouped rows. (rows of 15-21 Dec, 21 Dec) -> 21 Dec's routes"""
     counts: dict[tuple, dict[str, int]] = {}
-    for day, row_warehouse, row_company, route, word, n in counted:
-        if start <= day <= end:
+    for day, departed_at, row_warehouse, row_company, route, word, n in counted:
+        if _holds(start, end, day, departed_at):
             per_route = counts.setdefault((row_warehouse, row_company, route), {})
             per_route[word] = per_route.get(word, 0) + int(n)
     routes = tuple(RouteFigures(route=route, warehouse=place, company=company,
                                 fine=c.get("fine", 0), held=c.get("held", 0),
                                 missed=c.get("missed", 0), unknown=c.get(UNKNOWN, 0))
                    for (place, company, route), c in counts.items())
-    return DeliveryPerformanceReport(site_id=site_id, start=start, end=end, routes=routes)
+    return DeliveryPerformanceReport(site_id=site_id, start=_day_of(start), end=_day_of(end),
+                                     routes=routes)
