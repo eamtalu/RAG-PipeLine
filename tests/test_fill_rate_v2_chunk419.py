@@ -263,3 +263,58 @@ async def test_r4_units_are_read_in_batches_so_a_large_window_stays_under_the_li
         units = await item_units.units_of(db, CC, {(None, f"i{n}") for n in range(5)}, T0)
     assert calls == [2, 2, 1] and len(units) == 5
     await wipe_analytics(CC)
+
+
+# ---- Codex's second review of chunk 419 ----
+
+async def test_r5_a_busy_week_of_full_picks_keeps_its_report(monkeypatch):
+    from app.services.report_builders import fill_rate as module
+
+    # more lines in full than the per-line cap, on a few items: summed by item, never refused
+    monkeypatch.setattr(module, "MAX_LINES", 3)
+    lines = [(f"MILK{n}", 10, 10) for n in range(6)] + [("BREAD", 10, 8)]
+    await wipe_analytics(CC)
+    await register_analytics_tenant(CC)
+    async with async_session() as db:
+        for at, (rep, expected, picked) in enumerate(lines):
+            item = "item-BREAD" if rep == "BREAD" else "item-MILK"
+            db.add(fact(CC, at, expected, picked, rep=rep, item=item))
+        await db.commit()
+        await api.create_settlement(body=SETTLEMENT, backfill=True, customer=CC, db=db)
+    report = await build(CC, start=T0 - timedelta(hours=1), end=T0 + timedelta(hours=1))
+    assert report.fill_rate == pytest.approx(6.8 / 7)
+    assert report.units_expected == {"unknown": Decimal(70)}
+    await wipe_analytics(CC)
+
+
+async def test_r5_lines_in_full_of_an_item_whose_unit_changed_are_split_at_the_change():
+    await wipe_analytics(CC)
+    await register_analytics_tenant(CC)
+    change = T0 + timedelta(minutes=30)
+    async with async_session() as db:
+        db.add(fact(CC, 0, 10, 12, rep="SALT1", item="item-SALT"))    # 2 over, by the case
+        db.add(fact(CC, 60, 10, 13, rep="SALT2", item="item-SALT"))   # 3 over, by the each
+        for unit, begin, finish in (("CS", BEGINNING, change), ("EA", change, None)):
+            db.add(AnalyticsLookupValue(
+                customer_code=CC, company=None, lookup="item description", key="item-SALT",
+                attribute="basic_uom", value=unit, valid_from=begin, valid_to=finish,
+                first_seen_at=begin, last_seen_at=begin))
+        await db.commit()
+        await api.create_settlement(body=SETTLEMENT, backfill=True, customer=CC, db=db)
+    report = await build(CC, start=T0 - timedelta(hours=1), end=T0 + timedelta(hours=2))
+    assert report.units_over == {"CS": Decimal(2), "EA": Decimal(3)}
+    assert report.units_expected == {"CS": Decimal(10), "EA": Decimal(10)}
+    await wipe_analytics(CC)
+
+
+def test_r6_a_cut_short_list_is_held_to_the_short_lines_own_shares():
+    from app.services.source_adapters.canonical import rows_problems
+
+    # one line in full and two short lines worth 0.1 each: the short lines share 0.2 in all
+    record = _report(("1", "1", "EA"), ("10", "1", "EA"), ("10", "1", "EA")).to_record()
+    claims_more = [{"key": "L2", "company": None, "warehouse": "BRI",
+                    "at": "2026-12-21T09:00:00+00:00", "expected": "10", "picked": "9",
+                    "unit": "EA"}]
+    problems = rows_problems(claims_more, 2, record, "short", 1, places=((None, "BRI"),),
+                             start=DAY[0], end=DAY[1])
+    assert any("line_share_sum" in problem for problem in problems)

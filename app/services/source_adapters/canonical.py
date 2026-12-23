@@ -238,8 +238,12 @@ def _recomputed(rows, record: dict, which: str, start, end, *, is_complete: bool
     above = [name for name in ADDITIVE
              if Decimal(str(own[name])) > Decimal(str(record.get(name)))]
     above += [name for name in PER_UNIT if _above_per_unit(own[name], record.get(name))]
-    own_shares, given_shares = Decimal(own["line_share_sum"]), Decimal(str(record.get(
-        "line_share_sum")))
+    # a short list is held to the short lines' own shares (the record's less one per line in
+    # full), any other list to all of them (second review of chunk 419)
+    own_shares = Decimal(own["line_share_sum"])
+    given_shares = Decimal(str(record.get("line_share_sum")))
+    if which == "short":
+        given_shares -= record["lines_in_full"]
     if own_shares > given_shares and not shares_agree(own_shares, given_shares,
                                                       record["pick_lines"]):
         above.append("line_share_sum")
@@ -249,8 +253,7 @@ def _recomputed(rows, record: dict, which: str, start, end, *, is_complete: bool
         # a complete short list holds every short line, so its shares are the record's shares
         # less one per line in full (chunk 419); shares are fractions, so they agree within
         # the decimal precision their sum was carried at, never exactly (review of chunk 419)
-        wanted = given_shares - record["lines_in_full"] if which == "short" else given_shares
-        if not shares_agree(own_shares, wanted, record["pick_lines"]):
+        if not shares_agree(own_shares, given_shares, record["pick_lines"]):
             differ.append("line_share_sum")
         problems += [f"the complete list gives other {', '.join(differ)}"] if differ else []
     return problems

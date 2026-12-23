@@ -283,15 +283,19 @@ async def _report(db, customer_code: str, *, start: datetime, end: datetime,
             _add(totals.setdefault(_flag(row["dimensions"][0]), {}), row)
     short, full, unknown = totals.get(True, {}), totals.get(False, {}), totals.get(None, {})
     short_lines, full_lines = int(short.get("rows") or 0), int(full.get("rows") or 0)
-    # Step 3: Read every judged line with its own time in the same snapshot, because the fill
-    # rate weighs each line alike and a line's unit is the one its item had when it was picked.
-    shorts = await _judged_lines(db, customer_code, start, end, places, is_short=True)
-    fulls = await _judged_lines(db, customer_code, start, end, places, is_short=False)
-    if len(shorts) != short_lines or len(fulls) != full_lines:
-        raise settle_reads.ReadProblem(["the lines read one by one are not the lines counted"])
+    # Step 3: Read each short line with its own time, and the lines in full summed by item, in
+    # the same snapshot: a short line has its own share, a line in full shares exactly 100%, and
+    # a line's unit is the one its item had when it was picked.
+    shorts = await _short_lines(db, customer_code, start, end, places)
+    full_items = await _full_items(db, customer_code, start, end, places)
+    if len(shorts) != short_lines or sum(row["lines"] for row in full_items) != full_lines:
+        raise settle_reads.ReadProblem(["the lines read are not the lines counted"])
     units = await item_units.unit_reader(
-        db, customer_code, {(row["company"], row["item"]) for row in [*shorts, *fulls]})
-    # Step 4: Apply the one formula: a line in full shares 100%, a short line its own share,
+        db, customer_code, {(row["company"], row["item"]) for row in [*shorts, *full_items]})
+    # Step 4: Split an item whose unit changed inside the window at each change, so a case
+    # picked on Monday is never added to an each picked on Friday.
+    fulls = await _full_spans(db, customer_code, places, full_items, units, start, end)
+    # Step 5: Apply the one formula: a line in full shares 100%, a short line its own share,
     # and quantities are added per unit kind only.
     share_sum = Decimal(full_lines)
     units_expected: dict[str, Decimal] = {}
@@ -303,9 +307,9 @@ async def _report(db, customer_code: str, *, start: datetime, end: datetime,
         _add_to(units_expected, unit, row["expected"])
         _add_to(units_short, unit, row["expected"] - row["picked"])
     for row in fulls:
-        unit = unit_name(units.unit(row["company"], row["item"], row["at"] or end))
+        unit = unit_name(units.unit(row["company"], row["item"], row["at"]))
         _add_to(units_expected, unit, row["expected"])
-        _add_to(units_over, unit, row["picked"] - row["expected"])
+        _add_to(units_over, unit, row["over"])
     fill, in_full = figures(line_share_sum=share_sum, lines=short_lines + full_lines,
                             short_lines=short_lines)
     return FillRateReport(
@@ -322,27 +326,77 @@ def _add_to(totals: dict[str, Decimal], unit: str, quantity: Decimal) -> None:
         totals[unit] = totals.get(unit, Decimal(0)) + quantity
 
 
-async def _judged_lines(db, customer_code: str, start, end, places, *,
-                        is_short: bool) -> list[dict]:
-    """Each short (or each in-full) line of the places, one group per line: its company, item,
-    time and quantities.
+async def _short_lines(db, customer_code: str, start, end, places) -> list[dict]:
+    """Each short line of the places, one group per line: its company, item, time and
+    quantities.
 
-    (BRI, short: bread 10 ordered 8 picked) -> [{company None, item "item-BREAD", at 09:00,
+    (BRI: bread 10 ordered 8 picked at 09:00) -> [{company None, item "item-BREAD", at 09:00,
     expected 10, picked 8}] ; (more than MAX_LINES) -> ReadProblem, never a cut list
     """
     out: list[dict] = []
     for company, warehouse in places:
-        where = [f"is_short=={1 if is_short else 0}", *_place(company, warehouse)]
         read = await settle_reads.grouped(
             db, customer_code, SETTLEMENT,
-            group_by=["key", "company", "item_number", "event_time"],
-            start=start, end=end, where=where, limit=MAX_LINES)
+            group_by=["key", "company", "item_number", "event_time"], start=start, end=end,
+            where=["is_short==1", *_place(company, warehouse)], limit=MAX_LINES)
         if read.get("truncated"):
-            raise settle_reads.ReadProblem(["too many pick lines to weigh one by one"])
+            raise settle_reads.ReadProblem(["too many short lines to weigh one by one"])
         for row in read.get("rows") or []:
             _key, row_company, item, at = row["dimensions"]
             out.append({"company": row_company, "item": item, "at": _instant(at),
                         "expected": _dec(row.get("expected")), "picked": _dec(row.get("picked"))})
+    return out
+
+
+async def _full_items(db, customer_code: str, start, end, places, *,
+                      item: tuple | None = None) -> list[dict]:
+    """The lines in full of the places summed by company and item (or of one item only): how
+    many, units ordered and units over. A group per item, so a busy week of full picks is a few
+    thousand rows, never one per line (second review of chunk 419).
+
+    (BRI: milk 10 ordered 12 picked) -> [{company None, item "item-MILK", lines 1, expected 10,
+    over 2}]
+    """
+    out: list[dict] = []
+    for company, warehouse in places:
+        where = ["is_short==0", *_place(company, warehouse)]
+        if item is not None:
+            where += [f"item_number=={item[1]}"] + ([f"company=={item[0]}"] if item[0] else [])
+        read = await settle_reads.grouped(
+            db, customer_code, SETTLEMENT, group_by=["company", "item_number"],
+            start=start, end=end, where=where, limit=MAX_LINES)
+        if read.get("truncated"):
+            raise settle_reads.ReadProblem(["too many items picked in full to read"])
+        for row in read.get("rows") or []:
+            row_company, row_item = row["dimensions"]
+            out.append({"company": row_company, "item": row_item,
+                        "lines": int(row.get("rows") or 0), "expected": _dec(row.get("expected")),
+                        "over": _dec(row.get("shortfall"))})
+    return out
+
+
+async def _full_spans(db, customer_code: str, places, full_items: list[dict], units, start,
+                      end) -> list[dict]:
+    """The lines in full by item and by span of one unit: an item whose unit held all window is
+    one span from its start; an item whose unit changed is read again per span between changes.
+
+    (milk EA all week) -> [{milk, at Mon 00:00, ...}] ; (salt CS until Wed 12:00, EA after) ->
+    [{salt, at Mon 00:00, CS lines}, {salt, at Wed 12:00, EA lines}]
+    """
+    out: list[dict] = []
+    for row in full_items:
+        changes = units.changes(row["company"], row["item"], start, end)
+        if not changes:
+            out.append({**row, "at": start})
+            continue
+        edges = [start, *changes, end]
+        for span_start, span_end in zip(edges, edges[1:]):
+            for part in await _full_items(db, customer_code, span_start, span_end, places,
+                                          item=(row["company"], row["item"])):
+                if part["company"] == row["company"]:
+                    out.append({**part, "at": span_start})
+    if sum(part["lines"] for part in out) != sum(row["lines"] for row in full_items):
+        raise settle_reads.ReadProblem(["the spans of a unit change are not the lines counted"])
     return out
 
 

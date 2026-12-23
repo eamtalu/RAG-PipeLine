@@ -50,9 +50,14 @@ Grants are made from the server, where server access is the trust root, as it is
 ```
 PYTHONPATH=. venv/bin/python scripts/business_dictionary.py grant <object id>
 PYTHONPATH=. venv/bin/python scripts/business_dictionary.py seed --as <object id>
-PYTHONPATH=. venv/bin/python scripts/business_dictionary.py approve fill_rate 1 --as <object id>
-PYTHONPATH=. venv/bin/python scripts/business_dictionary.py publish fill_rate 1 --as <object id>
+PYTHONPATH=. venv/bin/python scripts/business_dictionary.py approve fill_rate <version> --as <object id>
+PYTHONPATH=. venv/bin/python scripts/business_dictionary.py publish fill_rate <version> --as <object id>
 ```
+
+Use the version `seed` prints ("fill_rate v2"), never a remembered one: seeding beside a published v1 writes v2.
+Before publishing a new version of a definition that is already served, stage its mapping: approve the new definition version, then create a mapping draft for it (`mappings.create_draft(..., metric_version=<version>)`), approve and publish that mapping; publishing it is refused unless its source's adapter computes the new builder (`fill_rate.2`), and it retires only a mapping of the same metric version, so the old version's mapping keeps serving the old version.
+Only then publish the definition: the new version is served at once through its staged mapping, with no gap in coverage.
+Verify with `scripts/business_dictionary.py list` and one Ask question for a site and a day you know.
 
 ### What the code proposes
 
