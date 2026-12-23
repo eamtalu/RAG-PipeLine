@@ -947,3 +947,102 @@ async def test_each_channel_gets_one_post_when_a_retry_widens_or_moves_the_group
     await attempt(g2.id, dies=True)                   # G2 = (#a, #b), dies after queueing
     await attempt(g1.id, dies=False)                  # G1 = (#a, #b), goes through
     assert await unsent_per_channel() == {"a": 1, "b": 1}
+
+
+# ---- review 6 of step L ----------------------------------------------------------------------
+
+
+async def _direct_routine_with_channel(*, enabled: bool):
+    from app.persistence.models.notification import CustomerNotificationChannel
+
+    async with async_session() as db:
+        channel = CustomerNotificationChannel(customer_code=CC, channel_type="teams", name="a",
+                                              config={}, company="701", all_sites=True,
+                                              enabled=enabled)
+        db.add(channel)
+        await db.flush()
+        task = await db.get(TeamsTask, (await _routine(task_tool=None)).id)
+        task.target_channel_id = channel.id
+        await db.commit()
+        return task, channel
+
+
+async def _unsent(channel) -> int:
+    from sqlalchemy import func as func_
+    from sqlalchemy import select as select_
+
+    from app.persistence.models.notification import DeliveryStatus, NotificationDelivery
+
+    async with async_session() as db:
+        return await db.scalar(select_(func_.count()).select_from(NotificationDelivery).where(
+            NotificationDelivery.channel_id == channel.id,
+            NotificationDelivery.status != DeliveryStatus.suppressed.value))
+
+
+async def _attempt(task, *, dies: bool, before=None):
+    from app.services.notifications import dispatcher
+
+    async with async_session() as db:
+        again = await db.get(TeamsTask, task.id)
+        if before is not None:
+            before(again)
+        await db.flush()
+        run = await tasks_runner.fire(db, again, now=PLANNED, tz=LONDON, run_query=None,
+                                      enqueue=dispatcher.enqueue, catch_up=timedelta(hours=6),
+                                      run_workflow=WeeklyReviewRoutine(async_session,
+                                                                       clock=lambda: PLANNED))
+        if dies:
+            await db.rollback()
+            return None
+        await db.commit()
+        return run
+
+
+async def test_a_retry_to_results_only_withholds_the_dead_attempts_post(tenant, served,
+                                                                       monkeypatch):
+    from app.services.triggers import eligibility
+
+    async def no_problem(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(eligibility, "channel_problem", no_problem)
+    task, channel = await _direct_routine_with_channel(enabled=True)
+    await _attempt(task, dies=True)                     # #a's post queued, then the crash
+    assert await _unsent(channel) == 1
+
+    def results_only(row):
+        row.target_channel_id = None                     # the owner switched to Results only
+
+    run = await _attempt(task, dies=False, before=results_only)
+    assert run.outcome == "sent" and "Stock" in run.text  # the brief is in Results
+    assert await _unsent(channel) == 0                    # and nothing goes to #a
+
+
+async def test_a_channel_that_was_off_gets_its_one_post_on_the_retry(tenant, served,
+                                                                    monkeypatch):
+    from app.persistence.models.notification import CustomerNotificationChannel
+    from app.services.notifications import dispatcher
+    from app.services.triggers import eligibility
+
+    async def no_problem(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(eligibility, "channel_problem", no_problem)
+    task, channel = await _direct_routine_with_channel(enabled=False)
+    await _attempt(task, dies=True)                     # queued while #a was switched off
+    assert await _unsent(channel) == 0
+    async with async_session() as db:
+        row = await db.get(CustomerNotificationChannel, channel.id)
+        row.enabled = True
+        await db.commit()
+    run = await _attempt(task, dies=False)
+    assert run.outcome == "sent" and await _unsent(channel) == 1
+    # publishing the same post once more adds nothing
+    from sqlalchemy import select as select_
+
+    from app.persistence.models.notification import NotificationEvent as NotificationEventRow
+    async with async_session() as db:
+        event = (await db.execute(select_(NotificationEventRow).where(
+            NotificationEventRow.customer_code == CC))).scalars().one()
+    assert await dispatcher.enqueue(dispatcher._event_from_row(event)) == []
+    assert await _unsent(channel) == 1

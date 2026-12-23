@@ -242,6 +242,9 @@ async def fire(db: AsyncSession, task: TeamsTask, *, now: datetime, tz: ZoneInfo
     """Fire one due task: the ledger row, the skip check, the question, the delivery, the rebooking;
     None when a workflow routine's firing is still running elsewhere and was left due."""
     planned = task.next_fire_at or now
+    # the posts this attempt queues, by key; the firing's other unsent posts are withheld at the
+    # end of the attempt, whatever it ended in (chunk 418)
+    queued: set[str] = set()
     # the ledger row's id is the firing's own (chunk 418), so an attempt after a crash has the
     # same id a post queued by the crashed attempt already names, and that post can still go
     run = TeamsTaskRun(id=firing_ledger_id(task.id, planned), task_id=task.id,
@@ -282,7 +285,7 @@ async def fire(db: AsyncSession, task: TeamsTask, *, now: datetime, tz: ZoneInfo
                 # after asking again whether the owner may post the run's scope there
                 if task.kind == "schedule" and task.target_channel_id is not None and enqueue is not None:
                     await _post_to_channel(db, task, run, text, shared_blocks(blocks), now=now,
-                                           enqueue=enqueue)
+                                           enqueue=enqueue, queued=queued)
                 # Step 1b: A schedule aimed at a group goes to that group's channels; a group
                 # that is gone or switched off means nothing is posted (the ledger still says sent)
                 elif task.kind == "schedule" and task.target == "channel" and enqueue is not None:
@@ -304,7 +307,7 @@ async def fire(db: AsyncSession, task: TeamsTask, *, now: datetime, tz: ZoneInfo
                                                  names=await scope_label.site_names(db, task.customer_code))
                         # chunk 418: one post per channel, so a retry adds only the channels it
                         # lacks and withholds what a dead attempt queued elsewhere
-                        await _queue_posts(enqueue, task, [
+                        await _queue_posts(enqueue, queued, [
                             notification_for(task, text, shared_blocks(blocks),
                                              route=dataclasses.replace(route, channel_ids=(channel,)),
                                              run_id=str(run.id), group_id=task.target_group_id,
@@ -322,6 +325,11 @@ async def fire(db: AsyncSession, task: TeamsTask, *, now: datetime, tz: ZoneInfo
         logger.exception("task %s failed to fire", task.id)
         run.outcome, run.error = "failed", f"{type(exc).__name__}: {exc}"[:2000]
     run.finished_at = datetime.now(timezone.utc)
+    # Step 1d (chunk 418): make the firing's unsent posts exactly this attempt's, also when it
+    # queued none (Results only now, skipped, failed): a post a dead attempt queued never goes out
+    # beside them or instead of them
+    if task.kind == "schedule":
+        await dispatcher.supersede(f"task:{task.id}:{planned.isoformat()}:", queued)
     task.last_result = _last_result(run, now)
     # chunk 418: a workflow routine's brief is shown only in Results, where its owner's access is
     # checked at every reading; the routine's own preview says where it is, never its figures
@@ -343,7 +351,7 @@ async def fire(db: AsyncSession, task: TeamsTask, *, now: datetime, tz: ZoneInfo
 
 
 async def _post_to_channel(db: AsyncSession, task: TeamsTask, run: TeamsTaskRun, text: str, blocks: list, *,
-                           now: datetime, enqueue) -> None:
+                           now: datetime, enqueue, queued: set[str] | None = None) -> None:
     """Post one run to the routine's chosen channel, or say why not without the result (chunk 306c).
 
     The owner losing the run's scope throws the result away, as a group post does; a channel the owner
@@ -368,21 +376,19 @@ async def _post_to_channel(db: AsyncSession, task: TeamsTask, run: TeamsTaskRun,
                          tab="routines", now=now)
         return
     label = scope_label.text(run.company, run.site_ids, names=await scope_label.site_names(db, task.customer_code))
-    await _queue_posts(enqueue, task, [notification_for(
+    await _queue_posts(enqueue, queued if queued is not None else set(), [notification_for(
         task, text, blocks, route=Route(channel_ids=(str(task.target_channel_id),)),
         run_id=str(run.id), label=label, digest=delivery.result_digest(run))])
 
 
-async def _queue_posts(enqueue, task: TeamsTask, events: list[NotificationEvent]) -> None:
-    """Queue this attempt's posts of a firing, after withholding any other post a dead attempt
-    of the same firing queued, so each channel gets at most this attempt's one post (chunk 418).
+async def _queue_posts(enqueue, queued: set[str], events: list[NotificationEvent]) -> None:
+    """Queue this attempt's posts of a firing and note their keys in `queued`, so the end of the
+    attempt can withhold every other unsent post of the firing (chunk 418).
 
-    (retry for #a and #b, a dead attempt queued #a under another group) -> the old #a post
-    withheld, then #a and #b queued ; (first attempt) -> nothing withheld
+    (#a and #b) -> both queued, both keys noted
     """
-    planned = task.next_fire_at.isoformat() if task.next_fire_at else ""
-    await dispatcher.supersede(f"task:{task.id}:{planned}:", {e.dedup_key for e in events})
     for event in events:
+        queued.add(event.dedup_key)
         await enqueue(event)
 
 

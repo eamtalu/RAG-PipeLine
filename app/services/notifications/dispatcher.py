@@ -202,6 +202,32 @@ async def supersede(prefix: str, keep_keys: set[str]) -> int:
     return int(result.rowcount or 0)
 
 
+async def _fill_missing_deliveries(db, existing, event: NotificationEvent) -> list[uuid.UUID]:
+    """The deliveries a kept routine post lacks for channels that can take it now; ids of the
+    new ones ready to send. (#a switched off at the first attempt, on now) -> one new delivery ;
+    (#a already has one) -> []"""
+    have = set((await db.execute(select(NotificationDelivery.channel_id).where(
+        NotificationDelivery.event_id == existing.id))).scalars().all())
+    channels = [ch for ch in await _resolve_channels(db, event) if ch.id not in have]
+    if not channels:
+        return []
+    stored = _event_from_row(existing)
+    status = await _delivery_status_for(db, stored)
+    if (status == DeliveryStatus.pending.value
+            and signal_release.waits_for_source(stored.event_type, stored.payload)):
+        status = DeliveryStatus.awaiting_source.value
+    ids = []
+    for ch in channels:
+        delivery = NotificationDelivery(event_id=existing.id, channel_id=ch.id,
+                                        channel_type=ch.channel_type, status=status, attempts=0)
+        db.add(delivery)
+        await db.flush()
+        if status == DeliveryStatus.pending.value:
+            ids.append(delivery.id)
+    await db.commit()
+    return ids
+
+
 async def enqueue(event: NotificationEvent) -> list[uuid.UUID]:
     """Persist the event + one delivery row per target channel. Returns those delivery ids.
 
@@ -221,6 +247,11 @@ async def enqueue(event: NotificationEvent) -> list[uuid.UUID]:
             select(NotificationEventRow).where(NotificationEventRow.dedup_key == event.dedup_key)
         )
         if existing is not None:
+            # chunk 418: a routine's post is one channel's, kept across the attempts of its
+            # firing; a channel that could not take it before (switched off) and can now gets its
+            # one delivery, never a second
+            if existing.event_type == "schedule":
+                return await _fill_missing_deliveries(db, existing, event)
             return []  # already published (and deliveries already created) — nothing to do
 
         # chunk 306b: the scope and attribution lines, written once here, the door both apps use,
