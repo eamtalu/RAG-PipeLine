@@ -1102,3 +1102,48 @@ async def test_c423_a_weekly_review_names_its_week_and_an_unknown_period_is_refu
                                      site_id="BRI", stock_metrics=[], tz=LONDON,
                                      now=PLANNED, period="fortnight")
         await db.rollback()
+
+
+async def test_c423_an_edit_keeps_a_review_on_its_own_cadence(tenant):
+    """Codex P5: a time-only edit that arrives as 'once only' must not turn a Daily review into
+    a one-off, and a weekly review keeps one weekday."""
+    from app.services.analytics_agent.weekly_review_routine import save_weekly_review
+    from app.services.tasks import store as tasks_store
+
+    sunday = PLANNED - timedelta(days=1)
+    async with async_session() as db:
+        daily = await save_weekly_review(db, CC, owner_object_id=SAM, owner_name="Sam",
+                                         site_id="BRI", stock_metrics=[], tz=LONDON, now=sunday,
+                                         period="day")
+        weekly = await save_weekly_review(db, CC, owner_object_id=SAM, owner_name="Sam",
+                                          site_id="BRI", stock_metrics=[], tz=LONDON, now=sunday)
+        once = {"kind": "once", "at": (PLANNED + timedelta(hours=2)).isoformat()}
+        with pytest.raises(ValueError, match="every day"):
+            tasks_store.apply(daily, "edit", {"when": once}, now=sunday, tz=LONDON)
+        with pytest.raises(ValueError, match="every day"):
+            tasks_store.apply(daily, "edit", {"when": {"kind": "recurring", "weekdays": [0, 1, 2, 3, 4],
+                                                       "time": "07:00"}}, now=sunday, tz=LONDON)
+        with pytest.raises(ValueError, match="one day a week"):
+            tasks_store.apply(weekly, "edit", {"when": {"kind": "recurring", "weekdays": [0, 3],
+                                                        "time": "07:00"}}, now=sunday, tz=LONDON)
+        tasks_store.apply(daily, "edit", {"when": {"kind": "recurring", "weekdays": list(range(7)),
+                                                   "time": "06:30"}}, now=sunday, tz=LONDON)
+        assert daily.when["time"] == "06:30" and daily.when["kind"] == "recurring"
+        await db.rollback()
+
+
+async def test_c423_plan_again_and_copy_refuse_a_review_with_a_reason(tenant):
+    """Codex P5: copying a review used to drop its workflow and fail as 'a schedule needs the
+    question it runs'; a review is set up again, so the copy is refused in plain words."""
+    from app.services.analytics_agent.weekly_review_routine import save_weekly_review
+    from app.services.tasks import store as tasks_store
+
+    sunday = PLANNED - timedelta(days=1)
+    async with async_session() as db:
+        daily = await save_weekly_review(db, CC, owner_object_id=SAM, owner_name="Sam",
+                                         site_id="BRI", stock_metrics=[], tz=LONDON, now=sunday,
+                                         period="day")
+        with pytest.raises(ValueError, match="cannot be copied"):
+            await tasks_store.copy_from(db, daily, overrides={}, tz=LONDON, now=sunday,
+                                        created_via="plan_again")
+        await db.rollback()
