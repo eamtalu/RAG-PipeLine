@@ -77,11 +77,14 @@ async def test_all_sites_selected_or_the_same_site_named_goes_on_to_the_model(sp
         assert direct is None, (site_id, question)
 
 
-async def test_a_site_the_person_does_not_hold_is_left_to_the_access_rules(spaces, routing_on):  # noqa: F811
-    # u-sup holds Brighton only: naming London is not "switch to London", they cannot
+async def test_a_site_the_person_does_not_hold_gets_a_fixed_refusal_before_any_read(spaces, routing_on):  # noqa: F811
+    # u-sup holds Brighton only: naming London is not "switch to London", they cannot; the
+    # question must not run in Brighton's scope, where Brighton's figures could pass for London's
+    # (Codex's review of Gate 2 step M; plan C4: another site named gets a fixed reply, no figures)
     job = _job(site_id="BRI", sender="u-sup", question="how many short at LON today?")
     _, direct = await steps.before_the_model(job)
-    assert direct is None
+    assert direct is not None and direct["tool_calls"] == [] and direct["blocks"] == []
+    assert direct["answer"] == "LON is not one of your sites, so I can't answer about it here."
 
 
 async def test_with_routing_off_the_question_goes_to_the_model_as_today(spaces):  # noqa: F811

@@ -121,7 +121,8 @@ class DictionarySource(Base):
     source_key: Mapped[str] = mapped_column(String(64), primary_key=True)
     # builder | database | api
     kind: Mapped[str] = mapped_column(String(16), nullable=False)
-    adapter: Mapped[str] = mapped_column(String(128), nullable=False)
+    # one source per adapter: two source records on one adapter would be one read, two labels
+    adapter: Mapped[str] = mapped_column(String(128), nullable=False, unique=True)
     description: Mapped[str] = mapped_column(Text, nullable=False)
     created_by: Mapped[str] = mapped_column(String(128), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -135,9 +136,10 @@ class DictionaryMapping(Base):
     __table_args__ = (
         UniqueConstraint("customer_code", "metric_key", "source_key", "version",
                          name="uq_dictionary_mappings_version"),
-        # one served version per customer, metric and source
+        # one served version per customer, metric, source and metric version, so a mapping for the
+        # next metric version can be staged while the current one still serves
         Index("uq_dictionary_mappings_published", "customer_code", "metric_key", "source_key",
-              unique=True, postgresql_where=text("status = 'published'")),
+              "metric_version", unique=True, postgresql_where=text("status = 'published'")),
         # "this customer's published mappings of a metric", the resolver's read
         Index("ix_dictionary_mappings_customer_metric", "customer_code", "metric_key", "status"),
     )
@@ -145,13 +147,17 @@ class DictionaryMapping(Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     customer_code: Mapped[str] = mapped_column(String(64), nullable=False)
     metric_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    # the metric version the mapping was approved for; a new metric version needs a new mapping
+    metric_version: Mapped[int] = mapped_column(Integer, nullable=False)
     source_key: Mapped[str] = mapped_column(
         String(64), ForeignKey("dictionary_sources.source_key"), nullable=False)
     version: Mapped[int] = mapped_column(Integer, nullable=False)
     # draft | approved | published | retired | blocked
     status: Mapped[str] = mapped_column(String(16), nullable=False)
     # the sites it covers; NULL covers every site of the customer
-    sites: Mapped[list | None] = mapped_column(JSONB, nullable=True)
+    # none_as_null: "every site" is SQL NULL, never the JSON value null, so the resolver's
+    # "sites IS NULL" finds it
+    sites: Mapped[list | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
     covers_from: Mapped[date | None] = mapped_column(Date, nullable=True)
     covers_to: Mapped[date | None] = mapped_column(Date, nullable=True)
     # lower wins; two covering mappings with equal precedence are refused, never guessed
@@ -168,3 +174,46 @@ class DictionaryMapping(Base):
     blocked_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
     blocked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     blocked_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class DictionaryEntity(Base):
+    """A thing the business talks about: a site, a pick line, an item, a route, a handheld."""
+
+    __tablename__ = "dictionary_entities"
+
+    entity_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    aliases: Mapped[list] = mapped_column(JSONB, nullable=False, server_default="[]")
+    # published | blocked
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    created_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class DictionaryRelationship(Base):
+    """A typed relationship: fill rate counts pick lines; a pick line belongs to an item."""
+
+    __tablename__ = "dictionary_relationships"
+    __table_args__ = (
+        UniqueConstraint("subject_kind", "subject_key", "subject_version", "relation",
+                         "object_kind", "object_key", name="uq_dictionary_relationships",
+                         postgresql_nulls_not_distinct=True),
+        Index("ix_dictionary_relationships_subject", "subject_kind", "subject_key"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    # metric | entity
+    subject_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    subject_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    # the metric version the relationship was checked against; NULL for an entity subject. It is
+    # served only while that version is the published one (second review of step M).
+    subject_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # counts | measured_per | belongs_to
+    relation: Mapped[str] = mapped_column(String(32), nullable=False)
+    object_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    object_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    # published | blocked
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    created_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

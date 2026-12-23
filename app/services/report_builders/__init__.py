@@ -9,5 +9,5 @@ figure: it asks for one through a tool, and the tool calls the builder.
 #: every fixed-rule builder a published metric may name, with the outputs it returns; the business
 #: dictionary refuses a definition that names anything else (chunk 411)
 BUILDERS: dict[str, tuple[str, ...]] = {
-    "fill_rate": ("fill_rate", "lines_in_full_rate"),
+    "fill_rate": ("fill_rate", "lines_in_full_rate", "units_short", "short_lines"),
 }

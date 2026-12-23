@@ -41,6 +41,15 @@ def mismatch_reply(selected: Site, other: Site) -> str:
             f"picker to ask about {other[1]}.")
 
 
+def not_held_reply(other: Site) -> str:
+    """The fixed reply for a site the person does not hold: no figures, before any read.
+
+    >>> not_held_reply(("LON", "London"))
+    "London is not one of your sites, so I can't answer about it here."
+    """
+    return f"{other[1]} is not one of your sites, so I can't answer about it here."
+
+
 def _is_named(question: str, site: Site) -> bool:
     """Whether the question names the site: its name as whole words in any case, or its code
     exactly as written. A code in lower case is not matched, because a short code can be an

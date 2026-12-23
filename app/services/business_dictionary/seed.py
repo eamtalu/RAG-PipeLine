@@ -37,4 +37,32 @@ SEED: tuple[MetricDraft, ...] = (
         output="lines_in_full_rate",
         aliases=("pick lines fulfilled in full", "lines fulfilled in full", "lines in full"),
     ),
+    MetricDraft(
+        key="short_lines",
+        name="Short pick lines",
+        counts="Pick lines picked short of their expected quantity (one settled row with "
+               "is_short); a line with no expected quantity is not counted.",
+        grain="pick line (one confirmed ReportingNumber)",
+        window="event time, [start, end) in the site's time zone",
+        missing_data="A line with no expected quantity is left out and marks the result "
+                     "incomplete.",
+        unit="pick lines",
+        builder="fill_rate",
+        output="short_lines",
+        aliases=("short lines", "short picks", "short releases"),
+    ),
+    MetricDraft(
+        key="units_short",
+        name="Units short",
+        counts="Minus the sum of shortfall over short pick lines only, so an over-pick never "
+               "cancels a shortage. Units of different kinds are added (open owner question).",
+        grain="pick line (one confirmed ReportingNumber)",
+        window="event time, [start, end) in the site's time zone",
+        missing_data="A line with no expected quantity is left out and marks the result "
+                     "incomplete.",
+        unit="units (mixed kinds)",
+        builder="fill_rate",
+        output="units_short",
+        aliases=("units short", "quantity short"),
+    ),
 )

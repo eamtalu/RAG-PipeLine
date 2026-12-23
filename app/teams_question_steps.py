@@ -548,7 +548,8 @@ async def run_agent_traced(job: QuestionJob, history: list[dict],
         # The rule layer names the tool of an action command this person may use; with
         # routing on, the run is then an action and is shown that tool only.
         command_tool=slash.command_tool(record, job.question),
-        resumed_choice=resumed_choice(), is_clarification_reply=is_clarification_reply(job))
+        resumed_choice=resumed_choice(), is_clarification_reply=is_clarification_reply(job),
+        glossary=await business_glossary(data_scope))
     # Step 2: Name the profile; it lists its namespaces, and the registry binds their tools.
     runtime = GroundedAgent(job.customer_code, profile=load_profile("analytics"),
                             registry=REGISTRY, router=ROUTER)
@@ -638,6 +639,26 @@ async def count_direct_answer(job: QuestionJob) -> None:
     await count_fixed_reply(request, usage_log=USAGE_LOG)
 
 
+async def business_glossary(data_scope) -> dict:
+    """The words of the published metrics this person's site can be served; nothing when the
+    dictionary cannot be read, and nothing for All sites, which the metrics tool does not serve.
+
+    (BRI selected, fill_rate mapped) -> {"metrics": ("Fill rate", ...)} ; (a read error) -> {}
+    """
+    from app.services.business_dictionary import metrics as dictionary
+
+    site = getattr(data_scope, "selected_site", None) or (
+        data_scope.site_ids[0] if data_scope is not None and not data_scope.all_sites
+        and len(data_scope.site_ids) == 1 else None)
+    if site is None:
+        return {}
+    try:
+        return await dictionary.glossary(customer_code=data_scope.customer_code, sites=(site,))
+    except Exception:  # noqa: BLE001 - a missing glossary must never stop a question
+        logger.exception("ask.glossary_unavailable")
+        return {}
+
+
 async def site_mismatch_answer(job: QuestionJob) -> dict | None:
     """The fixed reply for a question about another site than the selected one, or None.
 
@@ -656,14 +677,17 @@ async def site_mismatch_answer(job: QuestionJob) -> dict | None:
     async with async_session() as db:
         record = await access.access_record_for(db, job.customer_code, job.sender_object_id)
         sites = await SiteRepository(db).list_active(job.customer_code)
-    # Step 2: Only sites the person holds can be switched to. A site they do not hold is left
-    # to the access rules, which answer that it is outside their sites.
+    # Step 2: A held site can be switched to. A site the person does not hold gets a fixed
+    # refusal before any read: run in the selected site's scope, its figures could pass for the
+    # other site's (Codex's review of Gate 2 step M; plan C4: no figures).
     names = {site.site_id: site.name for site in sites}
-    held = [(site_id, name) for site_id, name in names.items()
-            if site_id == selected or (record is not None and record.may_see(site_id))]
-    other = site_mismatch.other_site_named(job.question or "", selected=selected, sites=held)
+    other = site_mismatch.other_site_named(job.question or "", selected=selected,
+                                           sites=list(names.items()))
     if other is None:
         return None
+    is_held = record is not None and record.may_see(other[0])
+    if not is_held:
+        return direct_answer(site_mismatch.not_held_reply(other), [])
     return direct_answer(
         site_mismatch.mismatch_reply((selected, names.get(selected, selected)), other), [])
 

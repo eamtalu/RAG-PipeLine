@@ -20,6 +20,7 @@ from app.agent.runtime.trace import note_call
 from app.config.database import SessionFactory, async_session, reader_session_factory
 from app.services.analytics_agent import (
     activity_tools,
+    metric_tools,
     story_tools,
     action_tools, advisory_tools, at_risk_tools, forecast_tools, presentation_tools, usage_tools,
 )
@@ -134,13 +135,16 @@ def analytics_namespace(session_factory: SessionFactory = async_session) -> Name
                 return await activity_tools.run_activity_tool(db, space, name, args)
             if name in story_tools.STORY_TOOL_NAMES:
                 return await story_tools.run_story_tool(db, space, name, args)
+            if name in metric_tools.METRIC_TOOL_NAMES:
+                # the published metrics tool (chunk 413): the resolver checks the scope's sites
+                return await metric_tools.run_metric_tool(_scope(context, request), args)
             return await run_release_tool(name, dict(args), db, space)
 
     specs = tuple(
         ToolSpec.from_dict("analytics", s)
         for s in (*RELEASE_TOOLS, *at_risk_tools.AT_RISK_TOOLS, *advisory_tools.ADVISORY_TOOLS,
                   *forecast_tools.FORECAST_TOOLS, *usage_tools.USAGE_TOOLS, *activity_tools.ACTIVITY_TOOLS,
-                  *story_tools.STORY_TOOLS)
+                  *story_tools.STORY_TOOLS, *metric_tools.METRIC_TOOLS)
     )
     return Namespace(name="analytics", specs=specs, runner=run, tool_text=ANALYTICS_TOOL_TEXT)
 

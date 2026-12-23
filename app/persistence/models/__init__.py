@@ -107,7 +107,9 @@ from app.persistence.models.workflow_run import WorkflowRun, WorkflowStep
 from app.persistence.models.business_dictionary import (
     DictionaryMetric,
     DictionaryRoleGrant,
+    DictionaryEntity,
     DictionaryMapping,
+    DictionaryRelationship,
     DictionarySource,
     DictionaryTerm,
 )
@@ -221,5 +223,7 @@ __all__ = [
     "DictionaryTerm",
     "DictionarySource",
     "DictionaryMapping",
+    "DictionaryEntity",
+    "DictionaryRelationship",
     "TenantSecret",
 ]

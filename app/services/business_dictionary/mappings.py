@@ -22,7 +22,12 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config.database import async_session
-from app.persistence.models.business_dictionary import DictionaryMapping, DictionarySource
+from app.persistence.models.business_dictionary import (
+    DictionaryMapping,
+    DictionaryMetric,
+    DictionarySource,
+)
+from app.services import source_adapters
 from app.services.business_dictionary.metrics import (
     APPROVED,
     BLOCKED,
@@ -31,9 +36,11 @@ from app.services.business_dictionary.metrics import (
     RETIRED,
     SHARED,
     DictionaryError,
+    Metric,
     NotAPublisher,
     has_grant,
     published,
+    version,
 )
 
 SOURCE_KINDS = ("builder", "database", "api")
@@ -66,6 +73,7 @@ class MappingView:
     precedence: int
     version: int
     adapter: str
+    metric_version: int = 1
 
 
 async def add_source(source_key: str, *, kind: str, adapter: str, description: str, by: str,
@@ -73,7 +81,18 @@ async def add_source(source_key: str, *, kind: str, adapter: str, description: s
     """Record a source; its adapter is code, so a source is added with the code that reaches it."""
     if kind not in SOURCE_KINDS:
         raise DictionaryError(f"a source is one of {SOURCE_KINDS}, not {kind!r}")
+    if adapter not in source_adapters.ADAPTERS:
+        raise DictionaryError(f"adapter {adapter!r} is not in this build, so the source could "
+                              f"never answer")
+    if kind not in source_adapters.ADAPTER_KINDS.get(adapter, ()):
+        raise DictionaryError(f"adapter {adapter!r} cannot back a source of kind {kind!r}")
     async with session_factory() as db:
+        # one source per adapter, so the source a mapping names is the read that runs, never a
+        # second label on the same read (third review of step M)
+        owner = await db.scalar(select(DictionarySource.source_key).where(
+            DictionarySource.adapter == adapter, DictionarySource.source_key != source_key))
+        if owner is not None:
+            raise DictionaryError(f"adapter {adapter!r} already backs source {owner!r}")
         if await db.get(DictionarySource, source_key) is None:
             db.add(DictionarySource(source_key=source_key, kind=kind, adapter=adapter,
                                     description=description, created_by=by, created_at=now))
@@ -81,27 +100,33 @@ async def add_source(source_key: str, *, kind: str, adapter: str, description: s
 
 
 async def create_draft(draft: MappingDraft, *, by: str, now: datetime,
+                       metric_version: int | None = None,
                        session_factory: Callable = async_session) -> int:
     """Store a new draft version of the mapping and return its version number.
 
-    (tmp-live, fill_rate, wms) -> 1 ; (an unknown source or unpublished metric) -> DictionaryError
+    (tmp-live, fill_rate, wms) -> 1, bound to the published fill_rate version ;
+    (metric_version=2, approved but not yet published) -> staged for v2's cutover ;
+    (an unknown source or a metric version that is neither approved nor published) -> error
     """
-    # Step 1: Bind only a published metric to a known source, otherwise the mapping would point
-    # at a meaning nobody approved or at code that does not exist.
-    if await published(draft.metric_key, session_factory=session_factory) is None:
-        raise DictionaryError(f"metric {draft.metric_key!r} is not published")
+    # Step 1: Bind to an approved or published metric version and a known source whose adapter
+    # supplies its figure, otherwise the mapping would point at a meaning nobody approved or at
+    # code that cannot answer; the mapping records the version it was checked against.
+    metric = await _bindable(draft.metric_key, metric_version, session_factory)
     if draft.covers_from and draft.covers_to and draft.covers_from > draft.covers_to:
         raise DictionaryError("a mapping's covered period ends before it starts")
     async with session_factory() as db:
-        if await db.get(DictionarySource, draft.source_key) is None:
+        source = await db.get(DictionarySource, draft.source_key)
+        if source is None:
             raise DictionaryError(f"source {draft.source_key!r} is not recorded")
+        _require_supplies(source.adapter, metric.output)
         # Step 2: Number the version after the last one of this customer, metric and source.
         last = await db.scalar(select(func.max(DictionaryMapping.version)).where(
             *_identity(draft.customer_code, draft.metric_key, draft.source_key)))
         version = (last or 0) + 1
         db.add(DictionaryMapping(
             customer_code=draft.customer_code, metric_key=draft.metric_key,
-            source_key=draft.source_key, version=version, status=DRAFT,
+            metric_version=metric.version, source_key=draft.source_key, version=version,
+            status=DRAFT,
             sites=list(draft.sites) if draft.sites is not None else None,
             covers_from=draft.covers_from, covers_to=draft.covers_to,
             precedence=draft.precedence, identity_rule=draft.identity_rule,
@@ -131,8 +156,24 @@ async def publish(customer_code: str, metric_key: str, source_key: str, version:
         if row.status != APPROVED:
             raise DictionaryError(f"mapping v{version} is {row.status}; only an approved version "
                                   f"is published")
+        # Step 1: Lock the metric version the mapping was checked against and recheck it in this
+        # transaction: it must still be approved (staged) or published, otherwise a publish that
+        # paused while the metric moved on would serve under an old review (second review of
+        # step M). The lock queues this publish behind a metric publication of that version.
+        bound = await db.scalar(select(DictionaryMetric).where(
+            DictionaryMetric.metric_key == metric_key,
+            DictionaryMetric.version == row.metric_version).with_for_update())
+        if bound is None or bound.status not in (APPROVED, PUBLISHED):
+            state = bound.status if bound is not None else "missing"
+            raise DictionaryError(f"mapping v{version} was checked against {metric_key} "
+                                  f"v{row.metric_version}, which is {state}")
+        source = await db.get(DictionarySource, source_key)
+        _require_supplies(source.adapter, bound.output)
+        # Step 2: Retire only the mapping served for the same metric version, so staging a
+        # mapping for the next version never takes coverage from the current one.
         await db.execute(update(DictionaryMapping)
                          .where(*_identity(customer_code, metric_key, source_key),
+                                DictionaryMapping.metric_version == row.metric_version,
                                 DictionaryMapping.status == PUBLISHED)
                          .values(status=RETIRED, retired_at=now))
         row.status, row.published_by, row.published_at = PUBLISHED, by, now
@@ -170,6 +211,30 @@ async def published_views(customer_code: str, metric_key: str, *,
                         covers_from=m.covers_from, covers_to=m.covers_to,
                         precedence=m.precedence, version=m.version, adapter=adapter)
             for m, adapter in rows]
+
+
+async def _bindable(metric_key: str, metric_version: int | None,
+                    session_factory: Callable) -> Metric:
+    """The metric version a mapping may be bound to: the published one by default, or a named
+    version that is approved or published."""
+    if metric_version is None:
+        metric = await published(metric_key, session_factory=session_factory)
+        if metric is None:
+            raise DictionaryError(f"metric {metric_key!r} is not published")
+        return metric
+    try:
+        metric = await version(metric_key, metric_version, session_factory=session_factory)
+    except DictionaryError:
+        raise DictionaryError(f"metric {metric_key!r} has no version {metric_version}") from None
+    if metric.status not in (APPROVED, PUBLISHED):
+        raise DictionaryError(f"metric {metric_key} v{metric_version} is {metric.status}")
+    return metric
+
+
+def _require_supplies(adapter: str, output: str) -> None:
+    """Refuse an adapter this build lacks or that does not supply the metric's figure."""
+    if not source_adapters.supplies(adapter, output):
+        raise DictionaryError(f"adapter {adapter!r} does not supply {output!r} in this build")
 
 
 async def _require_publisher(db: AsyncSession, principal: str, customer_code: str) -> None:

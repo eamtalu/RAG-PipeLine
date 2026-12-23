@@ -22,6 +22,7 @@ retires version 1.
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Callable
@@ -90,12 +91,16 @@ class Metric:
 
 
 def normalise(words: str) -> str:
-    """Words as the dictionary matches them: lower case, hyphens as spaces, single spaces.
+    """Words as the dictionary matches them, the same rule as the Ask routing's
+    (`app/agent/intent/glossary._plain`, kept equal by a test): accents removed, case folded,
+    every run of punctuation, hyphens and underscores one space (fifth and sixth reviews).
 
-    >>> normalise("  Fill-Rate "), normalise("units   short")
-    ('fill rate', 'units short')
+    >>> normalise("  Fill-Rate "), normalise("Taux de Conformité"), normalise("kpi_042")
+    ('fill rate', 'taux de conformite', 'kpi 042')
     """
-    return re.sub(r"\s+", " ", words.replace("-", " ").replace("_", " ")).strip().lower()
+    without_accents = "".join(c for c in unicodedata.normalize("NFKD", words)
+                              if not unicodedata.combining(c))
+    return " ".join(re.sub(r"[\W_]+", " ", without_accents).split()).casefold()
 
 
 async def create_draft(draft: MetricDraft, *, by: str, now: datetime,
@@ -232,6 +237,36 @@ async def published_metrics(*, session_factory: Callable = async_session) -> lis
                                  .where(DictionaryMetric.status == PUBLISHED)
                                  .order_by(DictionaryMetric.metric_key).limit(1000))).scalars()
         return [_metric(row) for row in rows]
+
+
+async def glossary(*, customer_code: str, sites: tuple[str, ...],
+                   session_factory: Callable = async_session) -> dict[str, tuple[str, ...]]:
+    """The words of the published metrics this customer can be served at these sites: a
+    published mapping approved for the served version covers at least one of them. A published
+    word alone is not coverage (second review of step M).
+
+    (tmp-live, BRI; fill_rate mapped for every site) -> {"metrics": ("Fill rate", ...)} ;
+    (a customer with no mapping) -> {}
+    """
+    from app.persistence.models.business_dictionary import DictionaryMapping
+    from sqlalchemy import exists, or_
+
+    if not sites:
+        return {}
+    m = DictionaryMapping
+    covered = exists().where(
+        m.customer_code == customer_code, m.metric_key == DictionaryMetric.metric_key,
+        m.metric_version == DictionaryMetric.version, m.status == PUBLISHED,
+        or_(m.sites.is_(None), *[m.sites.contains([site]) for site in sites]))
+    async with session_factory() as db:
+        rows = (await db.execute(select(DictionaryMetric).where(
+            DictionaryMetric.status == PUBLISHED, covered)
+            .order_by(DictionaryMetric.metric_key).limit(1000))).scalars().all()
+    words: list[str] = []
+    for row in rows:
+        # the id too, as the resolver accepts it (third review of step M)
+        words += [row.metric_key, row.name, *(row.aliases or ())]
+    return {"metrics": tuple(dict.fromkeys(words))} if words else {}
 
 
 async def grant_publisher(principal: str, *, scope: str, granted_by: str, now: datetime,

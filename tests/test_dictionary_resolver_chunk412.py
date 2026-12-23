@@ -96,6 +96,21 @@ async def _wipe():
         await db.commit()
 
 
+@pytest.fixture(autouse=True)
+def test_adapters(monkeypatch):
+    """One adapter per source (a source must have its own adapter): test adapters that stand in
+    for the WMS builder, so precedence can be tested between several sources."""
+    from app.services import source_adapters
+
+    names = ["test:vendor"] + [f"test:far_{i}" for i in range(3, 106)]
+    monkeypatch.setattr(source_adapters, "ADAPTERS", {**source_adapters.ADAPTERS,
+                        **{n: source_adapters.ADAPTERS["report_builder:fill_rate"] for n in names}})
+    monkeypatch.setattr(source_adapters, "ADAPTER_KINDS", {**source_adapters.ADAPTER_KINDS,
+                        **{n: ("builder", "database") for n in names}})
+    monkeypatch.setattr(source_adapters, "ADAPTER_OUTPUTS", {**source_adapters.ADAPTER_OUTPUTS,
+                        **{n: ("fill_rate",) for n in names}})
+
+
 @pytest.fixture
 async def published_metric():
     await _wipe()
@@ -105,7 +120,7 @@ async def published_metric():
     await dictionary.publish(KEY, 1, by=OWNER, now=NOW)
     await mappings.add_source("wms_412", kind="builder", adapter="report_builder:fill_rate",
                               description="the WMS pick confirmations", by=OWNER, now=NOW)
-    await mappings.add_source("vendor_412", kind="api", adapter="mock_api:fill_rate",
+    await mappings.add_source("vendor_412", kind="database", adapter="test:vendor",
                               description="a read-only vendor API", by=OWNER, now=NOW)
     yield
     await _wipe()
@@ -187,3 +202,140 @@ async def test_a_published_mapping_never_changes_and_a_new_version_retires_it(pu
                                      .where(DictionaryMapping.customer_code == CC)
                                      .order_by(DictionaryMapping.version))).all()
     assert [tuple(row) for row in statuses] == [(1, "retired"), (2, "published")]
+
+
+# ---- Codex review of step M, 22 Dec 2026 ----
+
+async def test_review_a_mapping_serves_only_its_approved_metric_version(published_metric):
+    await _publish_mapping("wms_412", 1)
+    second = MetricDraft(**{**METRIC.__dict__, "counts": "a changed meaning"})
+    await dictionary.create_draft(second, by=OWNER, now=NOW)
+    await dictionary.approve(KEY, 2, by=OWNER, now=NOW)
+    await dictionary.publish(KEY, 2, by=OWNER, now=NOW)
+    with pytest.raises(resolver.Unsupported, match="no_coverage"):
+        await resolver.resolve(KEY, customer_code=CC, site="BRI", allowed_sites=("BRI",),
+                               start=DAY, end=DAY)
+    await _publish_mapping("wms_412", 1)  # re-mapped after a compatibility review
+    picked = await resolver.resolve(KEY, customer_code=CC, site="BRI", allowed_sites=("BRI",),
+                                    start=DAY, end=DAY)
+    assert (picked.metric.version, picked.mapping_version) == (2, 2)
+
+
+async def test_review_resolve_by_a_word_uses_the_version_that_owns_it(published_metric):
+    await _publish_mapping("wms_412", 1)
+    picked = await resolver.resolve("Fill-Rate 412", customer_code=CC, site="BRI",
+                                    allowed_sites=("BRI",), start=DAY, end=DAY)
+    assert (picked.metric.key, picked.metric.version) == (KEY, 1)
+
+
+async def test_review_coverage_and_precedence_are_applied_before_any_cutoff(published_metric):
+    for i in range(3, 106):
+        await mappings.add_source(f"far_412_{i}", kind="builder",
+                                  adapter=f"test:far_{i}", description="elsewhere",
+                                  by=OWNER, now=NOW)
+        await _publish_mapping(f"far_412_{i}", i, sites=("LON",))
+    await _publish_mapping("wms_412", 200, sites=("BRI",))
+    picked = await resolver.resolve(KEY, customer_code=CC, site="BRI", allowed_sites=("BRI",),
+                                    start=DAY, end=DAY)
+    assert picked.source_key == "wms_412"
+    async with async_session() as db:
+        await db.execute(delete(DictionaryMapping).where(DictionaryMapping.customer_code == CC))
+        far = DictionarySource.source_key.like("far_412_%")
+        await db.execute(delete(DictionarySource).where(far))
+        await db.commit()
+
+
+async def test_review_a_source_without_a_working_adapter_is_refused(published_metric):
+    with pytest.raises(DictionaryError, match="adapter"):
+        await mappings.add_source("ghost_412", kind="api", adapter="mock_api:nothing",
+                                  description="no code", by=OWNER, now=NOW)
+
+
+# ---- Codex's second review of step M, 22 Dec 2026 ----
+
+async def test_review2_a_mapping_for_the_next_metric_version_is_staged_without_losing_coverage(
+        published_metric):
+    await _publish_mapping("wms_412", 1)
+    second = MetricDraft(**{**METRIC.__dict__, "counts": "a changed meaning"})
+    await dictionary.create_draft(second, by=OWNER, now=NOW)
+    await dictionary.approve(KEY, 2, by=OWNER, now=NOW)
+    # stage the mapping for v2 before cutover: v1 keeps its coverage meanwhile
+    staged = await mappings.create_draft(MappingDraft(metric_key=KEY, source_key="wms_412",
+                                                      customer_code=CC, precedence=1),
+                                         by=OWNER, now=NOW, metric_version=2)
+    await mappings.approve(CC, KEY, "wms_412", staged, by=OWNER, now=NOW)
+    await mappings.publish(CC, KEY, "wms_412", staged, by=OWNER, now=NOW)
+    before = await resolver.resolve(KEY, customer_code=CC, site="BRI", allowed_sites=("BRI",),
+                                    start=DAY, end=DAY)
+    assert (before.metric.version, before.mapping_version) == (1, 1)
+    await dictionary.publish(KEY, 2, by=OWNER, now=NOW)
+    after = await resolver.resolve(KEY, customer_code=CC, site="BRI", allowed_sites=("BRI",),
+                                   start=DAY, end=DAY)
+    assert (after.metric.version, after.mapping_version) == (2, staged)
+
+
+async def test_review2_a_stale_mapping_publish_cannot_retire_the_current_one(published_metric,
+                                                                             monkeypatch):
+    """A v1 mapping publish pauses after its checks while metric v2 and its mapping publish; on
+    resuming it must not retire the v2 mapping."""
+    import asyncio
+
+    stale = await mappings.create_draft(MappingDraft(metric_key=KEY, source_key="wms_412",
+                                                     customer_code=CC, precedence=1),
+                                        by=OWNER, now=NOW)
+    await mappings.approve(CC, KEY, "wms_412", stale, by=OWNER, now=NOW)
+    second = MetricDraft(**{**METRIC.__dict__, "counts": "a changed meaning"})
+    await dictionary.create_draft(second, by=OWNER, now=NOW)
+    await dictionary.approve(KEY, 2, by=OWNER, now=NOW)
+    current = await mappings.create_draft(MappingDraft(metric_key=KEY, source_key="wms_412",
+                                                       customer_code=CC, precedence=1),
+                                          by=OWNER, now=NOW, metric_version=2)
+    await mappings.approve(CC, KEY, "wms_412", current, by=OWNER, now=NOW)
+
+    paused, resume = asyncio.Event(), asyncio.Event()
+    real = mappings._require_supplies
+
+    def slow(adapter, output):
+        real(adapter, output)
+
+    async def cut_over():
+        await paused.wait()
+        await dictionary.publish(KEY, 2, by=OWNER, now=NOW)
+        await mappings.publish(CC, KEY, "wms_412", current, by=OWNER, now=NOW)
+        resume.set()
+
+    real_publisher = mappings._require_publisher
+
+    async def pausing_publisher(db, by, customer_code):
+        await real_publisher(db, by, customer_code)
+        if not paused.is_set():
+            paused.set()
+            try:
+                await asyncio.wait_for(resume.wait(), timeout=1)
+            except asyncio.TimeoutError:
+                pass  # the cut-over waits for this publish's locks; let it finish first
+
+    monkeypatch.setattr(mappings, "_require_publisher", pausing_publisher)
+    results = await asyncio.gather(mappings.publish(CC, KEY, "wms_412", stale, by=OWNER, now=NOW),
+                                   cut_over(), return_exceptions=True)
+    monkeypatch.setattr(mappings, "_require_publisher", real_publisher)
+    picked = await resolver.resolve(KEY, customer_code=CC, site="BRI", allowed_sites=("BRI",),
+                                    start=DAY, end=DAY)
+    assert (picked.metric.version, picked.mapping_version) == (2, current), results
+
+
+async def test_review2_an_api_source_cannot_run_the_wms_builder(published_metric):
+    with pytest.raises(DictionaryError, match="kind"):
+        await mappings.add_source("fake_api_412", kind="api", adapter="report_builder:fill_rate",
+                                  description="labelled vendor, reads WMS", by=OWNER, now=NOW)
+
+
+
+# ---- Codex's third review of step M, 22 Dec 2026 ----
+
+async def test_review3_two_sources_can_never_share_one_adapter(published_metric):
+    """Two source records on one adapter would run the same read under two labels."""
+    with pytest.raises(DictionaryError, match="already backs"):
+        await mappings.add_source("wms_copy_412", kind="builder",
+                                  adapter="report_builder:fill_rate", description="same read",
+                                  by=OWNER, now=NOW)

@@ -110,6 +110,9 @@ class AgentRequest:
     #: the message answers a clarification in typed words; if it is still unclear, no second
     #: card is shown
     is_clarification_reply: bool = False
+    #: The business words the classifier is shown, by kind ({"metrics": ("Fill rate", ...)}),
+    #: filled by the channel from the published business dictionary (chunk 413); empty is none.
+    glossary: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         # An adapter bug must fail here, before any model is paid for, not as an empty question.

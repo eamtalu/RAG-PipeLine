@@ -80,8 +80,85 @@ The same inputs always give the same source, and the choice is returned with the
 
 Sources are never combined: that needs an approved identity and deduplication rule (`identity_rule`), which no mapping uses yet (owner Q3 a).
 
-### What comes next in chunk M
+## Chunk 413: one reusable metrics tool, and the classifier's glossary
 
-- One reusable metrics tool that takes a published metric id, and the classifier's glossary read from the published dictionary.
+The Analyst is offered one tool for every published metric, `get_metric` (`app/services/analytics_agent/metric_tools.py`), never one tool per KPI (owner Q1 a).
+The model names the metric by its id or one of its words, the site (the selected one by default) and a window of whole days; it never writes a formula and never chooses a source.
+Code then:
+
+1. finds the published metric by its words (one query that joins the word to the exact published version owning it);
+2. resolves the source for the person's scope and window (chunk 412);
+3. runs the source's adapter (`app/services/source_adapters/`, here the fixed-rule fill-rate builder) over the window in the customer's time zone;
+4. returns the figure with the metric's id, name, version and unit, the site and window, the source with its mapping version and the rule that chose it, whether the result is complete, and the builder's evidence.
+
+Anything that cannot be served is a reason, never a number: `bad_window` (not whole days in order, or longer than 92 days), `no_site`, `not_in_scope`, `no_published_metric`, `no_coverage`, `ambiguous_precedence`, `source_unavailable`.
+
+- Example: "what was fill rate at Brighton yesterday?" becomes `get_metric(metric="fill rate", start=yesterday, end=yesterday)`, answered as 91.2% from the WMS (mapping v1, fill rate v1), 257 of 303 pick lines in full.
+- Example: a Brighton supervisor asks for London; the tool answers `not_in_scope` before any source is read.
+
+The classifier is shown the published metric words (`AgentRequest.glossary`, filled by the Teams channel from `metrics.glossary()`), so a newly published metric is known by name; a dictionary that cannot be read gives an empty glossary, never a failed question.
+Until a Data Publisher publishes a metric and a mapping, the glossary is empty and `get_metric` answers `no_published_metric`, so nothing a person sees changes.
+
+## Review of step M (Codex, 22 Dec 2026)
+
+- The tool reads only the scope's (company, warehouse) pairs (`DataScope.site_places`), so another company's history under the same warehouse code never counts, and a closed scope reads nothing.
+- Every refusal is an error result (`{"error": ...}`), so it never counts as a read or as evidence for a figure the model writes.
+- The site comes from the trusted context only (the selected site, or the person's one site); with All sites the tool says `all_sites_not_supported`, and a different site from the model is `site_mismatch`.
+- The resolver reads the words, the exact published version and its mappings in one read-only snapshot, with coverage and precedence in SQL before any limit; a mapping serves only the metric version it was approved for.
+- A source needs an adapter this build has, and a mapping is published only to an adapter that supplies the metric's figure.
+- "I can't do that yet" is given only when the question names no published metric word: a classifier vote alone no longer refuses a metric the dictionary serves.
+- Entities and typed relationships, and two more drafts bound to the fill-rate builder: `short_lines` ("short releases") and `units_short`.
+  The delivery-performance and handheld-offline metrics wait for the owner's parked KPI decisions.
+
+## Second review of step M (Codex, 22 Dec 2026)
+
+- The fill-rate builder runs through the person's scoped reader (its categories, company, sites and the database's own row rules), inside its read-only snapshot; a scope without operations reads no pick row.
+- All sites is refused consistently, even when only one site is active.
+- The glossary holds only the metrics this customer has a published mapping for, approved for the served version, covering the person's selected site, so "I can't do that yet" is skipped only when the dictionary can serve the site; a date no mapping covers is left to the tool, which answers with an error and no number.
+- A named site the person does not hold gets a fixed refusal before any read ("London is not one of your sites, so I can't answer about it here."); plan C4: no figures.
+- Mappings are staged per metric version: one published per customer, metric, source and metric version; publishing locks the bound metric version and rechecks it, and retires only the same version's mapping.
+- An adapter declares the kinds of source it may back, so a source labelled `api` cannot read the WMS.
+- Metric relationships are bound to the reviewed version and served only while both ends are published.
+- The at-risk delivery figures and the two other chunk I builders moved out of chunk M in the plan: they wait for the owner's parked KPI decisions.
+
+## Third review of step M (Codex, 22 Dec 2026)
+
+- Two scope entries for one warehouse ("any company / BRI" and "701 / BRI") are read once: a warehouse read for every company replaces its company-specific entries, and duplicates are dropped (`fill_rate.distinct_places`).
+- A scope without operations data is refused before any read (`category_closed`), so an empty read can never become a grounded zero.
+- The glossary holds each covered metric's id as well as its words, as the resolver accepts them.
+- A relationship binds the exact published metric version in one transaction, locking the metric version and the entity, and is read with the published version joined in one query.
+- One source per adapter (a unique adapter column), so the source a mapping names is the read that runs, never a second label on the same read.
+
+## Fourth review of step M (Codex, 22 Dec 2026)
+
+- A question naming a published metric covered at the person's site is offered the metrics tool alone among the data tools (`run_plan.METRICS_TOOL`), so a governed figure always comes from the dictionary and a date no mapping covers gets an error, never a number from an ad hoc tool; ad hoc questions keep every read tool. The "answered without any tool call" redraft applies to it too.
+- Words are matched with accents removed and case folded on both the question and the glossary entry ("taux de conformité").
+- The ER diagram marks the unique adapter column.
+
+## Fifth review of step M (Codex, 22 Dec 2026)
+
+- In a metric run, a figure is shown only when a `get_metric` call succeeded; otherwise the person is shown the tool's refusal in plain words ("That figure is not available: no published source covers that site and period."), because percentages skip the ordinary grounding check (`app/agent/runtime/governed.py`).
+- Both resume paths of a clarification card (the new-question button and a subject button) plan the metrics tool alone for a question naming a covered metric.
+- The tool's evidence holds the supporting counts only; another metric's figure (units short, short lines) needs its own resolution.
+- One word-matching rule everywhere: `metrics.normalise` and the routing's `_plain` remove accents and fold case the same way, and a test keeps them equal.
+
+## Sixth review of step M (Codex, 22 Dec 2026)
+
+- The answer to a metric question is written by code from the metrics tool's results, one line per call with its metric, site, window, source and versions; the model's draft is not shown. A result for 20 December can no longer be reported as 21 December, a draft's "99.9%" never replaces the tool's 91.2%, and a refusal is shown as the refusal however the draft is worded.
+- One word rule on every side: accents removed (composed or decomposed), case folded, every run of punctuation, hyphens and underscores one space, so "fill rate (units)" and a decomposed "réserve" match.
+
+## Seventh review of step M (Codex, 22 Dec 2026)
+
+- A metric run has one answer path (`GroundedAgent._governed_result`): the structured results, or the fixed reply "That figure is not available: the metric was not read." when no call was made. The model's prose, cards, tables and charts are never shown, and the ordinary figure check no longer asks the model for a second draft that would not be shown.
+- Exact counts are written in full: 1,234,567 lines, never 1.23457e+06.
+
+## Eighth review of step M (Codex, 22 Dec 2026)
+
+- A refused call is shown by its fixed reason only, never with the model's own arguments, which could carry a figure; when some calls are served and some refused, the answer gives the served figures and then "One request was not available: <reason>." The shared output redaction applies to this path too.
+- A metric run whose draft made no `get_metric` call gets the one nudge to read it, even when the draft drew a card.
+
+The migrations of step M were changed in place while no server had run them; an upgrade from the last deployed revision (`e5a7c9b1d3f6`) to the head runs both cleanly.
+
+Known limit: the web chat endpoints do not fill the glossary yet; only the Teams channel does.
 
 Nothing in chunk 411 changes what anyone sees: no tool, page or answer reads the dictionary yet.

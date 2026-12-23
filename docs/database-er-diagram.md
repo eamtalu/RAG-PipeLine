@@ -2439,7 +2439,12 @@ A version moves draft, approved, published; a published version never changes, a
 Definitions are shared by every customer, so the table has no `customer_code`; customer-specific source mappings come in a later part of chunk M.
 `dictionary_terms` holds the words of the published versions, keyed by the normalised word, so two published metrics can never answer to one word even when two publications race; publishing writes them in the same transaction, and retiring or blocking the version removes them.
 `dictionary_sources` (chunk 412) records where facts can come from (a fixed-rule builder, an approved database view, a read-only API) and the adapter code that reaches it; credentials stay in the adapter, never here.
+The adapter column is unique: one source per adapter, so the source a mapping names is the read that runs, never a second label on the same read; a new source needs its own adapter.
 `dictionary_mappings` binds a published metric to a source for one customer (`customer_code`, the soft tenant key), for some or all of its sites over a covered period, with an explicit precedence; versioned like a metric, one published version per customer, metric and source; the resolver picks the covering published mapping with the lowest precedence and refuses a tie.
+A mapping records the metric version it was approved for (`metric_version`); publishing a changed definition serves no old mapping until it is mapped again, and the resolver reads the words, the version and its mappings in one snapshot.
+One mapping is published per customer, metric, source and metric version, so a mapping for the next metric version can be staged while the current one serves; publishing locks the bound metric version and rechecks it in the same transaction.
+A metric relationship records the version it was checked against (`subject_version`) and is served only while that version is published and its entity is published.
+`dictionary_entities` and `dictionary_relationships` hold the things the business talks about and their typed relationships ("fill rate counts pick lines", "fill rate is measured per site", "a pick line belongs to an item"); both ends of a relationship must exist and a metric end must be published.
 `dictionary_role_grants` holds who may approve, publish and block: the Data Publisher role as a grant with a scope (`*` for shared definitions, or one customer code), never a hard-coded person; a revoked grant keeps its row with `revoked_at`.
 
 ```mermaid
@@ -2481,7 +2486,7 @@ erDiagram
     dictionary_sources {
         string source_key PK
         string kind "builder, database or api"
-        string adapter "the code that reaches it, e.g. report_builder:fill_rate"
+        string adapter UK "the code that reaches it, e.g. report_builder:fill_rate; one source per adapter"
         text description
         string created_by
         datetime created_at
@@ -2491,10 +2496,11 @@ erDiagram
         uuid id PK
         string customer_code "soft tenant key; indexed with metric_key and status"
         string metric_key "soft link to dictionary_metrics.metric_key"
+        int metric_version "the metric version it was approved for; a new version needs a new mapping"
         string source_key FK "dictionary_sources.source_key"
         int version "unique with customer, metric and source"
-        string status "draft, approved, published, retired or blocked; one published per binding"
-        jsonb sites "nullable; NULL covers every site"
+        string status "draft, approved, published, retired or blocked; one published per binding and metric version"
+        jsonb sites "nullable; SQL NULL covers every site"
         date covers_from "nullable"
         date covers_to "nullable"
         int precedence "lower wins; a tie is refused"
@@ -2513,6 +2519,32 @@ erDiagram
 
     dictionary_sources ||--o{ dictionary_mappings : "serves"
     dictionary_metrics ||..o{ dictionary_mappings : "mapped for a customer"
+
+    dictionary_entities {
+        string entity_key PK
+        string kind "site, pick_line, item, route, handheld, delivery or location"
+        string name
+        jsonb aliases
+        string status "published or blocked"
+        string created_by
+        datetime created_at
+    }
+
+    dictionary_relationships {
+        uuid id PK
+        string subject_kind "metric or entity; indexed with subject_key"
+        string subject_key
+        int subject_version "nullable; the metric version it was checked against"
+        string relation "counts, measured_per or belongs_to"
+        string object_kind "entity"
+        string object_key
+        string status "published or blocked"
+        string created_by
+        datetime created_at
+    }
+
+    dictionary_metrics ||..o{ dictionary_relationships : "counts, measured per"
+    dictionary_entities ||..o{ dictionary_relationships : "belongs to"
 
     dictionary_role_grants {
         uuid id PK

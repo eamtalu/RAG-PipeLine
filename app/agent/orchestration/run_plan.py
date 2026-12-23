@@ -23,12 +23,17 @@ from app.agent.orchestration.tiers import tier_for_work, tier_rank
 #: what is done with the message
 ANSWER, DECLINE, SHORT_REPLY, ASK, CANNOT_YET = "answer", "decline", "short_reply", "ask", "cannot_yet"
 __all__ = ["ACTIONS", "ANALYST", "ANSWER", "ASK", "CANNOT_YET", "DECLINE", "DRAWING_GROUP",
-           "READ_GROUPS", "RunSpec", "SHORT_REPLY", "WRITE_GROUP", "plan_run", "tool_plan_of"]
+           "METRICS_TOOL", "READ_GROUPS", "RunSpec", "SHORT_REPLY", "WRITE_GROUP", "plan_run",
+           "tool_plan_of"]
 
 #: capability -> the tool group (registry namespace) that serves it
 READ_GROUPS = {"analytics": "analytics", "logs": "logs"}
 WRITE_GROUP = "actions"  # reminders, schedules, watches: the capability "tasks"
 DRAWING_GROUP = "presentation"
+#: the one reusable metrics tool (app/services/analytics_agent/metric_tools.py): a question naming
+#: a published metric covered at the person's site is offered it alone among the data tools, so
+#: a governed figure always comes from the dictionary (fourth review of Gate 2 step M)
+METRICS_TOOL = "get_metric"
 SHORT_REPLY_TIER = "small"
 
 
@@ -51,7 +56,7 @@ class RunSpec:
 
 def plan_run(
     intent: IntentResult, *, is_presentation_on: bool, command_tool: str | None = None,
-    agents: AgentRegistry = ASK_AGENTS,
+    agents: AgentRegistry = ASK_AGENTS, names_published_metric: bool = False,
 ) -> RunSpec:
     """The plan for a classified message.
 
@@ -71,8 +76,11 @@ def plan_run(
     assert intent.scope == IN_SCOPE, intent.scope
     # Step 2: Say "cannot do that yet" before asking anything, otherwise a person would be
     # asked which subject they mean for a request that no tool can serve either way.
-    # A command the person is allowed to use names its own tool, so it is never refused here.
-    if intent.is_unsupported_candidate and intent.work_override is None:
+    # A command the person is allowed to use names its own tool, so it is never refused here,
+    # and neither is a question naming a published business metric: the dictionary serves it,
+    # whatever the classifier voted (plan C10, review of step M).
+    if (intent.is_unsupported_candidate and intent.work_override is None
+            and not names_published_metric):
         return RunSpec(outcome=CANNOT_YET)
     if intent.needs_clarification:
         return RunSpec(outcome=ASK, clarify_options=intent.clarify_options)
@@ -80,6 +88,15 @@ def plan_run(
     # was checked when built: only action work reaches an agent that writes, and unknown work
     # goes to one that only reads (chunk 407).
     agent = agents.for_work(intent.work)
+    # Step 4: A question naming a covered published metric reads it through the metrics tool
+    # alone, never through an ad hoc tool that could give a figure the dictionary would refuse
+    # (a date no mapping covers). An allowed command and an agent that writes keep their tools.
+    if names_published_metric and command_tool is None and not agent.can_write:
+        groups = {"analytics"} | ({DRAWING_GROUP} if is_presentation_on else set())
+        return RunSpec(outcome=ANSWER, agent=agent.name, tier=_tier(intent.work, agent),
+                       tool_groups=frozenset(groups),
+                       focus=None if intent.focus == STANDALONE else intent.focus,
+                       command_tool=METRICS_TOOL)
     return RunSpec(
         outcome=ANSWER,
         agent=agent.name,
