@@ -152,7 +152,10 @@ def test_a_governed_answer_shows_shortages_per_unit():
 # ---- Codex's first review of chunk 419 ----
 
 from tests.test_metric_tool_chunk413 import BRIGHTON, DAY as DAY413, KEY as KEY413  # noqa: E402
-from tests.test_metric_tool_chunk413 import served  # noqa: E402,F401  (fixture)
+from tests import test_metric_tool_chunk413 as metric413  # noqa: E402
+
+#: the published fill rate of chunk 413's tests, mapped to the WMS builder for Brighton
+served = metric413.served
 
 
 async def _set_builder(key: str, builder: str) -> None:
