@@ -338,3 +338,10 @@ The Lines tile and the outcome split count every line of the window; a line with
 An incomplete delivery names the customer its short lines were picked for, and its last activity is its latest `finished_at` where the settlement keeps one.
 The tiles say when the feed and the charts, which still come from the listed rows, show only the window's newest lines.
 Every fill-rate page and watch card words a share with `fill_rate.percent_text`: "100.0%" only when exact, ">99.9%" just under it.
+
+### Chunk 421: the web Pick releases page reads the checked figures (owner, 23 Dec 2026)
+
+`GET /api/v1/analytics/pick-releases/figures?start&end` (with the optional chips `site`, `transaction`, `picker`, `item` and `customer_name`) returns the same figures the Teams Releases page shows: the window's totals (fill rate, units short per unit kind, lines and how they ended, unassessed included), the delivery and customer rows, and the units short per item and unit kind.
+It reads every line of the window in one snapshot with the person's company scope, checks the fill-rate rule first, and takes each line's unit and customer as at its own time (`app/api/v1/pick_releases.py`, `app/services/teams/releases_figures.py`).
+A refused rule returns `withheld: true` and no figure, so the web page never shows a figure Teams refuses.
+The web page keeps its own feed, charts and filter chips; a customer chip filters by the customer each line was picked for, and leaves the item shortages empty because that read has no customer.

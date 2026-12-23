@@ -46,7 +46,7 @@ class WindowTables:
 
 
 async def window_tables(snapshot, customer_code: str, *, start: datetime, end: datetime,
-                        where: list[str]) -> WindowTables | None:
+                        where: list[str], customer: str | None = None) -> WindowTables | None:
     """The delivery and customer rows and the totals of [start, end) over every line, read in
     the page's snapshot (`fill_rate.snapshot_like`), or None when the settlement's rules are not
     the approved ones (the page then withholds its figures).
@@ -68,6 +68,10 @@ async def window_tables(snapshot, customer_code: str, *, start: datetime, end: d
                         latest)
     overs = await _read(snapshot, customer_code, start, end, [*where, "is_short==0", "shortfall>0"],
                         latest)
+    if customer is not None:
+        # a customer filter keeps the lines picked for that customer, as at each line's own time
+        every, zeros, overs = ([g for g in groups if g["also"].get("customer") == customer]
+                               for groups in (every, zeros, overs))
     # Step 3: Add the groups up per delivery, per customer and for the whole window, by the
     # builder's one formula.
     deliveries = _rows_by(every, zeros, overs, key=lambda g: g["dimensions"][0], start=start,
@@ -81,8 +85,8 @@ async def window_tables(snapshot, customer_code: str, *, start: datetime, end: d
     for customer, figures in customers.items():
         figures["customer"] = customer
     totals = _rows_by(every, zeros, overs, key=lambda g: "all", start=start, end=end).get(
-        "all", {"lines": 0, "zeroPicks": 0, "partials": 0, "over": 0, "unassessed": 0,
-                "exact": 0})
+        "all", {"lines": 0, "shortLines": 0, "zeroPicks": 0, "partials": 0, "over": 0,
+                "unassessed": 0, "exact": 0, "unitsShort": {}, "fillRate": None})
     return WindowTables(deliveries=list(deliveries.values()), customers=list(customers.values()),
                         totals=totals)
 
