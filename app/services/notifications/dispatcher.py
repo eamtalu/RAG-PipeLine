@@ -21,7 +21,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.settings import settings
@@ -153,6 +153,53 @@ def _event_row(event: NotificationEvent) -> NotificationEventRow:
         payload=event.payload or {},
         target_channel_ids=event.target_channel_ids,
     )
+
+
+#: why a delivery was withheld by a later attempt of the same firing; such a delivery comes back
+#: when an attempt queues that very post again
+SUPERSEDED = "not sent: superseded by a newer attempt of the same firing"
+
+
+async def supersede(prefix: str, keep_keys: set[str]) -> int:
+    """Make the unsent posts of one firing exactly those of `keep_keys`: withhold every other
+    event's unsent deliveries whose key starts with `prefix`, and bring back the deliveries of a
+    kept event that an earlier attempt withheld this way; how many were withheld. A routine's
+    retry calls it for its firing (chunk 418), so each channel gets at most one post of it.
+
+    ("task:t1:2026-12-28T07:00:00+00:00:", {retry's keys}) -> the dead attempt's #a post
+    withheld ; (the retry queues a post an earlier retry withheld) -> that post back to queued
+    """
+    async with async_session() as db:
+        # Step 1: Withhold what a dead attempt queued that this attempt does not queue again.
+        stale = select(NotificationEventRow.id).where(
+            NotificationEventRow.dedup_key.startswith(prefix, autoescape=True),
+            NotificationEventRow.dedup_key.not_in(sorted(keep_keys)))
+        result = await db.execute(
+            update(NotificationDelivery)
+            .where(NotificationDelivery.event_id.in_(stale),
+                   NotificationDelivery.status.in_((DeliveryStatus.pending.value,
+                                                    DeliveryStatus.failed.value,
+                                                    DeliveryStatus.awaiting_source.value)))
+            .values(status=DeliveryStatus.suppressed.value, next_attempt_at=None,
+                    last_error=SUPERSEDED))
+        # Step 2: Bring back a kept post that an earlier attempt withheld, in the status a new
+        # post of it would start in, so the dedup key that finds it never leaves it unsent.
+        kept = (await db.execute(select(NotificationEventRow).where(
+            NotificationEventRow.dedup_key.in_(sorted(keep_keys))))).scalars().all()
+        for row in kept:
+            event = _event_from_row(row)
+            status = await _delivery_status_for(db, event)
+            if (status == DeliveryStatus.pending.value
+                    and signal_release.waits_for_source(event.event_type, event.payload)):
+                status = DeliveryStatus.awaiting_source.value
+            await db.execute(
+                update(NotificationDelivery)
+                .where(NotificationDelivery.event_id == row.id,
+                       NotificationDelivery.status == DeliveryStatus.suppressed.value,
+                       NotificationDelivery.last_error == SUPERSEDED)
+                .values(status=status, next_attempt_at=None, last_error=None))
+        await db.commit()
+    return int(result.rowcount or 0)
 
 
 async def enqueue(event: NotificationEvent) -> list[uuid.UUID]:

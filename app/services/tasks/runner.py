@@ -8,6 +8,7 @@ noted, not fired. Conditions ("when fill rate drops below") are watches since st
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import inspect
 import logging
@@ -26,6 +27,7 @@ from app.persistence.models.notification import CustomerNotificationChannel
 from app.persistence.models.task import TeamsTask, TeamsTaskRun
 from app.persistence.repositories.customer_repository import get_customer_timezone
 from app.services import access, scoped_data
+from app.services.notifications import dispatcher
 from app.services.notifications.events import NotificationEvent
 from app.services.tasks import delivery, store
 from app.services.tasks import mirror as tasks_mirror
@@ -216,9 +218,10 @@ def notification_for(task: TeamsTask, text: str, blocks: list[dict], *, route: R
         # result queues its own post instead of finding the dead attempt's
         dedup_key=(f"task:{task.id}:{task.next_fire_at.isoformat() if task.next_fire_at else ''}"
                    + (f":{digest[:16]}" if digest else "")
-                   # and where it goes: an attempt whose destination changed queues for the new
-                   # one, while the guard withholds the dead attempt's old one
-                   + (f":{_destinations_key(route)}" if digest and route is not None else "")),
+                   # and where it goes, one channel and its group per post: the same post of the
+                   # same result is queued once per channel, whatever list it was part of
+                   + (f":{_destinations_key(route)}:{group_id or '-'}"
+                      if digest and route is not None else "")),
         target_channel_ids=list(route.channel_ids) if route is not None else None,
         # chunk 275: the run it reports, so the card waits until that run is mirrored
         # chunk 418: the group it was queued for, so the send guard checks that one, never the
@@ -297,12 +300,16 @@ async def fire(db: AsyncSession, task: TeamsTask, *, now: datetime, tz: ZoneInfo
                     elif post_refusal:
                         await delivery.not_posted(db, run, task, post_refusal, now=now)
                     elif route.channel_ids:
-                        await enqueue(notification_for(task, text, shared_blocks(blocks), route=route,
-                                                       run_id=str(run.id), group_id=task.target_group_id,
-                                                       digest=delivery.result_digest(run),
-                                                       label=scope_label.text(
-                                                           run.company, run.site_ids,
-                                                           names=await scope_label.site_names(db, task.customer_code))))
+                        label = scope_label.text(run.company, run.site_ids,
+                                                 names=await scope_label.site_names(db, task.customer_code))
+                        # chunk 418: one post per channel, so a retry adds only the channels it
+                        # lacks and withholds what a dead attempt queued elsewhere
+                        await _queue_posts(enqueue, task, [
+                            notification_for(task, text, shared_blocks(blocks),
+                                             route=dataclasses.replace(route, channel_ids=(channel,)),
+                                             run_id=str(run.id), group_id=task.target_group_id,
+                                             digest=delivery.result_digest(run), label=label)
+                            for channel in route.channel_ids])
     except FiringPostponed as exc:
         # nothing of this attempt is kept: the firing stays due and a later tick runs it
         logger.info("task %s firing postponed: %s", task.id, exc)
@@ -361,8 +368,22 @@ async def _post_to_channel(db: AsyncSession, task: TeamsTask, run: TeamsTaskRun,
                          tab="routines", now=now)
         return
     label = scope_label.text(run.company, run.site_ids, names=await scope_label.site_names(db, task.customer_code))
-    await enqueue(notification_for(task, text, blocks, route=Route(channel_ids=(str(task.target_channel_id),)),
-                                   run_id=str(run.id), label=label, digest=delivery.result_digest(run)))
+    await _queue_posts(enqueue, task, [notification_for(
+        task, text, blocks, route=Route(channel_ids=(str(task.target_channel_id),)),
+        run_id=str(run.id), label=label, digest=delivery.result_digest(run))])
+
+
+async def _queue_posts(enqueue, task: TeamsTask, events: list[NotificationEvent]) -> None:
+    """Queue this attempt's posts of a firing, after withholding any other post a dead attempt
+    of the same firing queued, so each channel gets at most this attempt's one post (chunk 418).
+
+    (retry for #a and #b, a dead attempt queued #a under another group) -> the old #a post
+    withheld, then #a and #b queued ; (first attempt) -> nothing withheld
+    """
+    planned = task.next_fire_at.isoformat() if task.next_fire_at else ""
+    await dispatcher.supersede(f"task:{task.id}:{planned}:", {e.dedup_key for e in events})
+    for event in events:
+        await enqueue(event)
 
 
 async def _ring(db: AsyncSession, task: TeamsTask, run: TeamsTaskRun, *, has_just_paused: bool,

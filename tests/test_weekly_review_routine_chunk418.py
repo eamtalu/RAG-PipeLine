@@ -880,3 +880,70 @@ async def test_the_same_brief_for_a_changed_group_is_queued_for_the_new_channel(
         verdict_b = await delivery.guard_card(db, by_target[(str(b.id),)], channel_row=b)
     assert run.outcome == "sent" and len(events) == 2
     assert verdict_a == "the channel is no longer in its group" and verdict_b is None
+
+
+async def test_each_channel_gets_one_post_when_a_retry_widens_or_moves_the_group(
+        tenant, served, monkeypatch):
+    """With the real outbox: attempt 1 queues the brief for group G1 = (#a) and dies; the retry
+    goes out for G1 = (#a, #b): #a keeps its one post, #b gets one. Then a retry for another
+    group G2 with the same channels withholds G1's posts: still one post per channel."""
+    from sqlalchemy import select as select_
+
+    from app.persistence.models.notification import (
+        CustomerNotificationChannel, DeliveryStatus, NotificationDelivery)
+    from app.persistence.models.notification_group import NotificationGroup
+    from app.services.groups import store as groups_store
+    from app.services.groups.store import Route
+    from app.services.notifications import dispatcher
+    from app.services.tasks import delivery
+
+    async with async_session() as db:
+        a, b = (CustomerNotificationChannel(customer_code=CC, channel_type="teams", name=name,
+                                            config={}, company="701", all_sites=True)
+                for name in ("a", "b"))
+        g1, g2 = (NotificationGroup(customer_code=CC, name=name, topics=["schedule"])
+                  for name in ("G1", "G2"))
+        db.add_all([a, b, g1, g2])
+        await db.flush()
+        task = await db.get(TeamsTask, (await _routine(task_tool=None)).id)
+        task.target, task.target_group_id = "channel", g1.id
+        await db.commit()
+    members = {"now": (str(a.id),)}
+
+    async def route_now(db, customer_code, group_id):
+        return Route(channel_ids=members["now"])
+
+    async def group_covers(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(groups_store, "group_route", route_now)
+    monkeypatch.setattr(delivery, "check_destination", group_covers)
+    routine = WeeklyReviewRoutine(async_session, clock=lambda: PLANNED)
+
+    async def attempt(group_id, *, dies: bool):
+        """One attempt of the firing; a dying one has queued its posts and stops before the
+        scheduler's transaction commits, as a crash right after the outbox would."""
+        async with async_session() as db:
+            again = await db.get(TeamsTask, task.id)
+            again.target_group_id = group_id
+            await db.flush()
+            await tasks_runner.fire(db, again, now=PLANNED, tz=LONDON, run_query=None,
+                                    enqueue=dispatcher.enqueue, catch_up=timedelta(hours=6),
+                                    run_workflow=routine)
+            if dies:
+                await db.rollback()
+                return
+            await db.commit()
+
+    async def unsent_per_channel() -> dict:
+        async with async_session() as db:
+            rows = (await db.execute(select_(NotificationDelivery.channel_id).where(
+                NotificationDelivery.status != DeliveryStatus.suppressed.value,
+                NotificationDelivery.channel_id.in_([a.id, b.id])))).scalars().all()
+        return {name: sum(1 for r in rows if r == c.id) for name, c in (("a", a), ("b", b))}
+
+    await attempt(g1.id, dies=True)                   # G1 = (#a), dies after queueing
+    members["now"] = (str(a.id), str(b.id))
+    await attempt(g2.id, dies=True)                   # G2 = (#a, #b), dies after queueing
+    await attempt(g1.id, dies=False)                  # G1 = (#a, #b), goes through
+    assert await unsent_per_channel() == {"a": 1, "b": 1}

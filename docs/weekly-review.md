@@ -154,6 +154,7 @@ At every send attempt the channel dispatcher checks the delivery's own destinati
 For a workflow routine, the owner's Ask at the run's sites and the run's company are checked again at every delivery and whenever the result is shown.
 A group's channel is checked for its own company and sites at every send as well, whatever its group says.
 A post whose run is no longer kept is never sent: nothing is left to check it against.
+A routine queues one post per channel, and each attempt of a firing first withholds whatever a dead attempt of the same firing queued that it does not queue again, and brings back a post of its own that an earlier attempt withheld; each channel gets at most one post of a firing, whether a retry widened the group, moved to another group or changed the result.
 Every queued post carries the fingerprint of the exact result it was made for, and its key includes it and the channels it goes to, so a retry whose group now holds another channel queues for that channel: a post queued by an attempt that died is refused at sending once its run was made again with another result, and the new result queues its own post.
 A weekly review is saved and run only under one concrete company, the space's enabled company when it was saved; the routine's preview on the Routines page says "Ready in Results." and never shows the brief's figures.
 An owner who lost the run's scope loses the result; a destination that no longer takes it loses only that post, and the owner is told why while their own copy stays in Results (plan test 20).
