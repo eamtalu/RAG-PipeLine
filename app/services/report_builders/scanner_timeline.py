@@ -61,7 +61,7 @@ def _minutes_covered(spans: list[tuple[datetime, datetime]]) -> int:
     return round(total / 60)
 
 
-def _cuts(lines: list[Event]) -> list[dict]:
+def _cuts(lines: list[Event], location: str | None = None) -> list[dict]:
     """The runs of unanswered calls of one app run, in time order; `lines` are all its lines in
     time order. A run ends at an answered call, and also where the person changes: a sign-out
     (a line with no person) or another person's line, because the time between is not one
@@ -78,8 +78,9 @@ def _cuts(lines: list[Event]) -> list[dict]:
         if run:
             found.append({**_span(run[0].at, run[-1].at), "failed": len(run),
                           "is_recovered": is_recovered,
-                          # where the scanner was when it lost the WMS, for its site
-                          "warehouse": next((x.warehouse for x in run if x.warehouse), None)})
+                          # where the scanner was when it lost the WMS: its own calls' warehouse,
+                          # else the warehouse its app run signed in at (review of chunk 423)
+                          "warehouse": next((x.warehouse for x in run if x.warehouse), location)})
             run.clear()
 
     for line in lines:
@@ -93,21 +94,66 @@ def _cuts(lines: list[Event]) -> list[dict]:
     return found
 
 
-def _most_at_once(cuts_by_device: dict[str, list[dict]]) -> int:
-    """The most scanners cut off at the same moment; a cut that ends when another starts overlaps it.
+def sweep(gaps: list[tuple[str, datetime, datetime]],
+          at_least: int) -> tuple[list[tuple[datetime, datetime, tuple[str, ...]]], int]:
+    """One location's stretches when `at_least` distinct scanners were cut off together, and the
+    most distinct scanners cut off at one moment. A start sorts before an end at one moment, so
+    touching gaps overlap; one scanner's two touching gaps count it once (review of chunk 423).
+    Shared by the Scanners page and the handheld offline builder, so both agree.
 
-    ({"A": [10:00-10:20], "B": [10:20-10:30]}) -> 2 ; ({"A": [10:00-10:05], "B": [10:10]}) -> 1
+    (A 09:00-10:00, B 09:50-10:10, C 09:55-10:05; 3) -> ([(09:55, 10:00, (A, B, C))], 3) ;
+    (H07 twice touching at 10:00, H02; 3) -> ([], 2)
     """
-    marks: list[tuple[str, int]] = []
-    for cuts in cuts_by_device.values():
-        for cut in cuts:
-            marks.append((cut["from"], 0))  # a start sorts before an end at the same moment
-            marks.append((cut["to"], 1))
-    most = now = 0
-    for _at, kind in sorted(marks):
-        now += 1 if kind == 0 else -1
-        most = max(most, now)
-    return most
+    marks = sorted([(a, 0, device) for device, a, _b in gaps]
+                   + [(b, 1, device) for device, _a, b in gaps])
+    active: dict[str, int] = {}
+    found: list[tuple[datetime, datetime, tuple[str, ...]]] = []
+    opened: datetime | None = None
+    seen: set[str] = set()
+    most = 0
+    for at, kind, device in marks:
+        if kind == 0:
+            active[device] = active.get(device, 0) + 1
+        most = max(most, len(active))
+        if len(active) >= at_least:
+            opened = opened or at
+            seen.update(active)
+        if kind == 1:
+            active[device] -= 1
+            if not active[device]:
+                del active[device]
+        if opened is not None and len(active) < at_least:
+            found.append((opened, at, tuple(sorted(seen))))
+            opened, seen = None, set()
+    return found, most
+
+
+def gaps_by_location(scanners: list[dict],
+                     site_of: Mapping[str, str] | None) -> dict[str, list[tuple[str, datetime, datetime]]]:
+    """Every cut with its scanner, grouped where it happened: the configured site of the cut's
+    warehouse, or the code itself when no one site lists it. A cut whose location is unknown
+    is in no group, because an unknown place proves no two scanners were together.
+
+    ([H07 cut at BRX, H02 cut at BRI], {"BRI": "BRI", "BRX": "BRI"}) -> {"BRI": [H07, H02]}
+    """
+    groups: dict[str, list[tuple[str, datetime, datetime]]] = {}
+    for scanner in scanners:
+        for cut in scanner["cuts"]:
+            key = site_key(cut.get("warehouse"), site_of)
+            if key is not None:
+                groups.setdefault(key, []).append(
+                    (scanner["device"], datetime.fromisoformat(cut["from"]),
+                     datetime.fromisoformat(cut["to"])))
+    return groups
+
+
+def is_site(key: str, site_of: Mapping[str, str] | None) -> bool:
+    """Whether a location key is a configured site; with no configuration every warehouse is.
+
+    >>> is_site("BRI", {"BRX": "BRI"}), is_site("WH1", {"BRX": "BRI"}), is_site("AAA", None)
+    (True, False, True)
+    """
+    return site_of is None or key in set(site_of.values())
 
 
 def site_key(warehouse: str | None, site_of: Mapping[str, str] | None) -> str | None:
@@ -161,7 +207,8 @@ def build(events: list[Event], *, start: datetime, end: datetime, site_wide_at: 
         # nothing about whether the WMS answered; one app run at a time, so the hours a scanner
         # was switched off or logged out between runs are never a cut-off (owner, 23 Dec 2026)
         calls = [line for line in lines if line.is_call]
-        cuts = sorted((cut for run in sessions.values() for cut in _cuts(run)),
+        cuts = sorted((cut for run in sessions.values()
+                       for cut in _cuts(run, next((x.warehouse for x in run if x.warehouse), None))),
                       key=lambda cut: cut["from"])
         cuts_by_device[device] = cuts
         site = next((line.warehouse for line in reversed(lines) if line.warehouse), None)
@@ -180,12 +227,12 @@ def build(events: list[Event], *, start: datetime, end: datetime, site_wide_at: 
                                  -s["failed"], _reverse(s["last_at"])))
     # three scanners are an outage only at one site: the cuts are grouped by the configured site
     # of the warehouse each was at (review of chunk 423), the same grouping as the builder's
-    by_site: dict[str | None, dict[str, list[dict]]] = {}
-    for device, cuts in cuts_by_device.items():
-        for cut in cuts:
-            by_site.setdefault(site_key(cut.get("warehouse"), site_of), {}).setdefault(
-                device, []).append(cut)
-    most = max((_most_at_once(group) for group in by_site.values()), default=0)
+    most = max((sweep(gaps, site_wide_at)[1]
+                for key, gaps in gaps_by_location(scanners, site_of).items()
+                if is_site(key, site_of)), default=0)
+    # a scanner cut off where no one site is known is still a scanner cut off
+    if most == 0 and any(s["cuts"] for s in scanners):
+        most = 1
     return {
         "window": {"start": start.isoformat(), "end": end.isoformat(),
                    "hours": round((end - start).total_seconds() / 3600)},

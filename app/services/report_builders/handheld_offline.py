@@ -86,6 +86,8 @@ class SiteWideOutage:
     start: datetime
     end: datetime
     devices: tuple[str, ...]
+    #: the site, or the warehouse code no one site lists, it happened at
+    place: str | None = None
 
     @property
     def minutes(self) -> int:
@@ -93,7 +95,7 @@ class SiteWideOutage:
 
     def to_record(self) -> dict:
         return {"from": self.start.isoformat(), "to": self.end.isoformat(),
-                "minutes": self.minutes, "devices": list(self.devices)}
+                "minutes": self.minutes, "devices": list(self.devices), "place": self.place}
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,6 +109,9 @@ class HandheldOfflineReport:
     is_complete: bool
     devices: tuple[DeviceOffline, ...]
     outages: tuple[SiteWideOutage, ...]
+    #: three or more scanners down together at a warehouse code two sites both list: reported
+    #: as a warehouse observation, never as either site's outage (review of chunk 423)
+    unplaced_outages: tuple[SiteWideOutage, ...] = ()
 
     def to_record(self) -> dict:
         """The report as plain JSON data; no telemetry gives no figure, never 0."""
@@ -122,6 +127,7 @@ class HandheldOfflineReport:
             "needs_check": [d.device for d in devices if d.needs_check],
             "devices": [d.to_record() for d in devices],
             "outages": [o.to_record() for o in self.outages],
+            "unplaced_outages": [o.to_record() for o in self.unplaced_outages],
         }
 
 
@@ -134,29 +140,31 @@ def report_of(timeline: dict, *, site_id: str | None, start: datetime, end: date
     site down together 09:55-10:00 inside longer gaps) -> one outage of 5 min, and each keeps
     its own time outside it
     """
-    # Step 1: Every gap with its scanner and site, because an outage is three scanners of one
-    # site down together; scanners at three sites are three local problems
-    by_site: dict[str | None, list[tuple[str, datetime, datetime]]] = {}
-    for scanner in timeline["scanners"]:
-        for cut in scanner["cuts"]:
-            # the configured site of the warehouse the scanner was at when it lost the WMS, so
-            # Brighton's BRI and BRX scanners make one site (review of chunk 423)
-            warehouse = cut.get("warehouse") or scanner.get("site")
-            by_site.setdefault(scanner_timeline.site_key(warehouse, site_of), []).append(
-                (scanner["device"], datetime.fromisoformat(cut["from"]),
-                 datetime.fromisoformat(cut["to"])))
-    # Step 2: The outages of each site in one sweep over the gaps' ends, so a busy week stays
-    # linear, and each gap keeps only its time outside them as the scanner's own
+    # Step 1: Every gap grouped where it happened, by the Scanners page's own grouping, because
+    # an outage is three scanners at one site down together (scanner_timeline.gaps_by_location)
+    groups = scanner_timeline.gaps_by_location(timeline["scanners"], site_of)
+    # Step 2: The outages of each place in the shared sweep, and each gap keeps only its time
+    # outside them as the scanner's own; a place no one site lists is reported apart, never as
+    # a site's outage (review of chunk 423)
     outages: list[SiteWideOutage] = []
+    elsewhere: list[SiteWideOutage] = []
     own: dict[str, list[float]] = {}
-    for gaps in by_site.values():
-        found = _site_outages(gaps)
-        outages += found
+    located = {(device, a, b) for gaps in groups.values() for device, a, b in gaps}
+    for key, gaps in groups.items():
+        found = [SiteWideOutage(start=a, end=b, devices=devices, place=key)
+                 for a, b, devices in scanner_timeline.sweep(gaps, SITE_WIDE_AT)[0]]
+        (outages if scanner_timeline.is_site(key, site_of) else elsewhere).extend(found)
         ends = [outage.end for outage in found]
         for device, a, b in gaps:
             seconds = _outside(a, b, found, ends)
             if seconds is not None:
                 own.setdefault(device, []).append(seconds)
+    # a gap of unknown place shares no outage, so all of it is the scanner's own
+    for scanner in timeline["scanners"]:
+        for cut in scanner["cuts"]:
+            a, b = datetime.fromisoformat(cut["from"]), datetime.fromisoformat(cut["to"])
+            if (scanner["device"], a, b) not in located:
+                own.setdefault(scanner["device"], []).append((b - a).total_seconds())
     # Step 3: Each scanner's own figures, so its check rests on what only it went through
     devices = tuple(
         DeviceOffline(device=scanner["device"], site=scanner.get("site"),
@@ -166,35 +174,8 @@ def report_of(timeline: dict, *, site_id: str | None, start: datetime, end: date
         for scanner in timeline["scanners"])
     return HandheldOfflineReport(site_id=site_id, start=start, end=end, has_data=has_data,
                                  is_complete=is_complete, devices=devices,
-                                 outages=tuple(sorted(outages, key=lambda o: o.start)))
-
-
-def _site_outages(gaps: list[tuple[str, datetime, datetime]]) -> list[SiteWideOutage]:
-    """The stretches when SITE_WIDE_AT or more of one site's scanners were down together. A gap
-    that ends when another starts overlaps it, so a start is counted before an end at one moment.
-
-    (A 09:00-10:00, B 09:50-10:10, C 09:55-10:05) -> [09:55-10:00, A B C]
-    """
-    marks = sorted([(a, 0, device) for device, a, _b in gaps]
-                   + [(b, 1, device) for device, _a, b in gaps])
-    active: dict[str, int] = {}
-    found: list[SiteWideOutage] = []
-    opened: datetime | None = None
-    seen: set[str] = set()
-    for at, kind, device in marks:
-        if kind == 0:
-            active[device] = active.get(device, 0) + 1
-        if len(active) >= SITE_WIDE_AT:
-            opened = opened or at
-            seen.update(active)
-        if kind == 1:
-            active[device] -= 1
-            if not active[device]:
-                del active[device]
-        if opened is not None and len(active) < SITE_WIDE_AT:
-            found.append(SiteWideOutage(start=opened, end=at, devices=tuple(sorted(seen))))
-            opened, seen = None, set()
-    return found
+                                 outages=tuple(sorted(outages, key=lambda o: o.start)),
+                                 unplaced_outages=tuple(sorted(elsewhere, key=lambda o: o.start)))
 
 
 def _outside(start: datetime, end: datetime, outages: list[SiteWideOutage],

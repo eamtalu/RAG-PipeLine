@@ -509,3 +509,35 @@ async def test_r3_a_warehouse_two_sites_list_belongs_to_neither():
         found = await ho.site_by_warehouse(db, "hh423b")
         await db.rollback()
     assert found == {"BRI": "BRI"}
+
+
+# ---- review 4 of chunk 423 ----
+
+def test_r4_an_outage_at_a_shared_warehouse_is_no_sites_outage():
+    events = [Event(device=d, session=f"{d}-s1", at=_at(m), user="P", warehouse="WH1",
+                    is_call=True, is_cut=m < 860) for d in ("A", "B", "C") for m in (845, 855, 860)]
+    report = ho.report_of(build(events, start=START, end=END), site_id="BRI", start=START,
+                          end=END, has_data=True, is_complete=True, site_of={"BRI": "BRI"})
+    assert report.outages == () and len(report.unplaced_outages) == 1
+    assert report.to_record()["site_wide_outages"] == 0
+
+
+def test_r4_one_scanners_two_touching_gaps_count_it_once_on_the_page_too():
+    from app.services.report_builders.scanner_timeline import sweep
+
+    gaps = [("H07", _at(0), _at(10)), ("H07", _at(10), _at(20)), ("H02", _at(5), _at(15))]
+    assert sweep(gaps, 3) == ([], 2)
+
+
+def test_r4_a_cut_before_sign_in_takes_its_app_runs_site_on_both_paths():
+    events = [Event(device="H07", session="H07-s1", at=_at(845), user=None, warehouse=None,
+                    is_call=True, is_cut=True),
+              Event(device="H07", session="H07-s1", at=_at(855), user=None, warehouse=None,
+                    is_call=True, is_cut=True),
+              Event(device="H07", session="H07-s1", at=_at(870), user="P", warehouse="BRI",
+                    is_call=True, is_cut=False)]
+    events += [_call(d, m, cut=m < 860) for d in ("H02", "H05") for m in (845, 855, 860)]
+    page = build(events, start=START, end=END)
+    report = ho.report_of(page, site_id="BRI", start=START, end=END, has_data=True,
+                          is_complete=True)
+    assert page["summary"]["is_site_wide_outage"] is True and len(report.outages) == 1

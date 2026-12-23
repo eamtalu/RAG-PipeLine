@@ -290,6 +290,11 @@ def _checked_fact(worker: str, week: Week, number: int, metric: str,
     if found.get("outages"):
         notes["beside"].append(_outages_line(found["outages"],
                                              (result.get("window") or {}).get("timezone")))
+    # an outage at a warehouse code two sites both list is no site's: said apart (review of 423)
+    for outage in found.get("unplaced_outages") or ():
+        notes["beside"].append(f"warehouse {outage.get('place')}, listed by more than one site: "
+                               + _outages_line([outage], (result.get("window") or {}).get(
+                                   "timezone")).split(": ", 1)[1])
     return fact
 
 
