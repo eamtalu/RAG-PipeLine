@@ -7,7 +7,12 @@ figure: it asks for one through a tool, and the tool calls the builder.
 """
 
 #: every fixed-rule builder a published metric may name, with the outputs it returns; the business
-#: dictionary refuses a definition that names anything else (chunk 411)
+#: dictionary refuses a definition that names anything else (chunk 411). A builder's name carries
+#: its formula's version: "fill_rate.2" is the line-weighted fill rate with quantities per unit
+#: (chunk 419), so a definition written for the earlier formula ("fill_rate") names a builder this
+#: build no longer has and is refused, never served the new number under the old meaning.
 BUILDERS: dict[str, tuple[str, ...]] = {
-    "fill_rate": ("fill_rate", "lines_in_full_rate", "units_short", "short_lines"),
+    "fill_rate.2": ("fill_rate", "lines_in_full_rate", "units_short", "short_lines"),
 }
+#: the builder every fill-rate source computes, by the one formula of `fill_rate.py`
+FILL_RATE_BUILDER = "fill_rate.2"

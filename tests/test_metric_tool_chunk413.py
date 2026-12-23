@@ -69,7 +69,7 @@ async def served():
     await dictionary.grant_publisher(OWNER, scope="*", granted_by="server operator", now=NOW)
     await dictionary.create_draft(MetricDraft(
         key=KEY, name="Fill rate 413", counts="units picked of units expected", grain="pick line",
-        window="event time", missing_data="left out", unit="share", builder="fill_rate",
+        window="event time", missing_data="left out", unit="share", builder="fill_rate.2",
         output="fill_rate", aliases=("fill rate 413",)), by=OWNER, now=NOW)
     await dictionary.approve(KEY, 1, by=OWNER, now=NOW)
     await dictionary.publish(KEY, 1, by=OWNER, now=NOW)
@@ -281,7 +281,7 @@ async def test_review5_an_unaccented_spelling_finds_the_accented_alias(served):
 
     await dictionary.create_draft(Draft(
         key=KEY, name="Fill rate 413", counts="units picked of units expected", grain="pick line",
-        window="event time", missing_data="left out", unit="share", builder="fill_rate",
+        window="event time", missing_data="left out", unit="share", builder="fill_rate.2",
         output="fill_rate", aliases=("fill rate 413", "taux de conformité 413")),
         by=OWNER, now=NOW)
     await dictionary.approve(KEY, 2, by=OWNER, now=NOW)

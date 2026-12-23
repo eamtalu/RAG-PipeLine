@@ -219,7 +219,7 @@ def rows_problems(rows, total, record: dict, which: str, limit: int, *, places, 
 
 
 #: the counts and quantities a list adds up to, so a cut list can be held below them
-ADDITIVE = ("short_lines", "pick_lines", "lines_in_full", "lines_unknown", "line_share_sum")
+ADDITIVE = ("short_lines", "pick_lines", "lines_in_full", "lines_unknown")
 #: the quantities per unit a list adds up to, held below the record's unit by unit
 PER_UNIT = ("units_expected", "units_short", "units_over")
 
@@ -231,24 +231,44 @@ def _recomputed(rows, record: dict, which: str, start, end, *, is_complete: bool
     lines = [pick_line(row.get("expected"), row.get("picked"), row.get("unit")) for row in rows]
     own = fill_rate.report_from_lines(lines, site_id=None, start=start, end=end).to_record()
     fields = (("short_lines", "units_short") if which == "short" else
-              ("pick_lines", "lines_in_full", "lines_unknown", "line_share_sum",
-               "units_expected", "units_short", "units_over", "fill_rate",
-               "lines_in_full_rate"))
+              ("pick_lines", "lines_in_full", "lines_unknown", "units_expected",
+               "units_short", "units_over", "fill_rate", "lines_in_full_rate"))
     # every list, short-only or not, cut or complete, adds up to no more than the record in
     # any count or quantity, unit by unit (fifth review: a short line of 25 ordered beside 20)
     above = [name for name in ADDITIVE
              if Decimal(str(own[name])) > Decimal(str(record.get(name)))]
     above += [name for name in PER_UNIT if _above_per_unit(own[name], record.get(name))]
+    own_shares, given_shares = Decimal(own["line_share_sum"]), Decimal(str(record.get(
+        "line_share_sum")))
+    if own_shares > given_shares and not shares_agree(own_shares, given_shares,
+                                                      record["pick_lines"]):
+        above.append("line_share_sum")
     problems = [f"the list shows more {', '.join(above)} than its figure"] if above else []
     if is_complete:
         differ = [name for name in fields if not _same(own[name], record.get(name))]
         # a complete short list holds every short line, so its shares are the record's shares
-        # less one per line in full (chunk 419)
-        short_shares = Decimal(str(record.get("line_share_sum"))) - record["lines_in_full"]
-        if which == "short" and not _same(own["line_share_sum"], str(short_shares)):
+        # less one per line in full (chunk 419); shares are fractions, so they agree within
+        # the decimal precision their sum was carried at, never exactly (review of chunk 419)
+        wanted = given_shares - record["lines_in_full"] if which == "short" else given_shares
+        if not shares_agree(own_shares, wanted, record["pick_lines"]):
             differ.append("line_share_sum")
         problems += [f"the complete list gives other {', '.join(differ)}"] if differ else []
     return problems
+
+
+#: how far two sums of line shares may differ per line: decimal division carries 28 digits, so
+#: adding and subtracting whole lines can only move the last few
+SHARE_PRECISION = Decimal("1e-20")
+
+
+def shares_agree(own: Decimal, given: Decimal, lines: int) -> bool:
+    """Whether two sums of line shares are the same within decimal precision.
+
+    >>> third = Decimal(1) / Decimal(3)
+    >>> shares_agree(third, (Decimal(1) + third) - 1, 2), shares_agree(third, Decimal("0.3"), 2)
+    (True, False)
+    """
+    return abs(own - given) <= SHARE_PRECISION * max(1, lines)
 
 
 def _above_per_unit(own: dict, given) -> bool:

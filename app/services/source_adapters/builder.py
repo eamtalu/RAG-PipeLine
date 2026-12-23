@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from app.services.report_builders import fill_rate
+from app.services.report_builders import FILL_RATE_BUILDER, fill_rate
 from app.services.source_adapters.canonical import FILL_RATE_CONTRACT, FILL_RATE_OUTPUTS
 from app.services.source_adapters.contract import (
     AdapterSpec,
@@ -56,4 +56,4 @@ async def _rows(request: SourceRequest, which: str, limit: int) -> SourceRows:
 FILL_RATE = AdapterSpec(
     name=NAME, version=VERSION, kinds=("builder", "database"), outputs=FILL_RATE_OUTPUTS,
     contract=FILL_RATE_CONTRACT, limits=SourceLimits(timeout_seconds=30), fetch=_fetch,
-    rows=_rows)
+    rows=_rows, computes=FILL_RATE_BUILDER)

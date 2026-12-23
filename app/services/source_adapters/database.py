@@ -20,7 +20,7 @@ from typing import Callable, Mapping, Sequence
 
 from sqlalchemy import TextClause, text
 
-from app.services.report_builders import fill_rate
+from app.services.report_builders import FILL_RATE_BUILDER, fill_rate
 from app.services.source_adapters.canonical import FILL_RATE_CONTRACT, pick_line
 from app.services.source_adapters.contract import (
     AdapterSpec,
@@ -82,7 +82,8 @@ def bounded(sql: TextClause) -> TextClause:
 
 def spec_of(query: ApprovedQuery, *, outputs: tuple[str, ...],
             contract: FactContract = FILL_RATE_CONTRACT,
-            limits: SourceLimits = SourceLimits(timeout_seconds=20)) -> AdapterSpec:
+            limits: SourceLimits = SourceLimits(timeout_seconds=20),
+            computes: str | None = FILL_RATE_BUILDER) -> AdapterSpec:
     """The adapter that runs one approved query; a query that binds a parameter of its own is
     refused here, before it can ever run (ValueError), because the scope is the adapter's."""
     if query.sql.compile().params:
@@ -111,4 +112,5 @@ def spec_of(query: ApprovedQuery, *, outputs: tuple[str, ...],
         return query.to_facts(rows, request)
 
     return AdapterSpec(name=query.name, version=query.version, kinds=("database",),
-                       outputs=outputs, contract=contract, limits=limits, fetch=fetch)
+                       outputs=outputs, contract=contract, limits=limits, fetch=fetch,
+                       computes=computes)

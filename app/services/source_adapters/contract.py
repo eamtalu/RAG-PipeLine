@@ -162,6 +162,9 @@ class AdapterSpec:
     #: the supporting rows of a figure with the facts, from one snapshot (Gate 2 step J): given
     #: the request, which rows ("short" or "all") and a limit; None when the source cannot list
     rows: Callable[[SourceRequest, str, int], Awaitable["SourceRows"]] | None = None
+    #: the builder (definition formula) whose figures it returns, such as "fill_rate.2"; a
+    #: metric is served from it only when the metric names that builder (review of chunk 419)
+    computes: str | None = None
 
 
 @dataclass(frozen=True)

@@ -20,9 +20,9 @@ A line nobody confirmed is not in it, so both figures are over the pick lines th
 confirmed, not every order line.
 
 The counts come from one grouped read per place (by `is_short`), so they always add up: short
-lines, lines in full, and unknown lines, whose expected quantity never arrived. The short lines
-are then read one by one (their share and unit) and the over-picks by item, in the same snapshot,
-and the short lines read must be exactly the short lines counted (chunk 419).
+lines, lines in full, and unknown lines, whose expected quantity never arrived. Every judged line
+is then read one by one in the same snapshot (its share, and its unit as at its own time), and
+the lines read must be exactly the lines counted (chunk 419).
 An unknown line is never counted as fulfilled in full: it is left out of both figures, counted
 in `lines_unknown`, and makes the report incomplete (review, 22 Dec 2026).
 
@@ -56,8 +56,9 @@ from app.services.analytics import item_units, settle_reads
 SETTLEMENT = "pick_release"
 #: the unit of a line whose item has no known unit (the Stock page's word for it)
 UNKNOWN_UNIT = "unknown"
-#: the most short lines one window may hold; more refuses the report rather than cut it
-MAX_SHORT_LINES = 50_000
+#: the most short (or in-full) lines one window may hold; more refuses the report rather than cut
+#: it
+MAX_LINES = 50_000
 
 #: what the settlement reads and how it keys a row: one row per confirmed pick line
 APPROVED_SOURCE = {"reads": ["ConfirmPickLine"], "key": ["attr:ReportingNumber"]}
@@ -282,14 +283,14 @@ async def _report(db, customer_code: str, *, start: datetime, end: datetime,
             _add(totals.setdefault(_flag(row["dimensions"][0]), {}), row)
     short, full, unknown = totals.get(True, {}), totals.get(False, {}), totals.get(None, {})
     short_lines, full_lines = int(short.get("rows") or 0), int(full.get("rows") or 0)
-    # Step 3: Read each short line's quantities and the lines in full by item in the same
-    # snapshot, because the fill rate weighs every line alike and quantities are per unit.
-    shorts = await _short_lines(db, customer_code, start, end, places)
-    fulls = await _full_lines_by_item(db, customer_code, start, end, places)
-    if len(shorts) != short_lines or sum(row["lines"] for row in fulls) != full_lines:
+    # Step 3: Read every judged line with its own time in the same snapshot, because the fill
+    # rate weighs each line alike and a line's unit is the one its item had when it was picked.
+    shorts = await _judged_lines(db, customer_code, start, end, places, is_short=True)
+    fulls = await _judged_lines(db, customer_code, start, end, places, is_short=False)
+    if len(shorts) != short_lines or len(fulls) != full_lines:
         raise settle_reads.ReadProblem(["the lines read one by one are not the lines counted"])
-    units = await item_units.units_of(
-        db, customer_code, {(row["company"], row["item"]) for row in [*shorts, *fulls]}, end)
+    units = await item_units.unit_reader(
+        db, customer_code, {(row["company"], row["item"]) for row in [*shorts, *fulls]})
     # Step 4: Apply the one formula: a line in full shares 100%, a short line its own share,
     # and quantities are added per unit kind only.
     share_sum = Decimal(full_lines)
@@ -298,13 +299,13 @@ async def _report(db, customer_code: str, *, start: datetime, end: datetime,
     units_over: dict[str, Decimal] = {}
     for row in shorts:
         share_sum += line_share(row["expected"], row["picked"])
-        unit = unit_name(units.get((row["company"], row["item"])))
+        unit = unit_name(units.unit(row["company"], row["item"], row["at"] or end))
         _add_to(units_expected, unit, row["expected"])
         _add_to(units_short, unit, row["expected"] - row["picked"])
     for row in fulls:
-        unit = unit_name(units.get((row["company"], row["item"])))
+        unit = unit_name(units.unit(row["company"], row["item"], row["at"] or end))
         _add_to(units_expected, unit, row["expected"])
-        _add_to(units_over, unit, row["over"])
+        _add_to(units_over, unit, row["picked"] - row["expected"])
     fill, in_full = figures(line_share_sum=share_sum, lines=short_lines + full_lines,
                             short_lines=short_lines)
     return FillRateReport(
@@ -321,47 +322,36 @@ def _add_to(totals: dict[str, Decimal], unit: str, quantity: Decimal) -> None:
         totals[unit] = totals.get(unit, Decimal(0)) + quantity
 
 
-async def _short_lines(db, customer_code: str, start, end, places) -> list[dict]:
-    """Each short line of the places, one group per line: its company, item and quantities.
+async def _judged_lines(db, customer_code: str, start, end, places, *,
+                        is_short: bool) -> list[dict]:
+    """Each short (or each in-full) line of the places, one group per line: its company, item,
+    time and quantities.
 
-    (BRI: bread 10 ordered 8 picked) -> [{company None, item "item-BREAD", expected 10,
-    picked 8}] ; (more than MAX_SHORT_LINES) -> ReadProblem, never a cut list
+    (BRI, short: bread 10 ordered 8 picked) -> [{company None, item "item-BREAD", at 09:00,
+    expected 10, picked 8}] ; (more than MAX_LINES) -> ReadProblem, never a cut list
     """
     out: list[dict] = []
     for company, warehouse in places:
-        where = ["is_short==1", *_place(company, warehouse)]
+        where = [f"is_short=={1 if is_short else 0}", *_place(company, warehouse)]
         read = await settle_reads.grouped(
-            db, customer_code, SETTLEMENT, group_by=["key", "company", "item_number"],
-            start=start, end=end, where=where, limit=MAX_SHORT_LINES)
+            db, customer_code, SETTLEMENT,
+            group_by=["key", "company", "item_number", "event_time"],
+            start=start, end=end, where=where, limit=MAX_LINES)
         if read.get("truncated"):
-            raise settle_reads.ReadProblem(["too many short lines to weigh one by one"])
+            raise settle_reads.ReadProblem(["too many pick lines to weigh one by one"])
         for row in read.get("rows") or []:
-            _key, row_company, item = row["dimensions"]
-            out.append({"company": row_company, "item": item,
+            _key, row_company, item, at = row["dimensions"]
+            out.append({"company": row_company, "item": item, "at": _instant(at),
                         "expected": _dec(row.get("expected")), "picked": _dec(row.get("picked"))})
     return out
 
 
-async def _full_lines_by_item(db, customer_code: str, start, end, places) -> list[dict]:
-    """The lines in full by company and item: how many, units ordered and units over.
-
-    (BRI: milk 10 ordered 12 picked) -> [{company None, item "item-MILK", lines 1, expected 10,
-    over 2}]
-    """
-    out: list[dict] = []
-    for company, warehouse in places:
-        where = ["is_short==0", *_place(company, warehouse)]
-        read = await settle_reads.grouped(
-            db, customer_code, SETTLEMENT, group_by=["company", "item_number"],
-            start=start, end=end, where=where, limit=MAX_SHORT_LINES)
-        if read.get("truncated"):
-            raise settle_reads.ReadProblem(["too many items picked in full to read"])
-        for row in read.get("rows") or []:
-            row_company, item = row["dimensions"]
-            out.append({"company": row_company, "item": item, "lines": int(row.get("rows") or 0),
-                        "expected": _dec(row.get("expected")),
-                        "over": _dec(row.get("shortfall"))})
-    return out
+def _instant(value) -> datetime | None:
+    """A line's time as an aware instant. ("2026-12-21T09:00:00+00:00") -> 09:00 UTC ; None ->
+    None"""
+    if value is None or isinstance(value, datetime):
+        return value
+    return datetime.fromisoformat(str(value))
 
 
 def _place(company: str | None, warehouse: str | None) -> list[str]:
@@ -413,10 +403,11 @@ async def build_with_rows(
         # Step 3: Name each listed line's unit as the report does, so a list's shortages per
         # unit can be checked against the figure's (chunk 419).
         rows = rows[:limit]
-        units = await item_units.units_of(
-            db, customer_code, {(row["company"], row["item"]) for row in rows}, end)
+        units = await item_units.unit_reader(
+            db, customer_code, {(row["company"], row["item"]) for row in rows})
     for row in rows:
-        row["unit"] = unit_name(units.get((row["company"], row["item"])))
+        row["unit"] = unit_name(units.unit(row["company"], row["item"],
+                                           _instant(row.get("at")) or end))
     return report, rows, total
 
 

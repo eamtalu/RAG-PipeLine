@@ -21,7 +21,7 @@ SEED: tuple[MetricDraft, ...] = (
         missing_data="A line with no expected quantity is left out and marks the result "
                      "incomplete; no judged line gives no figure, never 100%.",
         unit="share of lines",
-        builder="fill_rate",
+        builder="fill_rate.2",
         output="fill_rate",
         aliases=("fill rate", "line fill rate"),
     ),
@@ -35,7 +35,7 @@ SEED: tuple[MetricDraft, ...] = (
         missing_data="A line with no expected quantity is left out and marks the result "
                      "incomplete; no judged line gives no figure, never 100%.",
         unit="share of lines",
-        builder="fill_rate",
+        builder="fill_rate.2",
         output="lines_in_full_rate",
         aliases=("pick lines fulfilled in full", "lines fulfilled in full", "lines in full"),
     ),
@@ -49,7 +49,7 @@ SEED: tuple[MetricDraft, ...] = (
         missing_data="A line with no expected quantity is left out and marks the result "
                      "incomplete.",
         unit="pick lines",
-        builder="fill_rate",
+        builder="fill_rate.2",
         output="short_lines",
         aliases=("short lines", "short picks", "short releases"),
     ),
@@ -64,7 +64,7 @@ SEED: tuple[MetricDraft, ...] = (
         missing_data="A line with no expected quantity is left out and marks the result "
                      "incomplete.",
         unit="units per kind",
-        builder="fill_rate",
+        builder="fill_rate.2",
         output="units_short",
         aliases=("units short", "quantity short"),
     ),

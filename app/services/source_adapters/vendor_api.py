@@ -24,7 +24,7 @@ from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Mapping, Protocol
 
-from app.services.report_builders import fill_rate
+from app.services.report_builders import FILL_RATE_BUILDER, fill_rate
 from app.services.source_adapters.canonical import (
     FILL_RATE_CONTRACT,
     FILL_RATE_OUTPUTS,
@@ -268,4 +268,5 @@ def _instant(value) -> datetime:
 
 
 SPEC = AdapterSpec(name=PICK_LINES, version=VERSION, kinds=("api",), outputs=FILL_RATE_OUTPUTS,
-                   contract=FILL_RATE_CONTRACT, limits=LIMITS, fetch=_fetch)
+                   contract=FILL_RATE_CONTRACT, limits=LIMITS, fetch=_fetch,
+                   computes=FILL_RATE_BUILDER)

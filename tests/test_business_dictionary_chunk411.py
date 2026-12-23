@@ -39,7 +39,7 @@ DRAFT = MetricDraft(
     window="a window of event time in the site's time zone",
     missing_data="a line with no expected quantity is left out and marks the result incomplete",
     unit="share",
-    builder="fill_rate",
+    builder="fill_rate.2",
     output="fill_rate",
     aliases=("fill rate", "Fill-rate", "units fill rate"),
 )
@@ -76,7 +76,7 @@ async def test_a_draft_becomes_approved_then_published_and_is_found_by_any_alias
 
     metric = await dictionary.published(KEY)
     assert (metric.key, metric.version, metric.status) == (KEY, 1, "published")
-    assert metric.builder == "fill_rate" and metric.output == "fill_rate"
+    assert metric.builder == "fill_rate.2" and metric.output == "fill_rate"
     assert (metric.approved_by, metric.published_by) == (OWNER, OWNER)
     for words in ("fill rate", "FILL RATE", "fill-rate", "Units  fill rate"):
         assert (await dictionary.find_by_term(words)).key == KEY

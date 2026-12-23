@@ -118,7 +118,7 @@ async def create_draft(draft: MappingDraft, *, by: str, now: datetime,
         source = await db.get(DictionarySource, draft.source_key)
         if source is None:
             raise DictionaryError(f"source {draft.source_key!r} is not recorded")
-        _require_supplies(source.adapter, metric.output)
+        _require_supplies(source.adapter, metric.output, metric.builder)
         # Step 2: Number the version after the last one of this customer, metric and source.
         last = await db.scalar(select(func.max(DictionaryMapping.version)).where(
             *_identity(draft.customer_code, draft.metric_key, draft.source_key)))
@@ -168,7 +168,7 @@ async def publish(customer_code: str, metric_key: str, source_key: str, version:
             raise DictionaryError(f"mapping v{version} was checked against {metric_key} "
                                   f"v{row.metric_version}, which is {state}")
         source = await db.get(DictionarySource, source_key)
-        _require_supplies(source.adapter, bound.output)
+        _require_supplies(source.adapter, bound.output, bound.builder)
         # Step 2: Retire only the mapping served for the same metric version, so staging a
         # mapping for the next version never takes coverage from the current one.
         await db.execute(update(DictionaryMapping)
@@ -231,10 +231,12 @@ async def _bindable(metric_key: str, metric_version: int | None,
     return metric
 
 
-def _require_supplies(adapter: str, output: str) -> None:
-    """Refuse an adapter this build lacks or that does not supply the metric's figure."""
-    if not source_adapters.supplies(adapter, output):
-        raise DictionaryError(f"adapter {adapter!r} does not supply {output!r} in this build")
+def _require_supplies(adapter: str, output: str, builder: str) -> None:
+    """Refuse an adapter this build lacks, or that does not supply the metric's figure by the
+    formula the metric names."""
+    if not source_adapters.supplies(adapter, output, builder):
+        raise DictionaryError(f"adapter {adapter!r} does not supply {output!r} by {builder!r} "
+                              "in this build")
 
 
 async def _require_publisher(db: AsyncSession, principal: str, customer_code: str) -> None:

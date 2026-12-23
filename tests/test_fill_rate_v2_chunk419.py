@@ -147,3 +147,119 @@ def test_a_governed_answer_shows_shortages_per_unit():
 
     assert format_value({"EA": "2", "KG": "3"}, "units per kind") == "2 EA, 3 KG"
     assert format_value({}, "units per kind") == "none"
+
+
+# ---- Codex's first review of chunk 419 ----
+
+from tests.test_metric_tool_chunk413 import BRIGHTON, DAY as DAY413, KEY as KEY413  # noqa: E402
+from tests.test_metric_tool_chunk413 import served  # noqa: E402,F401  (fixture)
+
+
+async def _set_builder(key: str, builder: str) -> None:
+    from sqlalchemy import update
+
+    from app.persistence.models.business_dictionary import DictionaryMetric
+
+    async with async_session() as db:
+        await db.execute(update(DictionaryMetric).where(DictionaryMetric.metric_key == key)
+                         .values(builder=builder))
+        await db.commit()
+
+
+async def test_r1_a_definition_published_for_the_earlier_formula_is_refused(served):
+    import json
+
+    from app.services.analytics_agent import metric_tools
+
+    # fill rate v1 published before chunk 419 named the unit-weighted builder "fill_rate"
+    await _set_builder(KEY413, "fill_rate")
+    out = json.loads(await metric_tools.run_metric_tool(
+        BRIGHTON, {"metric": KEY413, "start": str(DAY413), "end": str(DAY413)}))
+    assert out.get("unsupported") == "definition_mismatch" and "value" not in out
+    # the same definition naming this build's formula is served
+    await _set_builder(KEY413, "fill_rate.2")
+    out = json.loads(await metric_tools.run_metric_tool(
+        BRIGHTON, {"metric": KEY413, "start": str(DAY413), "end": str(DAY413)}))
+    assert out["value"] == 0.9
+
+
+async def test_r1_seeding_updates_a_changed_draft_and_adds_a_version_beside_a_published_one(
+        monkeypatch):
+    from scripts import business_dictionary as script
+    from tests.test_business_dictionary_chunk411 import DRAFT, KEY, OWNER, NOW, _wipe
+
+    from app.services.business_dictionary import metrics as dictionary
+
+    monkeypatch.setattr(script, "SEED", (DRAFT,))
+    await _wipe()
+    # a v1 draft written for the earlier formula is brought up to the code's proposal
+    await dictionary.create_draft(DRAFT, by=OWNER, now=NOW)
+    await _set_builder(KEY, "fill_rate")
+    assert await script.seed(OWNER) == [f"{KEY} v1 updated"]
+    assert (await dictionary.version(KEY, 1)).builder == "fill_rate.2"
+    assert await script.seed(OWNER) == []
+    # a published v1 of the earlier formula keeps its meaning; the new one waits as v2
+    await dictionary.grant_publisher(OWNER, scope="*", granted_by="server operator", now=NOW)
+    await dictionary.approve(KEY, 1, by=OWNER, now=NOW)
+    await dictionary.publish(KEY, 1, by=OWNER, now=NOW)
+    await _set_builder(KEY, "fill_rate")
+    assert await script.seed(OWNER) == [f"{KEY} v2"]
+    assert (await dictionary.version(KEY, 1)).builder == "fill_rate"
+    assert (await dictionary.version(KEY, 2)).status == "draft"
+    await _wipe()
+
+
+async def test_r2_a_unit_change_within_the_window_never_mixes_cases_and_eaches():
+    await wipe_analytics(CC)
+    await register_analytics_tenant(CC)
+    change = T0 + timedelta(minutes=30)
+    async with async_session() as db:
+        # salt is picked short by the case before the change and by the each after it
+        db.add(fact(CC, 0, 10, 8, rep="SALT1", item="item-SALT"))
+        db.add(fact(CC, 60, 10, 7, rep="SALT2", item="item-SALT"))
+        for unit, start, end in (("CS", BEGINNING, change), ("EA", change, None)):
+            db.add(AnalyticsLookupValue(
+                customer_code=CC, company=None, lookup="item description", key="item-SALT",
+                attribute="basic_uom", value=unit, valid_from=start, valid_to=end,
+                first_seen_at=start, last_seen_at=start))
+        await db.commit()
+        await api.create_settlement(body=SETTLEMENT, backfill=True, customer=CC, db=db)
+    report = await build(CC, start=T0 - timedelta(hours=1), end=T0 + timedelta(hours=2))
+    assert report.units_short == {"CS": Decimal(2), "EA": Decimal(3)}
+    await wipe_analytics(CC)
+
+
+def test_r3_a_complete_short_list_agrees_despite_decimal_rounding():
+    from app.services.source_adapters.canonical import rows_problems
+
+    record = _report(("1", "1", "EA"), ("3", "1", "EA")).to_record()
+    rows = [{"key": "L2", "company": None, "warehouse": "BRI",
+             "at": "2026-12-21T09:00:00+00:00", "expected": "3", "picked": "1", "unit": "EA"}]
+    assert rows_problems(rows, 1, record, "short", 50, places=((None, "BRI"),),
+                         start=DAY[0], end=DAY[1]) == []
+
+
+async def test_r4_units_are_read_in_batches_so_a_large_window_stays_under_the_limit(monkeypatch):
+    from app.services.analytics import item_units, lookup_store
+
+    calls = []
+    real = lookup_store.resolver
+
+    async def counting(*args, **kwargs):
+        calls.append(len(args[2][item_units.DESCRIPTION_LOOKUP]))
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(item_units, "BATCH", 2)
+    monkeypatch.setattr(item_units.lookup_store, "resolver", counting)
+    await wipe_analytics(CC)
+    await register_analytics_tenant(CC)
+    async with async_session() as db:
+        for n in range(5):
+            db.add(AnalyticsLookupValue(
+                customer_code=CC, company=None, lookup="item description", key=f"i{n}",
+                attribute="basic_uom", value="KG", valid_from=BEGINNING,
+                first_seen_at=BEGINNING, last_seen_at=BEGINNING))
+        await db.commit()
+        units = await item_units.units_of(db, CC, {(None, f"i{n}") for n in range(5)}, T0)
+    assert calls == [2, 2, 1] and len(units) == 5
+    await wipe_analytics(CC)
