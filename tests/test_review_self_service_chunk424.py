@@ -26,14 +26,17 @@ from app.persistence.models.tenant_site import TenantSite
 from app.services.access.people import users
 from app.services.analytics_agent.weekly_review_routine import WeeklyReviewRoutine
 from app.services.logspace_cleanup import purge_logspace
-from app.services.tasks import commands, reviews, templates
+from app.persistence.models.teams_test_mode import TeamsTestMode
+from app.services.tasks import commands, reviews, specs, templates
 from app.services.tasks import runner as tasks_runner
 from app.services.teams.command_outcome import Refused
+from app.services.teams.commands import IN_TEST, run_command
 from app.services.teams.contracts import Command, QuestionJob
 from app.services.teams.mirror import InMemoryMirrorWriter
 from tests.company_fixtures import enabled_company
 
 CC = "review424"
+TEST_SPACE = "review424t"
 SAM = "u-sam-424"
 PAT = "u-pat-424"
 LONDON = ZoneInfo("Europe/London")
@@ -44,8 +47,9 @@ SUPER = users.Actor.system("superadmin")
 
 @pytest.fixture
 async def tenant():
-    async with async_session() as db:
-        await purge_logspace(db, CC)
+    for space in (CC, TEST_SPACE):
+        async with async_session() as db:
+            await purge_logspace(db, space)
     async with async_session() as db:
         db.add(Customer(customer_code=CC, name=f"{CC} probe", timezone="Europe/London"))
         await db.commit()
@@ -61,8 +65,9 @@ async def tenant():
                                                         site_ids=("BRI",)))
         await db.commit()
     yield
-    async with async_session() as db:
-        await purge_logspace(db, CC)
+    for space in (CC, TEST_SPACE):
+        async with async_session() as db:
+            await purge_logspace(db, space)
 
 
 def _schedule(payload: dict, sender: str = SAM) -> QuestionJob:
@@ -178,7 +183,50 @@ async def test_a_review_scheduled_in_teams_fires_and_its_brief_is_in_results(ten
                  if sk == f"USER#{SAM}#TASK_RUNS"]
     [run] = results["runs"]
     assert run["title"] == "Daily review" and run["outcome"] == "sent", run
-    # the brief of 23 Dec for Brighton, its three fixed sections answered
-    assert "2026-12-23" in run["text"] and "BRI" in run["text"], run["text"]
+    # the brief of 23 Dec for Brighton, each fixed section answered with what the published
+    # review reads; nothing is published in this space, so each figure says so (the published
+    # path, with a real figure, is chunk 418's test_a_saved_weekly_review_reads_a_published_metric)
+    lines = run["text"].splitlines()
+    assert lines[0] == "Daily review, BRI, 2026-12-23", run["text"]
+    assert lines[1] == "Stock: fill_rate is not defined yet; short_lines is not defined yet"
+    assert lines[2] == ("Deliveries: deliveries_on_time is not defined yet; "
+                        "deliveries_went is not defined yet")
+    assert lines[3] == ("Handhelds: handhelds_offline_minutes is not defined yet; "
+                        "handhelds_site_wide_outages is not defined yet")
     [task] = await _tasks()
     assert task.next_fire_at == datetime(2026, 12, 25, 6, 30, tzinfo=timezone.utc)
+
+
+async def test_a_review_is_refused_while_the_person_looks_at_test_data(tenant):
+    """Codex P8: review_create acts on data, so the dispatcher refuses it in Test as it does
+    task_create; otherwise a person in Test would book a recurring review on live data."""
+    async with async_session() as db:
+        db.add(Customer(customer_code=TEST_SPACE, name=f"{TEST_SPACE} probe",
+                        timezone="Europe/London"))
+        await db.commit()
+        db.add(TeamsTestMode(customer_code=CC, user_object_id=SAM, test_space=TEST_SPACE,
+                             company="701", started_at=NOW))
+        await db.commit()
+    with pytest.raises(Refused, match=IN_TEST):
+        await run_command(_schedule({"period": "day", "site_id": "BRI", "time": "06:30"}))
+    assert await _tasks() == []
+
+
+#: Sunday 25 Oct 2026 in London: the clocks go back at 02:00 BST, so 01:00-02:00 happens twice
+UTC = timezone.utc
+
+
+def test_a_clock_time_that_happens_twice_fires_once_at_its_first_occurrence():
+    """Codex P8: a time that happens twice is booked at its first occurrence, and never in the
+    past: made at the second 01:15, a daily 01:30 is booked for tomorrow, not for the first
+    01:30 that already passed; and a firing at the first 01:30 is not repeated at the second."""
+    daily = {"kind": "recurring", "weekdays": list(range(7)), "time": "01:30"}
+    second_quarter_past_one = datetime(2026, 10, 25, 1, 15, tzinfo=UTC)
+    assert specs.next_fire(daily, second_quarter_past_one, LONDON) == datetime(
+        2026, 10, 26, 1, 30, tzinfo=UTC)
+    first_half_past_one = datetime(2026, 10, 25, 0, 30, tzinfo=UTC)
+    assert specs.next_fire(daily, first_half_past_one, LONDON) == datetime(
+        2026, 10, 26, 1, 30, tzinfo=UTC)
+    # before it, the first occurrence is the one booked
+    assert specs.next_fire(daily, datetime(2026, 10, 25, 0, 0, tzinfo=UTC), LONDON) == (
+        first_half_past_one)
