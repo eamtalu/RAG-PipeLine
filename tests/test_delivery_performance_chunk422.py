@@ -311,3 +311,11 @@ async def test_r3_an_unknown_site_or_an_unchosen_company_reads_nothing(week):
 
         with patch.object(places.access, "company_census", two_companies):
             assert await site_places(db, CC, "BRI") == ()
+
+        async def all_disabled(_db, _cc):
+            return [], ["701"]
+
+        from app.services.report_builders import snapshot
+        with patch.object(places.access, "company_census", all_disabled), \
+                patch.object(snapshot.access, "company_census", all_disabled):
+            assert await site_places(db, CC, "BRI") == ()

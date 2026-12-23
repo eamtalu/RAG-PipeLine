@@ -14,7 +14,7 @@ from typing import AsyncIterator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.persistence.repositories.site_repository import SiteRepository
-from app.services import scoped_data
+from app.services import access, scoped_data
 
 
 @asynccontextmanager
@@ -44,8 +44,8 @@ async def site_places(db: AsyncSession, customer_code: str,
     always its warehouse code).
 
     (BRI = 701/BRX) -> (("701", "BRX"),) ; (None) -> ((None, None),) ; (an unknown or retired
-    site, or several companies and none chosen) -> () ; (no company enabled, a system caller)
-    -> the site's pairs, read by customer as before companies (chunk 279)
+    site, several companies and none chosen, or every company disabled) -> () ; (no company ever
+    recorded, a system caller) -> the site's pairs, read by customer as before (chunk 279)
 
     Call it before `snapshot_like`, never inside one: it borrows its own short connection, so a
     page never holds two while it waits for a third (review of chunk 422).
@@ -56,13 +56,16 @@ async def site_places(db: AsyncSession, customer_code: str,
     # same database, because they are configuration, which a data scope does not classify
     async with AsyncSession(bind=db.bind, expire_on_commit=False) as config:
         active = {site.site_id for site in await SiteRepository(config).list_active(customer_code)}
+        _enabled, recorded = await access.company_census(config, customer_code)
         scope = await scoped_data.sites_scope(config, customer_code, all_sites=False,
                                               site_ids=(site_id,),
                                               company=scoped_data.company_of(db))
     # Step 2: A site the tenant does not have, or a choice between companies nobody made, reads
     # nothing, otherwise its id would be taken for a warehouse code ("BRX") or both companies
-    # read; a data space with no company yet reads by customer, as a system caller always has
-    if site_id not in active or scope.closed_reason not in ("", scoped_data.NO_COMPANY):
+    # read; only a data space that never recorded a company reads by customer, as a system
+    # caller always has, never one whose companies were all disabled (review 4 of chunk 422)
+    is_legacy_space = scope.closed_reason == scoped_data.NO_COMPANY and not recorded
+    if site_id not in active or (scope.is_closed and not is_legacy_space):
         return ()
     return tuple((place.company, place.warehouse) for place in scope.site_places)
 
