@@ -122,6 +122,7 @@ async def test_the_remembered_fill_rate_of_a_site_is_one_companys():
     await _enable("701")
     await home_snapshot.sweep_once(_Writer(), only=[CC], mirror=InMemoryMirrorWriter())
     mine = home_snapshot.latest_fill_rate(CC, "AAA", company="701")
-    assert mine is not None and mine["expected"] == 15   # five lines of three units, not eight lines
+    # five lines of the company, not eight (chunk 420: lines, as units of kinds are never added)
+    assert mine is not None and mine["lines"] == 5
     assert home_snapshot.latest_fill_rate(CC, "AAA", company="702") is None
     assert home_snapshot.latest_fill_rate(CC, "AAA", company=None) is None

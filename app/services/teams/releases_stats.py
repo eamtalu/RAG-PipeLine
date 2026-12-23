@@ -17,8 +17,11 @@ import math
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
+
+from app.services.report_builders import fill_rate as fill_rate_builder
 
 OUTCOMES = ("exact", "over", "zeroPick", "partial")
 TX_ORDER = ("stock", "jit", "milk", "frz", "other")
@@ -259,16 +262,46 @@ def share(n: float, total: float) -> float:
     return 0 if total == 0 else n / total
 
 
-def units_short(rows: list[Release]) -> float:
-    """Units the customer did not get: the negative shortfalls, as a positive number."""
-    return sum(-r.shortfall for r in rows if r.shortfall < 0)
+def units_short(rows: list[Release]) -> dict[str, float]:
+    """Units the customer did not get, per unit kind, never added across kinds (chunk 420); an
+    item with no known unit is "unknown".
+
+    >>> r = to_release({"key": ["R1"], "attributes": {"expected": "4", "picked": "1"},
+    ...                 "looked_up": {"item description.basic_uom": "kg"}})
+    >>> units_short([r])
+    {'KG': 3.0}
+    """
+    out: dict[str, float] = {}
+    for r in rows:
+        if r.shortfall < 0:
+            unit = fill_rate_builder.unit_name(r.uom)
+            out[unit] = out.get(unit, 0.0) - r.shortfall
+    return dict(sorted(out.items()))
+
+
+def units_short_order(totals: dict[str, float]) -> float:
+    """How to order rows by their shortages without adding kinds: the largest single unit's.
+
+    >>> units_short_order({"EA": 2, "KG": 30}), units_short_order({})
+    (30, 0)
+    """
+    return max(totals.values(), default=0)
 
 
 def fill_rate(rows: list[Release]) -> float | None:
-    expected = sum(r.expected for r in rows)
-    if expected == 0:
+    """The builder's fill rate of these lines: each line's share filled, averaged (chunk 420).
+
+    >>> r = [to_release({"key": [k], "attributes": {"expected": "10", "picked": p}})
+    ...      for k, p in (("M", "12"), ("B", "8"))]
+    >>> fill_rate(r)
+    0.9
+    """
+    judged = [r for r in rows if r.expected > 0]
+    if not judged:
         return None
-    return sum(min(r.picked, r.expected) for r in rows) / expected
+    shares = sum(float(fill_rate_builder.line_share(Decimal(str(r.expected)),
+                                                    Decimal(str(r.picked)))) for r in judged)
+    return shares / len(judged)
 
 
 def per_day(n: float, days: int) -> float:
@@ -388,7 +421,8 @@ def deliveries(rows: list[Release]) -> list[dict]:
 
 def deliveries_incomplete(rows: list[Release]) -> list[dict]:
     """The deliveries with a short line, the most units short first (deliveriesIncomplete)."""
-    return sorted([d for d in deliveries(rows) if d["shortLines"] > 0], key=lambda d: -d["unitsShort"])
+    return sorted([d for d in deliveries(rows) if d["shortLines"] > 0],
+                  key=lambda d: -units_short_order(d["unitsShort"]))
 
 
 def duration_stats(rows: list[Release]) -> dict:
@@ -412,10 +446,11 @@ def customer_shortfall(rows: list[Release]) -> list[dict]:
     out = []
     for customer, rs in _group_by(rows, lambda r: r.customer).items():
         split = outcome_split(rs)
-        out.append({"customer": customer, "unitsShort": units_short(rs), "shortLines": split["zeroPick"] + split["partial"],
-                    "zeroPicks": split["zeroPick"], "partials": split["partial"], "fillRate": fill_rate(rs),
-                    "lines": len(rs)})
-    return sorted([c for c in out if c["shortLines"] > 0], key=lambda c: (-c["unitsShort"], -c["shortLines"]))
+        out.append({"customer": customer, "unitsShort": units_short(rs),
+                    "shortLines": split["zeroPick"] + split["partial"],
+                    "zeroPicks": split["zeroPick"], "partials": split["partial"],
+                    "fillRate": fill_rate(rs), "lines": len(rs)})
+    return sorted([c for c in out if c["shortLines"] > 0], key=lambda c: (-units_short_order(c["unitsShort"]), -c["shortLines"]))
 
 
 def customer_volume(rows: list[Release]) -> list[dict]:
@@ -449,10 +484,20 @@ class HourBucket:
     refused: float
     zero: int
     over: int
+    #: lines picked in full (known expected quantity); None before chunk 420's read, when every
+    #: line that is not short was taken as in full
+    full: int | None = None
+
+    @property
+    def in_full(self) -> float:
+        """Lines picked in full: read, or every line that is not short (an older caller)."""
+        return self.full if self.full is not None else self.rows - self.is_short
 
 
-def merge_hour_buckets(all_rows: list[dict], zero_rows: list[dict], over_rows: list[dict]) -> list[HourBucket]:
-    """The three grouped reads by hour merged on the hour (fetchBaselineBuckets).
+def merge_hour_buckets(all_rows: list[dict], zero_rows: list[dict], over_rows: list[dict],
+                       full_rows: list[dict] | None = None) -> list[HourBucket]:
+    """The grouped reads by hour merged on the hour (fetchBaselineBuckets); with the lines in full
+    read too, a line with no expected quantity is unassessed, never exact (chunk 420).
 
     >>> [b.zero for b in merge_hour_buckets([{"dimensions": ["2026-09-18T06:00:00+01:00"], "rows": 5, "is_short": "2", "refused": "1"}],
     ...     [{"dimensions": ["2026-09-18T06:00:00+01:00"], "rows": 1}], [])]
@@ -462,13 +507,17 @@ def merge_hour_buckets(all_rows: list[dict], zero_rows: list[dict], over_rows: l
     for r in all_rows:
         key = str(r["dimensions"][0])
         by[key] = {"start": _date(key), "rows": int(r["rows"]), "is_short": _num(r.get("is_short")),
-                   "refused": _num(r.get("refused")), "zero": 0, "over": 0}
+                   "refused": _num(r.get("refused")), "zero": 0, "over": 0,
+                   "full": None if full_rows is None else 0}
     for r in zero_rows:
         if str(r["dimensions"][0]) in by:
             by[str(r["dimensions"][0])]["zero"] = int(r["rows"])
     for r in over_rows:
         if str(r["dimensions"][0]) in by:
             by[str(r["dimensions"][0])]["over"] = int(r["rows"])
+    for r in full_rows or []:
+        if str(r["dimensions"][0]) in by:
+            by[str(r["dimensions"][0])]["full"] = int(r["rows"])
     return sorted((HourBucket(**b) for b in by.values() if b["start"] is not None), key=lambda b: b.start)
 
 
@@ -482,7 +531,8 @@ def baseline_at_this_time(hours: list[HourBucket], now: datetime, days: int, tz:
     local = now.astimezone(tz)
     h = local.hour
     frac = (local - local.replace(minute=0, second=0, microsecond=0)).total_seconds() / HOUR_S
-    acc = {"lines": 0.0, "exact": 0.0, "over": 0.0, "zeroPick": 0.0, "partial": 0.0}
+    acc = {"lines": 0.0, "exact": 0.0, "over": 0.0, "zeroPick": 0.0, "partial": 0.0,
+           "unassessed": 0.0}
     for b in hours:
         bh = b.start.astimezone(tz).hour
         w = 1 if bh < h else frac if bh == h else 0
@@ -492,18 +542,21 @@ def baseline_at_this_time(hours: list[HourBucket], now: datetime, days: int, tz:
         acc["over"] += b.over * w
         acc["zeroPick"] += b.zero * w
         acc["partial"] += max(0, b.is_short - b.zero) * w
-        acc["exact"] += max(0, b.rows - b.is_short - b.over) * w
+        acc["exact"] += max(0, b.in_full - b.over) * w
+        acc["unassessed"] += max(0, b.rows - b.is_short - b.in_full) * w
     return _scale(acc, days)
 
 
 def baseline_whole_days(hours: list[HourBucket], days: int) -> dict[str, float]:
-    acc = {"lines": 0.0, "exact": 0.0, "over": 0.0, "zeroPick": 0.0, "partial": 0.0}
+    acc = {"lines": 0.0, "exact": 0.0, "over": 0.0, "zeroPick": 0.0, "partial": 0.0,
+           "unassessed": 0.0}
     for b in hours:
         acc["lines"] += b.rows
         acc["over"] += b.over
         acc["zeroPick"] += b.zero
         acc["partial"] += max(0, b.is_short - b.zero)
-        acc["exact"] += max(0, b.rows - b.is_short - b.over)
+        acc["exact"] += max(0, b.in_full - b.over)
+        acc["unassessed"] += max(0, b.rows - b.is_short - b.in_full)
     return _scale(acc, days)
 
 
@@ -528,8 +581,12 @@ def per_day_average(values: list[float], days: int) -> float | None:
     return sum(values) / days
 
 
-def chronic_items(all_rows: list[dict], zero_rows: list[dict], min_releases: int) -> list[dict]:
-    """Items that keep coming up empty, from the two grouped reads by item (fetchChronicItems)."""
+def chronic_items(all_rows: list[dict], zero_rows: list[dict], min_releases: int,
+                  short_by_item: dict[str, dict[str, float]] | None = None, *,
+                  is_withheld: bool = False) -> list[dict]:
+    """Items that keep coming up empty, from the two grouped reads by item (fetchChronicItems);
+    units short per unit kind over the item's short lines only, so an over-pick of the same item
+    never cancels a shortage (chunk 420), when they were read."""
     zero_by = {str(r["dimensions"][0]): int(r["rows"]) for r in zero_rows}
     out = []
     for r in all_rows:
@@ -537,8 +594,16 @@ def chronic_items(all_rows: list[dict], zero_rows: list[dict], min_releases: int
         zero_picks = zero_by.get(item, 0)
         if not item or r["rows"] < min_releases or zero_picks == 0:
             continue
-        shortfall = _num(r.get("shortfall"))
+        if short_by_item is not None:
+            short: dict[str, float] | float | None = short_by_item.get(item, {})
+        elif is_withheld:
+            # the rules were refused: no shortage is shown rather than one by other rules
+            short = None
+        else:
+            shortfall = _num(r.get("shortfall"))
+            short = -shortfall if shortfall < 0 else 0
         out.append({"item": item, "description": r["dimensions"][1] if len(r["dimensions"]) > 1 else None,
                     "releases": int(r["rows"]), "zeroPicks": zero_picks, "zeroPickRate": zero_picks / r["rows"],
-                    "unitsShort": -shortfall if shortfall < 0 else 0})
-    return sorted(out, key=lambda i: (-i["zeroPickRate"], -i["unitsShort"]))
+                    "unitsShort": short})
+    return sorted(out, key=lambda i: (-i["zeroPickRate"], -(
+        units_short_order(i["unitsShort"]) if isinstance(i["unitsShort"], dict) else i["unitsShort"] or 0)))

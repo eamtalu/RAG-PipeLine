@@ -28,6 +28,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.persistence.repositories.customer_repository import get_customer_timezone
 from app.services.analytics import settle_reads
+from app.services.report_builders import fill_rate as fill_rate_builder
+from app.services.teams import releases_figures
 from app.services.teams import releases_stats as rs
 from app.services import scoped_data
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, write_company_row
@@ -57,10 +59,11 @@ WINDOW_WORD = {"today": "today", "yesterday": "yesterday", "week": "last 7 days"
 # ============================================================== reads
 
 
-async def _rows(db: AsyncSession, cc: str, start: datetime, end: datetime, where: list[str]) -> list[dict]:
-    """Every settled release whose first confirm fell in [start, end), in pages, as the web page reads them.
+async def _rows(db: AsyncSession, cc: str, start: datetime, end: datetime, where: list[str]) -> tuple[list[dict], bool]:
+    """Every settled release whose first confirm fell in [start, end), newest first, in pages, as the web page
+    reads them, and whether the read stopped at MAX_ROWS before the last one (chunk 420).
 
-    (acme, last 7 days) -> [{"key": [...], "event_time": ..., "attributes": {...}, "looked_up": {...}}, ...]
+    (acme, last 7 days) -> ([{"key": [...], "event_time": ..., "attributes": {...}, "looked_up": {...}}, ...], False)
     """
     out: list[dict] = []
     offset = 0
@@ -68,8 +71,10 @@ async def _rows(db: AsyncSession, cc: str, start: datetime, end: datetime, where
         page = await settle_reads.listed(db, cc, SETTLEMENT, start=start, end=end, where=list(where), limit=PAGE, offset=offset)
         out.extend(page["rows"])
         offset += len(page["rows"])
-        if len(page["rows"]) < PAGE or offset >= page["total"] or offset >= MAX_ROWS:
-            return out
+        if len(page["rows"]) < PAGE or offset >= page["total"]:
+            return out, False
+        if offset >= MAX_ROWS:
+            return out, True
 
 
 async def _grouped(db: AsyncSession, cc: str, *, group_by: list[str], start: datetime, end: datetime, where: list[str],
@@ -85,8 +90,11 @@ async def _baseline(db: AsyncSession, cc: str, w: rs.Window, tz: ZoneInfo, where
     start, end = rs.baseline_range_for(w, tz)
     hours = rs.merge_hour_buckets(
         await _grouped(db, cc, group_by=["hour_start"], start=start, end=end, where=where),
-        await _grouped(db, cc, group_by=["hour_start"], start=start, end=end, where=[*where, "picked==0"]),
-        await _grouped(db, cc, group_by=["hour_start"], start=start, end=end, where=[*where, "shortfall>0"]))
+        # zero-picks and over-picks by the same short flag as the window's own figures, so a line of
+        # nothing ordered and nothing picked is exact in both periods (review of chunk 420)
+        await _grouped(db, cc, group_by=["hour_start"], start=start, end=end, where=[*where, "is_short==1", "picked==0"]),
+        await _grouped(db, cc, group_by=["hour_start"], start=start, end=end, where=[*where, "is_short==0", "shortfall>0"]),
+        await _grouped(db, cc, group_by=["hour_start"], start=start, end=end, where=[*where, "is_short==0"]))
     try:
         by_item = await _grouped(db, cc, group_by=["item_number", ITEM_DESCRIPTION], start=start, end=w.end, where=where,
                                  limit=5000)
@@ -97,7 +105,8 @@ async def _baseline(db: AsyncSession, cc: str, w: rs.Window, tz: ZoneInfo, where
     items = rs.chronic_items(
         by_item,
         await _grouped(db, cc, group_by=["item_number"], start=start, end=w.end, where=[*where, "picked==0"], limit=5000),
-        MIN_ITEM_RELEASES)
+        MIN_ITEM_RELEASES, await releases_figures.short_by_item(db, cc, start=start, end=w.end, where=where),
+        is_withheld=True)
     per_day = await _grouped(db, cc, group_by=["day"], start=start, end=end, where=where, stat=["distinct:delivery_number"],
                              limit=400)
     return {"hours": hours, "items": items,
@@ -138,7 +147,37 @@ def _caption(w: rs.Window, tz: ZoneInfo) -> str:
     return f"{day(w.start)} → {day(w.end)} · 7 days"
 
 
-def window_panels(kind: str, rows: list[rs.Release], base: dict[str, Any], now: datetime, tz: ZoneInfo) -> dict:
+def _tables(filtered: list[rs.Release], tables: releases_figures.WindowTables | None,
+            has_figures: bool) -> tuple[list[dict], list[dict], list[dict], list[dict]]:
+    """Every delivery, the incomplete ones, the customers with a shortfall and the volume: over
+    every line of the window when the tables were read; from the listed rows otherwise, with the
+    fill rate and units short withheld when the settlement's rules were refused (chunk 420).
+
+    (tables of this week) -> their rows ; (rules refused) -> row-based rows, fillRate None
+    """
+    if tables is None:
+        every = rs.deliveries(filtered)
+        customers = rs.customer_shortfall(filtered)
+        volume = rs.customer_volume(filtered)
+        if has_figures:
+            for row in [*every, *customers, *volume]:
+                row["unitsShort"], row["fillRate"] = None, None
+        return every, [d for d in every if d["shortLines"] > 0], customers, volume
+    every = [{**d, "lastActivity": datetime.fromisoformat(d["lastActivity"])} for d in tables.deliveries]
+    incomplete = sorted([d for d in every if d["shortLines"] > 0],
+                        key=lambda d: -rs.units_short_order(d["unitsShort"]))
+    customers = sorted([{k: c[k] for k in ("customer", "unitsShort", "shortLines", "zeroPicks", "partials",
+                                            "fillRate", "lines")} for c in tables.customers if c["shortLines"] > 0],
+                       key=lambda c: (-rs.units_short_order(c["unitsShort"]), -c["shortLines"]))
+    volume = sorted([{k: c[k] for k in ("customer", "lines", "exactPct", "zeroPicks", "partials", "over",
+                                         "unitsShort", "fillRate")} for c in tables.customers],
+                    key=lambda c: (-c["lines"], c["customer"].casefold(), c["customer"]))
+    return every, incomplete, customers, volume
+
+
+def window_panels(kind: str, rows: list[rs.Release], base: dict[str, Any], now: datetime, tz: ZoneInfo,
+                  tables: releases_figures.WindowTables | None = None, has_figures: bool = False,
+                  listed_from: datetime | None = None) -> dict:
     """Every panel of the web page for one window, from the rows read and the baseline, with no chips.
 
     ("today", rows of the last 7 days, baseline, 15:30) -> {"tiles": {...}, "split": {...}, "chart": [...], ...}
@@ -148,15 +187,23 @@ def window_panels(kind: str, rows: list[rs.Release], base: dict[str, Any], now: 
     rolling = kind == "today"
     if rolling:
         # the today view's chart reads the last 24 hours (fetchRangeFor)
-        chart_rows = rs.in_range(rows, now.astimezone(timezone.utc) - timedelta(hours=24), now)
+        chart_start = now.astimezone(timezone.utc) - timedelta(hours=24)
+        chart_rows = rs.in_range(rows, chart_start, now)
     else:
+        chart_start = w.start
         chart_rows = rs.in_range(rows, w.start, w.end)
     filtered = rs.in_range(rows, w.start, w.end)
     base_days = 1 if kind == "week" else 7
     hours = base["hours"]
     split_base = (rs.baseline_at_this_time(hours, now, 7, tz) if rolling else rs.baseline_whole_days(hours, base_days)) if hours else None
-    # Step 2: The panels, each from the same filtered rows, so nothing on the page can disagree
+    # Step 2: The panels, each from the same filtered rows, so nothing on the page can disagree;
+    # the lines and how they ended come from every line of the window when it was read
     split = rs.outcome_split(filtered)
+    if tables is not None:
+        totals = tables.totals
+        split = {"exact": totals["exact"], "over": totals["over"], "zeroPick": totals["zeroPicks"],
+                 "partial": totals["partials"], "unassessed": totals["unassessed"],
+                 "total": totals["lines"]}
     span = (w.end - w.start).total_seconds()
     if w.bucket == "day":
         chart = rs.buckets(filtered, w.end, max(2, math.ceil(span / rs.DAY_S)), "day", tz)
@@ -173,15 +220,12 @@ def window_panels(kind: str, rows: list[rs.Release], base: dict[str, Any], now: 
     refused_base = rs.baseline_refusals_at_this_hour(hours, now, 7, tz) if rolling else rs.baseline_refusals_per_day(hours, base_days)
     feed = rs.zero_pick_feed(filtered)
     pickers = rs.per_picker(filtered)
-    every_delivery = rs.deliveries(filtered)
-    incomplete = rs.deliveries_incomplete(filtered)
+    every_delivery, incomplete, customers, volume = _tables(filtered, tables, has_figures)
     deliveries_base = rs.per_day_average(base["deliveries_per_day"], base_days)
     lines_base = split_base["lines"] if split_base else None
     durations = {"all": rs.duration_stats(filtered)}
     for tx in present:
         durations[tx] = rs.duration_stats([r for r in filtered if r.tx == tx])
-    customers = rs.customer_shortfall(filtered)
-    volume = rs.customer_volume(filtered)
     # Step 3: The window as the page draws it; long tables are cut, with their full count kept
     return {
         "kind": kind, "word": WINDOW_WORD[kind], "rolling": rolling, "fixed": w.fixed, "bucket": w.bucket,
@@ -192,8 +236,14 @@ def window_panels(kind: str, rows: list[rs.Release], base: dict[str, Any], now: 
             "deliveries": len(every_delivery), "deliveries_incomplete": len(incomplete),
             "deliveries_base": deliveries_base,
             "deliveries_delta": None if deliveries_base is None else rs.delta_pct(len(every_delivery), deliveries_base),
-            "lines": len(filtered), "lines_base": lines_base,
-            "lines_delta": None if lines_base is None else rs.delta_pct(len(filtered), lines_base),
+            "lines": split["total"], "lines_base": lines_base,
+            "lines_delta": None if lines_base is None else rs.delta_pct(split["total"], lines_base),
+            "deliveries_unassessed": sum(1 for d in every_delivery
+                                         if d.get("unassessed") and not d["shortLines"]),
+            # the feed, the charts and the pickers come from the listed rows: say when they are
+            # the newest part of the window only
+            # a line at the oldest listed time may itself be left out, so that time counts too
+            "sampled": listed_from is not None and listed_from >= min(w.start, chart_start),
             "pickers_active": len(active), "pickers_in_window": len(in_window),
             "refusals": refused_now, "refusals_base": refused_base, "refusals_delta": rs.delta_pct(refused_now, refused_base),
         },
@@ -246,16 +296,28 @@ async def compute(db: AsyncSession, customer_code: str, site: Site | None = None
     head = {"as_of": now.isoformat(), "site_id": site.site_id if site else ALL_SITES_ID,
             "scope": site.name if site else "all sites", "timezone": tz.key}
     week = rs.window_for("week", now, tz)
-    # Step 2: One read of the last 7 days serves every window; a missing settlement is said plainly
+    # Step 2: One read of the last 7 days serves every window, all in one snapshot with the
+    # page's scope, so no figure on the page can come from a different moment than another; a
+    # missing settlement is said plainly
     try:
-        raw = await _rows(db, customer_code, week.start, now, where)
-        bases = {k: await _baseline(db, customer_code, rs.window_for(k, now, tz), tz, where) for k in WINDOWS}
+        async with fill_rate_builder.snapshot_like(db) as snapshot:
+            raw, is_cut = await _rows(snapshot, customer_code, week.start, now, where)
+            bases = {k: await _baseline(snapshot, customer_code, rs.window_for(k, now, tz), tz, where)
+                     for k in WINDOWS}
+            tables = {}
+            for k in WINDOWS:
+                w = rs.window_for(k, now, tz)
+                tables[k] = await releases_figures.window_tables(snapshot, customer_code, start=w.start,
+                                                                 end=w.end, where=where)
     except settle_reads.UnknownSettlement:
         return {"available": False, "note": NO_SETTLEMENT_NOTE, **head}
     # Step 3: The arithmetic off the event loop, which also answers Teams questions
     def build() -> dict:
         rows = [rs.to_release(r) for r in raw]
-        return {k: window_panels(k, rows, bases[k], now, tz) for k in WINDOWS}
+        # the oldest listed line, when the read was cut: a window starting before it is a sample
+        listed_from = min((r.released_at for r in rows), default=None) if is_cut else None
+        return {k: window_panels(k, rows, bases[k], now, tz, tables[k], has_figures=True, listed_from=listed_from)
+                for k in WINDOWS}
 
     windows = await asyncio.to_thread(build)
     return fit({"available": True, **head, "rows_read": len(raw), "windows": windows})

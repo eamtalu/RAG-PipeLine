@@ -90,7 +90,7 @@ async def test_the_whole_customers_row_holds_three_windows_with_every_panel():
     today = row["windows"]["today"]
     assert today["rolling"] is True and today["word"] == "today" and today["caption"] == "today 00:00 → 13:00"
     # 540551 (10 expected, 9 picked), A1 exact, B1 partial, B2 zero-pick, all on the 18th
-    assert today["tiles"]["lines"] == 4 and today["split"] == {"exact": 1, "over": 0, "zeroPick": 1, "partial": 2, "total": 4}
+    assert today["tiles"]["lines"] == 4 and today["split"] == {"exact": 1, "over": 0, "zeroPick": 1, "partial": 2, "unassessed": 0, "total": 4}
     assert today["tiles"]["deliveries"] == 2 and today["tiles"]["deliveries_incomplete"] == 2
     assert len(today["chart"]) == 24 and sum(b["total"] for b in today["chart"]) == 4
     assert today["feed_total"] == 1 and today["feed"][0]["item"] == "100230"

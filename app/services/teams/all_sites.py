@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.services.report_builders import fill_rate as fill_rate_builder
 from app.persistence.models.analytics_at_risk import AnalyticsAtRiskDelivery
 from app.persistence.repositories.customer_repository import get_customer_timezone
 from app.services.analytics.settle_reads import ReadProblem, UnknownSettlement
@@ -106,7 +107,7 @@ def _site_lines(name: str, m: dict, days: list[float | None], target: float) -> 
             else:
                 detail = f"{sum(x >= target for x in seen)} of {len(seen)} days at {target:.0%} or more."
             out.append((abs(d), {"direction": "down" if d < 0 else "up",
-                                 "title": f"{name} fill rate {'fell' if d < 0 else 'rose'} to {m['fill_rate']:.1%}.",
+                                 "title": f"{name} fill rate {'fell' if d < 0 else 'rose'} to {fill_rate_builder.percent_text(m['fill_rate'])}.",
                                  "detail": detail, "delta_text": _pts(d)}))
     if m["on_time"] is not None and m["on_time_prev"] is not None:
         d = (m["on_time"] - m["on_time_prev"]) * 100
@@ -139,7 +140,7 @@ def what_changed(sites: list[tuple[str, str, dict | None, list[float | None]]], 
         if lines:
             moves += lines
         else:
-            fill = "–" if m["fill_rate"] is None else f"{m['fill_rate']:.1%}"
+            fill = fill_rate_builder.percent_text(m["fill_rate"])
             on_time = "–" if m["on_time"] is None else f"{m['on_time']:.1%}"
             d = 0.0 if m["fill_rate"] is None or m["fill_rate_prev"] is None else (m["fill_rate"] - m["fill_rate_prev"]) * 100
             steady.append({"direction": "steady", "title": f"{name} held steady on every measure.",
@@ -174,9 +175,9 @@ async def _site_today(db: AsyncSession, cc: str, site: Site, midnight: datetime,
 
 
 async def _weekly(db: AsyncSession, cc: str, site: Site | None, start: datetime, end: datetime) -> dict[str, float | None]:
-    result = await _count(db, cc, site, start, end, group_by=["week"], limit=100)
-    return {str((r.get("dimensions") or [""])[0])[:10]: exec_home.fill_rate(r.get("expected"), r.get("shortfall"))
-            for r in result.get("rows") or []}
+    # the one fill-rate builder, per week in one read, so the panel agrees with the Stock page
+    # (chunk 420)
+    return await exec_home.fill_rate_series(db, cc, site, start, end, "week")
 
 
 async def compute(db: AsyncSession, customer_code: str, *, now: datetime | None = None, target: float = 0.98,
