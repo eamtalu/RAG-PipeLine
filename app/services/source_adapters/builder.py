@@ -15,7 +15,7 @@ from app.services.source_adapters.contract import (
 
 NAME = "report_builder:fill_rate"
 #: changes when the builder's reading or its approved rules change
-VERSION = "fill_rate.1"
+VERSION = "fill_rate.2"
 
 
 async def _fetch(request: SourceRequest) -> SourceFacts:

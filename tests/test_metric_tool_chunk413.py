@@ -96,7 +96,7 @@ async def test_the_tool_returns_the_figure_with_its_source_versions_window_and_e
     assert out["source"].items() >= {"key": "wms_413", "mapping_version": 1,
                                      "rule": "precedence 1 of 1 covering mappings",
                                      "adapter": "report_builder:fill_rate",
-                                     "adapter_version": "fill_rate.1"}.items()
+                                     "adapter_version": "fill_rate.2"}.items()
     # units ordered per unit kind; these items are not in the item list (chunk 419)
     assert out["evidence"]["units_expected"] == {"unknown": "20"}
     assert out["evidence"]["pick_lines"] == 2

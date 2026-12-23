@@ -39,7 +39,7 @@ from app.services.source_adapters.contract import (
 )
 
 PICK_LINES = "vendor_api:pick_lines"
-VERSION = "pick_lines.1"
+VERSION = "pick_lines.2"
 #: the one approved read-only operation
 ENDPOINT = "/pick-lines"
 LIMITS = SourceLimits(timeout_seconds=20, max_pages=20, max_rows=20_000,
