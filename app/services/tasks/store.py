@@ -51,7 +51,9 @@ async def create(db: AsyncSession, customer_code: str, *, owner_object_id: str, 
     first = specs.next_fire(spec, now, tz)
     if first is None:
         raise ValueError("that time has already passed")
-    if kind == "schedule" and not (query_text or "").strip():
+    # a workflow routine (chunk 418, the weekly review) runs its named workflow, not a question
+    is_workflow = bool((source or {}).get("workflow"))
+    if kind == "schedule" and not (query_text or "").strip() and not is_workflow:
         raise ValueError("a schedule needs the question it runs")
     task = TeamsTask(id=uuid.uuid4(), customer_code=customer_code, owner_object_id=owner_object_id,
                      owner_name=owner_name, kind=kind, title=title.strip()[:200], note=(note or None),

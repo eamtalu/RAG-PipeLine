@@ -43,6 +43,18 @@ RunQuery = Callable[[TeamsTask], Awaitable[dict[str, Any]]]
 #: consumer so this service imports nothing from the agent package:
 #: (task, run_id=, company=, site_ids=, planned=, tz=) -> {"answer": str, "blocks": [...]}
 RunWorkflow = Callable[..., Awaitable[dict[str, Any]]]
+class RunRefused(Exception):
+    """A workflow routine found that its owner may no longer have this firing's result (lost
+    Ask, the site or the company): the firing is recorded as skipped with the reason, nothing
+    is delivered, and the next firing is booked as usual (chunk 418)."""
+
+
+class FiringPostponed(Exception):
+    """A workflow routine's firing is still being run by another process: this attempt leaves
+    no ledger row and books nothing, so a later tick takes the firing up again once the other
+    process's claim has lapsed (chunk 418)."""
+
+
 #: answer blocks that belong to the routine's owner alone and are never posted to a channel:
 #: an Approve card is bound to one person (chunk 418)
 PERSONAL_BLOCKS = frozenset({"approval"})
@@ -189,8 +201,9 @@ def notification_for(task: TeamsTask, text: str, blocks: list[dict], *, route: R
 
 
 async def fire(db: AsyncSession, task: TeamsTask, *, now: datetime, tz: ZoneInfo, run_query: RunQuery | None,
-               enqueue, catch_up: timedelta, run_workflow: RunWorkflow | None = None) -> TeamsTaskRun:
-    """Fire one due task: the ledger row, the skip check, the question, the delivery, the rebooking."""
+               enqueue, catch_up: timedelta, run_workflow: RunWorkflow | None = None) -> TeamsTaskRun | None:
+    """Fire one due task: the ledger row, the skip check, the question, the delivery, the rebooking;
+    None when a workflow routine's firing is still running elsewhere and was left due."""
     planned = task.next_fire_at or now
     run = TeamsTaskRun(id=uuid.uuid4(), task_id=task.id, customer_code=task.customer_code, planned_at=planned,
                        started_at=now, trigger="time")
@@ -215,7 +228,8 @@ async def fire(db: AsyncSession, task: TeamsTask, *, now: datetime, tz: ZoneInfo
                 # and delivers its brief at once; its Approve cards wait for their person
                 if (task.source or {}).get("workflow") and run_workflow is not None:
                     answer = await run_workflow(task, run_id=str(run.id), company=run.company,
-                                                site_ids=frozen.site_ids, planned=planned, tz=tz)
+                                                site_ids=frozen.site_ids, planned=planned, tz=tz,
+                                                now=now)
                     text = str(answer.get("answer") or "")
                     blocks = list(answer.get("blocks") or [])
                 elif task.query_text and run_query is not None:
@@ -236,16 +250,29 @@ async def fire(db: AsyncSession, task: TeamsTask, *, now: datetime, tz: ZoneInfo
                     # (chunk 298): the group must still be approved for the run's company and
                     # cover every site it read. Otherwise nothing is posted, the output is
                     # discarded and the owner is told. The dispatcher checks once more at sending.
-                    refusal = await delivery.check_post(db, run, task)
+                    # (chunk 418, plan test 20): an owner who lost the run's scope loses the
+                    # result; a group that no longer takes it only loses this post
+                    owner_refusal = await delivery.check_owner(db, run, task)
+                    post_refusal = None if owner_refusal else await delivery.post_refusal(db, run, task)
                     route = await groups_store.group_route(db, task.customer_code, task.target_group_id)
-                    if refusal:
-                        await delivery.discard(db, run, task, refusal, now=now)
+                    if owner_refusal:
+                        await delivery.discard(db, run, task, owner_refusal, now=now)
+                    elif post_refusal:
+                        await delivery.not_posted(db, run, task, post_refusal, now=now)
                     elif route.channel_ids:
                         await enqueue(notification_for(task, text, shared_blocks(blocks), route=route,
                                                        run_id=str(run.id),
                                                        label=scope_label.text(
                                                            run.company, run.site_ids,
                                                            names=await scope_label.site_names(db, task.customer_code))))
+    except FiringPostponed as exc:
+        # nothing of this attempt is kept: the firing stays due and a later tick runs it
+        logger.info("task %s firing postponed: %s", task.id, exc)
+        await db.delete(run)
+        await db.flush()
+        return None
+    except RunRefused as exc:
+        run.outcome, run.text, run.blocks = "skipped", f"skipped: {exc}", None
     except Exception as exc:  # noqa: BLE001 - the ledger keeps the reason
         logger.exception("task %s failed to fire", task.id)
         run.outcome, run.error = "failed", f"{type(exc).__name__}: {exc}"[:2000]
@@ -447,8 +474,10 @@ async def tick(mirror: MirrorWriter | None, *, run_query: RunQuery | None, enque
                 touched.add((task.customer_code, task.owner_object_id))
                 continue
             tz = ZoneInfo(await get_customer_timezone(db, task.customer_code))
-            await fire(db, task, now=now, tz=tz, run_query=run_query, enqueue=enqueue,
-                       catch_up=timedelta(hours=catch_up_hours), run_workflow=run_workflow)
+            fired_run = await fire(db, task, now=now, tz=tz, run_query=run_query, enqueue=enqueue,
+                                   catch_up=timedelta(hours=catch_up_hours), run_workflow=run_workflow)
+            if fired_run is None:
+                continue
             fired[task.customer_code] = fired.get(task.customer_code, 0) + 1
             touched.add((task.customer_code, task.owner_object_id))
         await db.commit()

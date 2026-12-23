@@ -65,6 +65,11 @@ async def tenant():
                                 change=users.UserChange(display_name="Sam", role_code="ops_manager",
                                                         all_sites=True, site_ids=()))
         await db.commit()
+        # the customer's role matrix is seeded on the first read of a record; seed it now, as
+        # every live tenant already has it, so no firing's transaction holds its first rows
+        from app.services import access
+        await access.access_record_for(db, CC, SAM)
+        await db.commit()
     yield
     async with async_session() as db:
         await purge_logspace(db, CC)
@@ -208,14 +213,18 @@ async def test_two_approve_presses_create_only_one_test_task(tenant, served):
     approvals = McpApprovals(async_session, clock=lambda: PLANNED + timedelta(minutes=5))
     first, second = await asyncio.gather(approvals.run(_press(card)),
                                          approvals.run(_press(card)))
-    lines = sorted([first.text, second.text])
-    assert lines[0].startswith("Already handled") and lines[1].startswith("Done:")
+    # the second press reads the stored status: being carried out, or done once confirmed,
+    # never a "done" for a write nobody confirmed
+    texts = [first.text, second.text]
+    assert any(t.startswith("Done:") for t in texts)
+    assert all(t.startswith(("Done:", "Being carried out now:")) for t in texts)
     assert list(served.state.tasks.values()) == ["Check handheld H-07"]
     assert served.state.site_calls == [{"title": "Check handheld H-07", "site_id": "BRI"}]
     assert len(served.state.calls) == 1
     # a third press later writes nothing either
     third = await approvals.run(_press(card))
-    assert third.text.startswith("Already handled") and len(served.state.calls) == 1
+    assert third.text == "Done: Open a task: Check handheld H-07"
+    assert len(served.state.calls) == 1
 
 
 async def test_without_a_configured_task_tool_there_is_no_card(tenant, served):
@@ -236,7 +245,9 @@ async def test_someone_else_pressing_the_card_writes_nothing(tenant, served):
     card = next(b for b in run.blocks if b.get("type") == "approval")
     press = _press(card).model_copy(update={"sender_object_id": "u-alex"})
     outcome = await McpApprovals(async_session, clock=lambda: PLANNED).run(press)
-    assert outcome.text.startswith("Not done") and "not your approval" in outcome.text
+    # nothing about the proposal is told to someone it is not bound to
+    assert outcome.text == "That approval is not available."
+    assert "H-07" not in str(outcome.blocks)
     assert served.state.calls == []
 
 
@@ -248,3 +259,297 @@ def test_the_routine_reviews_the_full_week_before_the_firing():
 def test_the_real_runner_keeps_deliveries_and_handhelds_parked():
     assert set(workers.PARKED) == {"deliveries", "handhelds"}
     assert isinstance(default_step_runner(None), WeeklyReviewRunner)
+
+
+# ---- review 1 of step L ----------------------------------------------------------------------
+
+
+class CountingWeek(SyntheticWeek):
+    """The synthetic week, counting each agent's runs; Review can be made to die once."""
+
+    def __init__(self, scope, calls: list, *, review_dies: list | None = None) -> None:
+        super().__init__(scope)
+        self._calls = calls
+        self._review_dies = review_dies if review_dies is not None else []
+
+    async def run(self, agent, given, **kwargs):
+        self._calls.append(agent.name)
+        if agent.name == "review" and self._review_dies:
+            self._review_dies.pop()
+            raise asyncio.CancelledError()  # the process dies while Review runs
+        return await super().run(agent, given, **kwargs)
+
+
+async def test_an_owner_who_lost_ask_gets_no_review_and_nothing_is_read(tenant, served):
+    await _approve_task_tool(served.url)
+    task = await _routine()
+    async with async_session() as db:
+        await users.update_user(db, CC, SAM, actor=SUPER, now=PLANNED,
+                                change=users.UserChange(capabilities={"ask": "no"}))
+        await db.commit()
+    calls: list = []
+    run = await _fire(task, WeeklyReviewRoutine(
+        async_session, step_runner_for=lambda scope: CountingWeek(scope, calls),
+        clock=lambda: PLANNED))
+    assert run.outcome == "skipped" and "may no longer ask about BRI" in run.text
+    assert calls == [] and not run.blocks and await _approvals() == 0
+
+
+async def test_a_restart_resumes_the_same_firing_without_reading_the_workers_again(
+        tenant, served):
+    """Plan test 6 through the scheduler: the process dies in Review, after the workers saved
+    their sections; the next attempt of the same firing resumes and reuses them."""
+    await _approve_task_tool(served.url)
+    task = await _routine()
+    calls: list = []
+    clock = {"now": PLANNED}
+
+    def routine():
+        return WeeklyReviewRoutine(
+            async_session, step_runner_for=lambda scope: CountingWeek(scope, calls,
+                                                                      review_dies=dies),
+            clock=lambda: clock["now"])
+
+    dies = [True]
+    with pytest.raises(asyncio.CancelledError):
+        await _fire(task, routine())
+    assert sorted(calls) == ["deliveries", "handhelds", "review", "stock"]
+    # a moment later the other process's claim is still fresh: the firing stays due
+    clock["now"] = PLANNED + timedelta(minutes=1)
+    async with async_session() as db:
+        again = await db.get(TeamsTask, task.id)
+        postponed = await tasks_runner.fire(db, again, now=PLANNED, tz=LONDON, run_query=None,
+                                            enqueue=None, catch_up=timedelta(hours=6),
+                                            run_workflow=routine())
+        await db.commit()
+    assert postponed is None
+    # past the lease, the same firing is resumed: only Review runs again
+    clock["now"] = PLANNED + timedelta(minutes=11)
+    calls.clear()
+    run = await _fire(task, routine())
+    assert run.outcome == "sent", run.error
+    assert calls == ["review"]
+    assert [b["title"] for b in run.blocks if b.get("type") == "approval"] == [
+        "Open a task: Check handheld H-07"]
+    assert await _approvals() == 1
+
+
+async def test_a_post_withheld_by_its_destination_keeps_the_owners_copy(tenant, served):
+    """Plan test 20: the routine's group no longer takes the run; the post alone is withheld."""
+    from types import SimpleNamespace
+
+    from app.persistence.models.task import TeamsTaskRun
+    from app.persistence.models.teams_notification import TeamsNotification
+    from app.services.tasks import delivery
+
+    await _approve_task_tool(served.url)
+    task = await _routine()
+    run = await _fire(task, WeeklyReviewRoutine(async_session, clock=lambda: PLANNED))
+    from app.persistence.models.notification_group import NotificationGroup
+
+    async with async_session() as db:
+        group = NotificationGroup(customer_code=CC, name="Stock alerts", topics=["schedule"],
+                                  enabled=False)  # switched off since the run was made
+        db.add(group)
+        await db.flush()
+        row = await db.get(TeamsTask, task.id)
+        row.target, row.target_group_id = "channel", group.id
+        await db.commit()
+        reason = await delivery.guard_card(db, SimpleNamespace(payload={"run_id": str(run.id)}))
+        await db.commit()
+        kept = await db.get(TeamsTaskRun, run.id)
+        notices = (await db.execute(select(TeamsNotification).where(
+            TeamsNotification.customer_code == CC,
+            TeamsNotification.subject_id == f"post:{run.id}"))).scalars().all()
+    assert reason == "its group is switched off or gone"
+    assert kept.outcome == "sent" and kept.text == run.text
+    assert [n.title for n in notices] == ["Weekly review: not posted to Teams"]
+
+
+async def test_a_direct_channel_post_is_checked_against_its_own_channel(tenant, served,
+                                                                       monkeypatch):
+    """A routine posting straight to #stock has no group: the send guard asks about #stock."""
+    from types import SimpleNamespace
+
+    from app.services.tasks import delivery
+    from app.services.triggers import eligibility
+
+    asked: list = []
+
+    async def channel_problem(db, customer_code, object_id, channel_id, *, company, site_ids):
+        asked.append(str(channel_id))
+        return None
+
+    monkeypatch.setattr(eligibility, "channel_problem", channel_problem)
+    task = await _routine(task_tool=None)
+    run = await _fire(task, WeeklyReviewRoutine(async_session, clock=lambda: PLANNED))
+    from app.persistence.models.notification import CustomerNotificationChannel
+
+    async with async_session() as db:
+        stock = CustomerNotificationChannel(customer_code=CC, channel_type="teams",
+                                            name="stock", config={})
+        db.add(stock)
+        await db.flush()
+        channel = stock.id
+        row = await db.get(TeamsTask, task.id)
+        row.target_channel_id = channel
+        await db.commit()
+        reason = await delivery.guard_card(db, SimpleNamespace(payload={"run_id": str(run.id)}))
+    assert reason is None and asked == [str(channel)]
+
+
+async def test_a_saved_weekly_review_runs_through_tick_and_books_the_next_monday(tenant, served):
+    from app.services.analytics_agent.weekly_review_routine import save_weekly_review
+    from app.services.tasks import store as tasks_store
+
+    await _approve_task_tool(served.url)
+    sunday = PLANNED - timedelta(days=1)
+    async with async_session() as db:
+        task = await save_weekly_review(db, CC, owner_object_id=SAM, owner_name="Sam",
+                                        site_id="BRI", stock_metrics=[], tz=LONDON, now=sunday,
+                                        task_tool=TASK_TOOL)
+        await db.commit()
+    assert task.next_fire_at == PLANNED
+    fired = await tasks_runner.tick(None, run_query=None, run_workflow=WeeklyReviewRoutine(
+        async_session, clock=lambda: PLANNED), now=PLANNED, only=[CC])
+    assert fired == {CC: 1}
+    async with async_session() as db:
+        runs = [run for run, _task in await tasks_store.list_runs(db, CC, SAM, since=sunday)]
+        saved = await db.get(TeamsTask, task.id)
+    assert [r.outcome for r in runs] == ["sent"] and "Deliveries: not defined yet" in runs[0].text
+    assert saved.next_fire_at == PLANNED + timedelta(days=7)
+    with pytest.raises(ValueError):
+        async with async_session() as db:
+            await save_weekly_review(db, CC, owner_object_id=SAM, owner_name="Sam",
+                                     site_id="BRI", stock_metrics=["a", "a"], tz=LONDON,
+                                     now=sunday)
+
+
+async def test_the_host_sweep_settles_a_write_left_by_a_stopped_process(tenant, served):
+    from app.agent.mcp.rows import RowApprovalStore
+    from app.services.analytics_agent.mcp_approvals import sweep_due_writes
+
+    await _approve_task_tool(served.url)
+    task = await _routine()
+    run = await _fire(task, WeeklyReviewRoutine(async_session, step_runner_for=SyntheticWeek,
+                                                clock=lambda: PLANNED))
+    card = next(b for b in run.blocks if b.get("type") == "approval")
+    store = RowApprovalStore(PostgresMcpRows(async_session))
+    # a process claimed the write and stopped before any call
+    assert await store.try_claim(CC, card["approval_id"], claimed_by="dead", idempotency_key="k",
+                                 now=PLANNED, revision=card["revision"], approver=SAM)
+    later = PLANNED + timedelta(minutes=11)
+    assert await sweep_due_writes(async_session, now=lambda: later) == 1
+    settled = await store.get(CC, card["approval_id"])
+    # no lookup and no de-duplication pinned: left for a person, nothing sent, out of the queue
+    assert (settled.status, settled.next_check_at) == ("unknown", None)
+    assert served.state.calls == []
+    assert await sweep_due_writes(async_session, now=lambda: later + timedelta(days=1)) == 0
+
+
+# ---- a saved routine reads a published metric through the scheduler ------------------------
+
+from sqlalchemy import delete  # noqa: E402
+
+from app.api.v1 import analytics as analytics_api  # noqa: E402
+from app.persistence.models.business_dictionary import (  # noqa: E402
+    DictionaryMapping, DictionaryMetric, DictionaryRoleGrant, DictionarySource, DictionaryTerm)
+from app.services.business_dictionary import mappings  # noqa: E402
+from app.services.business_dictionary import metrics as dictionary  # noqa: E402
+from app.services.business_dictionary.mappings import MappingDraft  # noqa: E402
+from app.services.business_dictionary.metrics import MetricDraft  # noqa: E402
+from tests.golden.plant import BODY, fact, register_analytics_tenant, wipe_analytics  # noqa: E402
+
+METRIC_CC, METRIC_KEY, PUBLISHER = "metric418", "fill_rate_418", "publisher-418"
+METRIC_OWNER = "u-ops-418"
+#: Monday 21 Sep 2026 07:00 in London: the review is about 14-20 Sep, with the 18th's picks
+MONDAY = datetime(2026, 9, 21, 6, 0, tzinfo=timezone.utc)
+
+
+async def _wipe_metric_tenant():
+    from app.persistence.models.access import TeamsUser
+    from app.persistence.models.task import TeamsTaskRun
+    from app.persistence.models.workflow_run import WorkflowRun
+
+    async with async_session() as db:
+        for model in (WorkflowRun, TeamsTaskRun, TeamsTask, TeamsUser, TenantSite):
+            await db.execute(delete(model).where(model.customer_code == METRIC_CC))
+        await db.execute(delete(DictionaryMapping).where(
+            DictionaryMapping.customer_code == METRIC_CC))
+        await db.execute(delete(DictionarySource).where(DictionarySource.source_key == "wms_418"))
+        await db.execute(delete(DictionaryTerm).where(DictionaryTerm.metric_key == METRIC_KEY))
+        await db.execute(delete(DictionaryMetric).where(DictionaryMetric.metric_key == METRIC_KEY))
+        await db.execute(delete(DictionaryRoleGrant).where(
+            DictionaryRoleGrant.principal == PUBLISHER))
+        await db.commit()
+    await wipe_analytics(METRIC_CC)
+
+
+@pytest.fixture
+async def published():
+    """Brighton's bread (10 ordered, 8 picked) and milk (10 ordered, 12 picked) on 18 Sep, in
+    WMS company 701, the space's one enabled company; fill rate published and mapped."""
+    await _wipe_metric_tenant()
+    await register_analytics_tenant(METRIC_CC)
+    async with async_session() as db:
+        db.add(enabled_company(METRIC_CC))
+        db.add(TenantSite(customer_code=METRIC_CC, site_id="BRI", name="Brighton"))
+        for minutes, picked, rep in ((0, 8, "BREAD"), (1, 12, "MILK")):
+            row = fact(METRIC_CC, minutes, 10, picked, rep=rep, item=f"item-{rep.lower()}")
+            row.company = "701"
+            db.add(row)
+        await db.commit()
+        await analytics_api.create_settlement(
+            body={**BODY, "carry": [*BODY["carry"], "warehouse", "company"]}, backfill=True,
+            customer=METRIC_CC, db=db)
+    await dictionary.grant_publisher(PUBLISHER, scope="*", granted_by="server operator",
+                                     now=MONDAY)
+    await dictionary.create_draft(MetricDraft(
+        key=METRIC_KEY, name="Fill rate 418", counts="units picked of units expected",
+        grain="pick line", window="event time", missing_data="left out", unit="share",
+        builder="fill_rate", output="fill_rate", aliases=("fill rate 418",)),
+        by=PUBLISHER, now=MONDAY)
+    await dictionary.approve(METRIC_KEY, 1, by=PUBLISHER, now=MONDAY)
+    await dictionary.publish(METRIC_KEY, 1, by=PUBLISHER, now=MONDAY)
+    await mappings.add_source("wms_418", kind="builder", adapter="report_builder:fill_rate",
+                              description="WMS pick confirmations", by=PUBLISHER, now=MONDAY)
+    version = await mappings.create_draft(MappingDraft(
+        metric_key=METRIC_KEY, source_key="wms_418", customer_code=METRIC_CC, precedence=1),
+        by=PUBLISHER, now=MONDAY)
+    await mappings.approve(METRIC_CC, METRIC_KEY, "wms_418", version, by=PUBLISHER, now=MONDAY)
+    await mappings.publish(METRIC_CC, METRIC_KEY, "wms_418", version, by=PUBLISHER, now=MONDAY)
+    async with async_session() as db:
+        await users.create_user(db, METRIC_CC, METRIC_OWNER, actor=SUPER, now=MONDAY,
+                                send_welcome=False, change=users.UserChange(
+                                    display_name="Ops", role_code="ops_manager",
+                                    all_sites=True, site_ids=()))
+        await db.commit()
+        from app.services import access
+        await access.access_record_for(db, METRIC_CC, METRIC_OWNER)
+        await db.commit()
+    yield
+    await _wipe_metric_tenant()
+
+
+async def test_a_saved_weekly_review_reads_a_published_metric_through_tick(published):
+    from app.services.analytics_agent.weekly_review_routine import save_weekly_review
+    from app.services.tasks import store as tasks_store
+
+    async with async_session() as db:
+        task = await save_weekly_review(db, METRIC_CC, owner_object_id=METRIC_OWNER,
+                                        owner_name="Ops", site_id="BRI",
+                                        stock_metrics=[METRIC_KEY], tz=LONDON,
+                                        now=MONDAY - timedelta(days=1))
+        await db.commit()
+    assert task.next_fire_at == MONDAY
+    fired = await tasks_runner.tick(None, run_query=None, run_workflow=WeeklyReviewRoutine(
+        async_session, clock=lambda: MONDAY), now=MONDAY, only=[METRIC_CC])
+    assert fired == {METRIC_CC: 1}
+    async with async_session() as db:
+        [(run, _task)] = await tasks_store.list_runs(db, METRIC_CC, METRIC_OWNER,
+                                                     since=MONDAY - timedelta(days=1))
+        saved = await db.get(TeamsTask, task.id)
+    # the brief in the owner's Results states the published figure: 18 of 20 units, 90%
+    assert run.outcome == "sent", run.error
+    assert "fill_rate_418 at BRI, 2026-09-14 to 2026-09-20: 90%" in run.text, run.text
+    assert saved.next_fire_at == MONDAY + timedelta(days=7)

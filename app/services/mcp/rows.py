@@ -255,6 +255,18 @@ class PostgresMcpRows:
                 .order_by(waiting_since).limit(SWEEP_BATCH))).scalars().all()
         return list(ids)
 
+    async def tenants_with_due(self, *, now: datetime, stale_before: datetime) -> list[str]:
+        """The tenants that have a write a sweep should settle now, at most one batch of them.
+
+        (07:00, a stale claim of acme) -> ["acme"] ; nothing due -> []
+        """
+        async with self._session_factory() as db:
+            codes = (await db.execute(
+                select(McpActionApproval.customer_code).where(_due(now, stale_before))
+                .group_by(McpActionApproval.customer_code)
+                .order_by(McpActionApproval.customer_code).limit(SWEEP_BATCH))).scalars().all()
+        return list(codes)
+
     async def _update(self, conditions: tuple, **values) -> bool:
         """One conditional UPDATE in its own short transaction; True when it changed the row."""
         async with self._session_factory() as db:

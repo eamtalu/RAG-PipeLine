@@ -139,5 +139,20 @@ Deliveries and Handhelds are still parked ("not defined yet"), so in a normal we
 - Two presses create one task; someone else's press, an old card, lost access or a changed tool writes nothing and says why.
 - A routine that names no task tool, or a tool the tenant does not approve as a write about the same site argument, gives no card.
 
+A routine is saved with `save_weekly_review` (site, saved metric ids named once, optional task tool, Monday 07:00 by default), the supported way until the Routines page offers it; it is booked, rebooked and listed like every routine.
+
+Every firing checks its owner before anything is read, again when a stopped run is resumed, and again before the result is released: an active record, Ask at the site, and the run's company still enabled.
+A firing that fails this check is recorded as skipped with the reason, and nothing is read or delivered.
+
+The workflow run's id is the firing's own (the routine and its planned time), so the attempt after a crash resumes it.
+If another process still holds the run's claim, the attempt leaves no ledger row and books nothing; a later tick takes the firing up once the claim has lapsed (ten minutes), and only the unfinished steps run.
+
+At every send attempt the channel dispatcher checks the post's own destination: the chosen channel of a direct post, or the routine's group.
+An owner who lost the run's scope loses the result; a destination that no longer takes it loses only that post, and the owner is told why while their own copy stays in Results (plan test 20).
+
+The reply to an Approve press is written from the approval's stored status: "Done" only for a confirmed write, "Being carried out now" while another press runs it, "not known" for an unclear one.
+Anyone but the bound person, and any approval that does not exist, reads only "That approval is not available.", with nothing about the action.
+The consumer's loop also runs step K's recovery sweep every minute for every tenant with a due write.
+
 Not in step L: a model that proposes relations through the gateway.
 With Deliveries and Handhelds parked, there are no observations to relate in a real week, so the routine runs with no proposer (`NoRelations`); a model-backed proposer waits for those definitions.

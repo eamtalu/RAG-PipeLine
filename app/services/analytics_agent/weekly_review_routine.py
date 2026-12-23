@@ -20,10 +20,11 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Mapping
 from zoneinfo import ZoneInfo
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.mcp.approvals import PENDING, Approval
@@ -41,6 +42,8 @@ from app.services.agent_workflows.store import PostgresWorkflowRows
 from app.services.analytics_agent.weekly_review_reader import ScopedMetricReader
 from app.services.mcp.host import approver_access, server_token
 from app.services.mcp.rows import PostgresMcpRows
+from app.services.tasks import store as tasks_store
+from app.services.tasks.runner import FiringPostponed, RunRefused
 
 logger = logging.getLogger(__name__)
 
@@ -95,51 +98,77 @@ class WeeklyReviewRoutine:
 
     async def __call__(self, task: Any, *, run_id: str, company: str | None,
                        site_ids: tuple[str, ...] | None, planned: datetime,
-                       tz: ZoneInfo) -> dict[str, Any]:
+                       tz: ZoneInfo, now: datetime | None = None) -> dict[str, Any]:
         """The brief and its cards for one firing: {"answer": text, "blocks": [...]}.
 
         (Sam's Brighton routine, a normal week) -> the brief, no card ; (synthetic H-07 and
         route 14 facts, the task tool approved) -> the brief and one Approve card, nothing
-        written ; (a routine of several sites) -> ValueError, the run is recorded as failed
+        written ; (Sam lost Ask, Brighton or the company) -> RunRefused, nothing read ;
+        (the same firing still run by another process) -> FiringPostponed
         """
         source = dict(task.source or {})
         if not is_weekly_review(source):
             raise ValueError(f"no workflow routine {source.get(WORKFLOW_KEY)!r}")
-        # Step 1: Hold the review to one site of the frozen scope, because a week's facts and
-        # their relations are about one site; several sites are several routines.
+        # Step 1: Hold the review to one site of the frozen scope, and to an owner who may still
+        # ask about it there, before anything is read.
         site = _one_site(task, site_ids)
+        await self._check_owner(task, site, company)
         week_start, week_end = week_before(planned, tz)
         week = Week(customer_code=task.customer_code, site=site, start=week_start, end=week_end,
                     stock_metrics=tuple(source.get("stock_metrics") or ()))
         async with self._session_factory() as db:
             scope = await scoped_data.sites_scope(db, task.customer_code, all_sites=False,
                                                   site_ids=(site,), company=company)
-        # Step 2: Run the workflow under this firing's own id, so a resumed firing reuses its
-        # finished steps and proposes the same operations, never a second set.
-        workflow_run_id = f"routine-{uuid.UUID(run_id).hex}"
-        orchestrator = Orchestrator(
-            AGENTS, self._step_runner_for(scope),
-            RowWorkflowStore(PostgresWorkflowRows(self._session_factory)),
-            may_resume=self._owner_still_allowed(task),
-            **({"clock": self._clock} if self._clock else {}))
-        result = await orchestrator.start(WEEKLY_REVIEW, week, customer_code=task.customer_code,
-                                          parent_run_id=run_id, run_id=workflow_run_id)
+        # Step 2: Run the workflow under the firing's own stable id (the routine and its planned
+        # time), so an attempt after a crash resumes it: finished steps are reused and the same
+        # operations are proposed, never a second set.
+        workflow_run_id = firing_run_id(task.id, planned)
+        result = await self._run_or_resume(task, scope, week, workflow_run_id, run_id, site,
+                                           company)
         brief = result.output if isinstance(result.output, Brief) else None
         if brief is None:
             missing = ", ".join(item.step for item in result.missing) or "the review"
             return {"answer": f"The weekly review could not be written this week ({missing} "
                               "did not finish).", "blocks": []}
-        # Step 3: Store the proposals before anything is delivered, so every card sent finds
+        # Step 3: Check the owner once more before the result is released, because the review
+        # may have taken minutes and access can change meanwhile.
+        await self._check_owner(task, site, company)
+        # Step 4: Store the proposals before anything is delivered, so every card sent finds
         # the exact action it shows; nothing is written until its person presses Approve.
         approvals = await propose_tasks(
             brief, tool=TaskTool.from_config(source.get("task_tool")),
             proposer=self._executor(), catalog=RowMcpCatalog(PostgresMcpRows(
                 self._session_factory)),
             tenant=task.customer_code, site=site, approver=task.owner_object_id,
-            run_id=workflow_run_id,
-            run_scope={"sites": [site], "company": company})
+            run_id=workflow_run_id, run_scope={"sites": [site], "company": company})
         return {"answer": brief.text,
                 "blocks": [approval_block(a) for a in approvals if a.status == PENDING]}
+
+    async def _run_or_resume(self, task: Any, scope: Any, week: Week, workflow_run_id: str,
+                             run_id: str, site: str, company: str | None):
+        """The workflow's result for this firing: a fresh run, or the stored one resumed.
+
+        (first attempt) -> started ; (an attempt after a crash, the run's claim lapsed) ->
+        resumed, finished steps reused ; (another process still renewing it) -> FiringPostponed
+        """
+        store = RowWorkflowStore(PostgresWorkflowRows(self._session_factory))
+        orchestrator = Orchestrator(
+            AGENTS, self._step_runner_for(scope), store,
+            may_resume=self._owner_may_resume(task, site, company),
+            **({"clock": self._clock} if self._clock else {}))
+        if await store.load(task.customer_code, workflow_run_id) is None:
+            try:
+                return await orchestrator.start(WEEKLY_REVIEW, week,
+                                                customer_code=task.customer_code,
+                                                parent_run_id=run_id, run_id=workflow_run_id)
+            except IntegrityError as exc:
+                # a second process stored the same firing first: it runs it
+                raise FiringPostponed("another process started this firing") from exc
+        resumed = await orchestrator.resume(WEEKLY_REVIEW, customer_code=task.customer_code,
+                                            run_id=workflow_run_id)
+        if resumed is None:
+            raise FiringPostponed("this firing is still being run by another process")
+        return resumed
 
     def _executor(self) -> ApprovedActionExecutor:
         rows = PostgresMcpRows(self._session_factory)
@@ -148,13 +177,52 @@ class WeeklyReviewRoutine:
             connector=self._connector, may_approve=approver_access(self._session_factory),
             **({"clock": self._clock} if self._clock else {}))
 
-    def _owner_still_allowed(self, task: Any):
+    async def _check_owner(self, task: Any, site: str, company: str | None) -> None:
+        """Nothing when the owner may still have this review; RunRefused with the reason."""
+        async with self._session_factory() as db:
+            reason = await owner_refusal(db, task.customer_code, task.owner_object_id,
+                                         site=site, company=company)
+        if reason is not None:
+            raise RunRefused(reason)
+
+    def _owner_may_resume(self, task: Any, site: str, company: str | None):
         async def may_resume(_run) -> bool:
             async with self._session_factory() as db:
-                owner = await access.access_record_for(db, task.customer_code,
-                                                       task.owner_object_id)
-            return owner is not None and owner.is_active
+                return await owner_refusal(db, task.customer_code, task.owner_object_id,
+                                           site=site, company=company) is None
         return may_resume
+
+
+async def owner_refusal(db: AsyncSession, customer_code: str, object_id: str, *, site: str,
+                        company: str | None) -> str | None:
+    """Why the routine's owner may no longer have its review, or None: an active record, Ask at
+    the site, and the run's company still enabled.
+
+    (Sam, supervisor of Brighton with Ask) -> None ; (Sam lost Ask) -> "its owner may no longer
+    ask about Brighton" ; (company 701 disabled) -> "company 701 is no longer enabled"
+    """
+    record = await access.access_record_for(db, customer_code, object_id)
+    if record is None or not record.is_active:
+        return "its owner no longer has access"
+    if not access.decide(record, "ask", site).is_allowed:
+        return f"its owner may no longer ask about {site}"
+    if company is not None:
+        enabled, _recorded = await access.company_census(db, customer_code)
+        if company not in enabled:
+            return f"company {company} is no longer enabled"
+    return None
+
+
+def firing_run_id(task_id: Any, planned: datetime) -> str:
+    """The workflow run id of one firing: the routine and its planned time, the same on every
+    attempt.
+
+    >>> import uuid
+    >>> firing_run_id(uuid.UUID(int=7), datetime(2026, 12, 28, 7, 0, tzinfo=timezone.utc))
+    'routine-00000000000000000000000000000007-20261228T070000Z'
+    """
+    stamp = planned.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return f"routine-{uuid.UUID(str(task_id)).hex}-{stamp}"
 
 
 def _one_site(task: Any, site_ids: tuple[str, ...] | None) -> str:
@@ -179,3 +247,36 @@ def approval_block(approval: Approval) -> dict[str, Any]:
             "summary": f"Nothing is done until you press Approve. Expires "
                        f"{approval.expires_at:%d %b %H:%M} UTC.",
             "approve_label": "Approve"}
+
+
+async def save_weekly_review(db: AsyncSession, customer_code: str, *, owner_object_id: str,
+                             owner_name: str | None, site_id: str, stock_metrics: list[str],
+                             tz: ZoneInfo, now: datetime,
+                             task_tool: Mapping[str, Any] | None = None, weekday: int = 0,
+                             at: str = "07:00",
+                             title: str = "Weekly review") -> Any:
+    """Save a weekly review routine with its first firing booked; ValueError for wrong fields.
+    The supported way to set one up until the Routines page offers it.
+
+    (Sam, Brighton, ["fill_rate"], Monday 07:00) -> a routine due next Monday 07:00 London ;
+    (a task tool without its title argument) -> ValueError
+    """
+    # Step 1: Refuse a routine that could never run as asked: a site, saved metric ids named
+    # once, and a task tool named in full or not at all.
+    if not site_id:
+        raise ValueError("a weekly review is about one site")
+    metrics = [str(m).strip() for m in stock_metrics if str(m).strip()]
+    if len(set(metrics)) != len(metrics):
+        raise ValueError("a weekly review names each saved metric once")
+    if task_tool is not None and TaskTool.from_config(task_tool) is None:
+        raise ValueError("a task tool names its server, tool and title argument")
+    source: dict[str, Any] = {WORKFLOW_KEY: WEEKLY_REVIEW_NAME, "stock_metrics": metrics}
+    if task_tool is not None:
+        source["task_tool"] = dict(task_tool)
+    # Step 2: Store it through the routines' own store, so it is booked, rebooked, paused and
+    # listed exactly like every other routine.
+    return await tasks_store.create(
+        db, customer_code, owner_object_id=owner_object_id, owner_name=owner_name,
+        kind="schedule", title=title, when={"kind": "recurring", "weekdays": [weekday],
+                                            "time": at},
+        tz=tz, now=now, site_id=site_id, source=source, created_via="setup")
