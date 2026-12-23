@@ -135,8 +135,8 @@ async def read_in(db, customer_code: str, *, start: date, end: date,
 
     (a 701 session, BRI, last week) -> 701's Brighton deliveries ; (no site) -> every site
     """
+    places = await site_places(db, customer_code, site_id)
     async with snapshot_like(db) as snapshot:
-        places = await site_places(snapshot, customer_code, site_id)
         return await _report(snapshot, customer_code, start=start, end=end, site_id=site_id,
                              places=distinct_places(places))
 

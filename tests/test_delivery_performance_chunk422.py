@@ -28,9 +28,27 @@ def _delivery(name, route, *, minutes_after_usual=None, outcome="loaded_in_time"
     return row
 
 
+async def _sites(*site_ids: str) -> None:
+    """The tenant and its sites, so a site's report reads its own warehouses (review 3 of
+    chunk 422: a site the tenant does not have reads nothing)."""
+    from app.persistence.models.customer import Customer
+    from app.persistence.repositories.site_repository import SiteRepository
+
+    async with async_session() as db:
+        from sqlalchemy import select
+
+        if (await db.execute(select(Customer.id).where(Customer.customer_code == CC))).first() is None:
+            db.add(Customer(customer_code=CC, name="delivery probe", timezone="Europe/London"))
+            await db.flush()
+        for site_id in site_ids:
+            await SiteRepository(db).upsert(CC, site_id, site_id)
+        await db.commit()
+
+
 @pytest.fixture
 async def week():
     await fx.wipe(CC)
+    await _sites("BRI", "LON")
     await fx.plant([
         _delivery("f1", "BRI01", minutes_after_usual=-20),               # fine
         _delivery("f2", "BRI04", minutes_after_usual=-5),                # fine
@@ -109,13 +127,8 @@ async def published(week):
             await db.execute(delete(TenantSite).where(TenantSite.customer_code == CC))
             await db.commit()
 
-    from tests.golden.plant import register_analytics_tenant
-
     await wipe()
-    await register_analytics_tenant(CC)
-    async with async_session() as db:
-        db.add(TenantSite(customer_code=CC, site_id="BRI", name="Brighton"))
-        await db.commit()
+    await _sites("BRI")
     await dictionary.grant_publisher(OWNER, scope="*", granted_by="server operator", now=NOW)
     await mappings.add_source("atrisk_422", kind="builder",
                               adapter="report_builder:delivery_performance",
@@ -210,12 +223,9 @@ async def test_r2_a_site_reads_its_own_warehouses_not_its_id(week):
     from sqlalchemy import delete
 
     from app.persistence.models.tenant_site import TenantSite, TenantSitePlace
-    from tests.golden.plant import register_analytics_tenant
 
-    await register_analytics_tenant(CC)
+    await _sites("NORTH")
     async with async_session() as db:
-        db.add(TenantSite(customer_code=CC, site_id="NORTH", name="North"))
-        await db.flush()
         db.add(TenantSitePlace(customer_code=CC, site_id="NORTH", company=None, warehouse="LON"))
         await db.commit()
     try:
@@ -284,3 +294,20 @@ async def test_r2_a_retry_compares_the_new_read_with_the_kept_figure():
 
     section = await workers.deliveries_section(week, Second(), progress=progress)
     assert section.status == "failed" and "different moments" in section.reason
+
+
+async def test_r3_an_unknown_site_or_an_unchosen_company_reads_nothing(week):
+    from unittest.mock import patch
+
+    from app.services.report_builders.snapshot import site_places
+    from app.services.scoped_data import places
+
+    async with async_session() as db:
+        assert await site_places(db, CC, "BRX") == ()          # not a site of the tenant
+        assert await site_places(db, CC, "BRI") == ((None, "BRI"),)
+
+        async def two_companies(_db, _cc):
+            return ["701", "702"], ["701", "702"]
+
+        with patch.object(places.access, "company_census", two_companies):
+            assert await site_places(db, CC, "BRI") == ()

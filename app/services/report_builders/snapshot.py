@@ -13,6 +13,7 @@ from typing import AsyncIterator
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.persistence.repositories.site_repository import SiteRepository
 from app.services import scoped_data
 
 
@@ -42,15 +43,26 @@ async def site_places(db: AsyncSession, customer_code: str,
     the session's company; every place for no site (review of chunk 422: a site's id is not
     always its warehouse code).
 
-    (BRI = 701/BRX) -> (("701", "BRX"),) ; (None) -> ((None, None),) ; (an unknown site) -> ()
+    (BRI = 701/BRX) -> (("701", "BRX"),) ; (None) -> ((None, None),) ; (an unknown or retired
+    site, or several companies and none chosen) -> () ; (no company enabled, a system caller)
+    -> the site's pairs, read by customer as before companies (chunk 279)
+
+    Call it before `snapshot_like`, never inside one: it borrows its own short connection, so a
+    page never holds two while it waits for a third (review of chunk 422).
     """
     if site_id is None:
         return ((None, None),)
-    # the tenant's own site and company settings are read on a plain session of the same
-    # database: they are configuration, which a data scope does not classify
+    # Step 1: Read the tenant's own site and company settings on a plain short session of the
+    # same database, because they are configuration, which a data scope does not classify
     async with AsyncSession(bind=db.bind, expire_on_commit=False) as config:
+        active = {site.site_id for site in await SiteRepository(config).list_active(customer_code)}
         scope = await scoped_data.sites_scope(config, customer_code, all_sites=False,
                                               site_ids=(site_id,),
                                               company=scoped_data.company_of(db))
+    # Step 2: A site the tenant does not have, or a choice between companies nobody made, reads
+    # nothing, otherwise its id would be taken for a warehouse code ("BRX") or both companies
+    # read; a data space with no company yet reads by customer, as a system caller always has
+    if site_id not in active or scope.closed_reason not in ("", scoped_data.NO_COMPANY):
+        return ()
     return tuple((place.company, place.warehouse) for place in scope.site_places)
 
