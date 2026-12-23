@@ -48,6 +48,7 @@ async def create(db: AsyncSession, customer_code: str, *, owner_object_id: str, 
     if target not in TARGETS or show_as not in SHOW_AS:
         raise ValueError("target must be me or channel; show_as table, chart or summary")
     spec = specs.validate(when)
+    check_workflow_cadence(source, spec)
     first = specs.next_fire(spec, now, tz)
     if first is None:
         raise ValueError("that time has already passed")
