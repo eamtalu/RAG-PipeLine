@@ -68,7 +68,8 @@ class SourceFacts:
 
 @dataclass(frozen=True)
 class FieldRule:
-    """One canonical field: a share 0..1, a count, or a quantity (non-negative decimal text)."""
+    """One canonical field: a share 0..1, a count, a quantity (non-negative decimal text), or
+    quantities per unit kind ({"EA": "2", "KG": "3"}, chunk 419)."""
 
     kind: str
     is_nullable: bool = False
@@ -80,9 +81,13 @@ class FieldRule:
         ('not a share from 0 to 1', 'not a whole count')
         >>> FieldRule("quantity").problem("2"), FieldRule("rate", is_nullable=True).problem(None)
         (None, None)
+        >>> FieldRule("quantities").problem({"EA": "2"}), FieldRule("quantities").problem("2")
+        (None, 'not quantities per unit')
         """
         if value is None:
             return None if self.is_nullable else "missing"
+        if self.kind == "quantities":
+            return _per_unit_problem(value)
         if self.kind == "rate":
             is_share = isinstance(value, (int, float)) and not isinstance(value, bool)
             return None if is_share and 0 <= value <= 1 else "not a share from 0 to 1"
@@ -98,6 +103,25 @@ class FieldRule:
         if quantity > 10 ** 15:
             return "a quantity outside the supported range"
         return None if quantity >= 0 else "a negative quantity"
+
+
+def _per_unit_problem(value) -> str | None:
+    """Why a per-unit mapping breaks the rule, or None: short unit names, positive quantities.
+
+    >>> _per_unit_problem({"EA": "2", "KG": "0.5"}), _per_unit_problem({"EA": "0"})
+    (None, 'a unit holds no positive quantity')
+    """
+    if not isinstance(value, dict):
+        return "not quantities per unit"
+    for unit, quantity in value.items():
+        if not (isinstance(unit, str) and unit and len(unit) <= 16 and unit == unit.strip()):
+            return "a unit name is not valid"
+        problem = FieldRule("quantity").problem(quantity)
+        if problem:
+            return problem
+        if Decimal(str(quantity)) <= 0:
+            return "a unit holds no positive quantity"
+    return None
 
 
 @dataclass(frozen=True)
@@ -138,6 +162,9 @@ class AdapterSpec:
     #: the supporting rows of a figure with the facts, from one snapshot (Gate 2 step J): given
     #: the request, which rows ("short" or "all") and a limit; None when the source cannot list
     rows: Callable[[SourceRequest, str, int], Awaitable["SourceRows"]] | None = None
+    #: the builder (definition formula) whose figures it returns, such as "fill_rate.2"; a
+    #: metric is served from it only when the metric names that builder (review of chunk 419)
+    computes: str | None = None
 
 
 @dataclass(frozen=True)

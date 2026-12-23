@@ -24,24 +24,38 @@ QUANTUM = Decimal("0.000001")
 
 
 def _record_agrees(record: dict) -> str | None:
-    """Why the record disagrees with itself, or None: the line counts must add up and each rate
-    must be the one its counts and quantities give (first review of step N).
+    """Why the record disagrees with itself, or None: the line counts must add up, the lines'
+    shares must fit them, shortages must exist exactly when lines are short, and each rate must
+    be the one its counts and shares give (first review of step N, chunk 419).
 
     >>> good = {"pick_lines": 2, "lines_in_full": 1, "short_lines": 1, "lines_unknown": 0,
-    ...         "units_expected": "20", "units_short": "2", "fill_rate": 0.9,
-    ...         "lines_in_full_rate": 0.5}
+    ...         "line_share_sum": "1.8", "units_expected": {"EA": "20"},
+    ...         "units_short": {"EA": "2"}, "fill_rate": 0.9, "lines_in_full_rate": 0.5}
     >>> _record_agrees(good), _record_agrees({**good, "fill_rate": 1.0})
-    (None, 'fill_rate disagrees with its units')
+    (None, 'fill_rate disagrees with its lines')
+    >>> _record_agrees({**good, "line_share_sum": "2"})
+    'the lines filled do not fit the short and in-full lines'
     """
     problem = _lines_add_up(record)
     if problem:
         return problem
-    expected, short = Decimal(str(record["units_expected"])), Decimal(str(record["units_short"]))
-    if short > expected:
-        return "more units short than units expected"
+    if not all(isinstance(record.get(name), dict) for name in ("units_expected", "units_short")):
+        return "units are not given per unit"
     judged = record["pick_lines"] - record["lines_unknown"]
+    shares = Decimal(str(record["line_share_sum"]))
+    # a line in full shares exactly 1 and a short line less than 1, so the sum lies from the
+    # lines in full (each short line at nothing) up to, and only without short lines at, all
+    is_full_only = record["short_lines"] == 0
+    if shares < record["lines_in_full"] or shares > judged or (shares == judged) != is_full_only:
+        return "the lines filled do not fit the short and in-full lines"
+    if bool(record["units_short"]) == is_full_only:
+        return "units short do not match the short lines"
+    ordered = record["units_expected"]
+    if any(Decimal(str(short)) > Decimal(str(ordered.get(unit, "0")))
+           for unit, short in record["units_short"].items()):
+        return "more units short than units expected"
     # the builder's own figures, so the check and the formula can never drift apart
-    fill, in_full = fill_rate.figures(units_expected=expected, units_short=short, lines=judged,
+    fill, in_full = fill_rate.figures(line_share_sum=shares, lines=judged,
                                       short_lines=judged - record["lines_in_full"])
     for name, implied in (("fill_rate", fill), ("lines_in_full_rate", in_full)):
         given = record[name]
@@ -51,8 +65,7 @@ def _record_agrees(record: dict) -> str | None:
         allowance = 0.0 if is_endpoint else TOLERANCE
         if (given is None) != (implied is None) or (
                 given is not None and abs(given - implied) > allowance):
-            unit = "units" if name == "fill_rate" else "lines"
-            return f"{name} disagrees with its {unit}"
+            return f"{name} disagrees with its lines"
     return None
 
 
@@ -77,9 +90,10 @@ FILL_RATE_CONTRACT = FactContract(
         "lines_in_full": FieldRule("count"),
         "lines_unknown": FieldRule("count"),
         "short_lines": FieldRule("count"),
-        "units_expected": FieldRule("quantity"),
-        "units_short": FieldRule("quantity"),
-        "units_over": FieldRule("quantity"),
+        "line_share_sum": FieldRule("quantity"),
+        "units_expected": FieldRule("quantities"),
+        "units_short": FieldRule("quantities"),
+        "units_over": FieldRule("quantities"),
     },
     consistency=_record_agrees,
     # complete means no line without an expected quantity (fourth review of step J part 1)
@@ -95,17 +109,25 @@ SUPPORTING_ROWS = {"short_lines": "short", "units_short": "short", "fill_rate": 
 ROWS_RECONCILE = {"short": "short_lines", "all": "pick_lines"}
 
 
-def pick_line(expected, picked) -> fill_rate.PickLineFact:
+def pick_line(expected, picked, unit=None) -> fill_rate.PickLineFact:
     """One source's pick line in canonical fields; a quantity that is not a finite, non-negative
-    number refuses the read (second review of step N).
+    number, or a unit that is not a short name, refuses the read (second review of step N).
 
-    >>> pick_line(10, 8)
-    PickLineFact(expected=Decimal('10'), picked=Decimal('8'))
-    >>> pick_line(None, 3).expected is None
-    True
+    >>> pick_line(10, 8, "ea")
+    PickLineFact(expected=Decimal('10'), picked=Decimal('8'), unit='EA')
+    >>> pick_line(None, 3).expected is None, pick_line(1, 1).unit
+    (True, 'unknown')
     """
     return fill_rate.PickLineFact(expected=None if expected is None else _quantity(expected),
-                                  picked=_quantity(picked))
+                                  picked=_quantity(picked), unit=_unit(unit))
+
+
+def _unit(value) -> str:
+    """A unit kind as the report names it, or contract_broken. ("kg") -> "KG" ; (None) ->
+    "unknown" ; (7) -> refused"""
+    if value is not None and not (isinstance(value, str) and len(value.strip()) <= 16):
+        raise AdapterUnavailable("contract_broken", "a unit is not a short name")
+    return fill_rate.unit_name(value)
 
 
 def _quantity(value) -> Decimal:
@@ -134,7 +156,7 @@ def row_problem(which: str, row: dict) -> str | None:
     >>> row_problem("all", {"expected": None, "picked": "3"})
     """
     try:
-        line = pick_line(row.get("expected"), row.get("picked"))
+        line = pick_line(row.get("expected"), row.get("picked"), row.get("unit"))
     except AdapterUnavailable as broken:
         return broken.detail
     if which == "short":
@@ -197,32 +219,80 @@ def rows_problems(rows, total, record: dict, which: str, limit: int, *, places, 
 
 
 #: the counts and quantities a list adds up to, so a cut list can be held below them
-ADDITIVE = ("short_lines", "units_short", "pick_lines", "lines_in_full", "lines_unknown",
-            "units_expected", "units_over")
+ADDITIVE = ("short_lines", "pick_lines", "lines_in_full", "lines_unknown")
+#: the quantities per unit a list adds up to, held below the record's unit by unit
+PER_UNIT = ("units_expected", "units_short", "units_over")
 
 
 def _recomputed(rows, record: dict, which: str, start, end, *, is_complete: bool) -> list[str]:
     """Why the list's own figures contradict the record's; empty when they agree: a complete
     list gives the same figures, a cut one no count or quantity above the record's (fourth
     review of step J part 1)."""
-    lines = [pick_line(row.get("expected"), row.get("picked")) for row in rows]
+    lines = [pick_line(row.get("expected"), row.get("picked"), row.get("unit")) for row in rows]
     own = fill_rate.report_from_lines(lines, site_id=None, start=start, end=end).to_record()
     fields = (("short_lines", "units_short") if which == "short" else
-              ("pick_lines", "lines_in_full", "lines_unknown", "units_expected", "units_short",
-               "units_over", "fill_rate", "lines_in_full_rate"))
+              ("pick_lines", "lines_in_full", "lines_unknown", "units_expected",
+               "units_short", "units_over", "fill_rate", "lines_in_full_rate"))
     # every list, short-only or not, cut or complete, adds up to no more than the record in
-    # any count or quantity (fifth review: a short line of 25 ordered beside 20 in all)
+    # any count or quantity, unit by unit (fifth review: a short line of 25 ordered beside 20)
     above = [name for name in ADDITIVE
              if Decimal(str(own[name])) > Decimal(str(record.get(name)))]
+    above += [name for name in PER_UNIT if _above_per_unit(own[name], record.get(name))]
+    # every list's short lines are held to the record's short lines' shares: each side's
+    # shares less one per line in full (second and third reviews of chunk 419)
+    own_shares = Decimal(own["line_share_sum"])
+    given_shares = Decimal(str(record.get("line_share_sum")))
+    own_short = own_shares - own["lines_in_full"]
+    given_short = given_shares - record["lines_in_full"]
+    if own_short > given_short and not shares_agree(own_short, given_short,
+                                                    record["pick_lines"]):
+        above.append("line_share_sum")
+    if which == "short":
+        given_shares = given_short
     problems = [f"the list shows more {', '.join(above)} than its figure"] if above else []
     if is_complete:
         differ = [name for name in fields if not _same(own[name], record.get(name))]
+        # a complete short list holds every short line, so its shares are the record's shares
+        # less one per line in full (chunk 419); shares are fractions, so they agree within
+        # the decimal precision their sum was carried at, never exactly (review of chunk 419)
+        if not shares_agree(own_shares, given_shares, record["pick_lines"]):
+            differ.append("line_share_sum")
         problems += [f"the complete list gives other {', '.join(differ)}"] if differ else []
     return problems
 
 
+#: how far two sums of line shares may differ per line: decimal division carries 28 digits, so
+#: adding and subtracting whole lines can only move the last few
+SHARE_PRECISION = Decimal("1e-20")
+
+
+def shares_agree(own: Decimal, given: Decimal, lines: int) -> bool:
+    """Whether two sums of line shares are the same within decimal precision.
+
+    >>> third = Decimal(1) / Decimal(3)
+    >>> shares_agree(third, (Decimal(1) + third) - 1, 2), shares_agree(third, Decimal("0.3"), 2)
+    (True, False)
+    """
+    return abs(own - given) <= SHARE_PRECISION * max(1, lines)
+
+
+def _above_per_unit(own: dict, given) -> bool:
+    """Whether a list holds more of any unit than the record does (a unit it lacks holds 0).
+
+    >>> _above_per_unit({"EA": "2"}, {"EA": "2", "KG": "1"}), _above_per_unit({"KG": "1"}, {})
+    (False, True)
+    """
+    given = given if isinstance(given, dict) else {}
+    return any(Decimal(str(quantity)) > Decimal(str(given.get(unit, "0")))
+               for unit, quantity in own.items())
+
+
 def _same(own, given) -> bool:
-    """Whether two figures agree: quantities as decimals, rates exactly or within rounding."""
+    """Whether two figures agree: quantities as decimals, per unit unit by unit, rates exactly
+    or within rounding."""
+    if isinstance(own, dict) or isinstance(given, dict):
+        return (isinstance(own, dict) and isinstance(given, dict) and own.keys() == given.keys()
+                and all(_same(own[unit], given[unit]) for unit in own))
     if isinstance(own, str) or isinstance(given, str):
         try:
             return Decimal(str(own)) == Decimal(str(given))

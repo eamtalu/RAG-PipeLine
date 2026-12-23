@@ -36,7 +36,7 @@ DAY = date(2026, 12, 21)
 
 METRIC = MetricDraft(key=KEY, name="Fill rate 412", counts="units picked of units expected",
                      grain="pick line", window="event time", missing_data="left out",
-                     unit="share", builder="fill_rate", output="fill_rate",
+                     unit="share", builder="fill_rate.2", output="fill_rate",
                      aliases=("fill rate 412",))
 
 

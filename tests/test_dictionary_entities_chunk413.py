@@ -45,7 +45,7 @@ async def publisher():
     await dictionary.grant_publisher(OWNER, scope="*", granted_by="server operator", now=NOW)
     await dictionary.create_draft(MetricDraft(
         key=KEY, name="Fill rate ent", counts="units picked of expected", grain="pick line",
-        window="event time", missing_data="left out", unit="share", builder="fill_rate",
+        window="event time", missing_data="left out", unit="share", builder="fill_rate.2",
         output="fill_rate", aliases=()), by=OWNER, now=NOW)
     await dictionary.approve(KEY, 1, by=OWNER, now=NOW)
     await dictionary.publish(KEY, 1, by=OWNER, now=NOW)
@@ -86,7 +86,7 @@ def test_the_short_figures_are_outputs_of_the_fill_rate_builder():
     from app.services.business_dictionary.seed import SEED
     from app.services.report_builders import BUILDERS
 
-    assert {"units_short", "short_lines"} <= set(BUILDERS["fill_rate"])
+    assert {"units_short", "short_lines"} <= set(BUILDERS["fill_rate.2"])
     assert {d.key for d in SEED} >= {"fill_rate", "lines_in_full", "short_lines", "units_short"}
 
 

@@ -50,14 +50,35 @@ Grants are made from the server, where server access is the trust root, as it is
 ```
 PYTHONPATH=. venv/bin/python scripts/business_dictionary.py grant <object id>
 PYTHONPATH=. venv/bin/python scripts/business_dictionary.py seed --as <object id>
-PYTHONPATH=. venv/bin/python scripts/business_dictionary.py approve fill_rate 1 --as <object id>
-PYTHONPATH=. venv/bin/python scripts/business_dictionary.py publish fill_rate 1 --as <object id>
+PYTHONPATH=. venv/bin/python scripts/business_dictionary.py approve fill_rate <version> --as <object id>
+PYTHONPATH=. venv/bin/python scripts/business_dictionary.py publish fill_rate <version> --as <object id>
 ```
+
+Use the version `seed` prints ("fill_rate v2"), never a remembered one: seeding beside a published v1 writes v2.
+Before publishing a new version of a definition that is already served, stage its mapping: approve the new definition version, then create a mapping draft for it (`mappings.create_draft(..., metric_version=<version>)`), approve and publish that mapping; publishing it is refused unless its source's adapter computes the new builder (`fill_rate.2`), and it retires only a mapping of the same metric version, so the old version's mapping keeps serving the old version.
+Only then publish the definition: the new version is served at once through its staged mapping, with no gap in coverage.
+Verify with `scripts/business_dictionary.py list` and one Ask question for a site and a day you know.
 
 ### What the code proposes
 
-`app/services/business_dictionary/seed.py` holds two drafts, `fill_rate` and `lines_in_full`, both computed by the fill-rate builder (chunk 410).
-They stay drafts: whether fill rate may add units of different kinds (EA, KG, CS) is the owner's open question, parked on 22 Dec 2026.
+`app/services/business_dictionary/seed.py` holds the drafts `fill_rate`, `lines_in_full`, `short_lines` and `units_short`, all computed by the fill-rate builder (chunk 410).
+They stay drafts until a Data Publisher approves and publishes them.
+
+### Chunk 419: fill rate version 2 (owner, 23 Dec 2026)
+
+Fill rate is the average of each judged pick line's share filled, each line capped at 100%.
+Brighton orders 10 milk and 10 bread and picks 12 milk and 8 bread: milk counts 100%, bread 80%, so the fill rate is 90%, and the extra milk never hides the missing bread.
+Every line weighs the same: 1 KG of cheese half picked beside 40 tins picked in full is (50% + 100%) / 2 = 75%, never 40.5 of 41 "units".
+"Pick lines fulfilled in full" stays a separate figure, 50% in the milk and bread example.
+Units expected, short and over are reported per unit kind from the item list (`basic_uom` of the `item description` lookup, `app/services/analytics/item_units.py`), such as "short 2 EA, 3 KG", never summed into "5 units".
+An item with no known unit is reported as "unknown", never counted as EA.
+The builder makes one grouped read per place (`settle_reads.grouped_at`): the settled pick lines grouped by their short flag and by the unit their item had when each line was picked, with each line's share filled added up in the database.
+So the counts always add up, a 92-day window of busy picks is still a handful of groups, and an item that moved from CS to EA during the week keeps its Monday shortage in CS.
+A listed supporting line names the unit its item had at the line's own time; the item list is read in batches there, so a long list stays under the database's limit on bound parameters.
+A builder's name carries its formula's version: the line-weighted formula is `fill_rate.2`.
+A definition written for the earlier formula names `fill_rate`, which this build no longer has, so the metrics tool refuses it (`definition_mismatch`) rather than serve the new number under the old meaning, and a mapping to it cannot be published.
+`scripts/business_dictionary.py seed` brings a changed draft up to the code's proposal, and adds a new draft version beside an approved or published one, which keeps its meaning until a Data Publisher publishes the new version.
+The canonical record every source returns carries `line_share_sum` (the fill rate's numerator) and the per-unit quantities, and the contract holds the rate to its lines' shares.
 
 ## Chunk 412: sources, mappings and the resolver
 

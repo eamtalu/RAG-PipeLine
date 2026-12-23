@@ -69,7 +69,7 @@ async def served():
     await dictionary.grant_publisher(OWNER, scope="*", granted_by="server operator", now=NOW)
     await dictionary.create_draft(MetricDraft(
         key=KEY, name="Fill rate 413", counts="units picked of units expected", grain="pick line",
-        window="event time", missing_data="left out", unit="share", builder="fill_rate",
+        window="event time", missing_data="left out", unit="share", builder="fill_rate.2",
         output="fill_rate", aliases=("fill rate 413",)), by=OWNER, now=NOW)
     await dictionary.approve(KEY, 1, by=OWNER, now=NOW)
     await dictionary.publish(KEY, 1, by=OWNER, now=NOW)
@@ -96,8 +96,10 @@ async def test_the_tool_returns_the_figure_with_its_source_versions_window_and_e
     assert out["source"].items() >= {"key": "wms_413", "mapping_version": 1,
                                      "rule": "precedence 1 of 1 covering mappings",
                                      "adapter": "report_builder:fill_rate",
-                                     "adapter_version": "fill_rate.1"}.items()
-    assert out["evidence"]["units_expected"] == "20" and out["evidence"]["pick_lines"] == 2
+                                     "adapter_version": "fill_rate.2"}.items()
+    # units ordered per unit kind; these items are not in the item list (chunk 419)
+    assert out["evidence"]["units_expected"] == {"unknown": "20"}
+    assert out["evidence"]["pick_lines"] == 2
     assert out["is_complete"] is True
     assert out["window"]["from"] == str(DAY) and out["window"]["to"] == str(DAY)
 
@@ -279,7 +281,7 @@ async def test_review5_an_unaccented_spelling_finds_the_accented_alias(served):
 
     await dictionary.create_draft(Draft(
         key=KEY, name="Fill rate 413", counts="units picked of units expected", grain="pick line",
-        window="event time", missing_data="left out", unit="share", builder="fill_rate",
+        window="event time", missing_data="left out", unit="share", builder="fill_rate.2",
         output="fill_rate", aliases=("fill rate 413", "taux de conformité 413")),
         by=OWNER, now=NOW)
     await dictionary.approve(KEY, 2, by=OWNER, now=NOW)

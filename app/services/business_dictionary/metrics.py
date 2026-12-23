@@ -211,6 +211,29 @@ async def version(key: str, number: int, *, session_factory: Callable = async_se
         return _metric(await _row(db, key, number))
 
 
+async def latest(key: str, *, session_factory: Callable = async_session) -> Metric | None:
+    """The key's highest version in any state, or None for a key never written.
+
+    (fill_rate with v1 published and v2 draft) -> v2 ; (unknown key) -> None
+    """
+    async with session_factory() as db:
+        row = await db.scalar(select(DictionaryMetric).where(DictionaryMetric.metric_key == key)
+                              .order_by(DictionaryMetric.version.desc()).limit(1))
+    return None if row is None else _metric(row)
+
+
+def matches(metric: Metric, draft: MetricDraft) -> bool:
+    """Whether a stored version says exactly what the draft proposes.
+
+    (v1 stored with builder "fill_rate", the draft names "fill_rate.2") -> False
+    """
+    stored = {"name": metric.name, "counts": metric.counts, "grain": metric.grain,
+              "window_rule": metric.window, "missing_data": metric.missing_data,
+              "unit": metric.unit, "builder": metric.builder, "output": metric.output,
+              "aliases": list(metric.aliases)}
+    return stored == _columns(draft)
+
+
 async def find_by_term(words: str, *, session_factory: Callable = async_session) -> Metric | None:
     """The published metric these words name, by its key, name or an alias; None for no match.
 

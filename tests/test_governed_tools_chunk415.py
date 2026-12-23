@@ -48,7 +48,7 @@ async def short_published(served):
     await dictionary.create_draft(MetricDraft(
         key=SHORT, name="Short pick lines 415", counts="pick lines picked under their order",
         grain="pick line", window="event time", missing_data="left out", unit="lines",
-        builder="fill_rate", output="short_lines", aliases=("short pick lines 415",)),
+        builder="fill_rate.2", output="short_lines", aliases=("short pick lines 415",)),
         by=OWNER, now=NOW)
     await dictionary.approve(SHORT, 1, by=OWNER, now=NOW)
     await dictionary.publish(SHORT, 1, by=OWNER, now=NOW)

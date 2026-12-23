@@ -512,7 +512,7 @@ async def published():
     await dictionary.create_draft(MetricDraft(
         key=METRIC_KEY, name="Fill rate 418", counts="units picked of units expected",
         grain="pick line", window="event time", missing_data="left out", unit="share",
-        builder="fill_rate", output="fill_rate", aliases=("fill rate 418",)),
+        builder="fill_rate.2", output="fill_rate", aliases=("fill rate 418",)),
         by=PUBLISHER, now=MONDAY)
     await dictionary.approve(METRIC_KEY, 1, by=PUBLISHER, now=MONDAY)
     await dictionary.publish(METRIC_KEY, 1, by=PUBLISHER, now=MONDAY)

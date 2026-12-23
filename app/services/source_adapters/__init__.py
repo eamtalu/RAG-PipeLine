@@ -49,13 +49,21 @@ ADAPTER_OUTPUTS: dict[str, tuple[str, ...]] = {
     name: spec.outputs for name, spec in ADAPTERS.items()}
 
 
-def supplies(adapter: str, output: str) -> bool:
-    """Whether this build has the adapter and it supplies the output.
+def supplies(adapter: str, output: str, builder: str | None = None) -> bool:
+    """Whether this build has the adapter and it supplies the output, computed by the builder
+    the metric names when one is given (review of chunk 419: a definition written for another
+    formula is never served this one's number).
 
     >>> supplies("report_builder:fill_rate", "fill_rate"), supplies("mock_api:x", "fill_rate")
     (True, False)
+    >>> supplies("report_builder:fill_rate", "fill_rate", "fill_rate.2")
+    True
+    >>> supplies("report_builder:fill_rate", "fill_rate", "fill_rate")
+    False
     """
-    return adapter in ADAPTERS and output in ADAPTER_OUTPUTS.get(adapter, ())
+    if adapter not in ADAPTERS or output not in ADAPTER_OUTPUTS.get(adapter, ()):
+        return False
+    return builder is None or ADAPTERS[adapter].computes == builder
 
 
 async def run(adapter: str, customer_code: str, site: str, places: Places, start: datetime,

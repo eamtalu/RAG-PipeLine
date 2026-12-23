@@ -180,6 +180,12 @@ async def _prepare(scope: DataScope, args: Mapping[str, Any]) -> _Prepared:
     picked = await resolver.resolve(str(args.get("metric") or ""),
                                     customer_code=scope.customer_code, site=site,
                                     allowed_sites=allowed, start=start, end=end)
+    # a definition written for another formula (an earlier fill rate) is refused, never served
+    # this build's number under its version (review of chunk 419)
+    if not source_adapters.supplies(picked.adapter, picked.metric.output, picked.metric.builder):
+        raise resolver.Unsupported(
+            "definition_mismatch", f"{picked.metric.key} v{picked.metric.version} names the "
+            f"formula {picked.metric.builder!r}, which its source does not compute")
     # Step 4: Take the scope's (company, warehouse) pairs, so the source reads only those.
     # (an empty scope was refused in step 2)
     places = tuple((p.company, p.warehouse) for p in scope.site_places)

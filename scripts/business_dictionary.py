@@ -12,8 +12,9 @@
 `grant` gives a person the Data Publisher role for shared definitions ("*"); during the pilot only
 the owner holds it (owner, 22 Dec 2026). Server access is the trust root for grants, as it is for
 `teams_users.py set`. The object id is the person's Entra object id. `seed` writes the code's
-proposed definitions (app/services/business_dictionary/seed.py) as drafts, skipping a key that
-already has a version; nothing is served until it is approved and published.
+proposed definitions (app/services/business_dictionary/seed.py) as drafts: a new key gets v1, a
+changed draft is updated, and a changed approved or published version gets a new draft beside it;
+nothing is served until it is approved and published.
 """
 
 from __future__ import annotations
@@ -27,17 +28,24 @@ from app.services.business_dictionary.seed import SEED
 
 
 async def seed(by: str) -> list[str]:
-    """Write each proposed definition as a draft unless its key has a version already.
+    """Bring each proposed definition into the dictionary as a draft: a new key gets v1, a draft
+    that differs from the code's proposal is updated, and an approved, published or blocked
+    version that differs gets a new draft version beside it (review of chunk 419), so a changed
+    formula always waits for a Data Publisher and the version served never changes meaning.
 
-    (empty dictionary) -> ["fill_rate v1", "lines_in_full v1"] ; (run again) -> []
+    (empty dictionary) -> ["fill_rate v1", ...] ; (run again) -> [] ; (fill_rate v1 published
+    with the earlier formula) -> ["fill_rate v2"] ; (fill_rate v1 still a draft) ->
+    ["fill_rate v1 updated"]
     """
     written = []
     for draft in SEED:
-        try:
-            await dictionary.version(draft.key, 1)
+        latest = await dictionary.latest(draft.key)
+        if latest is not None and dictionary.matches(latest, draft):
             continue
-        except dictionary.DictionaryError:
-            pass
+        if latest is not None and latest.status == dictionary.DRAFT:
+            await dictionary.update_draft(draft.key, latest.version, draft, by=by)
+            written.append(f"{draft.key} v{latest.version} updated")
+            continue
         number = await dictionary.create_draft(draft, by=by, now=datetime.now(timezone.utc))
         written.append(f"{draft.key} v{number}")
     return written
