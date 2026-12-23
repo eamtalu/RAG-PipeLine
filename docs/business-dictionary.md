@@ -59,6 +59,23 @@ Before publishing a new version of a definition that is already served, stage it
 Only then publish the definition: the new version is served at once through its staged mapping, with no gap in coverage.
 Verify with `scripts/business_dictionary.py list` and one Ask question for a site and a day you know.
 
+### Mapping from the server (chunk 425)
+
+Mappings have their own command, so a release's figures are served without Python (owner, 23 Dec 2026):
+
+```
+PYTHONPATH=. venv/bin/python scripts/business_dictionary.py map fill_rate <version> <space>... --as <object id>
+PYTHONPATH=. venv/bin/python scripts/business_dictionary.py list --customer <space>
+```
+
+`map` finds the one builder in this build that computes the definition's formula and its source, recording the source once (one source per adapter), then drafts, approves and publishes a mapping for each data space named: every site, precedence 1, bound to that definition version.
+A space where that mapping is already published is left as it is, and a draft or approved mapping a stopped run left behind is finished, never doubled.
+A person without a Data Publisher grant for every space named changes nothing.
+Mapping an approved version beside the served one stages it, so publishing the definition afterwards has no gap in coverage.
+
+- Example: `map fill_rate 2 <live space> <test space> --as <owner>` serves fill rate version 2 from the fill-rate builder in both spaces; `list --customer <live space>` then shows "from report_builder_fill_rate (report_builder:fill_rate), mapping v1, precedence 1".
+- Example: `map deliveries_on_time 1 <live space> --as <owner>` uses the delivery builder's source; run a second time it prints "already published".
+
 ### What the code proposes
 
 `app/services/business_dictionary/seed.py` holds the drafts `fill_rate`, `lines_in_full`, `short_lines` and `units_short`, all computed by the fill-rate builder (chunk 410).

@@ -194,6 +194,92 @@ async def block(customer_code: str, metric_key: str, source_key: str, version: i
         await db.commit()
 
 
+async def builder_source(metric_key: str, metric_version: int, *, by: str, now: datetime,
+                         session_factory: Callable = async_session) -> str:
+    """The source of the one builder in this build that computes the definition, recorded once.
+
+    (fill_rate v2, builder fill_rate.2) -> the fill-rate builder's source, "report_builder_fill_rate"
+    when none is recorded yet ; (no builder, or two, compute it) -> DictionaryError
+    """
+    # Step 1: The definition names its formula, so exactly one builder may compute it; otherwise
+    # the mapping would pick a reading nobody chose
+    metric = await _bindable(metric_key, metric_version, session_factory)
+    adapters = [name for name in source_adapters.ADAPTERS
+                if "builder" in source_adapters.ADAPTER_KINDS.get(name, ())
+                and source_adapters.supplies(name, metric.output, metric.builder)]
+    if len(adapters) != 1:
+        raise DictionaryError(f"{len(adapters)} builders compute {metric_key} v{metric_version} "
+                              f"({metric.builder}); a mapping needs exactly one")
+    adapter = adapters[0]
+    # Step 2: Reuse the source that already backs the builder, because one adapter has one source
+    async with session_factory() as db:
+        recorded = await db.scalar(select(DictionarySource.source_key).where(
+            DictionarySource.adapter == adapter))
+    if recorded is not None:
+        return recorded
+    source_key = adapter.replace(":", "_")
+    await add_source(source_key, kind="builder", adapter=adapter,
+                     description=f"the {metric.builder} builder", by=by, now=now,
+                     session_factory=session_factory)
+    return source_key
+
+
+async def map_to_builder(metric_key: str, metric_version: int, customer_codes: list[str], *,
+                         by: str, now: datetime,
+                         session_factory: Callable = async_session) -> list[str]:
+    """Serve a definition from its builder in each data space, for every site, precedence 1;
+    one line per space. The server command `business_dictionary.py map` (chunk 425).
+
+    (fill_rate v2, [acme, acme-test]) -> ["fill_rate v2 in acme: published from ...", ...] ;
+    (run again) -> "... already published" ; (no grant for a space) -> NotAPublisher, nothing kept
+    """
+    # Step 1: Refuse a person without a grant for every space before anything is written,
+    # otherwise a refused run would leave a source or drafts behind
+    async with session_factory() as db:
+        for customer_code in customer_codes:
+            await _require_publisher(db, by, customer_code)
+    # Step 2: The builder's source, then each space's mapping through the usual lifecycle
+    source_key = await builder_source(metric_key, metric_version, by=by, now=now,
+                                      session_factory=session_factory)
+    return [await _map_one(customer_code, metric_key, metric_version, source_key, by=by, now=now,
+                           session_factory=session_factory)
+            for customer_code in customer_codes]
+
+
+async def _map_one(customer_code: str, metric_key: str, metric_version: int, source_key: str, *,
+                   by: str, now: datetime, session_factory: Callable) -> str:
+    """One space's mapping drafted, approved and published, finishing one a cut-short run left.
+
+    (none yet) -> "... published from <source>" ; (published already) -> "... already published"
+    """
+    label = f"{metric_key} v{metric_version} in {customer_code}"
+    # Step 1: A published mapping of this version stays as it is; a draft or approved one left by
+    # a run that stopped is finished, so a second run never makes a second mapping
+    async with session_factory() as db:
+        rows = list((await db.execute(select(DictionaryMapping).where(
+            *_identity(customer_code, metric_key, source_key),
+            DictionaryMapping.metric_version == metric_version)
+            .order_by(DictionaryMapping.version.desc()))).scalars())
+    if any(row.status == PUBLISHED for row in rows):
+        return f"{label}: already published"
+    left = next((row for row in rows if row.status in (DRAFT, APPROVED)), None)
+    # Step 2: Draft, approve and publish, each with its own checks and locks
+    if left is None:
+        version = await create_draft(
+            MappingDraft(metric_key=metric_key, source_key=source_key,
+                         customer_code=customer_code, precedence=1),
+            by=by, now=now, metric_version=metric_version, session_factory=session_factory)
+        status = DRAFT
+    else:
+        version, status = left.version, left.status
+    if status == DRAFT:
+        await approve(customer_code, metric_key, source_key, version, by=by, now=now,
+                      session_factory=session_factory)
+    await publish(customer_code, metric_key, source_key, version, by=by, now=now,
+                  session_factory=session_factory)
+    return f"{label}: published from {source_key}"
+
+
 async def published_views(customer_code: str, metric_key: str, *,
                           session_factory: Callable = async_session) -> list[MappingView]:
     """The customer's published mappings of a metric, with each source's adapter."""
