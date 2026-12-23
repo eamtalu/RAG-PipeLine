@@ -361,6 +361,6 @@ They select the same rows while every site stands for one warehouse of the same 
 
 The Deliveries page row carries each window's delivery performance (`performance`, contract 3.62), drawn as a band above the tiles: on time, went, the counts, the unknown deliveries and the worst route.
 Home, the all-sites view and the site checks read their on-time figure from the same builder.
-Two release-note changes follow: on time now uses the site's held allowance (60 minutes unless set) instead of none, and Home and the all-sites view count a departure by its own time inside the window, so the last seven days and the seven before never share a day.
+Two release-note changes follow: on time now uses the site's held allowance (60 minutes unless set) instead of none, and Home and the all-sites view count a departure by its own time inside the window, so no departure is counted in both the last seven days and the seven before (at a 15:00 split, a 10:00 van falls in the earlier week and a 16:00 van in the later one).
 The two weeks compared are read together, so an allowance edited between them never shows as a change.
 Example: a Brighton delivery loaded 40 minutes after the route's usual ready time used to count as held on Home; it now counts as fine, as it already did on the at-risk board.
