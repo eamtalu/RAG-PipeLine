@@ -573,3 +573,27 @@ def test_r5_two_reads_with_different_shared_warehouse_outages_are_not_stated():
     first["evidence"]["unplaced_outages"] = [{**TUESDAY, "place": "WH1"}]
     second["evidence"]["unplaced_outages"] = [{**TUESDAY, "minutes": 15, "place": "WH1"}]
     assert workers._gaps_of(first) != workers._gaps_of(second)
+
+
+# ---- review 6 of chunk 423 ----
+
+def _ev(device, session, minutes, warehouse, *, cut=True, user="P"):
+    return Event(device=device, session=session, at=_at(minutes), user=user, warehouse=warehouse,
+                 is_call=True, is_cut=cut)
+
+
+def test_r6_an_outage_takes_time_only_from_gaps_at_its_own_place():
+    # H07 at Brighton 09:00-09:10, and of unknown place 09:09-10:15 in another app run;
+    # a Brighton outage 09:20-10:10 (H02, H05, H08) must not shorten the unknown-place gap
+    events = [_ev("H07", "H07-a", 540, "BRI"), _ev("H07", "H07-a", 550, "BRI"),
+              _ev("H07", "H07-b", 549, None, user=None), _ev("H07", "H07-b", 615, None, user=None)]
+    events += [_ev(d, f"{d}-s1", m, "BRI") for d in ("H02", "H05", "H08") for m in (560, 610)]
+    report = ho.report_of(build(events, start=START, end=END), site_id="BRI", start=START,
+                          end=END, has_data=True, is_complete=True)
+    assert len(report.outages) == 1
+    assert _device(report, "H07").local_minutes == 75 and _device(report, "H07").needs_check
+
+
+def test_r6_two_tied_cuts_of_known_and_unknown_place_do_not_break_the_report():
+    events = [_ev("H07", "H07-a", 540, "BRI"), _ev("H07", "H07-b", 540, None, user=None)]
+    assert _device(_report(events), "H07").local_gaps == 1

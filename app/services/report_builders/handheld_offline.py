@@ -156,7 +156,8 @@ def report_of(timeline: dict, *, site_id: str | None, start: datetime, end: date
         (outages if scanner_timeline.is_site(key) else elsewhere).extend(found)
     # Step 3: Each scanner's own time: its gaps joined where they overlap (two app runs at once
     # are one stretch of lost work), less the outages of the places they happened at
-    devices = tuple(_device_offline(scanner, site_of, by_place) for scanner in timeline["scanners"])
+    index = {key: (found, [o.end for o in found]) for key, found in by_place.items()}
+    devices = tuple(_device_offline(scanner, site_of, index) for scanner in timeline["scanners"])
     return HandheldOfflineReport(site_id=site_id, start=start, end=end, has_data=has_data,
                                  is_complete=is_complete, devices=devices,
                                  outages=tuple(sorted(outages, key=lambda o: o.start)),
@@ -164,65 +165,77 @@ def report_of(timeline: dict, *, site_id: str | None, start: datetime, end: date
 
 
 def _device_offline(scanner: dict, site_of: Mapping[str, str] | None,
-                    by_place: Mapping[str, list[SiteWideOutage]]) -> DeviceOffline:
-    """One scanner's own figures: its gaps joined where they overlap, each less the outages of
-    the places it happened at (review of chunk 423).
+                    index: Mapping[str, tuple[list[SiteWideOutage], list[datetime]]]) -> DeviceOffline:
+    """One scanner's own figures. Each gap loses only the outages of its own place; what is left
+    is joined across the scanner's gaps, so two app runs at once count their lost time once, and
+    gaps that overlap make one (review of chunk 423).
 
-    (H07 09:00-09:35 and 09:10-09:45, no outage) -> one gap of 45 min, not 70
+    (H07 09:00-09:35 and 09:10-09:45, no outage) -> one gap of 45 min, not 70 ; (H07 at Brighton
+    09:00-09:10 and of unknown place 09:09-10:15, Brighton outage 09:20-10:10) -> 75 min
     """
-    cuts = sorted((datetime.fromisoformat(cut["from"]), datetime.fromisoformat(cut["to"]),
-                   scanner_timeline.site_key(cut.get("warehouse"), site_of))
-                  for cut in scanner["cuts"])
-    joined: list[list] = []
+    # Step 1: Each gap's own parts, less the outages of the place it happened at only, read from
+    # that place's sorted index so a gap looks only at the outages it touches
+    cuts = sorted(((datetime.fromisoformat(cut["from"]), datetime.fromisoformat(cut["to"]),
+                    scanner_timeline.site_key(cut.get("warehouse"), site_of))
+                   for cut in scanner["cuts"]), key=lambda cut: (cut[0], cut[1]))
+    parts: list[tuple[datetime, datetime, int]] = []
+    component, reach = -1, None
     for a, b, key in cuts:
-        if joined and a <= joined[-1][1]:
-            joined[-1][1] = max(joined[-1][1], b)
-            joined[-1][2].add(key)
-        else:
-            joined.append([a, b, {key}])
-    own: list[float] = []
-    for a, b, keys in joined:
-        nearby = _union([o for key in keys if key is not None for o in by_place.get(key, ())])
-        seconds = _outside(a, b, nearby, [o.end for o in nearby])
-        if seconds is not None:
-            own.append(seconds)
+        # gaps that overlap are one stretch of lost work
+        if reach is None or a > reach:
+            component += 1
+        reach = b if reach is None or a > reach else max(reach, b)
+        found, ends = index.get(key, ([], [])) if key is not None else ([], [])
+        parts += [(x, y, component) for x, y in _own_parts(a, b, found, ends)]
+    # Step 2: The parts joined in time, so overlapping parts count once, and a stretch counts as
+    # one gap whatever it was cut into
+    total, longest, by_component = 0.0, 0.0, {}
+    for x, y, part_of in _joined(parts):
+        total += (y - x).total_seconds()
+        by_component[part_of] = by_component.get(part_of, 0.0) + (y - x).total_seconds()
+    for seconds in by_component.values():
+        longest = max(longest, seconds)
     return DeviceOffline(device=scanner["device"], site=scanner.get("site"),
-                         local_seconds=sum(own), local_gaps=len(own),
-                         longest_seconds=max(own, default=0.0))
+                         local_seconds=total, local_gaps=len(by_component),
+                         longest_seconds=longest)
 
 
-def _union(outages: list[SiteWideOutage]) -> list[SiteWideOutage]:
-    """Outages joined where they overlap, in time order, so a walk over them stays sorted.
-    (09:00-09:10, 09:05-09:20) -> [09:00-09:20]"""
-    joined: list[SiteWideOutage] = []
-    for outage in sorted(outages, key=lambda o: (o.start, o.end)):
-        if joined and outage.start <= joined[-1].end:
-            last = joined[-1]
-            joined[-1] = SiteWideOutage(start=last.start, end=max(last.end, outage.end),
-                                        devices=last.devices, place=last.place)
+def _joined(parts: list[tuple[datetime, datetime, int]]) -> list[tuple[datetime, datetime, int]]:
+    """Own parts joined where they overlap, each kept under the first stretch it belongs to.
+    ((09:00-09:35, 0), (09:10-09:45, 0)) -> [(09:00-09:45, 0)]"""
+    joined: list[list] = []
+    for x, y, part_of in sorted(parts, key=lambda part: (part[0], part[1])):
+        if joined and x <= joined[-1][1]:
+            joined[-1][1] = max(joined[-1][1], y)
         else:
-            joined.append(outage)
-    return joined
+            joined.append([x, y, part_of])
+    return [tuple(j) for j in joined]
 
 
-def _outside(start: datetime, end: datetime, outages: list[SiteWideOutage],
-             ends: list[datetime]) -> float | None:
-    """The seconds of a gap outside the site's outages; None when nothing of it is outside, so
-    it is no gap of the scanner's own. `outages` are the site's, in time order and apart, and
-    `ends` their ends, so only the outages the gap touches are looked at (review of chunk 423).
-    (09:00-10:00, outage 09:55-10:05) -> 3300.0 ; (a one-call gap at 09:57 in that outage) ->
-    None ; (no outage) -> its whole length"""
-    inside, is_covered = 0.0, False
-    for index in range(bisect_left(ends, start), len(outages)):
-        outage = outages[index]
+def _own_parts(start: datetime, end: datetime, outages: list[SiteWideOutage],
+               ends: list[datetime]) -> list[tuple[datetime, datetime]]:
+    """The parts of a gap outside its place's outages; `outages` are in time order and apart,
+    and `ends` their ends, so only the outages the gap touches are walked.
+
+    (09:00-10:00, outage 09:55-10:05) -> [09:00-09:55] ; (a one-call gap at 09:57 in that
+    outage) -> [] ; (a one-call gap at 09:00, no outage) -> [09:00-09:00]
+    """
+    parts: list[tuple[datetime, datetime]] = []
+    cursor = start
+    for at in range(bisect_left(ends, start), len(outages)):
+        outage = outages[at]
         if outage.start > end:
             break
-        inside += max(0.0, (min(end, outage.end) - max(start, outage.start)).total_seconds())
-        is_covered = is_covered or (outage.start <= start and end <= outage.end)
-    seconds = (end - start).total_seconds() - inside
-    if seconds > 0:
-        return seconds
-    return None if is_covered else 0.0
+        if outage.start <= cursor <= outage.end and start == end:
+            return []
+        if outage.start > cursor:
+            parts.append((cursor, min(outage.start, end)))
+        cursor = max(cursor, outage.end)
+        if cursor >= end:
+            break
+    if cursor < end or (start == end and not parts):
+        parts.append((cursor, end))
+    return [(x, y) for x, y in parts if y > x or start == end]
 
 
 def is_cut(event: str, failure: str | None, status: int | None) -> bool:
