@@ -167,19 +167,18 @@ async def test_review_the_counts_come_from_one_read_so_they_always_reconcile(mon
     from app.services.report_builders import fill_rate as module
 
     reads = []
-    real = module.settle_reads.grouped
+    real = module.settle_reads.grouped_at
 
     async def counting(*args, **kwargs):
         reads.append(kwargs.get("group_by"))
         return await real(*args, **kwargs)
 
-    monkeypatch.setattr(module.settle_reads, "grouped", counting)
+    monkeypatch.setattr(module.settle_reads, "grouped_at", counting)
     await _plant([("MILK", 10, 12), ("BREAD", 10, 8)])
     async with async_session():
         report = await build(CC, start=T0 - timedelta(hours=1), end=T0 + timedelta(hours=1))
-    # one read counts the lines; the short lines and over-picks are read after it in the same
-    # snapshot, and the short lines read must be exactly the short lines counted (chunk 419)
-    assert reads[0] == ["is_short"] and len(reads) == 3
+    # one read gives the counts, the shares and the quantities per unit (chunk 419)
+    assert reads == [["is_short"]]
     assert report.lines_in_full + (report.pick_lines - report.lines_in_full) == report.pick_lines
     await wipe_analytics(CC)
 
@@ -276,7 +275,7 @@ async def test_review3_an_edit_between_the_check_and_the_read_is_not_mixed_in(mo
     from app.services.report_builders import fill_rate as module
 
     await _plant([("BREAD", 10, 8)])
-    real = module.settle_reads.grouped
+    real = module.settle_reads.grouped_at
 
     async def edit_then_read(*args, **kwargs):
         async with async_session() as other:
@@ -291,7 +290,7 @@ async def test_review3_an_edit_between_the_check_and_the_read_is_not_mixed_in(mo
             await other.commit()
         return await real(*args, **kwargs)
 
-    monkeypatch.setattr(module.settle_reads, "grouped", edit_then_read)
+    monkeypatch.setattr(module.settle_reads, "grouped_at", edit_then_read)
     report = await build(CC, start=T0 - timedelta(hours=1), end=T0 + timedelta(hours=1))
     assert (report.fill_rate, report.lines_in_full) == (pytest.approx(0.8), 0)
     await wipe_analytics(CC)

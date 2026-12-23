@@ -25,11 +25,12 @@ from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import Date, Integer, Numeric, and_, case, delete, func, or_, select
+from sqlalchemy import Date, Integer, Numeric, and_, case, delete, func, literal, or_, select, true
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.persistence.models.analytics_fact import AnalyticsFact
+from app.persistence.models.analytics_lookup import AnalyticsLookupValue
 from app.persistence.models.analytics_settlement import AnalyticsSettledRow, AnalyticsSettlement
 from app.persistence.repositories.customer_repository import get_customer_timezone
 from app.services.analytics import contract
@@ -521,6 +522,64 @@ async def read_grouped(db: AsyncSession, customer_code: str, settlement: st.Sett
         for s in stats:
             v = r[s.label]
             entry[s.label] = int(v) if s.kind == "distinct" and v is not None else _number_json(v)
+        out.append(entry)
+    return out
+
+
+async def read_grouped_at(db: AsyncSession, customer_code: str, settlement: st.Settlement, *,
+                          group_by: Sequence[str], lookup: str, attribute: str, key_field: str,
+                          since: datetime | None, until: datetime | None,
+                          filters: Sequence[sq.Filter] = (),
+                          shares: Mapping[str, tuple[str, str]] = ()) -> list[dict]:
+    """Settled rows grouped by fields and by a lookup attribute as it was at each row's own time
+    (the item's unit when the line was picked), with every numeric value summed and, for each
+    named share (part, whole), the rows' shares of the whole filled added up: part / whole capped
+    at 1, and 1 where the whole is not positive or the part reaches it (chunk 419).
+
+    One read and one row per group, whatever the window holds, so a month of picks is a handful
+    of groups and an item whose unit changed mid-week is split exactly at its change.
+
+    (pick_release by is_short and the item's basic_uom; shares {"share": ("picked", "expected")})
+    -> [{"dimensions": ["1", "EA"], "rows": 1, "expected": "10", "share": "0.8", ...}, ...]
+    """
+    # Step 1: The attribute valid at the row's event time, of the row's own company, latest
+    # first as the resolver reads it, so two values never count one row twice.
+    row = AnalyticsSettledRow
+    value = (select(AnalyticsLookupValue.value).where(
+        AnalyticsLookupValue.customer_code == customer_code,
+        AnalyticsLookupValue.lookup == lookup, AnalyticsLookupValue.attribute == attribute,
+        AnalyticsLookupValue.key == _field_expr(key_field),
+        AnalyticsLookupValue.company.is_not_distinct_from(row.company),
+        AnalyticsLookupValue.valid_from <= row.event_time,
+        or_(AnalyticsLookupValue.valid_to.is_(None), AnalyticsLookupValue.valid_to > row.event_time))
+        .order_by(AnalyticsLookupValue.valid_from.desc()).limit(1).lateral("valued"))
+    # Step 2: Group by the fields and that value, summing every number and each share.
+    numeric = [v.name for v in settlement.values]
+    groups = [_group_expr(g).label(f"g{i}") for i, g in enumerate(group_by)]
+    attribute_column = value.c.value.label("attribute_value")
+    sums = [func.sum(_numeric_expr(n)).label(n) for n in numeric]
+    share_sums = []
+    for label, (part, whole) in dict(shares).items():
+        part_value, whole_value = _numeric_expr(part), _numeric_expr(whole)
+        filled = case((and_(whole_value > 0, part_value < whole_value),
+                       func.greatest(part_value, 0) / whole_value), else_=literal(1))
+        share_sums.append(func.sum(filled).label(label))
+    q = (select(*groups, attribute_column, func.count().label("rows"), *sums, *share_sums)
+         .select_from(row).outerjoin(value, true())
+         .where(row.customer_code == customer_code, row.settlement == settlement.name))
+    if since is not None:
+        q = q.where(row.event_time >= since)
+    if until is not None:
+        q = q.where(row.event_time < until)
+    for f in filters:
+        q = q.where(_filter_clause(f))
+    q = q.group_by(*groups, attribute_column)
+    out = []
+    for r in (await db.execute(q)).mappings().all():
+        entry = {"dimensions": [_dimension_json(r[f"g{i}"]) for i in range(len(group_by))],
+                 "attribute": r["attribute_value"], "rows": int(r["rows"])}
+        for n in [*numeric, *dict(shares)]:
+            entry[n] = _number_json(r[n])
         out.append(entry)
     return out
 

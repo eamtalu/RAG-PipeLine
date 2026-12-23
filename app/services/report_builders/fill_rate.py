@@ -19,10 +19,11 @@ with `expected`, `shortfall` (picked minus expected, negative when short) and th
 A line nobody confirmed is not in it, so both figures are over the pick lines the handhelds
 confirmed, not every order line.
 
-The counts come from one grouped read per place (by `is_short`), so they always add up: short
-lines, lines in full, and unknown lines, whose expected quantity never arrived. Every judged line
-is then read one by one in the same snapshot (its share, and its unit as at its own time), and
-the lines read must be exactly the lines counted (chunk 419).
+Everything comes from one grouped read per place, by the short flag and by the unit each line's
+item had when the line was picked (`settle_reads.grouped_at`), with each line's share filled added
+up in the database. So the counts always add up (short lines, lines in full, and unknown lines,
+whose expected quantity never arrived), a month of picks is a handful of groups, and an item that
+moved from CS to EA mid-week is split exactly at its change (chunk 419, fourth review).
 An unknown line is never counted as fulfilled in full: it is left out of both figures, counted
 in `lines_unknown`, and makes the report incomplete (review, 22 Dec 2026).
 
@@ -45,22 +46,17 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta
-from zoneinfo import ZoneInfo
+from datetime import datetime
 from decimal import Decimal
 from typing import Iterable
 
 
 from app.config.database import async_session
-from app.persistence.repositories.customer_repository import get_customer_timezone
 from app.services.analytics import item_units, settle_reads
 
 SETTLEMENT = "pick_release"
 #: the unit of a line whose item has no known unit (the Stock page's word for it)
 UNKNOWN_UNIT = "unknown"
-#: the most short (or in-full) lines one window may hold; more refuses the report rather than cut
-#: it
-MAX_LINES = 50_000
 
 #: what the settlement reads and how it keys a row: one row per confirmed pick line
 APPROVED_SOURCE = {"reads": ["ConfirmPickLine"], "key": ["attr:ReportingNumber"]}
@@ -272,169 +268,53 @@ async def _report(db, customer_code: str, *, start: datetime, end: datetime,
     # grouping below trusts its short flag.
     row, _settlement = await settle_reads.declared(db, customer_code, SETTLEMENT)
     check_definition(row.definition or {})
-    # Step 2: Read each place's lines grouped by the short flag, all in this snapshot, so
-    # the short, in-full and unknown counts always add up.
-    totals: dict = {}
+    # Step 2: Read each place's lines grouped by the short flag and by the unit their item had
+    # when each line was picked, in this snapshot: one read per place, whatever the window
+    # holds, with each line's share filled added up in the database (fourth review).
+    groups: list[dict] = []
     for company, warehouse in places:
-        where = [f"warehouse=={warehouse}"] if warehouse else []
-        where += [f"company=={company}"] if company else []
-        out = await settle_reads.grouped(db, customer_code, SETTLEMENT,
-                                         group_by=["is_short"], start=start, end=end,
-                                         where=where, limit=3)
-        for row in out.get("rows") or []:
-            _add(totals.setdefault(_flag(row["dimensions"][0]), {}), row)
-    short, full, unknown = totals.get(True, {}), totals.get(False, {}), totals.get(None, {})
-    short_lines, full_lines = int(short.get("rows") or 0), int(full.get("rows") or 0)
-    # Step 3: Read each short line with its own time, and the lines in full summed by item, in
-    # the same snapshot: a short line has its own share, a line in full shares exactly 100%, and
-    # a line's unit is the one its item had when it was picked.
-    shorts = await _short_lines(db, customer_code, start, end, places)
-    full_items = await _full_items(db, customer_code, start, end, places)
-    if len(shorts) != short_lines or sum(row["lines"] for row in full_items) != full_lines:
-        raise settle_reads.ReadProblem(["the lines read are not the lines counted"])
-    units = await item_units.unit_reader(
-        db, customer_code, {(row["company"], row["item"]) for row in [*shorts, *full_items]})
-    # Step 4: Read an item's lines in full one by one on a day its unit changed, so a case
-    # picked on Monday is never added to an each picked on Friday.
-    tz = ZoneInfo(await get_customer_timezone(db, customer_code))
-    fulls = await _full_spans(db, customer_code, full_items, units, start, end, tz)
-    # Step 5: Apply the one formula: a line in full shares 100%, a short line its own share,
-    # and quantities are added per unit kind only.
-    share_sum = Decimal(full_lines)
+        read = await settle_reads.grouped_at(
+            db, customer_code, SETTLEMENT, group_by=["is_short"],
+            lookup=item_units.DESCRIPTION_LOOKUP, attribute=item_units.UNIT_ATTRIBUTE,
+            key_field="item_number", start=start, end=end, where=_place(company, warehouse),
+            shares={"share": ("picked", "expected")})
+        groups += read.get("rows") or []
+    # Step 3: Apply the one formula: an unknown line is in neither figure, a line in full
+    # shares 100% and a short line its own share, and quantities are added per unit kind only.
+    short_lines = full_lines = unknown = 0
+    share_sum = Decimal(0)
     units_expected: dict[str, Decimal] = {}
     units_short: dict[str, Decimal] = {}
     units_over: dict[str, Decimal] = {}
-    for row in shorts:
-        share_sum += line_share(row["expected"], row["picked"])
-        unit = unit_name(units.unit(row["company"], row["item"], row["at"] or end))
-        _add_to(units_expected, unit, row["expected"])
-        _add_to(units_short, unit, row["expected"] - row["picked"])
-    for row in fulls:
-        unit = unit_name(units.unit(row["company"], row["item"], row["at"]))
-        _add_to(units_expected, unit, row["expected"])
-        _add_to(units_over, unit, row["over"])
+    for group in groups:
+        flag, unit = _flag(group["dimensions"][0]), unit_name(group["attribute"])
+        lines = int(group["rows"])
+        if flag is None:
+            unknown += lines
+            continue
+        _add_to(units_expected, unit, _dec(group.get("expected")))
+        if flag:
+            short_lines += lines
+            share_sum += _dec(group.get("share"))
+            _add_to(units_short, unit, -_dec(group.get("shortfall")))
+        else:
+            full_lines += lines
+            share_sum += lines
+            _add_to(units_over, unit, _dec(group.get("shortfall")))
     fill, in_full = figures(line_share_sum=share_sum, lines=short_lines + full_lines,
                             short_lines=short_lines)
     return FillRateReport(
         site_id=site_id, window_start=start, window_end=end,
-        pick_lines=short_lines + full_lines + int(unknown.get("rows") or 0),
-        lines_in_full=full_lines, lines_unknown=int(unknown.get("rows") or 0),
-        line_share_sum=share_sum, units_expected=units_expected, units_short=units_short,
-        units_over=units_over, fill_rate=fill, lines_in_full_rate=in_full)
+        pick_lines=short_lines + full_lines + unknown, lines_in_full=full_lines,
+        lines_unknown=unknown, line_share_sum=share_sum, units_expected=units_expected,
+        units_short=units_short, units_over=units_over, fill_rate=fill,
+        lines_in_full_rate=in_full)
 
 
 def _add_to(totals: dict[str, Decimal], unit: str, quantity: Decimal) -> None:
     """Add a positive quantity to its unit's total; nothing is added for zero."""
     if quantity > 0:
         totals[unit] = totals.get(unit, Decimal(0)) + quantity
-
-
-async def _short_lines(db, customer_code: str, start, end, places) -> list[dict]:
-    """Each short line of the places, one group per line: its company, item, time and
-    quantities.
-
-    (BRI: bread 10 ordered 8 picked at 09:00) -> [{company None, item "item-BREAD", at 09:00,
-    expected 10, picked 8}] ; (more than MAX_LINES) -> ReadProblem, never a cut list
-    """
-    out: list[dict] = []
-    for company, warehouse in places:
-        read = await settle_reads.grouped(
-            db, customer_code, SETTLEMENT,
-            group_by=["key", "company", "item_number", "event_time"], start=start, end=end,
-            where=["is_short==1", *_place(company, warehouse)], limit=MAX_LINES)
-        if read.get("truncated"):
-            raise settle_reads.ReadProblem(["too many short lines to weigh one by one"])
-        for row in read.get("rows") or []:
-            _key, row_company, item, at = row["dimensions"]
-            out.append({"company": row_company, "item": item, "at": _instant(at),
-                        "expected": _dec(row.get("expected")), "picked": _dec(row.get("picked"))})
-    return out
-
-
-async def _full_items(db, customer_code: str, start, end, places) -> list[dict]:
-    """The lines in full of each place summed by company, item and local day: how many, units
-    ordered and units over. A group per item and day, so a busy week of full picks is a few
-    thousand rows, never one per line (second review of chunk 419).
-
-    (BRI: milk 10 ordered 12 picked on 21 Dec) -> [{place (None, BRI), company None, item
-    "item-MILK", day 21 Dec, lines 1, expected 10, over 2}]
-    """
-    out: list[dict] = []
-    for place in places:
-        read = await settle_reads.grouped(
-            db, customer_code, SETTLEMENT, group_by=["company", "item_number", "day"],
-            start=start, end=end, where=["is_short==0", *_place(*place)], limit=MAX_LINES)
-        if read.get("truncated"):
-            raise settle_reads.ReadProblem(["too many items picked in full to read"])
-        for row in read.get("rows") or []:
-            row_company, item, day = row["dimensions"]
-            out.append({"place": place, "company": row_company, "item": item, "day": _day(day),
-                        "lines": int(row.get("rows") or 0), "expected": _dec(row.get("expected")),
-                        "over": _dec(row.get("shortfall"))})
-    return out
-
-
-async def _full_spans(db, customer_code: str, full_items: list[dict], units, start, end,
-                      tz) -> list[dict]:
-    """The lines in full by item, each with a moment its unit is read at: a day whose unit held
-    all day keeps its group; the lines of an item on a day its unit changed are read one by one,
-    in one read per place and such day, whatever the number of items that changed then (third
-    review of chunk 419).
-
-    (milk EA all week) -> [{milk, 21 Dec, at 21 Dec 00:00, ...}] ; (salt CS until Wed 12:00, EA
-    after) -> salt's Wednesday lines each at its own time, its other days as groups
-    """
-    out: list[dict] = []
-    changed: dict[tuple, set] = {}
-    # Step 1: Keep each day group whose item kept one unit that day, read as at the day's start
-    # within the window, and note the items whose unit changed during their day.
-    for group in full_items:
-        day_start, day_end = _day_span(group["day"], tz, start, end)
-        if units.changes(group["company"], group["item"], day_start, day_end):
-            changed.setdefault((group["place"], group["day"]), set()).add(
-                (group["company"], group["item"]))
-        else:
-            out.append({**group, "at": day_start})
-    # Step 2: Read those days' lines in full one by one, once per place and day, so every line
-    # of a changed item takes the unit its item had at the line's own time.
-    for (place, day), items in changed.items():
-        day_start, day_end = _day_span(day, tz, start, end)
-        read = await settle_reads.grouped(
-            db, customer_code, SETTLEMENT, group_by=["company", "item_number", "event_time"],
-            start=day_start, end=day_end, where=["is_short==0", *_place(*place)],
-            limit=MAX_LINES)
-        if read.get("truncated"):
-            raise settle_reads.ReadProblem(["too many lines in full on a day of unit changes"])
-        for row in read.get("rows") or []:
-            row_company, item, at = row["dimensions"]
-            if (row_company, item) in items:
-                out.append({"place": place, "company": row_company, "item": item, "day": day,
-                            "at": _instant(at), "lines": int(row.get("rows") or 0),
-                            "expected": _dec(row.get("expected")),
-                            "over": _dec(row.get("shortfall"))})
-    if sum(part["lines"] for part in out) != sum(group["lines"] for group in full_items):
-        raise settle_reads.ReadProblem(["the lines of a unit change are not the lines counted"])
-    return out
-
-
-def _day(value) -> date:
-    """A day bucket as a date. ("2026-12-21") -> date(2026, 12, 21)"""
-    return value if isinstance(value, date) and not isinstance(value, datetime) else \
-        date.fromisoformat(str(value)[:10])
-
-
-def _day_span(day: date, tz, start: datetime, end: datetime) -> tuple[datetime, datetime]:
-    """A local day as instants, clipped to the window.
-
-    >>> from zoneinfo import ZoneInfo
-    >>> span = _day_span(date(2026, 12, 21), ZoneInfo("Europe/London"),
-    ...                  datetime(2026, 12, 21, 6, tzinfo=ZoneInfo("UTC")),
-    ...                  datetime(2026, 12, 28, tzinfo=ZoneInfo("UTC")))
-    >>> [moment.isoformat() for moment in span]
-    ['2026-12-21T06:00:00+00:00', '2026-12-22T00:00:00+00:00']
-    """
-    first = datetime.combine(day, time.min, tzinfo=tz)
-    return max(first, start), min(first + timedelta(days=1), end)
 
 
 def _instant(value) -> datetime | None:
@@ -592,14 +472,6 @@ def distinct_places(places) -> tuple[tuple[str | None, str | None], ...]:
     kept = [(None if warehouse in every_company else company, warehouse)
             for company, warehouse in places]
     return tuple(dict.fromkeys(kept))
-
-
-def _add(into: dict, row: dict) -> None:
-    """Add one place's summed group into the total of its group."""
-    into["rows"] = int(into.get("rows") or 0) + int(row.get("rows") or 0)
-    for name in ("expected", "shortfall"):
-        if row.get(name) is not None:
-            into[name] = _dec(into.get(name)) + _dec(row.get(name))
 
 
 def _dec(value) -> Decimal:

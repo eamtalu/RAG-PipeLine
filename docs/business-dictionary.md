@@ -72,9 +72,9 @@ Every line weighs the same: 1 KG of cheese half picked beside 40 tins picked in 
 "Pick lines fulfilled in full" stays a separate figure, 50% in the milk and bread example.
 Units expected, short and over are reported per unit kind from the item list (`basic_uom` of the `item description` lookup, `app/services/analytics/item_units.py`), such as "short 2 EA, 3 KG", never summed into "5 units".
 An item with no known unit is reported as "unknown", never counted as EA.
-The builder counts the lines in one grouped read, then reads every judged line one by one in the same snapshot, and refuses the report when the lines read are not the lines counted.
-A line's unit is the one its item had when the line was picked, so an item that moved from CS to EA during the week keeps its Monday shortage in CS.
-The item list is read in batches, so a window with tens of thousands of items stays under the database's limit on bound parameters.
+The builder makes one grouped read per place (`settle_reads.grouped_at`): the settled pick lines grouped by their short flag and by the unit their item had when each line was picked, with each line's share filled added up in the database.
+So the counts always add up, a 92-day window of busy picks is still a handful of groups, and an item that moved from CS to EA during the week keeps its Monday shortage in CS.
+A listed supporting line names the unit its item had at the line's own time; the item list is read in batches there, so a long list stays under the database's limit on bound parameters.
 A builder's name carries its formula's version: the line-weighted formula is `fill_rate.2`.
 A definition written for the earlier formula names `fill_rate`, which this build no longer has, so the metrics tool refuses it (`definition_mismatch`) rather than serve the new number under the old meaning, and a mapping to it cannot be published.
 `scripts/business_dictionary.py seed` brings a changed draft up to the code's proposal, and adds a new draft version beside an approved or published one, which keeps its meaning until a Data Publisher publishes the new version.

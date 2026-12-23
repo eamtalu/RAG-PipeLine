@@ -32,20 +32,6 @@ class UnitReader:
     def __init__(self, resolvers: dict[tuple, object]) -> None:
         self._resolvers = resolvers
 
-    def changes(self, company: str | None, item, start: datetime, end: datetime) -> list:
-        """The moments inside (start, end) where the item's unit can change, in order; empty
-        when one unit (or none) holds for the whole window.
-
-        (salt CS until Wed 12:00, EA after; Mon..Sun) -> [Wed 12:00] ; (milk EA all week) -> []
-        """
-        resolver = self._resolvers.get((company, str(item)))
-        if resolver is None:
-            return []
-        periods = resolver.periods.get((DESCRIPTION_LOOKUP, str(item), UNIT_ATTRIBUTE)) or []
-        edges = {edge for period in periods for edge in (period.valid_from, period.valid_to)
-                 if edge is not None and start < edge < end}
-        return sorted(edges)
-
     def unit(self, company: str | None, item, at: datetime) -> str | None:
         """The item's unit as at `at`, upper case; None when the item list has none then.
 

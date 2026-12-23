@@ -270,11 +270,9 @@ async def test_r4_units_are_read_in_batches_so_a_large_window_stays_under_the_li
 
 # ---- Codex's second review of chunk 419 ----
 
-async def test_r5_a_busy_week_of_full_picks_keeps_its_report(monkeypatch):
-    from app.services.report_builders import fill_rate as module
-
-    # more lines in full than the per-line cap, on a few items: summed by item, never refused
-    monkeypatch.setattr(module, "MAX_LINES", 3)
+async def test_r5_a_busy_week_of_full_picks_keeps_its_report():
+    # many lines in full on a few items: one grouped read, never one row per line (fourth
+    # review: no cap on lines or item-days can refuse a valid window)
     lines = [(f"MILK{n}", 10, 10) for n in range(6)] + [("BREAD", 10, 8)]
     await wipe_analytics(CC)
     await register_analytics_tenant(CC)
@@ -362,16 +360,16 @@ async def test_r7_a_bulk_unit_change_costs_one_extra_read_per_place_and_day(monk
              for n in range(20) for minute in (0, 60)]
     await _plant_salt_change(facts)
     reads = []
-    real = module.settle_reads.grouped
+    real = module.settle_reads.grouped_at
 
     async def counting(*args, **kwargs):
         reads.append(kwargs.get("group_by"))
         return await real(*args, **kwargs)
 
-    monkeypatch.setattr(module.settle_reads, "grouped", counting)
+    monkeypatch.setattr(module.settle_reads, "grouped_at", counting)
     report = await build(CC, start=T0 - timedelta(hours=1), end=T0 + timedelta(hours=2))
-    # the counts, the short lines, the day groups, and one read of that day's lines in full
-    assert len(reads) == 4
+    # one read in all: the unit is taken at each line's time in the database (fourth review)
+    assert len(reads) == 1
     assert report.units_expected == {"CS": Decimal(200), "EA": Decimal(200)}
     await wipe_analytics(CC)
 
@@ -386,3 +384,41 @@ def test_r8_a_cut_list_of_all_lines_is_held_to_the_short_lines_shares():
     problems = rows_problems(claims_more, 3, record, "all", 1, places=((None, "BRI"),),
                              start=DAY[0], end=DAY[1])
     assert any("line_share_sum" in problem for problem in problems)
+
+
+# ---- Codex's fourth review of chunk 419 ----
+
+async def test_r9_a_month_of_many_items_and_one_unit_change_is_one_read_and_exact(monkeypatch):
+    from app.services.report_builders import fill_rate as module
+
+    # 40 items picked in full on each of 30 days, and salt changing from CS to EA on day 15:
+    # one grouped read, every line counted once, salt split exactly at its change
+    await wipe_analytics(CC)
+    await register_analytics_tenant(CC)
+    change = T0 + timedelta(days=14, minutes=30)
+    async with async_session() as db:
+        for day in range(30):
+            for n in range(40):
+                db.add(fact(CC, day * 1440 + n, 10, 10, rep=f"I{n}-{day}", item=f"item-{n}"))
+            db.add(fact(CC, day * 1440 + 50, 10, 12, rep=f"SALT-{day}", item="item-SALT"))
+        for unit, begin, finish in (("CS", BEGINNING, change), ("EA", change, None)):
+            db.add(AnalyticsLookupValue(
+                customer_code=CC, company=None, lookup="item description", key="item-SALT",
+                attribute="basic_uom", value=unit, valid_from=begin, valid_to=finish,
+                first_seen_at=begin, last_seen_at=begin))
+        await db.commit()
+        await api.create_settlement(body=SETTLEMENT, backfill=True, customer=CC, db=db)
+    reads = []
+    real = module.settle_reads.grouped_at
+
+    async def counting(*args, **kwargs):
+        reads.append(kwargs.get("group_by"))
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(module.settle_reads, "grouped_at", counting)
+    report = await build(CC, start=T0 - timedelta(hours=1), end=T0 + timedelta(days=30))
+    assert len(reads) == 1 and report.lines_in_full == 30 * 41
+    # salt is picked at 00:50 each day: days 0-13 before the change (14 x 2 CS over), days
+    # 14-29 after it (16 x 2 EA over)
+    assert report.units_over == {"CS": Decimal(28), "EA": Decimal(32)}
+    await wipe_analytics(CC)
