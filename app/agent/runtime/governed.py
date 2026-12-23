@@ -11,6 +11,7 @@ site, window, source and versions; a refusal is written as the refusal, whatever
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from typing import Sequence
 
 from app.agent.orchestration.run_plan import METRICS_TOOL
@@ -26,6 +27,8 @@ REASONS = {
     "closed_scope": "nothing can be read in this scope",
     "bad_window": "the period must be whole days, at most 92",
     "source_unavailable": "its source cannot answer right now",
+    "source_no_history": "its source has no history for that period",
+    "future_window": "that period has not started yet",
     "ambiguous_precedence": "two sources claim it equally, which needs fixing by a data owner",
 }
 
@@ -83,7 +86,31 @@ def _result(call: dict) -> tuple[bool, str]:
     note = "" if out.get("is_complete", True) else "; some lines had no expected quantity"
     return True, (f"{metric['name']} at {out['site']}, {period}: "
                   f"{_value(out['value'], metric['unit'])} (source {source['key']}, "
-                  f"mapping v{source['mapping_version']}, metric v{metric['version']}{note})")
+                  f"mapping v{source['mapping_version']}, metric v{metric['version']}"
+                  f"{_read_by(source)}{note})")
+
+
+def _read_by(source: dict) -> str:
+    """The adapter and the data's time, when the result names them (chunk 414).
+
+    >>> _read_by({"adapter": "partner:lines", "adapter_version": "lines.1",
+    ...           "fresh_at": "2026-12-22T06:00:00+00:00"})
+    ', read by partner:lines lines.1, data as of 2026-12-22 06:00 UTC'
+    >>> _read_by({})
+    ''
+    """
+    text = ""
+    if source.get("adapter"):
+        text += f", read by {source['adapter']} {source.get('adapter_version', '')}".rstrip()
+    # the source's own watermark is the data's age; a source without one only says when it was
+    # read, never "data as of" (first review of step N)
+    if source.get("fresh_at"):
+        at = datetime.fromisoformat(source["fresh_at"]).astimezone(timezone.utc)
+        text += f", data as of {at:%Y-%m-%d %H:%M} UTC"
+    elif source.get("read_at"):
+        at = datetime.fromisoformat(source["read_at"]).astimezone(timezone.utc)
+        text += f", read at {at:%Y-%m-%d %H:%M} UTC"
+    return text
 
 
 def _period(args: dict) -> str:
@@ -105,6 +132,9 @@ def _value(value, unit: str) -> str:
         percent = round(float(value) * 1000) / 10
         if percent >= 100 and float(value) < 1:
             return ">99.9%"
+        # 0% only for exactly nothing (sixth review of step N)
+        if percent <= 0 and float(value) > 0:
+            return "<0.1%"
         return f"{percent:g}%"
     # an exact count is written in full, never rounded ("1,234,567", not "1.23457e+06")
     if isinstance(value, int) or (isinstance(value, float) and value.is_integer()):

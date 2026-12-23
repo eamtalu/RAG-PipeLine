@@ -162,3 +162,83 @@ The migrations of step M were changed in place while no server had run them; an 
 Known limit: the web chat endpoints do not fill the glossary yet; only the Teams channel does.
 
 Nothing in chunk 411 changes what anyone sees: no tool, page or answer reads the dictionary yet.
+
+## Chunk 414 (Gate 2 step N): the source connector boundary
+
+An adapter reaches one source and returns its facts in canonical fields; it never decides which source serves a question.
+The code is in `app/services/source_adapters/`.
+
+- `contract.py` holds the types: what an adapter is asked (`SourceRequest`: the trusted tenant, site, places and a validated window), what it returns (`SourceFacts`: canonical fields, freshness and the period it covers), its limits (`SourceLimits`: time, pages, rows, staleness) and its field contract (`FactContract`).
+- `run_spec` in `__init__.py` is the one gate every adapter passes, in this order: the time limit, the contract check, coverage of the window, then freshness.
+  A read that fails any of them is `AdapterUnavailable` with a stable reason (`timed_out`, `contract_broken`, `no_history`, `stale`, `partial`, `no_vendor_account`, `refused`, `no_adapter`), never a number.
+- `canonical.py` holds the fill-rate contract every fill-rate source must keep: the rates are shares from 0 to 1 or none, the counts are whole and add up (short, in-full and unknown lines make the pick lines), and the quantities are not negative.
+- `report_from_lines` in `app/services/report_builders/fill_rate.py` applies the builder's one formula to canonical pick lines, so another source supplies lines, never its own arithmetic.
+
+The three adapter kinds:
+
+- `report_builder:fill_rate` (`builder.py`): the WMS builder, backing a builder or database source.
+- `database.spec_of(ApprovedQuery)` (`database.py`): a reviewed query with fixed SQL that takes only the trusted tenant, warehouses and window, read in one read-only snapshot through the person's scoped reader, fetching one row over its limit so a cut read is refused as partial.
+  No approved query is listed in this build; one is added by review, with its own name and version.
+- `vendor_api:pick_lines` (`vendor_api.py`): a read-only vendor API of pick-line events, backing an `api` source only.
+  The endpoint, the vendor account and the vendor's site code come from trusted context (`connection_for`), never from a model.
+  Pages are followed to the end; a read past 20 pages or 20,000 records is partial.
+  Every record is checked (fields, a known status, numeric quantities, the account's site, a time with a zone inside the window) and one record per line id is kept; two different versions of one record refuse the read.
+  The response's `as_of` is its freshness (at most 6 hours old) and `history_from` the start of the history it holds.
+  No vendor connection is configured, so the adapter answers "no vendor account" until a reviewed connection with credentials from the server's secret store is added.
+
+Examples:
+
+- The owner publishes a vendor mapping for fill rate at Brighton with precedence 0, before the WMS's 1.
+  "What was fill rate at Brighton on 18 September?" is answered from the vendor's pick lines by the same tool, formula and metric version, and the answer says "read by vendor_api:pick_lines pick_lines.1, data as of ..."; nothing in the classifier, the agent registry or the orchestrator changed.
+- The vendor's data was last updated at 23:50 on 21 December, so a question about the whole of 21 December is refused: "its source has no history for that period".
+  There is no silent fallback to the WMS mapping; only the published precedence chooses a source.
+
+Every figure records what it rests on (C6): the metric version, the mapping version, the adapter and its version, and the time of the data.
+
+## First review of step N (Codex, 22 Dec 2026)
+
+- Every source read enforces the person's full scope, company and warehouse.
+  An approved query must bind `:warehouses` and `:companies` (the scope's pairs as parallel arrays; a NULL company reads every company) and is refused when built if it does not, because raw SQL does not inherit the scoped reader's filters.
+  The vendor is asked for the site and, when the scope holds only some companies of a warehouse, for those companies; a vendor that cannot filter by company is refused before any read (`scope_unenforceable`), and a record of another company refuses the read.
+  Example: companies 701 and 702 share warehouse code BRI; a person reading 701 never gets 702's lines in the Brighton figure.
+- All pages of one vendor read must come from one snapshot (the same `as_of` and `history_from`); pages of two snapshots refuse the read.
+- The time of a read is never shown as the data's age: the WMS builder and approved queries keep no watermark, so the answer says "read at 12:00 UTC"; only a source's own watermark is "data as of".
+- A window that has not started is refused before reading (`future_window`: "that period has not started yet"); a closed window must be covered to its end; today is served through the source's watermark, held to its freshness limit.
+- A failure of the source is a plain refusal: a connection failure is `upstream_failed` naming only the kind of failure, never its message (it could carry a host or a token), and a malformed response is `contract_broken`.
+- A record must keep the definition: a non-empty line id, a known status that agrees with the quantities (PICKED_FULL with 8 of 10 refuses), finite quantities; and each rate must be the one its counts and units give.
+- The work is bounded before it is done: an approved query runs inside an outer `LIMIT`, and every vendor record, repeats included, counts against the record limit before it is processed.
+- The WMS and the vendor give the same figure and evidence for the same lines through the same metric (tested).
+
+## Second review of step N (Codex, 22 Dec 2026)
+
+- The database adapter binds the scope itself, around the approved query, and a query never binds it: the query takes no parameters and exposes `customer_code`, `company`, `warehouse` and `at`; the adapter keeps only the tenant's rows of the person's (company, warehouse) pairs with `at` in the window (`database.bounded`).
+  Example: company 702 shares warehouse BRI and another tenant uses the same codes; a person reading company 701 on 21 December gets 701's two lines only.
+- A watermark must reach into the window: one from 23:58 the day before is no coverage of today, never a zero; a watermark more than 2 minutes ahead of our clock is not believed; a vendor record after the response's own `as_of` refuses the read.
+- Every vendor page must say whether another follows: `next_cursor` is null on the last page and a non-empty text otherwise; a missing or invalid cursor refuses the read rather than end it early.
+- Quantities are finite and not negative in every source (`canonical.pick_line`, shared by the database and vendor adapters), units short can never exceed units expected, and arithmetic on a malformed record stays inside the refusal path.
+- Any failure of the vendor's transport (an HTTP client error included) is `upstream_failed` naming only its kind; the metrics tool shows it as "its source cannot answer right now", with no host or credential.
+- The transport hands over at most `max_bytes` (5 MB by default) before anything is decoded; a larger body is partial.
+- A site may stand for a warehouse with another code (site B is warehouse BRI for company 911): the vendor connection lists the warehouses its account covers, and a scope pair of another warehouse is never read through it.
+
+## Third review of step N (Codex, 22 Dec 2026)
+
+- The vendor is asked for the scope's exact (company, warehouse) pairs (`pairs=701:BRX,701:BRY`, `*` for every company), and a record of any other pair refuses the read; a vendor that cannot filter by pair is read only when the scope is every company of every warehouse the account covers.
+- The database adapter tests scope membership with `EXISTS`, so a pair listed twice, or beside "every company" of the same warehouse, never counts a row twice.
+- A refusal raised by the vendor's transport keeps none of its words: it becomes `upstream_failed` naming only its kind.
+- Quantities are bounded (at most a trillion, in steps of a millionth), and any decimal arithmetic failure is `contract_broken`, never an error that escapes.
+
+## Fourth review of step N (Codex, 22 Dec 2026)
+
+- The vendor's pair filter is a JSON list of `[company, warehouse]` (null for every company), so a warehouse code such as "North, Annex" keeps its meaning.
+- Vendor JSON numbers are read as exact decimals, so a millionth shortage on a large line is never rounded away.
+- A vendor line is identified by (company, warehouse, line id): line ids are unique within a warehouse only, so L1 at BRX and L1 at BRY are two lines.
+
+## Fifth review of step N (Codex, 22 Dec 2026)
+
+- A share is 1.0 only when nothing was short and 0.0 only when nothing was fulfilled (`fill_rate._strict`): a millionth short of a trillion units is the float just below 1.0, which the answer shows as ">99.9%", never "100%". The contract checks rates with the builder's own `figures`, so the check and the formula cannot drift apart.
+- A vendor record is one version of (company, warehouse, line id) with its completion time: a repeat at another time refuses the read.
+
+## Sixth review of step N (Codex, 22 Dec 2026)
+
+- The answer shows "0%" only for exactly nothing: 1 unit picked of 10,000 is "<0.1%", as a millionth short is ">99.9%".
+- The contract holds 0.0 and 1.0 exactly: a record claiming 1.0 with one unit short of 10 billion, or 0.0 with one unit picked, is refused; the rounding allowance applies between the endpoints only.

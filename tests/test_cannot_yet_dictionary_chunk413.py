@@ -204,3 +204,31 @@ def test_review9_the_metric_nudge_names_the_missing_tool():
     from app.agent.runtime.grounded import METRIC_NUDGE
 
     assert "get_metric" in METRIC_NUDGE and "without calling any tool" not in METRIC_NUDGE
+
+
+def test_chunk414_the_answer_names_its_adapter_version_and_freshness():
+    import json
+
+    from app.agent.runtime.governed import governed_answer
+
+    call = _served("2026-12-21", 0.912)
+    out = json.loads(call["result"])
+    out["source"].update(adapter="vendor_api:pick_lines", adapter_version="pick_lines.1",
+                         fresh_at="2026-12-22T06:00:00+00:00")
+    answer, _ = governed_answer("", [{**call, "result": json.dumps(out)}])
+    assert "read by vendor_api:pick_lines pick_lines.1" in answer
+    assert "data as of 2026-12-22 06:00 UTC" in answer
+
+
+def test_n1_a_source_without_a_watermark_says_when_it_was_read_never_data_as_of():
+    import json
+
+    from app.agent.runtime.governed import REASONS, governed_answer
+
+    call = _served("2026-12-21", 0.912)
+    out = json.loads(call["result"])
+    out["source"].update(adapter="report_builder:fill_rate", adapter_version="fill_rate.1",
+                         fresh_at=None, read_at="2026-12-22T12:00:00+00:00")
+    answer, _ = governed_answer("", [{**call, "result": json.dumps(out)}])
+    assert "read at 2026-12-22 12:00 UTC" in answer and "data as of" not in answer
+    assert REASONS["future_window"] == "that period has not started yet"

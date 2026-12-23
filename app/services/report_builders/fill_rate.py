@@ -38,11 +38,12 @@ keeps "100%" for exact fulfilment.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from typing import Iterable
 
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config.database import async_session
 from app.services.analytics import settle_reads
@@ -116,9 +117,73 @@ def figures(
     """
     fill = None
     if units_expected > 0:
-        fill = float(max(Decimal(0), (units_expected - units_short) / units_expected))
-    in_full = None if lines <= 0 else (lines - short_lines) / lines
+        fill = _strict(max(Decimal(0), (units_expected - units_short) / units_expected))
+    in_full = None if lines <= 0 else _strict(Decimal(lines - short_lines) / lines)
     return fill, in_full
+
+
+def _strict(share: Decimal) -> float:
+    """The share as a float that is 1.0 or 0.0 only when it is exactly so: a float would round
+    a millionth short of a trillion units to 1.0, shown as 100% (fifth review of step N).
+
+    >>> _strict(Decimal("0.9999999999999999999")) < 1.0, _strict(Decimal(1)), _strict(Decimal(0))
+    (True, 1.0, 0.0)
+    >>> _strict(Decimal("1E-30")) > 0.0
+    True
+    """
+    value = float(share)
+    if value == 1.0 and share < 1:
+        return math.nextafter(1.0, 0.0)
+    if value == 0.0 and share > 0:
+        return math.nextafter(0.0, 1.0)
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class PickLineFact:
+    """One confirmed pick line in canonical fields, from any source; expected None is unknown."""
+
+    expected: Decimal | None
+    picked: Decimal
+
+
+def report_from_lines(lines: Iterable[PickLineFact], *, site_id: str | None, start: datetime,
+                      end: datetime, source: str = SETTLEMENT) -> FillRateReport:
+    """The report of canonical pick lines, by the same rules as `build` (chunk 414): another
+    source supplies lines, never its own formula.
+
+    >>> r = report_from_lines([PickLineFact(Decimal(10), Decimal(8)),
+    ...                        PickLineFact(Decimal(10), Decimal(12))],
+    ...                       site_id="BRI", start=datetime(2026, 12, 21),
+    ...                       end=datetime(2026, 12, 22))
+    >>> r.fill_rate, r.lines_in_full_rate, r.units_short, r.units_over
+    (0.9, 0.5, Decimal('2'), Decimal('2'))
+    """
+    # Step 1: Sort each line into short, in full or unknown, so a line with no expected quantity
+    # is in neither figure, and sum units short over short lines only, otherwise an over-pick
+    # would cancel a shortage.
+    short_lines = full_lines = unknown = 0
+    units_expected = units_short = units_over = Decimal(0)
+    for line in lines:
+        if line.expected is None:
+            unknown += 1
+            continue
+        units_expected += line.expected
+        if line.picked < line.expected:
+            short_lines += 1
+            units_short += line.expected - line.picked
+        else:
+            full_lines += 1
+            units_over += line.picked - line.expected
+    # Step 2: Apply the one approved formula, so that every source gives the same figure for
+    # the same lines.
+    fill, in_full = figures(units_expected=units_expected, units_short=units_short,
+                            lines=short_lines + full_lines, short_lines=short_lines)
+    return FillRateReport(
+        site_id=site_id, window_start=start, window_end=end,
+        pick_lines=short_lines + full_lines + unknown, lines_in_full=full_lines,
+        lines_unknown=unknown, units_expected=units_expected, units_short=units_short,
+        units_over=units_over, fill_rate=fill, lines_in_full_rate=in_full, source=source)
 
 
 async def build(
