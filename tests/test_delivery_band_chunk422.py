@@ -148,3 +148,22 @@ async def test_p2_two_compared_weeks_are_read_in_one_snapshot(week, monkeypatch)
         await exec_home.on_time_bands(db, CC, BRIGHTON, {
             "cur": (NOW - timedelta(days=7), NOW), "prev": (NOW - timedelta(days=14), NOW - timedelta(days=7))})
     assert len(opened) == 1
+
+
+# ---- review 3 of part 2 ----
+
+async def test_p3_site_performance_reads_its_two_weeks_together(week, monkeypatch):
+    from app.services.teams import routine_reports
+
+    reads = []
+    real = exec_home.on_time_bands
+
+    async def spying(db, cc, site, spans):
+        reads.append(sorted(spans))
+        return await real(db, cc, site, spans)
+
+    monkeypatch.setattr(exec_home, "on_time_bands", spying)
+    async with async_session() as db:
+        await routine_reports.site_performance(db, CC, [BRIGHTON], NOW, target=0.98)
+    # Brighton, then the whole customer: each compares its two weeks from one read
+    assert reads == [["cur", "prev"], ["cur", "prev"]]

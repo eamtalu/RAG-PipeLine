@@ -31,7 +31,7 @@ from datetime import date, datetime, timedelta
 from typing import Mapping
 from decimal import Decimal
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, select
 
 from app.config.database import async_session
 from app.persistence.models.analytics_at_risk import AnalyticsAtRiskDelivery
@@ -216,24 +216,27 @@ async def _reports(db, customer_code: str, *, windows: Mapping[str, tuple[date, 
                 for start, _end in windows.values())
     last = max(_day_of(end) + timedelta(days=1 if _is_instant(end) else 0)
                for _start, end in windows.values())
+    names = list(windows)
+    tallies = [func.count().filter(_holds_sql(d, *windows[name])).label(f"n{i}")
+               for i, name in enumerate(names)]
     counted: list[tuple] = []
-    # Step 2: One grouped read per place over every window's days, by day, route and word, over
-    # closed deliveries only, so each window is cut from the same rows.
+    # Step 2: One grouped read per place over every window's days, by route and word, counting
+    # each window in SQL over closed deliveries only, so every window is cut from the same rows
+    # and the database returns one row per route and word.
     for company, warehouse in places:
-        query = (select(d.departure_date, d.departure_at, d.warehouse, d.company, d.route,
-                        category, func.count())
+        query = (select(d.warehouse, d.company, d.route, category, *tallies)
                  .where(d.customer_code == customer_code, d.status == "closed",
                         d.departure_date >= first, d.departure_date <= last)
-                 .group_by(d.departure_date, d.departure_at, d.warehouse, d.company, d.route,
-                           category))
+                 .group_by(d.warehouse, d.company, d.route, category))
         if warehouse:
             query = query.where(d.warehouse == warehouse)
         if company:
             query = query.where(d.company == company)
         counted.extend((await db.execute(query)).all())
     # Step 3: Each window's figures per route; an open word never appears on a closed row.
-    return {name: _report_of(counted, site_id=site_id, start=start, end=end)
-            for name, (start, end) in windows.items()}
+    return {name: _report_of(counted, index, site_id=site_id, start=windows[name][0],
+                             end=windows[name][1])
+            for index, name in enumerate(names)}
 
 
 def _is_instant(value: date) -> bool:
@@ -246,21 +249,26 @@ def _day_of(value: date) -> date:
     return value.date() if isinstance(value, datetime) else value
 
 
-def _holds(start: date, end: date, day: date, departed_at: datetime) -> bool:
-    """Whether a departure falls in a window: its day for a window of dates, its instant in
-    [start, end) for a window of instants. ((21 Dec, 21 Dec), 21 Dec) -> True"""
+def _holds_sql(d, start: date, end: date):
+    """The condition a departure meets to fall in a window: its day for a window of dates, both
+    ends included; its instant in [start, end) for a window of instants.
+    ((21 Dec, 21 Dec)) -> departure_date in [21 Dec, 21 Dec] ; (15:00, 15:00 next week) -> departure_at"""
     if _is_instant(start):
-        return start <= departed_at < end
-    return start <= day <= end
+        return and_(d.departure_at >= start, d.departure_at < end)
+    return and_(d.departure_date >= start, d.departure_date <= end)
 
 
-def _report_of(counted, *, site_id: str | None, start: date, end: date) -> DeliveryPerformanceReport:
-    """One window cut from the grouped rows. (rows of 15-21 Dec, 21 Dec) -> 21 Dec's routes"""
+def _report_of(counted, index: int, *, site_id: str | None, start: date,
+               end: date) -> DeliveryPerformanceReport:
+    """One window's routes from the grouped rows, by its count column.
+    (rows whose n0 holds today's counts, 0) -> today's routes ; (a route with none today) -> left out"""
     counts: dict[tuple, dict[str, int]] = {}
-    for day, departed_at, row_warehouse, row_company, route, word, n in counted:
-        if _holds(start, end, day, departed_at):
+    for row in counted:
+        row_warehouse, row_company, route, word = row[:4]
+        n = int(row[4 + index])
+        if n:
             per_route = counts.setdefault((row_warehouse, row_company, route), {})
-            per_route[word] = per_route.get(word, 0) + int(n)
+            per_route[word] = per_route.get(word, 0) + n
     routes = tuple(RouteFigures(route=route, warehouse=place, company=company,
                                 fine=c.get("fine", 0), held=c.get("held", 0),
                                 missed=c.get("missed", 0), unknown=c.get(UNKNOWN, 0))

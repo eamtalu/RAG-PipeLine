@@ -362,8 +362,8 @@ async def site_performance(db: AsyncSession, cc: str, sites: list[Site], now: da
     findings, change_inputs = [], []
     # Step 1: Each site's week and the week before, for its line and for "what changed"
     for site in sites:
-        cur = await exec_home.window_metrics(db, cc, site, last7, now, with_pickers=True)
-        prev = await exec_home.window_metrics(db, cc, site, prev7, last7, with_pickers=True)
+        cur, prev = await exec_home.compared_metrics(db, cc, site, (last7, now), (prev7, last7),
+                                                     with_previous_pickers=True)
         if cur["lines"] == 0 and prev["lines"] == 0:
             findings.append({"title": f"{site.name} · no activity this week", "detail": "", "tone": "neutral"})
         else:
@@ -376,8 +376,8 @@ async def site_performance(db: AsyncSession, cc: str, sites: list[Site], now: da
         change_inputs.append((site.site_id, site.name, {**cur, "fill_rate_prev": prev["fill_rate"], "on_time_prev": prev["on_time"],
                                                         "lines_prev": prev["lines"], "pickers_prev": prev["pickers"]}, list(days.values())))
     # Step 2: The whole customer for the tiles and the volume line
-    cur_all = await exec_home.window_metrics(db, cc, None, last7, now, with_pickers=True)
-    prev_all = await exec_home.window_metrics(db, cc, None, prev7, last7, with_pickers=True)
+    cur_all, prev_all = await exec_home.compared_metrics(db, cc, None, (last7, now), (prev7, last7),
+                                                         with_previous_pickers=True)
     changes = all_sites.what_changed(change_inputs, {**cur_all, "fill_rate_prev": prev_all["fill_rate"],
                                                      "on_time_prev": prev_all["on_time"], "lines_prev": prev_all["lines"],
                                                      "pickers_prev": prev_all["pickers"]}, target=target)

@@ -122,6 +122,22 @@ async def on_time_bands(db: AsyncSession, cc: str, site: Site | None,
     return {name: delivery_performance.band_of(report) for name, report in reports.items()}
 
 
+async def compared_metrics(db: AsyncSession, cc: str, site: Site | None,
+                           current: tuple[datetime, datetime], previous: tuple[datetime, datetime], *,
+                           with_previous_pickers: bool) -> tuple[dict, dict]:
+    """A window's figures and the window before's, their on time read together so a change
+    between them is never made by a settings edit (review of chunk 422 part 2). Home, the
+    all-sites view and the Site Performance routine compare this way.
+
+    (BRI, this week, the week before) -> ({"on_time": 0.93, ...}, {"on_time": 0.91, ...})
+    """
+    bands = await on_time_bands(db, cc, site, {"cur": current, "prev": previous})
+    now_figures = await window_metrics(db, cc, site, *current, with_pickers=True, delivered=bands["cur"])
+    before = await window_metrics(db, cc, site, *previous, with_pickers=with_previous_pickers,
+                                  delivered=bands["prev"])
+    return now_figures, before
+
+
 async def window_metrics(db: AsyncSession, cc: str, site: Site | None, start: datetime, end: datetime, *,
                    with_pickers: bool, delivered: dict | None = None) -> dict:
     """One site's (or the customer's) figures over a window: fill rate, on-time dispatch, lines,
@@ -196,12 +212,9 @@ async def compute(db: AsyncSession, customer_code: str, *, now: datetime | None 
             start, end, prev_start, prev_end = period_windows(local_now, period)
             entry = {"label": PERIOD_LABELS[period], "range_text": range_text(start, end), "all": None, "sites": {}}
             for site_id, site in targets:
-                bands = await on_time_bands(db, customer_code, site,
-                                            {"cur": (start, end), "prev": (prev_start, prev_end)})
-                current = await window_metrics(db, customer_code, site, start, end, with_pickers=True,
-                                               delivered=bands["cur"])
-                previous = await window_metrics(db, customer_code, site, prev_start, prev_end,
-                                                with_pickers=False, delivered=bands["prev"])
+                current, previous = await compared_metrics(db, customer_code, site, (start, end),
+                                                           (prev_start, prev_end),
+                                                           with_previous_pickers=False)
                 metrics = {**current, "fill_rate_prev": previous["fill_rate"], "on_time_prev": previous["on_time"],
                            "lines_prev": previous["lines"]}
                 if site is None:
