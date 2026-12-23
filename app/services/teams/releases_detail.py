@@ -28,6 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.persistence.repositories.customer_repository import get_customer_timezone
 from app.services.analytics import settle_reads
+from app.services.report_builders import fill_rate as fill_rate_builder
 from app.services.teams import releases_figures
 from app.services.teams import releases_stats as rs
 from app.services import scoped_data
@@ -186,8 +187,14 @@ def window_panels(kind: str, rows: list[rs.Release], base: dict[str, Any], now: 
     base_days = 1 if kind == "week" else 7
     hours = base["hours"]
     split_base = (rs.baseline_at_this_time(hours, now, 7, tz) if rolling else rs.baseline_whole_days(hours, base_days)) if hours else None
-    # Step 2: The panels, each from the same filtered rows, so nothing on the page can disagree
+    # Step 2: The panels, each from the same filtered rows, so nothing on the page can disagree;
+    # the lines and how they ended come from every line of the window when it was read
     split = rs.outcome_split(filtered)
+    if tables is not None:
+        totals = tables.totals
+        split = {"exact": totals["exact"], "over": totals["over"], "zeroPick": totals["zeroPicks"],
+                 "partial": totals["partials"], "unassessed": totals["unassessed"],
+                 "total": totals["lines"]}
     span = (w.end - w.start).total_seconds()
     if w.bucket == "day":
         chart = rs.buckets(filtered, w.end, max(2, math.ceil(span / rs.DAY_S)), "day", tz)
@@ -220,8 +227,13 @@ def window_panels(kind: str, rows: list[rs.Release], base: dict[str, Any], now: 
             "deliveries": len(every_delivery), "deliveries_incomplete": len(incomplete),
             "deliveries_base": deliveries_base,
             "deliveries_delta": None if deliveries_base is None else rs.delta_pct(len(every_delivery), deliveries_base),
-            "lines": len(filtered), "lines_base": lines_base,
-            "lines_delta": None if lines_base is None else rs.delta_pct(len(filtered), lines_base),
+            "lines": split["total"], "lines_base": lines_base,
+            "lines_delta": None if lines_base is None else rs.delta_pct(split["total"], lines_base),
+            "deliveries_unassessed": sum(1 for d in every_delivery
+                                         if d.get("unassessed") and not d["shortLines"]),
+            # the feed, the charts and the pickers come from the listed rows: say when they are
+            # the newest part of the window only
+            "sampled": len(filtered) < split["total"],
             "pickers_active": len(active), "pickers_in_window": len(in_window),
             "refusals": refused_now, "refusals_base": refused_base, "refusals_delta": rs.delta_pct(refused_now, refused_base),
         },
@@ -274,15 +286,19 @@ async def compute(db: AsyncSession, customer_code: str, site: Site | None = None
     head = {"as_of": now.isoformat(), "site_id": site.site_id if site else ALL_SITES_ID,
             "scope": site.name if site else "all sites", "timezone": tz.key}
     week = rs.window_for("week", now, tz)
-    # Step 2: One read of the last 7 days serves every window; a missing settlement is said plainly
+    # Step 2: One read of the last 7 days serves every window, all in one snapshot with the
+    # page's scope, so no figure on the page can come from a different moment than another; a
+    # missing settlement is said plainly
     try:
-        raw = await _rows(db, customer_code, week.start, now, where)
-        bases = {k: await _baseline(db, customer_code, rs.window_for(k, now, tz), tz, where) for k in WINDOWS}
-        tables = {}
-        for k in WINDOWS:
-            w = rs.window_for(k, now, tz)
-            tables[k] = await releases_figures.window_tables(db, customer_code, start=w.start, end=w.end,
-                                                             where=where)
+        async with fill_rate_builder.snapshot_like(db) as snapshot:
+            raw = await _rows(snapshot, customer_code, week.start, now, where)
+            bases = {k: await _baseline(snapshot, customer_code, rs.window_for(k, now, tz), tz, where)
+                     for k in WINDOWS}
+            tables = {}
+            for k in WINDOWS:
+                w = rs.window_for(k, now, tz)
+                tables[k] = await releases_figures.window_tables(snapshot, customer_code, start=w.start,
+                                                                 end=w.end, where=where)
     except settle_reads.UnknownSettlement:
         return {"available": False, "note": NO_SETTLEMENT_NOTE, **head}
     # Step 3: The arithmetic off the event loop, which also answers Teams questions

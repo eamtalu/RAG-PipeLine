@@ -333,3 +333,57 @@ async def test_r6_an_edited_rule_withholds_every_releases_figure():
     for row in [*week["incomplete"], *week["customers"], *week["volume"]]:
         assert row["unitsShort"] is None and row.get("fillRate") is None
     await wipe_analytics(CC)
+
+
+# ---- Codex's third review of chunk 420 ----
+
+async def test_r7_the_tiles_count_every_line_and_say_when_the_feed_is_a_sample(monkeypatch):
+    from app.services.teams import releases_detail
+
+    await _plant_releases([("BREAD", 10, 8, 0, "item-BREAD"), ("MILK", 10, 10, 30, "item-MILK")])
+    monkeypatch.setattr(releases_detail, "PAGE", 1)
+    monkeypatch.setattr(releases_detail, "MAX_ROWS", 1)
+    async with async_session() as db:
+        week = (await releases_detail.compute(db, CC, now=T0 + timedelta(hours=1)))["windows"]["week"]
+    assert week["tiles"]["lines"] == 2 and week["split"]["total"] == 2
+    assert week["split"]["partial"] == 1 and week["tiles"]["sampled"] is True
+    await wipe_analytics(CC)
+
+
+async def test_r7_a_delivery_of_unassessed_lines_is_never_called_complete():
+    from app.services.teams import releases_detail
+
+    unknown = fact(CC, 0, 10, 10, rep="ODD", item="item-ODD")
+    unknown.attributes = {k: v for k, v in unknown.attributes.items() if k != "ExpectedQuantity"}
+    await wipe_analytics(CC)
+    await register_analytics_tenant(CC)
+    async with async_session() as db:
+        db.add(unknown)
+        await db.commit()
+        await api.create_settlement(body=SETTLEMENT, backfill=True, customer=CC, db=db)
+        week = (await releases_detail.compute(db, CC, now=T0 + timedelta(hours=1)))["windows"]["week"]
+    assert week["tiles"]["deliveries_unassessed"] == 1 and week["split"]["unassessed"] == 1
+    await wipe_analytics(CC)
+
+
+async def test_r7_an_incomplete_delivery_names_the_customer_whose_line_was_short():
+    from sqlalchemy import update
+
+    from app.services.teams import releases_detail
+
+    await _plant_releases([("BREAD", 10, 8, 0, "item-BREAD"), ("MILK", 10, 10, 30, "item-MILK")],
+                          customer="Hotel A")
+    change = T0 + timedelta(minutes=15)
+    async with async_session() as db:
+        await db.execute(update(AnalyticsLookupValue).where(
+            AnalyticsLookupValue.customer_code == CC,
+            AnalyticsLookupValue.lookup == "delivery").values(valid_to=change))
+        db.add(AnalyticsLookupValue(
+            customer_code=CC, company=None, lookup="delivery", key="27907",
+            attribute="customer_name", value="Hotel B", valid_from=change,
+            first_seen_at=change, last_seen_at=change))
+        await db.commit()
+    async with async_session() as db:
+        week = (await releases_detail.compute(db, CC, now=T0 + timedelta(hours=1)))["windows"]["week"]
+    assert week["incomplete"][0]["customer"] == "Hotel A"
+    await wipe_analytics(CC)

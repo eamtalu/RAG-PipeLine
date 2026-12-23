@@ -25,7 +25,7 @@ from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import Date, Integer, Numeric, and_, case, delete, func, literal, or_, select, true
+from sqlalchemy import Date, DateTime, Integer, Numeric, and_, case, delete, func, literal, or_, select, true
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -387,6 +387,8 @@ async def resettle_all(db: AsyncSession, customer_code: str, settlement: st.Sett
 
 #: What a stored settled value must look like to be summed: a plain decimal, nothing else.
 NUMBER_SHAPE = r"^\s*-?[0-9]+(\.[0-9]+)?\s*$"
+#: what a stored time looks like (ISO 8601), so a blank or a word never fails the cast
+TIME_SHAPE = r"^\s*[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}"
 
 def _field_expr(name: str):
     """A field on a settled row as text: the key, a typed column, or a name in the bag."""
@@ -532,6 +534,7 @@ async def read_grouped_at(db: AsyncSession, customer_code: str, settlement: st.S
                           filters: Sequence[sq.Filter] = (),
                           shares: Mapping[str, tuple[str, str]] = (),
                           also: Mapping[str, tuple[str, str, str]] = (),
+                          latest: str | None = None,
                           tz: tzinfo | None = None) -> list[dict]:
     """Settled rows grouped by fields and by a lookup attribute as it was at each row's own time
     (the item's unit when the line was picked), with every numeric value summed and, for each
@@ -543,8 +546,9 @@ async def read_grouped_at(db: AsyncSession, customer_code: str, settlement: st.S
 
     `also` names more lookup attributes to group by as at each row's time, such as the delivery's
     customer when the line was picked: {"customer": ("delivery", "customer_name",
-    "delivery_number")}; each group carries them under "also", and its latest event time under
-    "last_at" (chunk 420).
+    "delivery_number")}; each group carries them under "also", and under "last_at" its latest
+    `latest` time (a settled time value such as finished_at, the row's event time where it has
+    none) or its latest event time (chunk 420).
 
     (pick_release by is_short and the item's basic_uom; shares {"share": ("picked", "expected")})
     -> [{"dimensions": ["1", "EA"], "rows": 1, "expected": "10", "share": "0.8", ...}, ...]
@@ -567,8 +571,14 @@ async def read_grouped_at(db: AsyncSession, customer_code: str, settlement: st.S
         filled = case((and_(whole_value > 0, part_value < whole_value),
                        func.greatest(part_value, 0) / whole_value), else_=literal(1))
         share_sums.append(func.sum(filled).label(label))
+    last = row.event_time
+    if latest is not None:
+        text_value = _field_expr(latest)
+        last = func.coalesce(case((text_value.op("~")(TIME_SHAPE),
+                                   text_value.cast(DateTime(timezone=True))), else_=None),
+                             row.event_time)
     q = (select(*groups, attribute_column, *extra_columns, func.count().label("rows"),
-                func.max(row.event_time).label("last_at"), *sums, *share_sums)
+                func.max(last).label("last_at"), *sums, *share_sums)
          .select_from(row).outerjoin(value, true()))
     for sub in extra.values():
         q = q.outerjoin(sub, true())

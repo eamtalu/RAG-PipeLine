@@ -333,4 +333,8 @@ A page whose settlement rules were edited shows no fill rate rather than one by 
 Each page read opens a short read-only REPEATABLE READ session with the page's own data scope (`fill_rate.snapshot_like`), so the definition check and the read see one snapshot.
 Releases builds its delivery and customer tables over every line of each window (`app/services/teams/releases_figures.py`): three grouped reads in one snapshot after the rule check, each line labelled with its item's unit and its delivery's customer as they were when it was picked, so membership, counts, units short and fill rate never come from the newest 40,000 listed rows, and a delivery that moved customers mid-week keeps each line under the customer it was picked for.
 When the settlement's rules are refused, those tables fall back to the listed rows with fill rate and units short withheld, and the chronic-items table (units short over short lines only, per unit kind) withholds its shortages too.
+The whole page (listed rows, baselines and every window's tables) is read in one snapshot with the page's scope, so no two figures on it come from different moments.
+The Lines tile and the outcome split count every line of the window; a line with no expected quantity is "unassessed", and a delivery of only such lines is never called complete.
+An incomplete delivery names the customer its short lines were picked for, and its last activity is its latest `finished_at` where the settlement keeps one.
+The tiles say when the feed and the charts, which still come from the listed rows, show only the window's newest lines.
 Every fill-rate page and watch card words a share with `fill_rate.percent_text`: "100.0%" only when exact, ">99.9%" just under it.

@@ -579,6 +579,11 @@ def _norm(value):
     return str(value)
 
 
+def is_short_flag(value) -> bool:
+    """Whether a settled short flag says short. ("1") -> True ; ("0") -> False ; (None) -> False"""
+    return _flag(value) is True
+
+
 def _flag(value) -> bool | None:
     """The settled short flag as a truth value; None when it could not be worked out.
 
