@@ -217,4 +217,6 @@ async def test_the_tagging_names_company_and_site_and_touches_nothing_else(space
     # a site the data space does not have is refused, nothing is guessed
     with pytest.raises(ValueError):
         await scope_backfill.fill(space, CC, company="701", site_id="ZZZ")
-    assert (await space.scalar(select(TeamsTaskRun.id).limit(1))) is None
+    # no run of this data space was made; another space's leftover runs are not this test's
+    assert (await space.scalar(select(TeamsTaskRun.id).where(
+        TeamsTaskRun.customer_code == CC).limit(1))) is None

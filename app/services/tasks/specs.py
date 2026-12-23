@@ -54,9 +54,13 @@ def next_fire(spec: dict[str, Any], after: datetime, tz: ZoneInfo) -> datetime |
             day = (local + timedelta(days=days_ahead)).date()
             if day.weekday() not in weekdays:
                 continue
-            candidate = datetime.combine(day, at, tzinfo=tz)
-            if candidate > local:
-                return candidate.astimezone(ZoneInfo("UTC"))
+            # Step 2: Compare instants, not wall clocks: two times of one zone compare by their
+            # clock alone, so on the night the clocks go back the second 01:15 would count as
+            # before the first 01:30 and book a time already past. A time that happens twice is
+            # its first occurrence (fold 0), so a routine never fires twice in one night
+            candidate = datetime.combine(day, at, tzinfo=tz).astimezone(ZoneInfo("UTC"))
+            if candidate > after:
+                return candidate
         return None
     return None
 

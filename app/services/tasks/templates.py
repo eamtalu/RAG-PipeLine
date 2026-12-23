@@ -21,7 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.persistence.models.task import SHOW_AS, TASK_KINDS, TeamsTask, TeamsTaskTemplate
 from app.persistence.repositories.customer_repository import get_customer_timezone
 from app.services import access, scoped_data
-from app.services.tasks import specs
+from app.services.tasks import reviews, specs
 from app.services.teams import scope_label
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, write_company_row
 
@@ -189,17 +189,20 @@ def payload(template: TeamsTaskTemplate, tz: ZoneInfo, *, names: Mapping[str, st
 
 
 async def company_payload(db: AsyncSession, customer_code: str, *, now: datetime) -> dict:
-    """The ROUTINE_TEMPLATES row: the live templates of the company in use; none when no
-    company is in use, so nothing of another company is ever offered.
+    """The ROUTINE_TEMPLATES row: the live templates of the company in use, and the published
+    reviews a person schedules for themselves (chunk 424); neither when no company is in use, so
+    nothing of another company is ever offered.
 
-    ("acme" with 701 in use and 2 live templates) -> {"company": "701", "templates": [2]}
+    ("acme" with 701 in use and 2 live templates) -> {"company": "701", "templates": [2],
+    "reviews": [Daily review, Weekly review]}
     """
     company = await scoped_data.company_for(db, customer_code)
     rows = await live(db, customer_code, company) if company else []
     tz = ZoneInfo(await get_customer_timezone(db, customer_code))
     names = await scope_label.site_names(db, customer_code)
     return {"company": company, "as_of": now.isoformat(),
-            "templates": [payload(t, tz, names=names) for t in rows]}
+            "templates": [payload(t, tz, names=names) for t in rows],
+            "reviews": reviews.catalog() if company else []}
 
 
 async def mirror_company(db: AsyncSession, mirror: MirrorWriter, customer_code: str, *,

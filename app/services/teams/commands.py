@@ -55,8 +55,9 @@ def unwrap_form(job: QuestionJob) -> QuestionJob:
 
 #: step 90: the commands that act on data, refused while the sender is in Test.
 #: chunk 306a: group, channel and trigger changes too (they slipped through before).
-DATA_ACTION_PREFIXES = ("watch_", "task_", "template_", "at_risk_", "group_", "channel_", "trigger_",
-                        "stock_levels_", "delivery_")
+#: chunk 424: scheduling a published review too, because it books a routine on live data.
+DATA_ACTION_PREFIXES = ("watch_", "task_", "template_", "review_", "at_risk_", "group_", "channel_",
+                        "trigger_", "stock_levels_", "delivery_")
 DATA_ACTIONS = ("advisory_act", "mcp_approve")
 IN_TEST = "Not available on test data: go back to Live to do this"
 
@@ -68,6 +69,8 @@ def is_data_action(kind: str) -> bool:
     (True, True, False)
     >>> is_data_action("channel_set"), is_data_action("group_join"), is_data_action("trigger_set")
     (True, True, True)
+    >>> is_data_action("review_create")
+    True
     """
     return kind in DATA_ACTIONS or kind.startswith(DATA_ACTION_PREFIXES)
 

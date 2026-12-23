@@ -129,9 +129,8 @@ The review is about one site and the full Monday-to-Sunday week before the firin
 The workflow runs under the firing's own id, so a resumed firing reuses its finished steps and proposes the same operations, never a second set.
 
 After the brief is written, a fixed rule in code (`app/agent/workflows/weekly_review/actions.py`) reads its checked relations.
-For each correlation between a handheld that was offline and a route that left late, it proposes one task, "Check handheld <device>", through the routine's task tool, for the week's site.
+For each scanner whose own check is due (chunk 423: 60 own minutes cut off or 3 own gaps in the period), it proposes one task, "Check handheld <device>", through the routine's task tool, for the review's site.
 The proposal is stored by the step K executor before anything is delivered, bound to the routine's owner, and sent as an Approve card.
-Deliveries and Handhelds are still parked ("not defined yet"), so in a normal week there is no fact a task could rest on and no card.
 
 - The brief goes to the owner's Results at once, with its card; nothing waits for the approval.
 - A channel post carries the brief but never the card: an Approve card belongs to one person.
@@ -139,7 +138,7 @@ Deliveries and Handhelds are still parked ("not defined yet"), so in a normal we
 - Two presses create one task; someone else's press, an old card, lost access or a changed tool writes nothing and says why.
 - A routine that names no task tool, or a tool the tenant does not approve as a write about the same site argument, gives no card.
 
-A routine is saved with `save_weekly_review` (site, saved metric ids named once, optional task tool, Monday 07:00 by default), the supported way until the Routines page offers it; it is booked, rebooked and listed like every routine.
+A person schedules a published review with New review on the Triggers page in Teams (chunk 424, below); the server-side `save_weekly_review` (site, saved metric ids named once, optional task tool, Monday 07:00 by default) saves one with its own metrics or tool, through the same path, so it is booked, rebooked and listed like every routine.
 
 Every firing checks its owner before anything is read, again when a stopped run is resumed, and again before the result is released: an active record, Ask at the site, and the run's company still enabled.
 A firing that fails this check is recorded as skipped with the reason, and nothing is read or delivered.
@@ -186,3 +185,15 @@ A review routine covers a day or a week (owner, 23 Dec 2026): `save_weekly_revie
 The same workflow runs underneath, and the device-health limits apply to the period read: 60 own minutes or 3 own gaps in the day for a daily review, in the week for a weekly one.
 The brief opens with what it covers, for example "Daily review, BRI, 2026-12-27", and its section lines no longer say "this week".
 
+## Chunk 424: scheduling a published review from Teams
+
+The reviews are fixed and published (owner, 23 Dec 2026): a Daily review and a Weekly review, each with the sections Stock, Deliveries and Handhelds.
+A person presses New review on the Triggers page (owner, 23 Dec 2026: the Routines Library is no longer reachable since step 133) and picks one, a site they can access, the time and, for a Weekly review, the weekday, and nothing else.
+The edge sends `review_create {period, site_id, time, weekday?}` (contract 3.63); the backend checks the site is an active site the person may see, that they may Ask there and have room for one more routine, and saves the routine with `tasks.reviews.create`.
+What it reads is the published review's (`tasks/reviews.py`): Stock reads `fill_rate` and `short_lines`, Deliveries and Handhelds their fixed figures, and a "Check H07" card goes through the `tasks` server's `create_site_task` only where the tenant approved it as a write.
+
+- Example: Sam picks the Daily review for Brighton at 06:30; at 06:30 the next day the brief "Daily review, BRI, 2026-12-23" is in Sam's Results.
+- Example: Priya picks the Weekly review for London on Friday at 16:00; it fires every Friday and reads the Monday-to-Sunday week before.
+- A site outside the person's, "All sites", a Weekly review with no weekday, a Daily review with one, or a time that is not HH:MM is refused, and nothing is saved.
+- The generic routine form still refuses a source that names a workflow, so no form can change a review's clock.
+- The ROUTINE_TEMPLATES row carries `reviews`, the published reviews to offer; it is empty when no company is in use.
