@@ -166,3 +166,10 @@ The consumer's loop also runs step K's recovery sweep every minute for every ten
 
 Not in step L: a model that proposes relations through the gateway.
 With Deliveries and Handhelds parked, there are no observations to relate in a real week, so the routine runs with no proposer (`NoRelations`); a model-backed proposer waits for those definitions.
+
+## Chunk 422: Deliveries reads its figures
+
+The Deliveries section reads `deliveries_on_time` and `deliveries_went` through the governed path, the same way Stock reads its saved metrics, every week.
+Until a Data Publisher publishes them and maps them for the customer, the section says each is not defined yet.
+Handhelds stays parked.
+

@@ -2,9 +2,9 @@
 step J). Its agents are declared here (`AGENTS`), checked with its plan (`WEEKLY_REVIEW`), and run
 by `WeeklyReviewRunner` behind the orchestrator (chunk H).
 
-Example: Monday 07:00, Brighton, 15-21 Dec -> Stock reads fill rate and short pick lines through
-the governed path; Deliveries and Handhelds say "not defined yet"; Review writes the brief from
-the checked facts.
+Example: Monday 07:00, Brighton, 15-21 Dec -> Stock reads fill rate and short pick lines, and
+Deliveries reads deliveries on time and that went, through the governed path; Handhelds says "not
+defined yet"; Review writes the brief from the checked facts.
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ def _worker(name: str, job: str) -> AgentSpec:
 
 AGENTS = {spec.name: spec for spec in (
     _worker("stock", "Read the week's saved stock metrics through the governed path."),
-    _worker("deliveries", "Say delivery performance is not defined yet (parked)."),
+    _worker("deliveries", "Read the week's delivery performance through the governed path."),
     _worker("handhelds", "Say handheld offline intervals are not defined yet (parked)."),
     AgentSpec(name="review", job="Relate the sections' facts and write the brief from them.",
               profile="analytics", input_type=Handoff[StepResult], output_type=Brief,
@@ -68,6 +68,10 @@ class WeeklyReviewRunner:
             return await workers.stock_section(
                 given, self._reader_for(given), is_last_attempt=is_last_attempt,
                 progress=workers.StockProgress.from_record(progress) if progress else None)
+        if agent.name == "deliveries":
+            return await workers.deliveries_section(
+                given, self._reader_for(given), is_last_attempt=is_last_attempt,
+                progress=workers.StockProgress.from_record(progress) if progress else None)
         if agent.name in workers.PARKED:
             return await workers.undefined_section(agent.name, given, self._reader_for(given))
         if agent.name == "review":
@@ -79,7 +83,7 @@ class WeeklyReviewRunner:
         """The section a step leaves from its saved progress when its attempts ran out, reading
         nothing; None when the agent keeps no progress. `failure` is the approved code of the
         last attempt. (stock, 90% saved, short lines pending, "timeout") -> StepResult"""
-        if agent.name == "stock":
+        if agent.name in ("stock", "deliveries"):
             return workers.stock_from_progress(workers.StockProgress.from_record(progress),
-                                               failure=failure)
+                                               failure=failure, worker=agent.name)
         return None

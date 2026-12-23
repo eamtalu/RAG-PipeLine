@@ -68,4 +68,35 @@ SEED: tuple[MetricDraft, ...] = (
         output="units_short",
         aliases=("units short", "quantity short"),
     ),
+    MetricDraft(
+        key="deliveries_on_time",
+        name="Deliveries on time",
+        counts="Closed deliveries that were on the van before their route's usual ready time "
+               "(fine), of the judged ones: fine, held and missed. Held means on the van and "
+               "complete but late by at least the site's allowance; missed means the van went "
+               "without it. Unknown deliveries are counted beside the figure, never in it.",
+        grain="delivery (one closed at-risk row)",
+        window="departure day, [first, last] in the site's time zone",
+        missing_data="A delivery the board lost sight of is unknown and left out; no judged "
+                     "delivery gives no figure, never 100%.",
+        unit="share of deliveries",
+        builder="delivery_performance.1",
+        output="on_time_rate",
+        aliases=("deliveries on time", "on-time deliveries", "delivery performance"),
+    ),
+    MetricDraft(
+        key="deliveries_went",
+        name="Deliveries that went",
+        counts="Closed deliveries that went on the van, in time or late (fine and held), of the "
+               "judged ones: fine, held and missed. Unknown deliveries are counted beside the "
+               "figure, never in it.",
+        grain="delivery (one closed at-risk row)",
+        window="departure day, [first, last] in the site's time zone",
+        missing_data="A delivery the board lost sight of is unknown and left out; no judged "
+                     "delivery gives no figure, never 100%.",
+        unit="share of deliveries",
+        builder="delivery_performance.1",
+        output="went_rate",
+        aliases=("deliveries that went", "deliveries went"),
+    ),
 )

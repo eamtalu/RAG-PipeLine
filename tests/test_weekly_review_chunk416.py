@@ -41,6 +41,15 @@ BRIGHTON = DataScope(CC, site_ids=("BRI",), selected_site="BRI")
 WEEK = Week(customer_code=CC, site="BRI", start=str(DAY), end=str(DAY), stock_metrics=(KEY,))
 
 
+@pytest.fixture(autouse=True)
+def _stock_reads_only(monkeypatch):
+    """These tests count the Stock reads of their fake readers; the Deliveries section (chunk
+    422) reads its two metrics through the same reader, so here it reads none."""
+    from app.agent.workflows.weekly_review import workers
+
+    monkeypatch.setattr(workers, "DELIVERY_METRICS", ())
+
+
 def _fact(fid, start, end, *, kind="figure", value=1, metric="m") -> Fact:
     return Fact(id=fid, kind=kind, metric=metric, metric_version=1, site="BRI", start=start,
                 end=end, value=value, unit="lines", evidence_id=f"e-{fid}", source="wms",
@@ -109,7 +118,7 @@ async def test_stock_reads_through_the_executors_scope_check(served):
     assert section.status == "failed" and section.facts == ()
 
 
-@pytest.mark.parametrize("worker", ["deliveries", "handhelds"])
+@pytest.mark.parametrize("worker", ["handhelds"])
 async def test_parked_sections_are_not_defined_and_read_nothing(worker):
     reader = SpyReader()
     section = await workers.undefined_section(worker, WEEK, reader)

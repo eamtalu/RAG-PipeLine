@@ -45,17 +45,14 @@ keeps "100%" for exact fulfilment.
 from __future__ import annotations
 
 import math
-from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
-from typing import AsyncIterator, Iterable
-
-from sqlalchemy.ext.asyncio import AsyncSession
+from typing import Iterable
 
 from app.config.database import async_session
-from app.services import scoped_data
 from app.services.analytics import item_units, settle_reads
+from app.services.report_builders.snapshot import snapshot_like
 
 SETTLEMENT = "pick_release"
 #: the unit of a line whose item has no known unit (the Stock page's word for it)
@@ -282,26 +279,6 @@ async def build(
                                                "postgresql_readonly": True})
         return await _report(db, customer_code, start=start, end=end, site_id=site_id,
                              places=places)
-
-
-@asynccontextmanager
-async def snapshot_like(db) -> AsyncIterator:
-    """A short read-only REPEATABLE READ session on the caller's database, with the caller's
-    data scope, so the definition check and the read see one snapshot while the page keeps its
-    own session (review of chunk 420: a rule edited and rows rebuilt between them never mix).
-
-    (a session limited to company 701) -> a snapshot session limited to 701 as well
-    """
-    snapshot = AsyncSession(bind=db.bind, expire_on_commit=False)
-    try:
-        scope = scoped_data.scope_in(db)
-        if scope is not None:
-            scoped_data.limit_session(snapshot, scope)
-        await snapshot.connection(execution_options={"isolation_level": "REPEATABLE READ",
-                                                     "postgresql_readonly": True})
-        yield snapshot
-    finally:
-        await snapshot.close()
 
 
 async def read_in(db, customer_code: str, *, start: datetime, end: datetime,

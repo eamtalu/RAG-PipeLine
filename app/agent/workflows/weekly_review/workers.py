@@ -3,8 +3,11 @@
 - Stock reads each saved metric id through a governed reader (`GovernedReader`: the executor's
   scope check, then the governed metrics tool) and keeps a fact only when it matches its
   evidence (`evidence.fact_problem`).
-- Deliveries and Handhelds have no published definition yet (owner, parked 22 Dec 2026): they
-  say "not defined yet" and read nothing; no rule or result is invented for them.
+- Deliveries reads the two delivery performance metrics the same way (chunk 422, owner 23 Dec
+  2026): on time and went, from the at-risk rules; until they are published it says "not
+  defined yet", as Stock does for an unpublished metric.
+- Handhelds has no published definition yet (owner, parked 22 Dec 2026): it says "not defined
+  yet" and reads nothing; no rule or result is invented for it.
 - Review is handed the sections and the steps that are missing. A proposer may suggest
   relations between facts by their ids, never a figure; the C6 validator keeps only the ones
   the facts prove; the brief is written here, by code, from validated facts and relations.
@@ -32,9 +35,10 @@ from app.agent.workflows.weekly_review.contracts import (
 NOT_DEFINED_REASONS = frozenset({"no_published_metric", "no_coverage"})
 #: why each parked section has no definition (plan "Reports and KPIs: observations parked")
 PARKED = {
-    "deliveries": "delivery performance is parked until its definition is decided",
     "handhelds": "handheld offline intervals are parked until their definition is decided",
 }
+#: the metrics the Deliveries section reads, every week (chunk 422)
+DELIVERY_METRICS = ("deliveries_on_time", "deliveries_went")
 #: the sections of a brief, in the order a person reads them
 SECTIONS = ("stock", "deliveries", "handhelds")
 
@@ -85,7 +89,25 @@ class StockProgress:
 
 async def stock_section(week: Week, reader: GovernedReader, *, is_last_attempt: bool = True,
                         progress: StockProgress | None = None) -> StepResult:
-    """The Stock section: one checked fact per saved metric that could be read.
+    """The Stock section: one checked fact per saved metric that could be read (see
+    `metrics_section`)."""
+    return await metrics_section("stock", week.stock_metrics, week, reader,
+                                 is_last_attempt=is_last_attempt, progress=progress)
+
+
+async def deliveries_section(week: Week, reader: GovernedReader, *, is_last_attempt: bool = True,
+                             progress: StockProgress | None = None) -> StepResult:
+    """The Deliveries section: on time and went for the week's site, through the governed path
+    (chunk 422). (both published, Brighton 72.7% and 90.2%) -> ok with two facts ; (not
+    published) -> not_defined"""
+    return await metrics_section("deliveries", DELIVERY_METRICS, week, reader,
+                                 is_last_attempt=is_last_attempt, progress=progress)
+
+
+async def metrics_section(worker: str, metrics: Sequence[str], week: Week, reader: GovernedReader,
+                          *, is_last_attempt: bool = True,
+                          progress: StockProgress | None = None) -> StepResult:
+    """A section of governed figures: one checked fact per metric that could be read.
 
     (fill rate published, 0.9 at BRI) -> ok with one fact ; (not published) -> not_defined ;
     (no source for the period, or only lines with no expected quantity) -> failed ; (nothing
@@ -98,9 +120,9 @@ async def stock_section(week: Week, reader: GovernedReader, *, is_last_attempt: 
     facts = list(progress.facts) if progress else []
     notes = {key: list((progress.notes if progress else {}).get(key, ()))
              for key in ("undefined", "uncovered", "unreadable", "incomplete", "unassessable")}
-    to_read = set(progress.pending) if progress else set(week.stock_metrics)
+    to_read = set(progress.pending) if progress else set(metrics)
     pending = []
-    for number, metric in enumerate(week.stock_metrics, start=1):
+    for number, metric in enumerate(metrics, start=1):
         if metric not in to_read:
             continue
         # Step 2: Read through the governed path only, so the executor's scope check and the
@@ -111,7 +133,7 @@ async def stock_section(week: Week, reader: GovernedReader, *, is_last_attempt: 
         if _is_retryable(result) and not is_last_attempt and not pending:
             pending.append(metric)
             continue
-        fact = _checked_fact(week, number, metric, result, notes)
+        fact = _checked_fact(worker, week, number, metric, result, notes)
         if fact is not None:
             facts.append(fact)
     # Step 3: A source that timed out or could not be reached is the step's one retry (C5,
@@ -122,7 +144,7 @@ async def stock_section(week: Week, reader: GovernedReader, *, is_last_attempt: 
             facts=tuple(facts), notes={k: tuple(v) for k, v in notes.items()},
             pending=tuple(pending)).to_record())
     facts.sort(key=lambda fact: int(fact.id.rsplit("-", 1)[1]))
-    return _section(facts, notes)
+    return _section(worker, facts, notes)
 
 
 #: why a step's last attempt ended, in safe fixed words, by its approved failure code
@@ -132,7 +154,8 @@ LAST_ATTEMPT_ENDED = {
 }
 
 
-def stock_from_progress(progress: StockProgress, *, failure: str) -> StepResult:
+def stock_from_progress(progress: StockProgress, *, failure: str,
+                        worker: str = "stock") -> StepResult:
     """The section a step leaves when its attempts ran out after saving progress: the figures
     already checked kept, the unfinished reads named with the real reason, and no source read
     again (seventh and eighth reviews of step J part 2).
@@ -147,11 +170,11 @@ def stock_from_progress(progress: StockProgress, *, failure: str) -> StepResult:
     notes["unreadable"] += [f"{metric} could not be read: {words}"
                             for metric in progress.pending]
     facts = sorted(progress.facts, key=lambda fact: int(fact.id.rsplit("-", 1)[1]))
-    return _section(list(facts), notes)
+    return _section(worker, list(facts), notes)
 
 
-def _checked_fact(week: Week, number: int, metric: str, result: Mapping[str, Any],
-                  notes: dict) -> Fact | None:
+def _checked_fact(worker: str, week: Week, number: int, metric: str,
+                  result: Mapping[str, Any], notes: dict) -> Fact | None:
     """The fact a result states when it can be kept, else None with the reason filed."""
     if "error" in result:
         _sort_refusal(metric, result, notes)
@@ -162,7 +185,7 @@ def _checked_fact(week: Week, number: int, metric: str, result: Mapping[str, Any
         return None
     # keep the fact only when it is the saved metric, matches its evidence and is the week
     # asked for, otherwise the brief could state another metric, site or window
-    fact = evidence.fact_of("stock", number, result)
+    fact = evidence.fact_of(worker, number, result)
     window = result.get("window") or {}
     if (fact.metric != metric or evidence.fact_problem(fact, result) or fact.site != week.site
             or (window.get("from"), window.get("to")) != (week.start, week.end)):
@@ -223,7 +246,7 @@ def _sort_refusal(metric: str, result: Mapping[str, Any], notes: dict) -> None:
         notes["unreadable"].append(f"{metric} could not be read: {words}")
 
 
-def _section(facts: list, notes: dict) -> StepResult:
+def _section(worker: str, facts: list, notes: dict) -> StepResult:
     """The section's status and reason: no figure, nothing to count and could not check are
     kept apart (review of step J part 2)."""
     reason = "; ".join([f"{m} is not defined yet" for m in notes["undefined"]]
@@ -238,16 +261,16 @@ def _section(facts: list, notes: dict) -> StepResult:
     # section says it is not whole, so the run ends partial (third review of step J part 2)
     has_failures = bool(notes["uncovered"] or notes["unreadable"] or notes["unassessable"])
     if valued:
-        return StepResult(worker="stock", status="ok", reason=reason, facts=tuple(facts),
+        return StepResult(worker=worker, status="ok", reason=reason, facts=tuple(facts),
                           has_failures=has_failures)
     if (notes["uncovered"] or notes["unreadable"] or notes["incomplete"]
             or notes["unassessable"]):
-        return StepResult(worker="stock", status="failed", reason=reason, facts=tuple(facts))
+        return StepResult(worker=worker, status="failed", reason=reason, facts=tuple(facts))
     if notes["undefined"]:
-        return StepResult(worker="stock", status="not_defined", reason=reason)
+        return StepResult(worker=worker, status="not_defined", reason=reason)
     if facts:
-        return StepResult(worker="stock", status="empty", reason=reason, facts=tuple(facts))
-    return StepResult(worker="stock", status="empty", reason="no metrics are saved for Stock")
+        return StepResult(worker=worker, status="empty", reason=reason, facts=tuple(facts))
+    return StepResult(worker=worker, status="empty", reason=f"no metrics are saved for {worker}")
 
 
 async def undefined_section(worker: str, week: Week, reader: GovernedReader) -> StepResult:

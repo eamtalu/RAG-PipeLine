@@ -10,6 +10,8 @@ of its canonical fields, coverage of the window and freshness. A read that fails
 
 - `report_builder:fill_rate` (`builder.py`): the WMS fill-rate builder;
 - `vendor_api:pick_lines` (`vendor_api.py`): a read-only vendor API of pick-line events;
+- `report_builder:delivery_performance` (`delivery_builder.py`): the at-risk rules' delivery
+  performance (chunk 422);
 - approved database queries are built with `database.spec_of` and listed here when reviewed.
 """
 
@@ -22,7 +24,7 @@ from typing import Callable
 
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.services.source_adapters import builder, vendor_api
+from app.services.source_adapters import builder, delivery_builder, vendor_api
 from app.services.source_adapters.canonical import SUPPORTING_ROWS, rows_problems
 from app.services.source_adapters.contract import (
     AdapterResult,
@@ -38,8 +40,8 @@ __all__ = ["ADAPTERS", "ADAPTER_KINDS", "ADAPTER_OUTPUTS", "AdapterResult",
 #: how far ahead of our clock a source's watermark may be before it is not believed
 CLOCK_TOLERANCE = timedelta(minutes=2)
 
-ADAPTERS: dict[str, AdapterSpec] = {spec.name: spec for spec in (builder.FILL_RATE,
-                                                                 vendor_api.SPEC)}
+ADAPTERS: dict[str, AdapterSpec] = {spec.name: spec for spec in (
+    builder.FILL_RATE, vendor_api.SPEC, delivery_builder.DELIVERY_PERFORMANCE)}
 #: the kinds of source each adapter may back, so a source labelled "api" can never read the WMS
 #: and present it as the vendor's (second review of step M)
 ADAPTER_KINDS: dict[str, tuple[str, ...]] = {name: spec.kinds for name, spec in ADAPTERS.items()}

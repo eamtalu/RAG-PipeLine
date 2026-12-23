@@ -345,3 +345,11 @@ Every fill-rate page and watch card words a share with `fill_rate.percent_text`:
 It reads every line of the window in one snapshot with the person's company scope, checks the fill-rate rule first, and takes each line's unit and customer as at its own time (`app/api/v1/pick_releases.py`, `app/services/teams/releases_figures.py`).
 A refused rule returns `withheld: true` and no figure, so the web page never shows a figure Teams refuses.
 The web page keeps its own feed, charts and filter chips; a customer chip filters by the customer each line was picked for, and leaves the item shortages empty because that read has no customer.
+
+### Chunk 422: delivery performance (owner, 22 and 23 Dec 2026)
+
+Each closed delivery takes the at-risk rules' plain word with the site's own held allowance (`analytics_at_risk.model.category_for`): fine (on the van before the route's usual ready time), held (on the van and complete, but late by at least the allowance), missed (the van went without it) or unknown (the board lost sight of it).
+Two figures are drafted over the judged deliveries, fine plus held plus missed: `deliveries_on_time` (fine of the judged) and `deliveries_went` (fine and held of the judged); unknown deliveries are counted beside them, never in them.
+Example: Brighton's week of 104 fine, 25 held and 14 missed, with 3 unknown, reads on time 72.7% and went 90.2%.
+The builder is `app/services/report_builders/delivery_performance.py` (`delivery_performance.1`), served through the adapter `report_builder:delivery_performance` (`app/services/source_adapters/delivery_builder.py`), whose contract holds each rate to its counts.
+To serve them, a Data Publisher publishes the two drafts and, per customer, a source with that adapter and a mapping for each, as for fill rate.
