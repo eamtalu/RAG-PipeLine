@@ -802,3 +802,81 @@ async def test_a_post_queued_by_a_dead_attempt_is_not_sent_for_a_new_result(tena
     assert verdicts == {
         "Brighton and London: 12 shorts": "the result was made again since this post was queued",
         "Brighton: 7 shorts": None}
+
+
+# ---- review 4 of step L ----------------------------------------------------------------------
+
+
+async def test_a_post_whose_run_is_gone_is_not_sent(tenant):
+    from types import SimpleNamespace
+
+    from app.services.tasks import delivery
+
+    async with async_session() as db:
+        reason = await delivery.guard_card(
+            db, SimpleNamespace(payload={"run_id": str(uuid.uuid4())}))
+    assert reason == "its result is no longer kept"
+
+
+async def test_the_same_brief_for_a_changed_group_is_queued_for_the_new_channel(
+        tenant, served, monkeypatch):
+    """With the real outbox: the first attempt queues the brief for #a and dies; the group then
+    holds #b instead; the retry's identical brief is queued for #b, and #a's post is withheld."""
+    from sqlalchemy import select as select_
+
+    from app.persistence.models.notification import CustomerNotificationChannel
+    from app.persistence.models.notification import NotificationEvent as NotificationEventRow
+    from app.persistence.models.notification_group import NotificationGroup
+    from app.services.groups import store as groups_store
+    from app.services.groups.store import Route
+    from app.services.notifications import dispatcher
+    from app.services.tasks import delivery
+
+    async with async_session() as db:
+        a, b = (CustomerNotificationChannel(customer_code=CC, channel_type="teams", name=name,
+                                            config={}, company="701", all_sites=True)
+                for name in ("a", "b"))
+        group = NotificationGroup(customer_code=CC, name="Stock alerts", topics=["schedule"])
+        db.add_all([a, b, group])
+        await db.flush()
+        task = await db.get(TeamsTask, (await _routine(task_tool=None)).id)
+        task.target, task.target_group_id = "channel", group.id
+        await db.commit()
+    members = {"now": (str(a.id),)}
+
+    async def route_now(db, customer_code, group_id):
+        return Route(channel_ids=members["now"])
+
+    async def group_covers(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(groups_store, "group_route", route_now)
+    monkeypatch.setattr(delivery, "check_destination", group_covers)
+
+    async def enqueue_then_die(event):
+        await dispatcher.enqueue(event)
+        raise asyncio.CancelledError()
+
+    with pytest.raises(asyncio.CancelledError):
+        async with async_session() as db:
+            again = await db.get(TeamsTask, task.id)
+            await tasks_runner.fire(db, again, now=PLANNED, tz=LONDON, run_query=None,
+                                    enqueue=enqueue_then_die, catch_up=timedelta(hours=6),
+                                    run_workflow=WeeklyReviewRoutine(async_session,
+                                                                     clock=lambda: PLANNED))
+    members["now"] = (str(b.id),)  # the group's channel was replaced meanwhile
+    later = PLANNED + timedelta(minutes=11)
+    async with async_session() as db:
+        again = await db.get(TeamsTask, task.id)
+        run = await tasks_runner.fire(db, again, now=PLANNED, tz=LONDON, run_query=None,
+                                      enqueue=dispatcher.enqueue, catch_up=timedelta(hours=6),
+                                      run_workflow=WeeklyReviewRoutine(async_session,
+                                                                       clock=lambda: later))
+        await db.commit()
+        events = (await db.execute(select_(NotificationEventRow).where(
+            NotificationEventRow.customer_code == CC))).scalars().all()
+        by_target = {tuple(e.target_channel_ids or ()): e for e in events}
+        verdict_a = await delivery.guard_card(db, by_target[(str(a.id),)], channel_row=a)
+        verdict_b = await delivery.guard_card(db, by_target[(str(b.id),)], channel_row=b)
+    assert run.outcome == "sent" and len(events) == 2
+    assert verdict_a == "the channel is no longer in its group" and verdict_b is None

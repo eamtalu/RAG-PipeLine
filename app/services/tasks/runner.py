@@ -8,6 +8,7 @@ noted, not fired. Conditions ("when fill rate drops below") are watches since st
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import logging
 import uuid
@@ -58,6 +59,17 @@ class FiringPostponed(Exception):
 #: answer blocks that belong to the routine's owner alone and are never posted to a channel:
 #: an Approve card is bound to one person (chunk 418)
 PERSONAL_BLOCKS = frozenset({"approval"})
+
+
+def _destinations_key(route: Route) -> str:
+    """A short key of the channels a post goes to, the same for the same set in any order.
+
+    >>> one, other = Route(channel_ids=("b", "a")), Route(channel_ids=("a", "b"))
+    >>> _destinations_key(one) == _destinations_key(other)
+    True
+    """
+    joined = ",".join(sorted(str(c) for c in route.channel_ids))
+    return hashlib.sha256(joined.encode()).hexdigest()[:12]
 
 
 def firing_ledger_id(task_id, planned: datetime) -> uuid.UUID:
@@ -203,7 +215,10 @@ def notification_for(task: TeamsTask, text: str, blocks: list[dict], *, route: R
         # chunk 418: the result's fingerprint is part of the key, so an attempt that made another
         # result queues its own post instead of finding the dead attempt's
         dedup_key=(f"task:{task.id}:{task.next_fire_at.isoformat() if task.next_fire_at else ''}"
-                   + (f":{digest[:16]}" if digest else "")),
+                   + (f":{digest[:16]}" if digest else "")
+                   # and where it goes: an attempt whose destination changed queues for the new
+                   # one, while the guard withholds the dead attempt's old one
+                   + (f":{_destinations_key(route)}" if digest and route is not None else "")),
         target_channel_ids=list(route.channel_ids) if route is not None else None,
         # chunk 275: the run it reports, so the card waits until that run is mirrored
         # chunk 418: the group it was queued for, so the send guard checks that one, never the

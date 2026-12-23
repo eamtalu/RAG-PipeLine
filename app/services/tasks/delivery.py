@@ -263,7 +263,9 @@ async def guard_card(db: AsyncSession, event_row, channel_row=None) -> str | Non
     payload = dict(getattr(event_row, "payload", None) or {})
     found = await _run_of(db, str(payload.get("run_id") or ""))
     if found is None:
-        return None
+        # chunk 418: a post whose run is gone (purged, or never kept) has nothing left to vouch
+        # for it: no owner, channel or result check could pass, so it is not sent
+        return "its result is no longer kept"
     run, task = found
     if run.outcome != "sent":
         return run.text or "the result was not delivered"
