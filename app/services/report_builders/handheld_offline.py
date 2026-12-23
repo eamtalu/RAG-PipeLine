@@ -143,39 +143,66 @@ def report_of(timeline: dict, *, site_id: str | None, start: datetime, end: date
     # Step 1: Every gap grouped where it happened, by the Scanners page's own grouping, because
     # an outage is three scanners at one site down together (scanner_timeline.gaps_by_location)
     groups = scanner_timeline.gaps_by_location(timeline["scanners"], site_of)
-    # Step 2: The outages of each place in the shared sweep, and each gap keeps only its time
-    # outside them as the scanner's own; a place no one site lists is reported apart, never as
-    # a site's outage (review of chunk 423)
+    # Step 2: The outages of each place in the shared sweep; a place no one site lists is
+    # reported apart, never as a site's outage (review of chunk 423)
     outages: list[SiteWideOutage] = []
     elsewhere: list[SiteWideOutage] = []
-    own: dict[str, list[float]] = {}
-    located = {(device, a, b) for gaps in groups.values() for device, a, b in gaps}
+    by_place: dict[str, list[SiteWideOutage]] = {}
     for key, gaps in groups.items():
-        found = [SiteWideOutage(start=a, end=b, devices=devices, place=key)
+        found = [SiteWideOutage(start=a, end=b, devices=devices,
+                                place=scanner_timeline.place_of(key))
                  for a, b, devices in scanner_timeline.sweep(gaps, SITE_WIDE_AT)[0]]
-        (outages if scanner_timeline.is_site(key, site_of) else elsewhere).extend(found)
-        ends = [outage.end for outage in found]
-        for device, a, b in gaps:
-            seconds = _outside(a, b, found, ends)
-            if seconds is not None:
-                own.setdefault(device, []).append(seconds)
-    # a gap of unknown place shares no outage, so all of it is the scanner's own
-    for scanner in timeline["scanners"]:
-        for cut in scanner["cuts"]:
-            a, b = datetime.fromisoformat(cut["from"]), datetime.fromisoformat(cut["to"])
-            if (scanner["device"], a, b) not in located:
-                own.setdefault(scanner["device"], []).append((b - a).total_seconds())
-    # Step 3: Each scanner's own figures, so its check rests on what only it went through
-    devices = tuple(
-        DeviceOffline(device=scanner["device"], site=scanner.get("site"),
-                      local_seconds=sum(own.get(scanner["device"], ())),
-                      local_gaps=len(own.get(scanner["device"], ())),
-                      longest_seconds=max(own.get(scanner["device"], ()), default=0.0))
-        for scanner in timeline["scanners"])
+        by_place[key] = found
+        (outages if scanner_timeline.is_site(key) else elsewhere).extend(found)
+    # Step 3: Each scanner's own time: its gaps joined where they overlap (two app runs at once
+    # are one stretch of lost work), less the outages of the places they happened at
+    devices = tuple(_device_offline(scanner, site_of, by_place) for scanner in timeline["scanners"])
     return HandheldOfflineReport(site_id=site_id, start=start, end=end, has_data=has_data,
                                  is_complete=is_complete, devices=devices,
                                  outages=tuple(sorted(outages, key=lambda o: o.start)),
                                  unplaced_outages=tuple(sorted(elsewhere, key=lambda o: o.start)))
+
+
+def _device_offline(scanner: dict, site_of: Mapping[str, str] | None,
+                    by_place: Mapping[str, list[SiteWideOutage]]) -> DeviceOffline:
+    """One scanner's own figures: its gaps joined where they overlap, each less the outages of
+    the places it happened at (review of chunk 423).
+
+    (H07 09:00-09:35 and 09:10-09:45, no outage) -> one gap of 45 min, not 70
+    """
+    cuts = sorted((datetime.fromisoformat(cut["from"]), datetime.fromisoformat(cut["to"]),
+                   scanner_timeline.site_key(cut.get("warehouse"), site_of))
+                  for cut in scanner["cuts"])
+    joined: list[list] = []
+    for a, b, key in cuts:
+        if joined and a <= joined[-1][1]:
+            joined[-1][1] = max(joined[-1][1], b)
+            joined[-1][2].add(key)
+        else:
+            joined.append([a, b, {key}])
+    own: list[float] = []
+    for a, b, keys in joined:
+        nearby = _union([o for key in keys if key is not None for o in by_place.get(key, ())])
+        seconds = _outside(a, b, nearby, [o.end for o in nearby])
+        if seconds is not None:
+            own.append(seconds)
+    return DeviceOffline(device=scanner["device"], site=scanner.get("site"),
+                         local_seconds=sum(own), local_gaps=len(own),
+                         longest_seconds=max(own, default=0.0))
+
+
+def _union(outages: list[SiteWideOutage]) -> list[SiteWideOutage]:
+    """Outages joined where they overlap, in time order, so a walk over them stays sorted.
+    (09:00-09:10, 09:05-09:20) -> [09:00-09:20]"""
+    joined: list[SiteWideOutage] = []
+    for outage in sorted(outages, key=lambda o: (o.start, o.end)):
+        if joined and outage.start <= joined[-1].end:
+            last = joined[-1]
+            joined[-1] = SiteWideOutage(start=last.start, end=max(last.end, outage.end),
+                                        devices=last.devices, place=last.place)
+        else:
+            joined.append(outage)
+    return joined
 
 
 def _outside(start: datetime, end: datetime, outages: list[SiteWideOutage],

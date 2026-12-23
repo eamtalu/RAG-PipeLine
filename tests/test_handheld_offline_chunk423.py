@@ -541,3 +541,35 @@ def test_r4_a_cut_before_sign_in_takes_its_app_runs_site_on_both_paths():
     report = ho.report_of(page, site_id="BRI", start=START, end=END, has_data=True,
                           is_complete=True)
     assert page["summary"]["is_site_wide_outage"] is True and len(report.outages) == 1
+
+
+# ---- review 5 of chunk 423 ----
+
+def test_r5_an_unresolved_code_never_joins_the_site_of_the_same_name():
+    # Brighton (BRI) stands for BRX; warehouse BRI itself is listed by two sites, so it is no one's
+    events = [Event(device=d, session=f"{d}-s1", at=_at(m), user="P", warehouse=w,
+                    is_call=True, is_cut=m < 860)
+              for d, w in (("A", "BRX"), ("B", "BRX"), ("C", "BRI")) for m in (845, 855, 860)]
+    report = ho.report_of(build(events, start=START, end=END, site_of={"BRX": "BRI"}),
+                          site_id="BRI", start=START, end=END, has_data=True, is_complete=True,
+                          site_of={"BRX": "BRI"})
+    assert report.outages == () and report.unplaced_outages == ()
+
+
+def test_r5_overlapping_app_runs_count_the_lost_time_once():
+    events = [Event(device="H07", session="H07-a", at=_at(540), user="P", warehouse="BRI", is_call=True, is_cut=True),
+              Event(device="H07", session="H07-a", at=_at(575), user="P", warehouse="BRI", is_call=True, is_cut=True),
+              Event(device="H07", session="H07-b", at=_at(550), user="P", warehouse="BRI", is_call=True, is_cut=True),
+              Event(device="H07", session="H07-b", at=_at(585), user="P", warehouse="BRI", is_call=True, is_cut=True)]
+    h07 = _device(_report(events), "H07")
+    assert (h07.local_minutes, h07.local_gaps, h07.needs_check) == (45, 1, False)
+
+
+def test_r5_two_reads_with_different_shared_warehouse_outages_are_not_stated():
+    from app.agent.workflows.weekly_review import workers
+
+    first = _figure("handhelds_offline_minutes", 0)
+    second = _figure("handhelds_site_wide_outages", 0)
+    first["evidence"]["unplaced_outages"] = [{**TUESDAY, "place": "WH1"}]
+    second["evidence"]["unplaced_outages"] = [{**TUESDAY, "minutes": 15, "place": "WH1"}]
+    assert workers._gaps_of(first) != workers._gaps_of(second)

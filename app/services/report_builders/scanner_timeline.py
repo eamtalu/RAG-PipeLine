@@ -147,23 +147,31 @@ def gaps_by_location(scanners: list[dict],
     return groups
 
 
-def is_site(key: str, site_of: Mapping[str, str] | None) -> bool:
-    """Whether a location key is a configured site; with no configuration every warehouse is.
-
-    >>> is_site("BRI", {"BRX": "BRI"}), is_site("WH1", {"BRX": "BRI"}), is_site("AAA", None)
-    (True, False, True)
-    """
-    return site_of is None or key in set(site_of.values())
-
-
 def site_key(warehouse: str | None, site_of: Mapping[str, str] | None) -> str | None:
-    """The site a warehouse code counts under for outages: its configured site, or the code
-    itself when it has none or more than one.
+    """The key a warehouse code counts under for outages: "site:<id>" for its configured site,
+    "warehouse:<code>" for a code no one site lists; the two never meet, so an ambiguous BRI
+    never joins site BRI (review of chunk 423). With no configuration a code is its own site.
 
     >>> site_key("BRX", {"BRI": "BRI", "BRX": "BRI"}), site_key("WH9", {}), site_key(None, None)
-    ('BRI', 'WH9', None)
+    ('site:BRI', 'warehouse:WH9', None)
+    >>> site_key("AAA", None)
+    'site:AAA'
     """
-    return (site_of or {}).get(warehouse, warehouse) if warehouse else None
+    if not warehouse:
+        return None
+    if site_of is None:
+        return f"site:{warehouse}"
+    return f"site:{site_of[warehouse]}" if warehouse in site_of else f"warehouse:{warehouse}"
+
+
+def is_site(key: str) -> bool:
+    """Whether a location key is a configured site. ("site:BRI") -> True ; ("warehouse:WH1") -> False"""
+    return key.startswith("site:")
+
+
+def place_of(key: str) -> str:
+    """The site id or warehouse code a key names. ("site:BRI") -> "BRI" """
+    return key.split(":", 1)[1]
 
 
 def _length(cut: dict) -> float:
@@ -229,7 +237,7 @@ def build(events: list[Event], *, start: datetime, end: datetime, site_wide_at: 
     # of the warehouse each was at (review of chunk 423), the same grouping as the builder's
     most = max((sweep(gaps, site_wide_at)[1]
                 for key, gaps in gaps_by_location(scanners, site_of).items()
-                if is_site(key, site_of)), default=0)
+                if is_site(key)), default=0)
     # a scanner cut off where no one site is known is still a scanner cut off
     if most == 0 and any(s["cuts"] for s in scanners):
         most = 1

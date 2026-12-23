@@ -168,7 +168,8 @@ def _gaps_of(result: Mapping[str, Any]) -> tuple:
     found = result.get("evidence") or {}
     return (found.get("has_data"),
             json.dumps(found.get("devices"), sort_keys=True, default=str),
-            json.dumps(found.get("outages"), sort_keys=True, default=str))
+            json.dumps(found.get("outages"), sort_keys=True, default=str),
+            json.dumps(found.get("unplaced_outages"), sort_keys=True, default=str))
 
 
 #: the counts two delivery figures of one week must share
