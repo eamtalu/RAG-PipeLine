@@ -152,6 +152,9 @@ The ledger row's id is the firing's own too, so a channel post queued just befor
 
 At every send attempt the channel dispatcher checks the delivery's own destination: the group it was queued for, still holding the very channel it goes to, or for a direct post that channel itself; never the routine's target as edited since.
 For a workflow routine, the owner's Ask at the run's sites and the run's company are checked again at every delivery and whenever the result is shown.
+A group's channel is checked for its own company and sites at every send as well, whatever its group says.
+Every queued post carries the fingerprint of the exact result it was made for, and its key includes it: a post queued by an attempt that died is refused at sending once its run was made again with another result, and the new result queues its own post.
+A weekly review is saved and run only under one concrete company, the space's enabled company when it was saved; the routine's preview on the Routines page says "Ready in Results." and never shows the brief's figures.
 An owner who lost the run's scope loses the result; a destination that no longer takes it loses only that post, and the owner is told why while their own copy stays in Results (plan test 20).
 
 The reply to an Approve press is written from the approval's stored status: "Done" only for a confirmed write, "Being carried out now" while another press runs it, "not known" for an unclear one, saying whether it is checked automatically or needs a person; an out-of-date card says to use the newest card.

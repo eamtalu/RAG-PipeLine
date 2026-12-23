@@ -189,7 +189,7 @@ def _listed(site_ids: tuple[str, ...] | None) -> list[str] | None:
 
 def notification_for(task: TeamsTask, text: str, blocks: list[dict], *, route: Route | None = None,
                      run_id: str | None = None, label: str | None = None,
-                     group_id=None) -> NotificationEvent:
+                     group_id=None, digest: str | None = None) -> NotificationEvent:
     """The channel message for a schedule aimed at a group (step 12: its group's channels).
 
     (schedule "Short products list" to group Stock on ch1) -> event schedule:<id>:<planned>, target ch1
@@ -199,13 +199,17 @@ def notification_for(task: TeamsTask, text: str, blocks: list[dict], *, route: R
         # the card names the company and sites its figures are about (chunk 298), from the run's
         # own scope and never from what anybody has selected
         title=f"{task.title} · {label}" if label else task.title,
-        summary=text[:2000] or None, dedup_key=f"task:{task.id}:{task.next_fire_at.isoformat() if task.next_fire_at else ''}",
+        summary=text[:2000] or None,
+        # chunk 418: the result's fingerprint is part of the key, so an attempt that made another
+        # result queues its own post instead of finding the dead attempt's
+        dedup_key=(f"task:{task.id}:{task.next_fire_at.isoformat() if task.next_fire_at else ''}"
+                   + (f":{digest[:16]}" if digest else "")),
         target_channel_ids=list(route.channel_ids) if route is not None else None,
         # chunk 275: the run it reports, so the card waits until that run is mirrored
         # chunk 418: the group it was queued for, so the send guard checks that one, never the
         # routine's target as edited since
         payload={"task_id": str(task.id), "run_id": run_id, "owner_object_id": task.owner_object_id,
-                 "group_id": str(group_id) if group_id else None,
+                 "group_id": str(group_id) if group_id else None, "result_digest": digest,
                  "show_as": task.show_as, "scope_label": label,
                  "blocks": blocks[:4], "site_id": task.site_id,
                  "groups": list(route.group_names) if route is not None else [],
@@ -280,6 +284,7 @@ async def fire(db: AsyncSession, task: TeamsTask, *, now: datetime, tz: ZoneInfo
                     elif route.channel_ids:
                         await enqueue(notification_for(task, text, shared_blocks(blocks), route=route,
                                                        run_id=str(run.id), group_id=task.target_group_id,
+                                                       digest=delivery.result_digest(run),
                                                        label=scope_label.text(
                                                            run.company, run.site_ids,
                                                            names=await scope_label.site_names(db, task.customer_code))))
@@ -296,6 +301,10 @@ async def fire(db: AsyncSession, task: TeamsTask, *, now: datetime, tz: ZoneInfo
         run.outcome, run.error = "failed", f"{type(exc).__name__}: {exc}"[:2000]
     run.finished_at = datetime.now(timezone.utc)
     task.last_result = _last_result(run, now)
+    # chunk 418: a workflow routine's brief is shown only in Results, where its owner's access is
+    # checked at every reading; the routine's own preview says where it is, never its figures
+    if (task.source or {}).get("workflow") and run.outcome == "sent":
+        task.last_result = {**task.last_result, "text": "Ready in Results."}
     # Step 2: Book the next firing from the planned time, not from now, so a late tick does not
     # drift the clock
     store.advance(task, fired_at=planned if planned > now - catch_up else now, tz=tz)
@@ -338,7 +347,7 @@ async def _post_to_channel(db: AsyncSession, task: TeamsTask, run: TeamsTaskRun,
         return
     label = scope_label.text(run.company, run.site_ids, names=await scope_label.site_names(db, task.customer_code))
     await enqueue(notification_for(task, text, blocks, route=Route(channel_ids=(str(task.target_channel_id),)),
-                                   run_id=str(run.id), label=label))
+                                   run_id=str(run.id), label=label, digest=delivery.result_digest(run)))
 
 
 async def _ring(db: AsyncSession, task: TeamsTask, run: TeamsTaskRun, *, has_just_paused: bool,

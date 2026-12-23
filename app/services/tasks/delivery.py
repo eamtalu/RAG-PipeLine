@@ -15,6 +15,8 @@ routines mirror (before a result is shown) and commands.py (before a destination
 
 from __future__ import annotations
 
+import hashlib
+import json
 import uuid
 from datetime import datetime
 
@@ -83,6 +85,19 @@ async def check_owner(db: AsyncSession, run: TeamsTaskRun, task: TeamsTask) -> s
         if reason:
             return reason
     return None
+
+
+def result_digest(run: TeamsTaskRun) -> str:
+    """The fingerprint of the result a run holds: its scope, text and blocks (chunk 418).
+
+    >>> from types import SimpleNamespace
+    >>> a = SimpleNamespace(company="701", site_ids=["BRI"], text="Stock: 90%", blocks=[])
+    >>> result_digest(a) == result_digest(SimpleNamespace(**{**vars(a), "site_ids": ["BRI", "LON"]}))
+    False
+    """
+    text = json.dumps({"company": run.company, "site_ids": run.site_ids, "text": run.text,
+                       "blocks": run.blocks}, sort_keys=True, default=str)
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 async def owner_refusal(db: AsyncSession, customer_code: str, object_id: str, *, site: str,
@@ -252,6 +267,10 @@ async def guard_card(db: AsyncSession, event_row, channel_row=None) -> str | Non
     run, task = found
     if run.outcome != "sent":
         return run.text or "the result was not delivered"
+    # Step 0 (chunk 418): the card must carry the very result now on its run; a card queued by
+    # an attempt that died, whose run was made again with another result, is never sent
+    if payload.get("result_digest") and payload["result_digest"] != result_digest(run):
+        return "the result was made again since this post was queued"
     now = datetime.now(run.started_at.tzinfo)
     # Step 1: The owner first: without the run's scope the result is not theirs to keep or send.
     reason = await check_owner(db, run, task)
@@ -284,9 +303,14 @@ async def delivery_refusal(db: AsyncSession, run: TeamsTaskRun, task: TeamsTask,
         if reason:
             return reason
         route = await groups_store.group_route(db, task.customer_code, group_id)
-        if channel_row is not None and str(channel_row.id) not in set(route.channel_ids):
+        if channel_row is None:
+            return None
+        if str(channel_row.id) not in set(route.channel_ids):
             return "the channel is no longer in its group"
-        return None
+        # the channel itself must still cover the run too, whatever its group says
+        problem = await eligibility.channel_scope_problem(
+            db, task.customer_code, channel_row.id, company=run.company, site_ids=run.site_ids)
+        return eligibility.reason_for_owner(problem) if problem else None
     if channel_row is None:
         return None
     problem = await eligibility.channel_problem(
@@ -339,7 +363,8 @@ async def withheld_reason(db: AsyncSession, run: TeamsTaskRun, task: TeamsTask, 
 
 
 __all__ = ["CARRIES_RESULT", "NOT_DELIVERED", "check_destination", "check_owner", "check_post", "check_scope",
-           "delivery_refusal", "discard", "for_bell", "guard_card", "not_posted", "owner_refusal",
+           "delivery_refusal", "discard", "result_digest", "for_bell", "guard_card", "not_posted",
+           "owner_refusal",
            "post_refusal", "withheld_reason"]
 
 # the channel dispatcher asks this module again at the moment a routine's card would be sent

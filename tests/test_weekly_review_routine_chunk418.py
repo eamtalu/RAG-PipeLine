@@ -678,3 +678,127 @@ async def test_a_resume_under_another_company_reuses_nothing(tenant, served):
         result = await routine_later(task, run_id=str(uuid.uuid4()), company="702",
                                      site_ids=("BRI",), planned=PLANNED, tz=LONDON)
     assert result is None
+
+
+# ---- review 3 of step L ----------------------------------------------------------------------
+
+
+async def test_a_review_needs_one_concrete_company_to_be_saved_and_to_run(tenant, served):
+    from app.persistence.models.tenant_company import DISABLED, TenantCompany
+    from app.services.analytics_agent.weekly_review_routine import save_weekly_review
+
+    task = await _routine(task_tool=None)
+    calls: list = []
+    routine = WeeklyReviewRoutine(async_session,
+                                  step_runner_for=lambda scope: CountingWeek(scope, calls),
+                                  clock=lambda: PLANNED)
+    with pytest.raises(tasks_runner.RunRefused, match="saved company"):
+        await routine(task, run_id=str(uuid.uuid4()), company=None, site_ids=("BRI",),
+                      planned=PLANNED, tz=LONDON)
+    assert calls == []
+    async with async_session() as db:
+        await db.execute(TenantCompany.__table__.update()
+                         .where(TenantCompany.customer_code == CC).values(state=DISABLED))
+        await db.commit()
+        with pytest.raises(ValueError, match="enabled company"):
+            await save_weekly_review(db, CC, owner_object_id=SAM, owner_name="Sam",
+                                     site_id="BRI", stock_metrics=[], tz=LONDON, now=PLANNED)
+
+
+async def test_a_group_post_is_checked_against_the_channels_own_scope(tenant, served,
+                                                                      monkeypatch):
+
+    from app.persistence.models.notification import CustomerNotificationChannel
+    from app.services.groups import store as groups_store
+    from app.services.groups.store import Route
+    from app.services.tasks import delivery
+
+    task = await _routine(task_tool=None)
+    run = await _fire(task, WeeklyReviewRoutine(async_session, clock=lambda: PLANNED))
+    async with async_session() as db:
+        london = CustomerNotificationChannel(customer_code=CC, channel_type="teams",
+                                             name="london-only", config={}, company="702")
+        db.add(london)
+        await db.commit()
+
+    async def group_covers(*args, **kwargs):
+        return None
+
+    async def route_with_london(db, customer_code, group_id):
+        return Route(channel_ids=(str(london.id),))
+
+    monkeypatch.setattr(delivery, "check_destination", group_covers)
+    monkeypatch.setattr(groups_store, "group_route", route_with_london)
+    async with async_session() as db:
+        reason = await delivery.delivery_refusal(db, run, task, group_id=str(uuid.uuid4()),
+                                                 channel_row=london)
+    # the group still says yes, but the channel itself does not cover this result
+    assert reason == "the channel's settings or scope changed"
+
+
+async def test_the_routines_preview_never_carries_a_workflow_brief(tenant, served):
+    task = await _routine(task_tool=None)
+    run = await _fire(task, WeeklyReviewRoutine(async_session, clock=lambda: PLANNED))
+    async with async_session() as db:
+        saved = await db.get(TeamsTask, task.id)
+    assert run.outcome == "sent" and "Stock" in run.text
+    assert saved.last_result["text"] == "Ready in Results."
+
+
+async def test_a_post_queued_by_a_dead_attempt_is_not_sent_for_a_new_result(tenant, served,
+                                                                            monkeypatch):
+    """With the real outbox, for an ordinary scheduled question: the first attempt queues its
+    post and dies; the retry gets another answer, queues its own post, and the dead attempt's
+    post is refused at sending, so the new ledger row never vouches for an old message."""
+    from sqlalchemy import select as select_
+
+    from app.persistence.models.notification import CustomerNotificationChannel
+    from app.persistence.models.notification import NotificationEvent as NotificationEventRow
+    from app.services.notifications import dispatcher
+    from app.services.tasks import delivery
+    from app.services.triggers import eligibility
+
+    async def no_problem(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(eligibility, "channel_problem", no_problem)
+    async with async_session() as db:
+        stock = CustomerNotificationChannel(customer_code=CC, channel_type="teams",
+                                            name="stock", config={}, company="701",
+                                            all_sites=True)
+        db.add(stock)
+        await db.flush()
+        task = TeamsTask(customer_code=CC, owner_object_id=SAM, owner_name="Sam",
+                         kind="schedule", title="Shorts", site_id="BRI",
+                         query_text="How many shorts?", when={"kind": "recurring",
+                                                              "weekdays": [0], "time": "07:00"},
+                         next_fire_at=PLANNED, target_channel_id=stock.id, notify_bell=False)
+        db.add(task)
+        await db.commit()
+    answers = iter(["Brighton and London: 12 shorts", "Brighton: 7 shorts"])
+
+    async def run_query(_task):
+        return {"answer": next(answers), "blocks": []}
+
+    async def enqueue_then_die(event):
+        await dispatcher.enqueue(event)  # the outbox commits in its own transaction
+        raise asyncio.CancelledError()
+
+    with pytest.raises(asyncio.CancelledError):
+        async with async_session() as db:
+            again = await db.get(TeamsTask, task.id)
+            await tasks_runner.fire(db, again, now=PLANNED, tz=LONDON, run_query=run_query,
+                                    enqueue=enqueue_then_die, catch_up=timedelta(hours=6))
+    async with async_session() as db:
+        again = await db.get(TeamsTask, task.id)
+        run = await tasks_runner.fire(db, again, now=PLANNED, tz=LONDON, run_query=run_query,
+                                      enqueue=dispatcher.enqueue, catch_up=timedelta(hours=6))
+        await db.commit()
+        events = (await db.execute(select_(NotificationEventRow).where(
+            NotificationEventRow.customer_code == CC))).scalars().all()
+        verdicts = {e.summary: await delivery.guard_card(db, e, channel_row=stock)
+                    for e in events}
+    assert run.outcome == "sent" and run.text == "Brighton: 7 shorts"
+    assert verdicts == {
+        "Brighton and London: 12 shorts": "the result was made again since this post was queued",
+        "Brighton: 7 shorts": None}

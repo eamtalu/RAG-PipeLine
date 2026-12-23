@@ -114,6 +114,10 @@ class WeeklyReviewRoutine:
         # Step 1: Hold the review to one site of the frozen scope, and to an owner who may still
         # ask about it there, before anything is read.
         site = _one_site(task, site_ids)
+        # a review always reads one concrete company, the one frozen for this firing, so its
+        # figures and any later attempt's are about the same company
+        if company is None or (task.company is not None and company != task.company):
+            raise RunRefused("the weekly review runs only for its saved company")
         await self._check_owner(task, site, company)
         week_start, week_end = week_before(planned, tz)
         week = Week(customer_code=task.customer_code, site=site, start=week_start, end=week_end,
@@ -271,6 +275,8 @@ async def save_weekly_review(db: AsyncSession, customer_code: str, *, owner_obje
     if owner is None or not owner.is_active:
         raise ValueError("the owner has no active access")
     company, sites = await tasks_scope.saved_for(db, owner, customer_code, site_id)
+    if company is None:
+        raise ValueError("a weekly review needs the data space's one enabled company")
     source: dict[str, Any] = {WORKFLOW_KEY: WEEKLY_REVIEW_NAME, "stock_metrics": metrics}
     if task_tool is not None:
         source["task_tool"] = dict(task_tool)
