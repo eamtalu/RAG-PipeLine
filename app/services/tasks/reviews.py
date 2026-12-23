@@ -6,7 +6,7 @@ can access, the time and, for a Weekly review, the weekday. The routine is saved
 routines' own store, so it is booked, rebooked, paused, stopped and listed like any routine, and
 the scheduler hands its firing to the review workflow. This module names the workflow by its key
 only and imports nothing from the agent package, so the routines service stays apart from it.
-Used by `commands.py` (the `review_create` command), `templates.py` (the Library row) and
+Used by `commands.py` (the `review_create` command), `templates.py` (the row the edge reads them from) and
 `analytics_agent/weekly_review_routine.save_weekly_review` (the server-side setup).
 """
 
@@ -33,8 +33,8 @@ STOCK_METRICS = ("fill_rate", "short_lines")
 #: approved it as a write gets the brief and no card
 TASK_TOOL = {"server": "tasks", "tool": "create_site_task", "title_argument": "title",
              "site_argument": "site_id"}
-#: how a routine made from the Library says where it came from
-VIA_LIBRARY = "library"
+#: how a routine made with New review in Teams says where it came from
+VIA_NEW_REVIEW = "new_review"
 _TIME = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
 
@@ -55,7 +55,7 @@ _BY_PERIOD = {r.period: r for r in PUBLISHED}
 
 
 def catalog() -> list[dict[str, Any]]:
-    """The published reviews as the Library draws them.
+    """The published reviews as Teams offers them under New review.
 
     >>> [(r["title"], r["has_weekday"]) for r in catalog()]
     [('Daily review', False), ('Weekly review', True)]
@@ -117,7 +117,7 @@ def source_of(period: str, *, stock_metrics: Sequence[str] = STOCK_METRICS,
 async def create(db: AsyncSession, customer_code: str, *, owner_object_id: str,
                  owner_name: str | None, period: str, site_id: str, at: Any, weekday: Any,
                  tz: ZoneInfo, now: datetime, company: str | None, site_ids: list[str],
-                 created_via: str = VIA_LIBRARY,
+                 created_via: str = VIA_NEW_REVIEW,
                  stock_metrics: Sequence[str] = STOCK_METRICS,
                  task_tool: Mapping[str, Any] | None = TASK_TOOL,
                  title: str | None = None) -> Any:

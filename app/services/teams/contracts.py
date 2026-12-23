@@ -75,8 +75,8 @@ def _now() -> datetime:
 #:   person adopts one with task_create {..., template_id}, which makes their own routine in
 #:   their own scope. The ROUTINE_TEMPLATES row lists the company's live templates.)
 #: review_create {period: day | week, site_id, time: "HH:MM", weekday?: 0..6} (3.63, backend
-#:   chunk 424, edge step 180: a person schedules a published review for themselves from the
-#:   Library, about one site they can access; weekday, Monday 0, only for a Weekly review. What
+#:   chunk 424, edge step 180: a person schedules a published review for themselves with New
+#:   review on the Triggers page, about one site they can access; weekday, Monday 0, only for a Weekly review. What
 #:   it reads is the published review's. It becomes the person's own routine, with Undo.)
 #:   preference_set / preference_reset with `customer: true` also take area `routines`
 #:   {max_active: 1..100}, how many active routines one person may have.

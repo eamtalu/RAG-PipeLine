@@ -138,7 +138,7 @@ The proposal is stored by the step K executor before anything is delivered, boun
 - Two presses create one task; someone else's press, an old card, lost access or a changed tool writes nothing and says why.
 - A routine that names no task tool, or a tool the tenant does not approve as a write about the same site argument, gives no card.
 
-A person schedules a published review from the Routines Library in Teams (chunk 424, below); the server-side `save_weekly_review` (site, saved metric ids named once, optional task tool, Monday 07:00 by default) saves one with its own metrics or tool, through the same path, so it is booked, rebooked and listed like every routine.
+A person schedules a published review with New review on the Triggers page in Teams (chunk 424, below); the server-side `save_weekly_review` (site, saved metric ids named once, optional task tool, Monday 07:00 by default) saves one with its own metrics or tool, through the same path, so it is booked, rebooked and listed like every routine.
 
 Every firing checks its owner before anything is read, again when a stopped run is resumed, and again before the result is released: an active record, Ask at the site, and the run's company still enabled.
 A firing that fails this check is recorded as skipped with the reason, and nothing is read or delivered.
@@ -188,7 +188,7 @@ The brief opens with what it covers, for example "Daily review, BRI, 2026-12-27"
 ## Chunk 424: scheduling a published review from Teams
 
 The reviews are fixed and published (owner, 23 Dec 2026): a Daily review and a Weekly review, each with the sections Stock, Deliveries and Handhelds.
-A person picks one in the Routines Library, a site they can access, the time and, for a Weekly review, the weekday, and nothing else.
+A person presses New review on the Triggers page (owner, 23 Dec 2026: the Routines Library is no longer reachable since step 133) and picks one, a site they can access, the time and, for a Weekly review, the weekday, and nothing else.
 The edge sends `review_create {period, site_id, time, weekday?}` (contract 3.63); the backend checks the site is an active site the person may see, that they may Ask there and have room for one more routine, and saves the routine with `tasks.reviews.create`.
 What it reads is the published review's (`tasks/reviews.py`): Stock reads `fill_rate` and `short_lines`, Deliveries and Handhelds their fixed figures, and a "Check H07" card goes through the `tasks` server's `create_site_task` only where the tenant approved it as a write.
 

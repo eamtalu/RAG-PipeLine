@@ -1,4 +1,4 @@
-"""Chunk 424: a person schedules a published review from the Routines Library in Teams.
+"""Chunk 424: a person schedules a published review with New review on the Triggers page in Teams.
 
 The owner's rules (23 Dec 2026), each a test below:
 - The reviews are fixed and published: a Daily review and a Weekly review, with the sections
@@ -117,7 +117,7 @@ async def test_a_weekly_review_is_saved_for_the_site_weekday_and_time_picked(ten
     assert task.source == {"workflow": "weekly_review", "period": "week",
                            "stock_metrics": list(reviews.STOCK_METRICS),
                            "task_tool": dict(reviews.TASK_TOOL)}
-    assert task.created_via == "library"
+    assert task.created_via == "new_review"
     assert outcome.text.startswith("added to your routines · ") and "Weekly review" in outcome.text
     [block] = outcome.blocks
     assert block["undo"] == {"task_id": str(task.id), "action": "delete"}
@@ -164,7 +164,7 @@ async def test_a_person_who_may_not_ask_cannot_schedule_a_review(tenant):
 
 async def test_the_generic_form_still_cannot_make_a_review(tenant):
     """Only the published review's own command saves one, so no form can change its clock."""
-    with pytest.raises(Refused, match="from the Library"):
+    with pytest.raises(Refused, match="with New review"):
         await commands.run(QuestionJob(
             job_id="j-form", tenant_id="t", customer_code=CC, conversation_id="c",
             sender_object_id=SAM, sender_name="Sam", question="task_create", source="tab",

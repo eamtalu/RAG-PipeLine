@@ -8,7 +8,7 @@ The routine's `source` names the workflow and what it reads, never a question to
 `run_weekly_review` is what the tasks runner calls instead of the agent's question (it is handed
 over by the Teams consumer, so the tasks service imports nothing from the agent package). The
 workflow reads only the frozen scope of the firing: one site, one company. A person schedules a
-published review from the Library (chunk 424, `tasks.reviews`); a card comes only from a
+published review with New review on the Triggers page (chunk 424, `tasks.reviews`); a card comes only from a
 scanner whose own check is due. Nothing waits for an approval: the proposals are stored, the brief goes
 out, and an Approve press later runs the write through the executor (`mcp_approvals.py`).
 
@@ -285,7 +285,7 @@ async def save_weekly_review(db: AsyncSession, customer_code: str, *, owner_obje
                              period: str = "week") -> Any:
     """Save a daily or weekly review routine with its first firing booked; ValueError for wrong
     fields. The server-side setup, for a review with its own saved metrics or task tool; a
-    person schedules a published one from the Library (chunk 424, `tasks.reviews`).
+    person schedules a published one with New review in Teams (chunk 424, `tasks.reviews`).
 
     (Sam, Brighton, ["fill_rate"], Monday 07:00) -> a "Weekly review" due next Monday 07:00
     London ; (period "day") -> a "Daily review" every day at 07:00 ; (a task tool without its
