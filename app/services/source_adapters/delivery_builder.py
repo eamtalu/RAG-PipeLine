@@ -74,7 +74,7 @@ DELIVERY_CONTRACT = FactContract(
 async def _fetch(request: SourceRequest) -> SourceFacts:
     """The builder's report of the scope's (company, warehouse) pairs over the request's days.
 
-    (tmp-live, BRI, ((701, BRI),), 21 Dec 00:00 .. 28 Dec 00:00 local) -> 21-27 Dec, 701's
+    (acme, BRI, ((701, BRI),), 21 Dec 00:00 .. 28 Dec 00:00 local) -> 21-27 Dec, 701's
     Brighton deliveries
     """
     first, last = request.start.date(), (request.end - timedelta(microseconds=1)).date()

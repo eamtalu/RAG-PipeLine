@@ -307,7 +307,7 @@ async def build(customer_code: str, *, start: datetime, end: datetime,
     factory (the person's scoped reader). The telemetry has no company, so only warehouses
     narrow it.
 
-    (tmp-live, BRI, ((701, BRI),), 21-28 Dec) -> Brighton's scanners
+    (acme, BRI, ((701, BRI),), 21-28 Dec) -> Brighton's scanners
     """
     async with session_factory() as db:
         # a site's telemetry is every warehouse it stands for, of every company (review of chunk

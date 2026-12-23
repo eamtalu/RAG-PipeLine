@@ -62,7 +62,7 @@ HANDHELD_CONTRACT = FactContract(
 async def _fetch(request: SourceRequest) -> SourceFacts:
     """The builder's report of the scope's warehouses over the request's instants.
 
-    (tmp-test, BRI, ((940, BRI),), 21 Dec 00:00 .. 28 Dec 00:00 local) -> Brighton's scanners
+    (acme-test, BRI, ((940, BRI),), 21 Dec 00:00 .. 28 Dec 00:00 local) -> Brighton's scanners
     """
     report = await ho.build(request.customer_code, start=request.start, end=request.end,
                             site_id=request.site, places=request.places,
