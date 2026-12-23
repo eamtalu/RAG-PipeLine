@@ -2431,6 +2431,62 @@ erDiagram
     customers ||..o{ tenant_secrets : "tenant of"
 ```
 
+## Subsystem 11: Business dictionary (Gate 2 chunk M)
+
+The business dictionary says what the business means by its words, kept apart from where the data comes from and from how it is run (plan C10; `app/services/business_dictionary/`).
+`dictionary_metrics` holds versioned metric definitions: what is counted, the grain, the window rule, how missing data is handled, and which fixed-rule builder (`app/services/report_builders/BUILDERS`) and which of its outputs give the figure, with the words people use for it.
+A version moves draft, approved, published; a published version never changes, a newer published version retires it, and any version can be blocked with a reason; at most one version of a metric is published (a partial unique index).
+Definitions are shared by every customer, so the table has no `customer_code`; customer-specific source mappings come in a later part of chunk M.
+`dictionary_terms` holds the words of the published versions, keyed by the normalised word, so two published metrics can never answer to one word even when two publications race; publishing writes them in the same transaction, and retiring or blocking the version removes them.
+`dictionary_role_grants` holds who may approve, publish and block: the Data Publisher role as a grant with a scope (`*` for shared definitions, or one customer code), never a hard-coded person; a revoked grant keeps its row with `revoked_at`.
+
+```mermaid
+erDiagram
+    dictionary_metrics {
+        uuid id PK
+        string metric_key "unique with version; one published version per key"
+        int version
+        string status "draft, approved, published, retired or blocked"
+        string name
+        text counts "what is counted"
+        string grain
+        text window_rule
+        text missing_data "how missing or incomplete data is handled"
+        string unit
+        string builder "the fixed-rule builder that computes it"
+        string output "which of the builder's outputs is the figure"
+        jsonb aliases "the words people use for it"
+        string created_by
+        datetime created_at
+        string approved_by "nullable"
+        datetime approved_at "nullable"
+        string published_by "nullable"
+        datetime published_at "nullable"
+        datetime retired_at "nullable"
+        string blocked_by "nullable"
+        datetime blocked_at "nullable"
+        text blocked_reason "nullable"
+    }
+
+    dictionary_terms {
+        string term PK "the normalised word; one published metric per word"
+        string metric_key "soft link to dictionary_metrics.metric_key; indexed"
+        int version "the published version the word belongs to"
+    }
+
+    dictionary_metrics ||..o{ dictionary_terms : "words of the published version"
+
+    dictionary_role_grants {
+        uuid id PK
+        string principal "Entra object id; soft link to teams_users.object_id"
+        string role "data_publisher"
+        string scope "* or one customer code"
+        string granted_by
+        datetime granted_at
+        datetime revoked_at "nullable; one live grant per principal, role and scope"
+    }
+```
+
 ## Preferences
 
 Added on 27 Nov 2026 (migration `a3d8e6f0b2c7`, chunk 239).
@@ -2545,6 +2601,7 @@ The nine `analytics_*` tables add **no rows to this table**. They have no enforc
 | Logical parent | Referencing column | Meaning |
 | --- | --- | --- |
 | `customers.customer_code` | `customer_code` on jobs, log_entries, log_transactions, log_regroup_pending, log_regroup_runs, log_ssh_sources, log_ssh_file_checkpoints, log_ssh_fetch_runs, log_source_objects, handheld_events, handheld_sessions, handheld_devices, source_rejected_lines, saved_views, idempotency_keys, teams_conversation_turns, agent_runs, agent_traces, quota_windows, agent_in_flight, usage_daily, agent_usage_events, agent_focus_subjects, agent_pending_choices, workflow_runs, workflow_steps, tenant_secrets, the notification tables, and every `analytics_*` table including the ML and forecast ones | tenant partition key |
+| `teams_users.object_id` | `dictionary_role_grants.principal`, `dictionary_metrics.created_by`, `approved_by`, `published_by`, `blocked_by` | who holds or used the Data Publisher role (no tenant key: definitions are shared) |
 | `log_source_objects.id` | `source_object_id` on handheld_events, source_rejected_lines | the queued byte range a row came from; no FK, the row must outlive the queue row |
 | `handheld_sessions (customer_code, session_id)` | `handheld_events (customer_code, session_id)` | the session an event belongs to; no FK, the session row is recomputed from the events |
 | `handheld_devices (customer_code, device_name)` | `handheld_sessions (customer_code, device_name)` | the handheld a session ran on; no FK, the device row is recomputed from the sessions |
