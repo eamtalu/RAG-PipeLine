@@ -48,6 +48,11 @@ class Week:
         return cls(**{**data, "stock_metrics": tuple(data.get("stock_metrics") or ())})
 
 
+#: the metric of an observation that the device-health rule found a scanner's check due
+#: (chunk 423, owner Q1 c): its own cut-off time reached 60 minutes, or it had 3 local gaps
+HANDHELD_CHECK_DUE = "handheld_check_due"
+
+
 @dataclass(frozen=True)
 class Fact:
     """One checked fact with everything it rests on (C6, C10)."""

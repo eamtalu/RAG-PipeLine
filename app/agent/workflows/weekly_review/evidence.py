@@ -23,7 +23,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import Iterable, Mapping
 from zoneinfo import ZoneInfo
 
-from app.agent.workflows.weekly_review.contracts import Fact, Relation
+from app.agent.workflows.weekly_review.contracts import HANDHELD_CHECK_DUE, Fact, Relation
 
 
 def fact_of(worker: str, number: int, result: Mapping) -> Fact:
@@ -44,6 +44,22 @@ def fact_of(worker: str, number: int, result: Mapping) -> Fact:
                 adapter_version=provenance.get("adapter_version"),
                 fresh_at=provenance.get("fresh_at"), read_at=provenance.get("read_at"),
                 is_complete=bool(result.get("is_complete", True)))
+
+
+def check_due_facts(worker: str, number: int, result: Mapping) -> tuple[Fact, ...]:
+    """One observation per scanner the handheld offline result says is due a check, made from
+    that very result: its id is the figure's number times 100 plus the scanner's place.
+
+    (handhelds, 1, H07 due with 95 min, H02 not) -> (Fact(id "handhelds-101", kind
+    observation, metric handheld_check_due, entity "H07", value 95),)
+    """
+    figure = fact_of(worker, number, result)
+    due = [device for device in (result.get("evidence") or {}).get("devices") or ()
+           if device.get("needs_check") is True and device.get("device")]
+    return tuple(replace(figure, id=f"{worker}-{number * 100 + place}", kind="observation",
+                         metric=HANDHELD_CHECK_DUE, value=device["local_minutes"],
+                         unit="minutes", entity=str(device["device"]))
+                 for place, device in enumerate(due, start=1))
 
 
 def evidence_id_of(result: Mapping) -> str:

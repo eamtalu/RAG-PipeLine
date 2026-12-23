@@ -1,13 +1,14 @@
 """Chunk 371: the Scanners page's timelines, worked out from handheld events.
 
-Pure: no database, no clock. `scanners_page.py` reads the events and calls `build`; the tests pin
-the rules here.
+Pure: no database, no clock. `scanners_page.py` and the handheld offline builder
+(`handheld_offline.py`, chunk 423) read the events and call `build`; the tests pin the rules here.
 
 - A scanner is on from the first to the last line of each run of the app (a session).
 - A person is signed in from the first to the last line of a session that names them; a line with
   no person (the sign-in screen) is on time, not signed-in time.
 - A scanner is cut off from the WMS during a run of calls that got no answer (no network, the
-  server name not found, a timeout). A call the WMS answered, even with an error, ends the run.
+  server name not found, a timeout), inside one app run. A call the WMS answered, even with an
+  error, ends the run, and so does the end of the app run: time switched off is not a cut-off.
 - Three or more scanners cut off at the same moment is a site-wide outage; fewer is local.
 """
 
@@ -127,9 +128,12 @@ def build(events: list[Event], *, start: datetime, end: datetime, site_wide_at: 
         users = list(dict.fromkeys(user for _s, _e, user in signed))
         people.update(users)
         # Step 3: The cut-offs from the calls alone, because a sign-in or a crash line says
-        # nothing about whether the WMS answered
+        # nothing about whether the WMS answered; one app run at a time, so the hours a scanner
+        # was switched off or logged out between runs are never a cut-off (owner, 23 Dec 2026)
         calls = [line for line in lines if line.is_call]
-        cuts = _cuts(calls)
+        cuts = sorted((cut for run in sessions.values()
+                       for cut in _cuts([line for line in run if line.is_call])),
+                      key=lambda cut: cut["from"])
         cuts_by_device[device] = cuts
         site = next((line.warehouse for line in reversed(lines) if line.warehouse), None)
         scanners.append({

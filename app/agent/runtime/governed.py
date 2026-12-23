@@ -97,6 +97,9 @@ def _result(call: dict) -> tuple[bool, str]:
     unknown = (out.get("evidence") or {}).get("unknown")
     has_unknown = isinstance(unknown, int) and not isinstance(unknown, bool) and unknown > 0
     value = _value(out["value"], metric["unit"])
+    # a data space with no handheld telemetry has no figure, never a zero (chunk 423)
+    if (out.get("evidence") or {}).get("has_data") is False and out["value"] is None:
+        value = "no figure: no handheld telemetry yet"
     if has_unknown:
         value = (f"no figure: {unknown} unknown, none judged" if out["value"] is None
                  else f"{value}, {unknown} unknown left out")

@@ -364,3 +364,13 @@ Home, the all-sites view and the site checks read their on-time figure from the 
 Two release-note changes follow: on time now uses the site's held allowance (60 minutes unless set) instead of none, and Home and the all-sites view count a departure by its own time inside the window, so no departure is counted in both the last seven days and the seven before (at a 15:00 split, a 10:00 van falls in the earlier week and a 16:00 van in the later one).
 The two weeks compared are read together, so an allowance edited between them never shows as a change.
 Example: a Brighton delivery loaded 40 minutes after the route's usual ready time used to count as held on Home; it now counts as fine, as it already did on the at-risk board.
+
+### Chunk 423: handheld offline (owner, 23 Dec 2026)
+
+The builder is `app/services/report_builders/handheld_offline.py` (`handheld_offline.1`), with the Scanners page rules of `scanner_timeline.py`: a scanner is cut off during a run of calls the WMS never answered, inside one app run, so time switched off or logged out never counts.
+A gap during which three or more scanners were cut off at once is a site-wide outage: it is reported as an outage and counts toward no scanner.
+Two figures are drafted: `handhelds_offline_minutes` (the scanners' own cut-off minutes added up) and `handhelds_site_wide_outages` (outages, overlapping gaps joined), served by the adapter `report_builder:handheld_offline`.
+A scanner's check is due when its own cut-off time in the window reaches 60 minutes, or it has 3 or more own gaps (owner Q1 c); the weekly review then proposes "Check handheld H07".
+A site whose scanners never sent telemetry has no figure: "no handheld telemetry yet", never 0.
+Example: H07 alone cut off 09:12 to 09:40 is 28 minutes; H02, H05 and H07 cut off together 14:05 to 14:15 is one outage of 10 minutes and adds nothing to H07.
+Telemetry lines are read by whoever may see their site, from every company there (owner, 23 Dec 2026), because a scanner moves between companies but stays at its site.

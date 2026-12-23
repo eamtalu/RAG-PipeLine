@@ -173,3 +173,10 @@ The Deliveries section reads `deliveries_on_time` and `deliveries_went` through 
 Until a Data Publisher publishes them and maps them for the customer, the section says each is not defined yet.
 Handhelds stays parked.
 
+## Chunk 423: Handhelds reads its figures
+
+The Handhelds section reads `handhelds_offline_minutes` and `handhelds_site_wide_outages` through the governed path, as Deliveries does, and states them only when both rest on the same scanners' gaps.
+Each scanner whose check is due becomes an observation, and the only task rule proposes "Check handheld <device>" for it.
+The step L rule that proposed a check because a scanner was offline while a route left late is removed: overlapping times never propose a task.
+Each site-wide outage is one line of the brief, for example "1 site-wide outage: Tue 22 Dec 14:05, 10 min, 3 scanners", and proposes nothing.
+

@@ -1,14 +1,19 @@
-"""The actions the weekly review may propose, by a fixed rule in code (Gate 2 step L).
+"""The actions the weekly review may propose, by a fixed rule in code (Gate 2 step L, chunk 423).
 
-Review never decides to act. After the brief is written, this rule reads its checked relations:
-for each correlation between a handheld that was offline and a route that left late, it
-proposes one task, "Check handheld <device>", through the one task tool the routine names
-explicitly (`TaskTool`). The proposal is stored by the MCP executor (`app/agent/mcp`) before
-the brief is delivered, and nothing is written until the bound person presses Approve.
+Review never decides to act. After the brief is written, this rule reads its checked facts: for
+each observation that a scanner's check is due (the device-health rule of the handheld offline
+builder: its own cut-off time in the week reached 60 minutes, or it had 3 or more local gaps),
+it proposes one task, "Check handheld <device>", through the one task tool the routine names
+explicitly (`TaskTool`). The proposal is stored by the MCP executor (`app/agent/mcp`) before the
+brief is delivered, and nothing is written until the bound person presses Approve.
 
-Example: H-07 offline 14:00-16:00 Thursday and route 14 planned 14:10, left 16:10 -> one
-proposal "Check handheld H-07" ; a week with no such correlation, or a routine that names no
-task tool, or a tool the tenant no longer approves -> no proposal and no card.
+The step L rule that proposed a check because a scanner was offline while a route left late is
+removed (owner, 23 Dec 2026): overlapping times prove nothing, so relations never propose a task,
+and a site-wide outage proposes none either.
+
+Example: H07 cut off 95 minutes over 4 gaps on its own -> one proposal "Check handheld H07" ;
+H07 offline while route 14 left late, H07 below both limits -> no proposal ; a routine that
+names no task tool, or a tool the tenant no longer approves -> no proposal and no card.
 """
 
 from __future__ import annotations
@@ -21,14 +26,10 @@ from app.agent.mcp.approvals import Approval, ProposedAction
 from app.agent.mcp.executor import ProposalRefused
 from app.agent.mcp.namespace import Proposer
 from app.agent.mcp.pins import McpCatalog
-from app.agent.workflows.weekly_review.contracts import Brief, Fact
+from app.agent.workflows.weekly_review.contracts import HANDHELD_CHECK_DUE, Brief
 
 logger = logging.getLogger(__name__)
 
-#: the metric of an observation that a handheld was offline for an interval
-HANDHELD_OFFLINE = "handheld_offline"
-#: the metric of an observation that a route left later than planned
-LATE_DEPARTURE = "late_departure"
 #: the workflow step the proposals belong to, part of each operation's identity
 STEP = "review"
 
@@ -72,27 +73,19 @@ class TaskIdea:
 
 
 def task_ideas(brief: Brief) -> tuple[TaskIdea, ...]:
-    """One task per handheld whose offline interval a checked correlation ties to a late route.
+    """One task per scanner whose checked observation says its check is due; relations between
+    facts are never a reason (owner, 23 Dec 2026).
 
-    (H-07 offline correlated with route 14 late) -> (TaskIdea("Check handheld H-07", ...),) ;
-    (no relation, or a relation of two figures) -> ()
+    (H07 check due) -> (TaskIdea("Check handheld H07", ...),) ; (H07 offline beside a late
+    route, no check due) -> ()
     """
-    facts: dict[str, Fact] = {f.id: f for s in brief.sections for f in s.facts}
     ideas: dict[str, TaskIdea] = {}
-    for relation in brief.relations:
-        if relation.kind != "correlation":
-            continue
-        related = [facts[i] for i in relation.fact_ids if i in facts]
-        offline = [f for f in related if f.kind == "observation"
-                   and f.metric == HANDHELD_OFFLINE and f.entity]
-        late = [f for f in related if f.kind == "observation" and f.metric == LATE_DEPARTURE]
-        # one handheld and at least one late route: the rule's exact shape, nothing looser
-        if len(offline) != 1 or not late:
-            continue
-        device = offline[0].entity
-        if device not in ideas:
-            ideas[device] = TaskIdea(title=f"Check handheld {device}", device=device,
-                                     fact_ids=tuple(relation.fact_ids))
+    for section in brief.sections:
+        for fact in section.facts:
+            if fact.kind != "observation" or fact.metric != HANDHELD_CHECK_DUE or not fact.entity:
+                continue
+            ideas.setdefault(fact.entity, TaskIdea(title=f"Check handheld {fact.entity}",
+                                                   device=fact.entity, fact_ids=(fact.id,)))
     return tuple(ideas[device] for device in sorted(ideas))
 
 

@@ -43,11 +43,13 @@ WEEK = Week(customer_code=CC, site="BRI", start=str(DAY), end=str(DAY), stock_me
 
 @pytest.fixture(autouse=True)
 def _stock_reads_only(monkeypatch):
-    """These tests count the Stock reads of their fake readers; the Deliveries section (chunk
-    422) reads its two metrics through the same reader, so here it reads none."""
+    """These tests count the Stock reads of their fake readers; the Deliveries (chunk 422) and
+    Handhelds (chunk 423) sections read their metrics through the same reader, so here they
+    read none."""
     from app.agent.workflows.weekly_review import workers
 
     monkeypatch.setattr(workers, "DELIVERY_METRICS", ())
+    monkeypatch.setattr(workers, "HANDHELD_METRICS", ())
 
 
 def _fact(fid, start, end, *, kind="figure", value=1, metric="m") -> Fact:
@@ -118,12 +120,9 @@ async def test_stock_reads_through_the_executors_scope_check(served):
     assert section.status == "failed" and section.facts == ()
 
 
-@pytest.mark.parametrize("worker", ["handhelds"])
-async def test_parked_sections_are_not_defined_and_read_nothing(worker):
-    reader = SpyReader()
-    section = await workers.undefined_section(worker, WEEK, reader)
-    assert section.status == "not_defined" and section.facts == ()
-    assert "not defined yet" in section.reason and reader.reads == []
+def test_no_section_is_parked_since_chunk_423():
+    # Deliveries (chunk 422) and Handhelds (chunk 423) read their published metrics
+    assert workers.PARKED == {}
 
 
 # ---- the C6 validator ----

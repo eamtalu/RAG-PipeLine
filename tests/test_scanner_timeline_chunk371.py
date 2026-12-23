@@ -7,7 +7,7 @@ three or more at once is a site-wide outage.
 """
 from datetime import datetime, timedelta, timezone
 
-from app.services.teams.scanner_timeline import Event, build
+from app.services.report_builders.scanner_timeline import Event, build
 
 START = datetime(2026, 12, 17, 18, 0, tzinfo=timezone.utc)
 END = START + timedelta(hours=72)

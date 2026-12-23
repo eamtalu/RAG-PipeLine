@@ -15,8 +15,12 @@ BUILDERS: dict[str, tuple[str, ...]] = {
     "fill_rate.2": ("fill_rate", "lines_in_full_rate", "units_short", "short_lines"),
     # chunk 422: on time and went over the at-risk rules' judged deliveries
     "delivery_performance.1": ("on_time_rate", "went_rate"),
+    # chunk 423: the Scanners page rules; local cut-off minutes and site-wide outages
+    "handheld_offline.1": ("offline_minutes", "site_wide_outages"),
 }
 #: the builder every fill-rate source computes, by the one formula of `fill_rate.py`
 FILL_RATE_BUILDER = "fill_rate.2"
 #: the builder of the delivery performance figures (`delivery_performance.py`)
 DELIVERY_PERFORMANCE_BUILDER = "delivery_performance.1"
+#: the builder of the handheld offline figures (`handheld_offline.py`)
+HANDHELD_OFFLINE_BUILDER = "handheld_offline.1"

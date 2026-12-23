@@ -1,0 +1,365 @@
+"""Chunk 423: handheld offline, one builder for the Scanners page rules (owner, 23 Dec 2026,
+Q4 a; device-health rule Q1 c, Q2 a).
+
+- A scanner is cut off during a run of calls the WMS never answered, inside one app run: time
+  the scanner was switched off or logged out between runs never counts.
+- A gap during a site-wide outage (three or more scanners cut off at once) is not the scanner's
+  own: it is reported as an outage and counts toward no scanner's check.
+- "Check handheld H07" is due when its own local cut-off time in the window reaches 60 minutes,
+  or it has 3 or more local gaps.
+- A data space with no handheld telemetry has no figure: "no handheld telemetry yet".
+"""
+
+from datetime import datetime, timedelta, timezone
+
+from app.services.report_builders import handheld_offline as ho
+from app.services.report_builders.scanner_timeline import Event, build
+
+START = datetime(2026, 12, 21, 0, 0, tzinfo=timezone.utc)
+END = START + timedelta(days=7)
+
+
+def _at(minutes: float) -> datetime:
+    return START + timedelta(minutes=minutes)
+
+
+def _call(device, minutes, *, cut=False, session=None):
+    return Event(device=device, session=session or f"{device}-s1", at=_at(minutes),
+                 user="PICKER1", warehouse="BRI", is_call=True, is_cut=cut)
+
+
+def _report(events):
+    return ho.report_of(build(events, start=START, end=END), site_id="BRI", start=START,
+                        end=END, has_data=True, is_complete=True)
+
+
+def _device(report, name):
+    return next(d for d in report.devices if d.device == name)
+
+
+# ---- the timeline: logged-out time never counts ----
+
+def test_unanswered_calls_in_two_app_runs_are_two_gaps_not_one_overnight_gap():
+    # H07's last calls of Monday's run went unanswered, then it was switched off; the first
+    # calls of Tuesday's run went unanswered too. The night it was off is not a cut-off.
+    page = build([_call("H07", 600, cut=True, session="H07-mon"),
+                  _call("H07", 610, cut=True, session="H07-mon"),
+                  _call("H07", 1980, cut=True, session="H07-tue"),
+                  _call("H07", 1990, session="H07-tue")], start=START, end=END)
+    cuts = page["scanners"][0]["cuts"]
+    assert [(c["from"], c["to"]) for c in cuts] == [
+        (_at(600).isoformat(), _at(610).isoformat()), (_at(1980).isoformat(), _at(1980).isoformat())]
+    assert [c["is_recovered"] for c in cuts] == [False, True]
+
+
+# ---- the builder: local gaps, site-wide outages, the device-health rule ----
+
+def test_a_scanner_alone_cut_off_counts_its_own_minutes_and_gaps():
+    report = _report([_call("H07", 0), _call("H07", 10, cut=True), _call("H07", 38, cut=True),
+                      _call("H07", 40), _call("H02", 20)])
+    h07 = _device(report, "H07")
+    assert (h07.local_minutes, h07.local_gaps, h07.longest_minutes) == (28, 1, 28)
+    assert not h07.needs_check and report.outages == ()
+    assert report.to_record()["offline_minutes"] == 28
+
+
+def test_sixty_minutes_of_local_cut_off_time_makes_a_check_due():
+    report = _report([_call("H07", 0, cut=True), _call("H07", 35, cut=True), _call("H07", 36),
+                      _call("H07", 100, cut=True), _call("H07", 125, cut=True), _call("H07", 126)])
+    h07 = _device(report, "H07")
+    assert (h07.local_minutes, h07.local_gaps) == (60, 2) and h07.needs_check
+    assert report.to_record()["needs_check"] == ["H07"]
+
+
+def test_three_short_local_gaps_make_a_check_due():
+    report = _report([_call("H07", 0, cut=True), _call("H07", 1),
+                      _call("H07", 50, cut=True), _call("H07", 51),
+                      _call("H07", 90, cut=True), _call("H07", 92, cut=True), _call("H07", 93)])
+    h07 = _device(report, "H07")
+    assert (h07.local_minutes, h07.local_gaps) == (2, 3) and h07.needs_check
+
+
+def test_a_site_wide_outage_is_reported_once_and_counts_toward_no_scanner():
+    # 14:05 to 14:15: H02, H05 and H07 all lose the WMS together
+    report = _report([_call(d, m, cut=True) for d in ("H02", "H05", "H07") for m in (845, 855)]
+                     + [_call(d, 856) for d in ("H02", "H05", "H07")])
+    assert all(d.local_minutes == 0 and d.local_gaps == 0 and not d.needs_check
+               for d in report.devices)
+    (outage,) = report.outages
+    assert (outage.start, outage.end, outage.minutes, outage.devices) == (
+        _at(845), _at(855), 10, ("H02", "H05", "H07"))
+    record = report.to_record()
+    assert record["site_wide_outages"] == 1 and record["offline_minutes"] == 0
+
+
+def test_a_gap_that_only_partly_overlaps_an_outage_is_still_site_wide():
+    report = _report([_call("H02", 845, cut=True), _call("H02", 855, cut=True), _call("H02", 856),
+                      _call("H05", 845, cut=True), _call("H05", 855, cut=True), _call("H05", 856),
+                      _call("H07", 840, cut=True), _call("H07", 850, cut=True), _call("H07", 851)])
+    assert _device(report, "H07").local_gaps == 0 and len(report.outages) == 1
+
+
+def test_no_telemetry_has_no_figure_rather_than_zero():
+    report = ho.report_of(build([], start=START, end=END), site_id="LON", start=START, end=END,
+                          has_data=False, is_complete=True)
+    record = report.to_record()
+    assert record["has_data"] is False
+    assert record["offline_minutes"] is None and record["site_wide_outages"] is None
+
+
+# ---- the weekly review's Handhelds section and its task rule ----
+
+def _figure(metric, value, *, devices=(), outages=(), has_data=True, site="BRI"):
+    evidence = {"has_data": has_data, "is_complete": True, "devices_cut_off": len(devices),
+                "needs_check": [d["device"] for d in devices if d["needs_check"]],
+                "devices": list(devices), "outages": list(outages)}
+    return {"value": value, "definition": {"key": metric, "version": 1},
+            "metric": {"key": metric, "name": metric, "version": 1, "unit": "minutes"},
+            "site": site, "window": {"from": "2026-12-21", "to": "2026-12-27",
+                                     "timezone": "Europe/London"},
+            "source": {"key": "s", "mapping_version": 1},
+            "provenance": {"source": "s", "mapping_version": 1},
+            "is_complete": True, "evidence": evidence}
+
+
+H07 = {"device": "H07", "site": "BRI", "local_minutes": 95, "local_gaps": 4,
+       "longest_minutes": 40, "needs_check": True}
+H02 = {"device": "H02", "site": "BRI", "local_minutes": 20, "local_gaps": 1,
+       "longest_minutes": 20, "needs_check": False}
+TUESDAY = {"from": "2026-12-22T14:05:00+00:00", "to": "2026-12-22T14:15:00+00:00",
+           "minutes": 10, "devices": ["H02", "H05", "H07"]}
+
+
+class _Reader:
+    def __init__(self, **by_metric):
+        self.by_metric = by_metric
+
+    async def read(self, week, metric):
+        return self.by_metric[metric]
+
+
+def _week():
+    from app.agent.workflows.weekly_review.contracts import Week
+
+    return Week(customer_code="hh423", site="BRI", start="2026-12-21", end="2026-12-27")
+
+
+async def test_the_handhelds_section_states_the_figures_and_one_observation_per_due_check():
+    from app.agent.workflows.weekly_review import workers
+
+    reader = _Reader(
+        handhelds_offline_minutes=_figure("handhelds_offline_minutes", 115, devices=[H07, H02],
+                                          outages=[TUESDAY]),
+        handhelds_site_wide_outages=_figure("handhelds_site_wide_outages", 1, devices=[H07, H02],
+                                            outages=[TUESDAY]))
+    section = await workers.handhelds_section(_week(), reader)
+    assert section.status == "ok"
+    figures = [f for f in section.facts if f.kind == "figure"]
+    observations = [f for f in section.facts if f.kind == "observation"]
+    assert [f.value for f in figures] == [115, 1]
+    # only H07 is due a check: H02's 20 minutes in one gap is below both limits
+    assert [(o.entity, o.value, o.metric) for o in observations] == [("H07", 95, "handheld_check_due")]
+    assert "1 site-wide outage: Tue 22 Dec 14:05, 10 min, 3 scanners" in section.reason
+
+
+async def test_a_site_with_no_telemetry_says_so_and_proposes_nothing():
+    from app.agent.workflows.weekly_review import workers
+
+    reader = _Reader(
+        handhelds_offline_minutes=_figure("handhelds_offline_minutes", None, has_data=False),
+        handhelds_site_wide_outages=_figure("handhelds_site_wide_outages", None, has_data=False))
+    section = await workers.handhelds_section(_week(), reader)
+    assert section.status == "empty" and "no handheld telemetry yet" in section.reason
+    assert not [f for f in section.facts if f.kind == "observation"]
+
+
+def _brief(*facts, relations=()):
+    from app.agent.workflows.weekly_review.contracts import Brief, StepResult
+
+    return Brief(text="", sections=(StepResult("handhelds", "ok", "", facts=tuple(facts)),),
+                 relations=tuple(relations))
+
+
+def _observation(fact_id, entity, metric="handheld_check_due"):
+    from app.agent.workflows.weekly_review.contracts import Fact
+
+    return Fact(id=fact_id, kind="observation", metric=metric, metric_version=1, site="BRI",
+                start="2026-12-21T00:00:00+00:00", end="2026-12-28T00:00:00+00:00", value=95,
+                unit="minutes", evidence_id="e", source="s", mapping_version=1, adapter=None,
+                adapter_version=None, fresh_at=None, read_at=None, entity=entity)
+
+
+def test_a_due_check_proposes_check_handheld_on_its_own():
+    from app.agent.workflows.weekly_review import actions
+
+    (idea,) = actions.task_ideas(_brief(_observation("handhelds-101", "H07")))
+    assert (idea.title, idea.device, idea.fact_ids) == ("Check handheld H07", "H07", ("handhelds-101",))
+
+
+def test_a_late_route_beside_an_outage_proposes_nothing():
+    # the step L rule is gone: H07 offline while route 14 left late is no reason for a task
+    from app.agent.workflows.weekly_review import actions
+    from app.agent.workflows.weekly_review.contracts import Relation
+
+    late = _observation("deliveries-101", "14", metric="late_departure")
+    offline = _observation("handhelds-102", "H07", metric="handheld_offline")
+    relation = Relation(kind="correlation", fact_ids=("deliveries-101", "handhelds-102"),
+                        overlap_start="2026-12-22T14:10:00+00:00",
+                        overlap_end="2026-12-22T16:00:00+00:00")
+    assert actions.task_ideas(_brief(late, offline, relations=[relation])) == ()
+
+
+# ---- Ask ----
+
+def test_ask_says_no_handheld_telemetry_yet_rather_than_zero():
+    import json
+
+    from app.agent.runtime.governed import _result
+
+    result = _figure("handhelds_offline_minutes", None, has_data=False)
+    result["metric"]["name"] = "Handheld offline minutes"
+    served, line = _result({"result": json.dumps(result)})
+    assert served and "no handheld telemetry yet" in line
+
+
+# ---- the governed path end to end: telemetry, the dictionary, the adapter ----
+
+import hashlib  # noqa: E402
+import uuid  # noqa: E402
+
+import pytest  # noqa: E402
+
+from app.config.database import async_session  # noqa: E402
+
+CC = "handheld423"
+OWNER = "owner-423"
+NOW = datetime(2026, 12, 22, 17, 0, tzinfo=timezone.utc)
+MINUTES, OUTAGES = "handhelds_offline_minutes_t423", "handhelds_site_wide_outages_t423"
+
+
+def _line(device, session, seq, minutes, *, failure=None, status=200, warehouse="BRI"):
+    from app.persistence.models.handheld_telemetry import HandheldEvent
+
+    at = START + timedelta(minutes=minutes)
+    return HandheldEvent(
+        id=uuid.uuid4(), customer_code=CC, session_id=session, seq=seq,
+        line_hash=hashlib.sha256(f"{session}{seq}".encode()).hexdigest(), device_at=at,
+        event="net.call", event_raw="net.call", device_name=device, user_name="PICKER1",
+        warehouse=warehouse, failure=failure, status=status, attrs={}, ingested_at=at)
+
+
+@pytest.fixture
+async def published():
+    """The two handheld figures published under test-only keys and mapped to the handheld
+    builder for the tenant, which has Brighton."""
+    from sqlalchemy import delete, select
+
+    from app.persistence.models.business_dictionary import (
+        DictionaryMapping,
+        DictionaryMetric,
+        DictionaryRoleGrant,
+        DictionarySource,
+        DictionaryTerm,
+    )
+    from app.persistence.models.customer import Customer
+    from app.persistence.models.handheld_telemetry import HandheldEvent, HandheldSession
+    from app.persistence.repositories.site_repository import SiteRepository
+    from app.services.business_dictionary import mappings
+    from app.services.business_dictionary import metrics as dictionary
+    from app.services.business_dictionary.mappings import MappingDraft
+    from app.services.business_dictionary.metrics import MetricDraft
+    from app.services.business_dictionary.seed import SEED
+
+    async def wipe():
+        async with async_session() as db:
+            await db.execute(delete(HandheldEvent).where(HandheldEvent.customer_code == CC))
+            await db.execute(delete(HandheldSession).where(HandheldSession.customer_code == CC))
+            await db.execute(delete(DictionaryMapping).where(DictionaryMapping.customer_code == CC))
+            await db.execute(delete(DictionarySource).where(DictionarySource.source_key == "hh_423"))
+            keys = [MINUTES, OUTAGES]
+            await db.execute(delete(DictionaryTerm).where(DictionaryTerm.metric_key.in_(keys)))
+            await db.execute(delete(DictionaryMetric).where(DictionaryMetric.metric_key.in_(keys)))
+            await db.execute(delete(DictionaryRoleGrant).where(DictionaryRoleGrant.principal == OWNER))
+            await db.execute(delete(Customer).where(Customer.customer_code == CC))
+            await db.commit()
+
+    await wipe()
+    async with async_session() as db:
+        db.add(Customer(customer_code=CC, name="handheld probe", timezone="Europe/London"))
+        await db.flush()
+        await SiteRepository(db).upsert(CC, "BRI", "Brighton")
+        await db.commit()
+        assert (await db.execute(select(Customer.id).where(Customer.customer_code == CC))).first()
+    await dictionary.grant_publisher(OWNER, scope="*", granted_by="server operator", now=NOW)
+    await mappings.add_source("hh_423", kind="builder", adapter="report_builder:handheld_offline",
+                              description="handheld telemetry", by=OWNER, now=NOW)
+    for draft in SEED:
+        if draft.key not in ("handhelds_offline_minutes", "handhelds_site_wide_outages"):
+            continue
+        draft = MetricDraft(**{**draft.__dict__, "key": f"{draft.key}_t423",
+                               "name": f"{draft.name} 423",
+                               "aliases": tuple(f"{a} 423" for a in draft.aliases)})
+        number = await dictionary.create_draft(draft, by=OWNER, now=NOW)
+        await dictionary.approve(draft.key, number, by=OWNER, now=NOW)
+        await dictionary.publish(draft.key, number, by=OWNER, now=NOW)
+        version = await mappings.create_draft(MappingDraft(
+            metric_key=draft.key, source_key="hh_423", customer_code=CC, precedence=1),
+            by=OWNER, now=NOW)
+        await mappings.approve(CC, draft.key, "hh_423", version, by=OWNER, now=NOW)
+        await mappings.publish(CC, draft.key, "hh_423", version, by=OWNER, now=NOW)
+    yield
+    await wipe()
+
+
+async def _ask(metric, *, scope=None):
+    import json
+
+    from app.services.analytics_agent import metric_tools
+    from app.services.scoped_data import DataScope
+
+    scope = scope or DataScope(CC, site_ids=("BRI",), selected_site="BRI")
+    return json.loads(await metric_tools.run_metric_tool(
+        scope, {"metric": metric, "site": "BRI", "start": "2026-12-21", "end": "2026-12-21"}))
+
+
+async def test_the_metrics_tool_serves_the_scanners_own_minutes_from_the_builder(published):
+    async with async_session() as db:
+        db.add_all([_line("H07", "H07-s1", 1, 600), _line("H07", "H07-s1", 2, 610, failure="timeout", status=None),
+                    _line("H07", "H07-s1", 3, 638, failure="timeout", status=None),
+                    _line("H07", "H07-s1", 4, 640)])
+        await db.commit()
+    minutes = await _ask(MINUTES)
+    assert minutes["value"] == 28, (minutes["evidence"]["devices"], minutes["evidence"]["outages"])
+    assert minutes["provenance"]["adapter"] == "report_builder:handheld_offline"
+    assert minutes["evidence"]["devices"][0]["device"] == "H07"
+    assert (await _ask(OUTAGES))["value"] == 0
+
+
+async def test_a_site_reader_sees_its_sites_telemetry_from_every_company(published):
+    # owner 23 Dec 2026: whoever may see Brighton reads Brighton's scanners; a scanner moves
+    # between companies but stays at its site, so no company limits the rows
+    from sqlalchemy import select
+
+    from app.persistence.models.handheld_telemetry import HandheldEvent, HandheldSession
+    from app.services import scoped_data
+    from app.services.scoped_data import DataScope
+
+    async with async_session() as db:
+        db.add_all([_line("H07", "H07-s1", 1, 600, warehouse="BRI"),
+                    _line("H07", "H07-s1", 2, 590, warehouse=None),   # before sign-in
+                    _line("L01", "L01-s1", 1, 600, warehouse="LON")])
+        db.add(HandheldSession(customer_code=CC, session_id="H07-s1", device_name="H07",
+                               warehouse="BRI", first_event_at=NOW, last_event_at=NOW,
+                               event_count=2, updated_at=NOW))
+        await db.commit()
+    brighton = DataScope(CC, site_ids=("BRI",), selected_site="BRI", company="915")
+    async with scoped_data.open_session(async_session, brighton) as db:
+        seen = sorted((r.device_name, r.warehouse or "-") for r in (await db.execute(
+            select(HandheldEvent).where(HandheldEvent.customer_code == CC))).scalars())
+    assert seen == [("H07", "-"), ("H07", "BRI")]
+
+
+async def test_a_data_space_with_no_telemetry_is_served_as_no_figure(published):
+    minutes = await _ask(MINUTES)
+    assert "value" in minutes, minutes
+    assert minutes["value"] is None and minutes["evidence"]["has_data"] is False

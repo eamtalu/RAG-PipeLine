@@ -24,7 +24,7 @@ from app.agent.mcp.connection import SdkMcpConnector
 from app.agent.mcp.pins import ServerApproval, pin_tool
 from app.agent.mcp.rows import save_server
 from app.agent.workflows.weekly_review import StepResult, WeeklyReviewRunner, workers
-from app.agent.workflows.weekly_review.actions import HANDHELD_OFFLINE, LATE_DEPARTURE
+from app.agent.workflows.weekly_review.contracts import HANDHELD_CHECK_DUE
 from app.agent.workflows.weekly_review.contracts import Fact, Relation
 from app.config.database import async_session
 from app.persistence.models.customer import Customer
@@ -118,9 +118,10 @@ def _observation(fact_id: str, metric: str, entity: str, start: str, end: str) -
                 adapter_version=None, fresh_at=None, read_at=None, entity=entity)
 
 
-H07 = _observation("handhelds-1", HANDHELD_OFFLINE, "H-07",
+# since chunk 423 the task comes from the check-due observation alone, never the relation
+H07 = _observation("handhelds-1", HANDHELD_CHECK_DUE, "H-07",
                    "2026-12-24T14:00:00+00:00", "2026-12-24T16:00:00+00:00")
-ROUTE14 = _observation("deliveries-1", LATE_DEPARTURE, "14",
+ROUTE14 = _observation("deliveries-1", "late_departure", "14",
                        "2026-12-24T14:10:00+00:00", "2026-12-24T16:10:00+00:00")
 
 
@@ -186,7 +187,7 @@ async def test_a_normal_week_delivers_the_brief_with_no_card(tenant, served):
     assert run.outcome == "sent", run.error
     # the delivery metrics are not published here, so Deliveries says so (chunk 422)
     assert "deliveries_on_time is not defined yet" in run.text
-    assert "Handhelds: not defined yet" in run.text
+    assert "handhelds_offline_minutes is not defined yet" in run.text
     assert [b for b in run.blocks if b.get("type") == "approval"] == []
     assert await _approvals() == 0 and served.state.calls == []
 
@@ -259,10 +260,11 @@ def test_the_routine_reviews_the_full_week_before_the_firing():
     assert week_before(PLANNED, LONDON) == ("2026-12-21", "2026-12-27")
 
 
-def test_the_real_runner_keeps_handhelds_parked_and_reads_deliveries_governed():
-    # chunk 422: Deliveries reads its two published metrics; Handhelds stays parked
-    assert set(workers.PARKED) == {"handhelds"}
+def test_the_real_runner_reads_deliveries_and_handhelds_governed():
+    # chunk 422 and chunk 423: both sections read their published metrics; none is parked
+    assert workers.PARKED == {}
     assert workers.DELIVERY_METRICS == ("deliveries_on_time", "deliveries_went")
+    assert workers.HANDHELD_METRICS == ("handhelds_offline_minutes", "handhelds_site_wide_outages")
     assert isinstance(default_step_runner(None), WeeklyReviewRunner)
 
 
