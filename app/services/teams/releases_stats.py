@@ -405,7 +405,31 @@ def per_picker(rows: list[Release]) -> list[dict]:
     return sorted(out, key=lambda p: -p["lines"])
 
 
-def deliveries(rows: list[Release]) -> list[dict]:
+#: the builder's reports of every line of a window, by delivery or by customer (chunk 420)
+Figures = dict[str, Any]
+
+
+def _short_of(key: str, rs: list[Release], figures: Figures | None) -> dict[str, float]:
+    """Units short of one delivery or customer: the builder's over every line of the window when
+    it was read, else the listed rows'.
+
+    ("C1", rows, None) -> units_short(rows) ; ("C1", rows, {"C1": report}) -> report's units short
+    """
+    if figures is None:
+        return units_short(rs)
+    report = figures.get(key)
+    return {} if report is None else {u: float(q) for u, q in sorted(report.units_short.items())}
+
+
+def _fill_of(key: str, rs: list[Release], figures: Figures | None) -> float | None:
+    """Fill rate of one delivery or customer, the builder's when it was read, else the rows'."""
+    if figures is None:
+        return fill_rate(rs)
+    report = figures.get(key)
+    return None if report is None else report.fill_rate
+
+
+def deliveries(rows: list[Release], figures: Figures | None = None) -> list[dict]:
     """One row per delivery, in first-seen order (deliveries); `releases` stays for the caller."""
     out = []
     for delivery, rs in _group_by(rows, lambda r: r.delivery).items():
@@ -413,15 +437,16 @@ def deliveries(rows: list[Release]) -> list[dict]:
         out.append({
             "delivery": delivery, "customer": next((r.customer for r in rs if r.customer), None), "lines": len(rs),
             "shortLines": split["zeroPick"] + split["partial"], "zeroPicks": split["zeroPick"],
-            "partials": split["partial"], "unitsShort": units_short(rs),
+            "partials": split["partial"], "unitsShort": _short_of(delivery, rs, figures),
             "lastActivity": max(r.done_at for r in rs), "releases": rs,
         })
     return out
 
 
-def deliveries_incomplete(rows: list[Release]) -> list[dict]:
+def deliveries_incomplete(rows: list[Release], figures: Figures | None = None) -> list[dict]:
     """The deliveries with a short line, the most units short first (deliveriesIncomplete)."""
-    return sorted([d for d in deliveries(rows) if d["shortLines"] > 0], key=lambda d: -units_short_order(d["unitsShort"]))
+    return sorted([d for d in deliveries(rows, figures) if d["shortLines"] > 0],
+                  key=lambda d: -units_short_order(d["unitsShort"]))
 
 
 def duration_stats(rows: list[Release]) -> dict:
@@ -440,18 +465,19 @@ def duration_stats(rows: list[Release]) -> dict:
             "longestS": longest.duration_s if longest else None, "longest": longest}
 
 
-def customer_shortfall(rows: list[Release]) -> list[dict]:
+def customer_shortfall(rows: list[Release], figures: Figures | None = None) -> list[dict]:
     """The customers with a short line, the most units short first (customerShortfall)."""
     out = []
     for customer, rs in _group_by(rows, lambda r: r.customer).items():
         split = outcome_split(rs)
-        out.append({"customer": customer, "unitsShort": units_short(rs), "shortLines": split["zeroPick"] + split["partial"],
-                    "zeroPicks": split["zeroPick"], "partials": split["partial"], "fillRate": fill_rate(rs),
-                    "lines": len(rs)})
+        out.append({"customer": customer, "unitsShort": _short_of(customer, rs, figures),
+                    "shortLines": split["zeroPick"] + split["partial"],
+                    "zeroPicks": split["zeroPick"], "partials": split["partial"],
+                    "fillRate": _fill_of(customer, rs, figures), "lines": len(rs)})
     return sorted([c for c in out if c["shortLines"] > 0], key=lambda c: (-units_short_order(c["unitsShort"]), -c["shortLines"]))
 
 
-def customer_volume(rows: list[Release]) -> list[dict]:
+def customer_volume(rows: list[Release], figures: Figures | None = None) -> list[dict]:
     """Every customer picked for, the most lines first, then by name (customerVolume). The web page
     breaks a tie with localeCompare; a case-blind comparison stands in for it."""
     out = []
@@ -459,7 +485,8 @@ def customer_volume(rows: list[Release]) -> list[dict]:
         split = outcome_split(rs)
         out.append({"customer": customer, "lines": len(rs), "exactPct": share(split["exact"], len(rs)),
                     "zeroPicks": split["zeroPick"], "partials": split["partial"], "over": split["over"],
-                    "unitsShort": units_short(rs), "fillRate": fill_rate(rs)})
+                    "unitsShort": _short_of(customer, rs, figures),
+                    "fillRate": _fill_of(customer, rs, figures)})
     return sorted(out, key=lambda c: (-c["lines"], c["customer"].casefold(), c["customer"]))
 
 
@@ -561,8 +588,11 @@ def per_day_average(values: list[float], days: int) -> float | None:
     return sum(values) / days
 
 
-def chronic_items(all_rows: list[dict], zero_rows: list[dict], min_releases: int) -> list[dict]:
-    """Items that keep coming up empty, from the two grouped reads by item (fetchChronicItems)."""
+def chronic_items(all_rows: list[dict], zero_rows: list[dict], min_releases: int,
+                  short_by_item: dict[str, dict[str, float]] | None = None) -> list[dict]:
+    """Items that keep coming up empty, from the two grouped reads by item (fetchChronicItems);
+    units short per unit kind over the item's short lines only, so an over-pick of the same item
+    never cancels a shortage (chunk 420), when they were read."""
     zero_by = {str(r["dimensions"][0]): int(r["rows"]) for r in zero_rows}
     out = []
     for r in all_rows:
@@ -570,8 +600,13 @@ def chronic_items(all_rows: list[dict], zero_rows: list[dict], min_releases: int
         zero_picks = zero_by.get(item, 0)
         if not item or r["rows"] < min_releases or zero_picks == 0:
             continue
-        shortfall = _num(r.get("shortfall"))
+        if short_by_item is not None:
+            short: dict[str, float] | float = short_by_item.get(item, {})
+        else:
+            shortfall = _num(r.get("shortfall"))
+            short = -shortfall if shortfall < 0 else 0
         out.append({"item": item, "description": r["dimensions"][1] if len(r["dimensions"]) > 1 else None,
                     "releases": int(r["rows"]), "zeroPicks": zero_picks, "zeroPickRate": zero_picks / r["rows"],
-                    "unitsShort": -shortfall if shortfall < 0 else 0})
-    return sorted(out, key=lambda i: (-i["zeroPickRate"], -i["unitsShort"]))
+                    "unitsShort": short})
+    return sorted(out, key=lambda i: (-i["zeroPickRate"], -(
+        units_short_order(i["unitsShort"]) if isinstance(i["unitsShort"], dict) else i["unitsShort"])))

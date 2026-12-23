@@ -330,3 +330,6 @@ They read the fill-rate builder in their own company-limited session (`fill_rate
 Releases weighs its listed lines with the builder's `line_share` and lists units short per unit kind from each line's own unit.
 Example: Brighton orders 10 milk, 10 bread and 1 KG of cheese and picks 12 milk, 8 bread and 0.5 KG; every page now shows 76.7%, where Home showed 97.6% because the extra milk covered the missing bread and the kilograms were added to the eaches.
 A page whose settlement rules were edited shows no fill rate rather than one by other rules, and the snapshot a watch reads remembers the pick lines it counted, not a sum of units.
+Each page read opens a short read-only REPEATABLE READ session with the page's own data scope (`fill_rate._snapshot_like`), so the definition check and the read see one snapshot.
+Releases takes its delivery and customer figures from the builder over every line of each window (`fill_rate.groups_by_in` by delivery, customers named through the delivery lookup at the window's end), never from the newest 40,000 listed rows; its chronic-items table sums units short over short lines only, per unit kind.
+Every fill-rate page and watch card words a share with `fill_rate.percent_text`: "100.0%" only when exact, ">99.9%" just under it.

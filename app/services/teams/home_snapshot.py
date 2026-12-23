@@ -37,6 +37,7 @@ from app.persistence.repositories.teams_repository import TeamsBindingRepository
 from app.services.analytics.settle_reads import ReadProblem, UnknownSettlement
 from app.services.analytics_agent.tools import aggregate_releases, list_releases
 from app.services.teams import freshness as freshness_rules
+from app.services.report_builders import fill_rate as fill_rate_builder
 from app.services.teams import exec_home, home_at_risk, home_forecast, home_shape
 from app.services import scoped_data
 from app.services.teams.mirror import ChangeTracker, envelope, MirrorWriter, write_company_row, write_if_changed
@@ -251,7 +252,8 @@ def _int(n) -> str:
 
 
 def _pct(fraction: Decimal | None) -> str:
-    return "–" if fraction is None else f"{fraction * 100:.1f}%"
+    """The fill rate tile's words, "100.0%" only when exact (chunk 420). (0.9996) -> ">99.9%" """
+    return fill_rate_builder.percent_text(fraction)
 
 
 def _units(value: Decimal) -> str:

@@ -45,13 +45,16 @@ keeps "100%" for exact fulfilment.
 from __future__ import annotations
 
 import math
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
-from typing import Iterable
+from typing import AsyncIterator, Iterable
 
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config.database import async_session
+from app.services import scoped_data
 from app.services.analytics import item_units, settle_reads
 
 SETTLEMENT = "pick_release"
@@ -222,6 +225,26 @@ def report_from_lines(lines: Iterable[PickLineFact], *, site_id: str | None, sta
         lines_in_full_rate=in_full, source=source)
 
 
+def percent_text(share) -> str:
+    """A share as a page shows it, one decimal: "100.0%" and "0.0%" only when exact, so a real
+    shortage is never shown as 100% (review of chunk 420), and a dash for no figure.
+
+    >>> percent_text(0.7667), percent_text(0.9996), percent_text(1), percent_text(0.0004)
+    ('76.7%', '>99.9%', '100.0%', '<0.1%')
+    >>> percent_text(None), percent_text(0)
+    ('–', '0.0%')
+    """
+    if share is None:
+        return "–"
+    value = float(share)
+    percent = round(value * 1000) / 10
+    if percent >= 100 and value < 1:
+        return ">99.9%"
+    if percent <= 0 and value > 0:
+        return "<0.1%"
+    return f"{percent:.1f}%"
+
+
 def unit_name(unit: str | None) -> str:
     """A line's unit kind as reported: upper case, or "unknown" when the item has none; naming
     a unit twice gives the same name, so a listed row's unit reads back as it was written.
@@ -261,16 +284,37 @@ async def build(
                              places=places)
 
 
+@asynccontextmanager
+async def _snapshot_like(db) -> AsyncIterator:
+    """A short read-only REPEATABLE READ session on the caller's database, with the caller's
+    data scope, so the definition check and the read see one snapshot while the page keeps its
+    own session (review of chunk 420: a rule edited and rows rebuilt between them never mix).
+
+    (a session limited to company 701) -> a snapshot session limited to 701 as well
+    """
+    snapshot = AsyncSession(bind=db.bind, expire_on_commit=False)
+    try:
+        scope = scoped_data.scope_in(db)
+        if scope is not None:
+            scoped_data.limit_session(snapshot, scope)
+        await snapshot.connection(execution_options={"isolation_level": "REPEATABLE READ",
+                                                     "postgresql_readonly": True})
+        yield snapshot
+    finally:
+        await snapshot.close()
+
+
 async def read_in(db, customer_code: str, *, start: datetime, end: datetime,
                   site_id: str | None = None) -> FillRateReport:
-    """The report read in the caller's own session, for the pages that already hold one limited
-    to a company (chunk 420: Home, the all-sites view, the site checks); one site, or every site.
+    """The report read with the caller's data scope in a snapshot of its own, for the pages that
+    hold a session limited to a company (chunk 420: Home, the all-sites view, the site checks).
 
     (a 701 session, BRI, today) -> the report of 701's Brighton lines ; (no site) -> every site
     """
     places = ((None, site_id),) if site_id else ((None, None),)
-    return await _report(db, customer_code, start=start, end=end, site_id=site_id,
-                         places=places)
+    async with _snapshot_like(db) as snapshot:
+        return await _report(snapshot, customer_code, start=start, end=end, site_id=site_id,
+                             places=places)
 
 
 async def series_in(db, customer_code: str, *, start: datetime, end: datetime,
@@ -283,13 +327,46 @@ async def series_in(db, customer_code: str, *, start: datetime, end: datetime,
     if bucket not in ("day", "week"):
         raise ValueError(f"a fill-rate series is by day or week, not {bucket!r}")
     places = ((None, site_id),) if site_id else ((None, None),)
-    groups = await _groups(db, customer_code, start, end, places, buckets=[bucket])
+    async with _snapshot_like(db) as snapshot:
+        groups = await _groups(snapshot, customer_code, start, end, places, buckets=[bucket])
     by_label: dict[str, list[dict]] = {}
     for group in groups:
         label = str(group["dimensions"][0])[:10]
         by_label.setdefault(label, []).append({**group, "dimensions": group["dimensions"][1:]})
     return {label: _from_groups(rows, site_id=site_id, start=start, end=end)
             for label, rows in sorted(by_label.items())}
+
+
+async def groups_by_in(db, customer_code: str, *, start: datetime, end: datetime, field: str,
+                       where: list[str]) -> dict[str | None, list[dict]]:
+    """Every pick line of the window grouped by one field (a delivery number), with the caller's
+    data scope in a snapshot of its own: {value: groups}, for `report_of` to turn into a report,
+    alone or merged with others (chunk 420: Releases' deliveries and customers over every line
+    of the window, never a sample of the newest).
+
+    (BRI this week, "delivery_number") -> {"27907": [groups], "27908": [groups], ...}
+    """
+    async with _snapshot_like(db) as snapshot:
+        row, _settlement = await settle_reads.declared(snapshot, customer_code, SETTLEMENT)
+        check_definition(row.definition or {})
+        read = await settle_reads.grouped_at(
+            snapshot, customer_code, SETTLEMENT, group_by=[field, "is_short"],
+            lookup=item_units.DESCRIPTION_LOOKUP, attribute=item_units.UNIT_ATTRIBUTE,
+            key_field="item_number", start=start, end=end, where=list(where),
+            shares={"share": ("picked", "expected")})
+    out: dict[str | None, list[dict]] = {}
+    for group in read.get("rows") or []:
+        value, flag = group["dimensions"]
+        out.setdefault(value, []).append({**group, "dimensions": [flag]})
+    return out
+
+
+def report_of(groups: list[dict], *, start: datetime, end: datetime) -> FillRateReport:
+    """The report of groups read by `groups_by_in` (one value's, or several merged).
+
+    ([bread short EA 1 line share 0.8, milk full EA 1 line]) -> fill 0.9, units short {EA: 2}
+    """
+    return _from_groups(groups, site_id=None, start=start, end=end)
 
 
 async def _report(db, customer_code: str, *, start: datetime, end: datetime,

@@ -110,3 +110,159 @@ def test_releases_weigh_lines_and_list_shortages_per_unit():
     customer = rs.customer_volume(rows)[0]
     assert customer["unitsShort"] == {"EA": 2, "KG": 0.5}
     assert customer["fillRate"] == pytest.approx(EXPECTED_FILL)
+
+
+# ---- Codex's first review of chunk 420 ----
+
+async def test_r1_a_page_read_never_mixes_a_rule_edited_and_rows_rebuilt_midway(monkeypatch):
+    """Home reads in a company session; the rule is rewritten and the rows rebuilt (bread now in
+    full) between the definition check and the read: the page still reads one snapshot."""
+    from tests import test_fill_rate_report_chunk410 as chunk410
+
+    from app.services.teams import exec_home
+
+    monkeypatch.setattr(chunk410, "CC", CC)
+    await chunk410._plant([("BREAD", 10, 8)])
+    real = fill_rate.settle_reads.grouped_at
+
+    async def edit_then_read(*args, **kwargs):
+        from sqlalchemy import select, update
+
+        from app.persistence.models.analytics_settlement import (
+            AnalyticsSettledRow,
+            AnalyticsSettlement,
+        )
+
+        async with async_session() as other:
+            row = (await other.execute(select(AnalyticsSettledRow).where(
+                AnalyticsSettledRow.customer_code == CC))).scalar_one()
+            await other.execute(update(AnalyticsSettledRow).where(
+                AnalyticsSettledRow.id == row.id).values(attributes={
+                    **row.attributes, "picked": "10", "shortfall": "0", "is_short": "0"}))
+            await other.execute(update(AnalyticsSettlement).where(
+                AnalyticsSettlement.customer_code == CC).values(
+                    definition=chunk410._with_value("picked", statuses=[])))
+            await other.commit()
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(fill_rate.settle_reads, "grouped_at", edit_then_read)
+    async with async_session() as db:
+        figure = await exec_home.site_fill_rate(db, CC, None, *WINDOW)
+    assert figure == pytest.approx(0.8)
+    await wipe_analytics(CC)
+
+
+async def _plant_releases(lines, *, units=None, customer="Hotel Grand"):
+    """Pick lines (rep, expected, picked, minute, item) of delivery 27907, the item list's units
+    and the delivery's customer."""
+    await wipe_analytics(CC)
+    await register_analytics_tenant(CC)
+    async with async_session() as db:
+        for rep, expected, picked, minute, item in lines:
+            db.add(fact(CC, minute, expected, picked, rep=rep, item=item))
+        for item, unit in (units or {}).items():
+            db.add(AnalyticsLookupValue(
+                customer_code=CC, company=None, lookup="item description", key=item,
+                attribute="basic_uom", value=unit, valid_from=BEGINNING,
+                first_seen_at=BEGINNING, last_seen_at=BEGINNING))
+        from tests.test_settled_lookup_company_chunk292 import DELIVERY
+
+        from app.persistence.models.analytics_lookup import AnalyticsLookup
+        from app.services.analytics import lookup_store
+
+        db.add(AnalyticsLookup(customer_code=CC, name=DELIVERY.name, description="customers",
+                               key_field=DELIVERY.key_field,
+                               attributes=lookup_store.to_row(DELIVERY), enabled=True))
+        db.add(AnalyticsLookupValue(
+            customer_code=CC, company=None, lookup="delivery", key="27907",
+            attribute="customer_name", value=customer, valid_from=BEGINNING,
+            first_seen_at=BEGINNING, last_seen_at=BEGINNING))
+        await db.commit()
+        await api.create_settlement(body=SETTLEMENT, backfill=True, customer=CC, db=db)
+
+
+async def test_r2_releases_figures_cover_every_line_not_the_newest_sample(monkeypatch):
+    from app.services.teams import releases_detail
+
+    # the older line is short, the newest is in full; the page lists only the newest line
+    await _plant_releases([("BREAD", 10, 8, 0, "item-BREAD"), ("MILK", 10, 10, 30, "item-MILK")],
+                          units={"item-BREAD": "EA", "item-MILK": "EA"})
+    monkeypatch.setattr(releases_detail, "PAGE", 1)
+    monkeypatch.setattr(releases_detail, "MAX_ROWS", 1)
+    async with async_session() as db:
+        page = await releases_detail.compute(db, CC, now=T0 + timedelta(hours=1))
+    volume = page["windows"]["week"]["volume"]
+    grand = next(row for row in volume if row["customer"] == "Hotel Grand")
+    assert grand["fillRate"] == pytest.approx(0.9) and grand["unitsShort"] == {"EA": 2.0}
+    await wipe_analytics(CC)
+
+
+async def test_r2_a_known_line_of_nothing_ordered_counts_as_the_builder_counts_it():
+    from app.services.teams import releases_detail
+
+    await _plant_releases([("BREAD", 10, 8, 0, "item-BREAD"), ("NONE", 0, 0, 1, "item-NONE")])
+    async with async_session() as db:
+        page = await releases_detail.compute(db, CC, now=T0 + timedelta(hours=1))
+        report = await fill_rate.read_in(db, CC, start=T0 - timedelta(days=1),
+                                         end=T0 + timedelta(hours=1))
+    volume = page["windows"]["week"]["volume"]
+    assert volume[0]["fillRate"] == pytest.approx(report.fill_rate) == pytest.approx(0.9)
+    await wipe_analytics(CC)
+
+
+async def test_r3_chronic_items_never_net_an_over_pick_against_a_shortage(monkeypatch):
+    from app.services.teams import releases_detail
+
+    monkeypatch.setattr(releases_detail, "MIN_ITEM_RELEASES", 2)
+    # salt: picked short by 2 and over by 2 on separate lines, empty twice so it is chronic
+    lines = [("S1", 10, 8, 0, "item-SALT"), ("S2", 10, 12, 1, "item-SALT"),
+             ("S3", 10, 0, 2, "item-SALT"), ("S4", 10, 0, 3, "item-SALT")]
+    await _plant_releases(lines, units={"item-SALT": "EA"})
+    async with async_session() as db:
+        page = await releases_detail.compute(db, CC, now=T0 + timedelta(hours=1))
+    items = page["windows"]["week"]["items"]
+    salt = next(item for item in items if item["item"] == "item-SALT")
+    assert salt["unitsShort"] == {"EA": 22.0}
+    await wipe_analytics(CC)
+
+
+async def test_r5_a_watch_between_the_old_and_the_new_figure_now_fires(monkeypatch):
+    """A watch "tell me when Brighton drops below 90%": the old netted figure (97.6%) stayed
+    above it, the builder's figure (76.7%) is below it, so the watch fires on the true figure."""
+    from types import SimpleNamespace
+    import uuid
+
+    from sqlalchemy import delete
+
+    from app.persistence.models.tenant_company import TenantCompany
+    from app.services.teams import home_snapshot
+    from app.services.teams.sites import company_reader
+    from app.services.watchlist import runner
+    from tests.company_fixtures import enabled_company
+
+    monkeypatch.setattr(home_snapshot, "datetime", _Frozen)
+    await wipe_analytics(CC)
+    await register_analytics_tenant(CC)
+    async with async_session() as db:
+        await db.execute(delete(TenantCompany).where(TenantCompany.customer_code == CC))
+        db.add(enabled_company(CC, "701"))
+        for at, (rep, expected, picked) in enumerate(
+                [("MILK", 10, 12), ("BREAD", 10, 8), ("CHEESE", 1, 1)]):
+            line = fact(CC, at, expected, picked, rep=rep, item=f"item-{rep}")
+            line.company = "701"
+            if rep == "CHEESE":
+                line.attributes = {**line.attributes, "QuantityPicked": "0.5"}
+            db.add(line)
+        await db.commit()
+        await api.create_settlement(body=SETTLEMENT, backfill=True, customer=CC, db=db)
+    async with async_session() as db, company_reader(db, CC, site=BRIGHTON) as reader:
+        await home_snapshot.compute(reader, CC, BRIGHTON)
+    watch = SimpleNamespace(id=uuid.uuid4(), entity_ref={"site_id": "BRI"},
+                            alert={"rule": "below", "level": 0.9}, last_status=None)
+    assessed = runner.assess_measures(CC, [watch], company="701")[watch.id]
+    assert assessed.status == "below" and assessed.value["fill_rate"] == pytest.approx(
+        EXPECTED_FILL)
+    async with async_session() as db:
+        await db.execute(delete(TenantCompany).where(TenantCompany.customer_code == CC))
+        await db.commit()
+    await wipe_analytics(CC)

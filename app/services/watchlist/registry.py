@@ -7,11 +7,11 @@ readers.py reads, runner.py decides with these.
 from __future__ import annotations
 
 from datetime import datetime
-from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from app.persistence.models.watch import KINDS
+from app.services.report_builders.fill_rate import percent_text
 
 LABELS = {"delivery": "Delivery", "route": "Route", "location": "Location", "zone": "Zone",
           "product": "Product", "measure": "Measure"}
@@ -389,7 +389,8 @@ def when_words(moment, now: datetime, tz: ZoneInfo) -> str:
 def pct(value: float | None) -> str:
     """A fraction as the card writes it.
 
-    >>> pct(0.9764), pct(None)
-    ('97.6%', '–')
+    >>> pct(0.9764), pct(None), pct(0.9996)
+    ('97.6%', '–', '>99.9%')
     """
-    return "–" if value is None else f"{Decimal(str(value)) * 100:.1f}%"
+    # "100.0%" only when exact, as every fill-rate page words it (chunk 420)
+    return percent_text(value)

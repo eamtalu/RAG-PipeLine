@@ -41,6 +41,15 @@ def is_limited(db: AsyncSession) -> bool:
     return db.info.get(SCOPE) is not None
 
 
+def scope_in(db: AsyncSession) -> DataScope | None:
+    """The scope this session reads within, or None for a session never limited; for a reader
+    that must open a second session with the same limits (chunk 420: a snapshot of its own).
+
+    (a session limited to company 701) -> its DataScope ; (a plain session) -> None
+    """
+    return db.info.get(SCOPE)
+
+
 def company_of(db: AsyncSession) -> str | None:
     """The one company this session reads within, or None when it has none.
 

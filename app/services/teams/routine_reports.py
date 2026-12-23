@@ -25,6 +25,7 @@ from datetime import date
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.services.report_builders import fill_rate as fill_rate_builder
 from app.services import scoped_data
 from app.services.analytics import logins
 
@@ -114,7 +115,8 @@ def library(*, site: Site | None = None) -> list[dict]:
 
 
 def _pct(value: float | None) -> str:
-    return "–" if value is None else f"{value:.1%}"
+    """A share in words, "100.0%" only when exact (chunk 420). (0.9996) -> ">99.9%" """
+    return fill_rate_builder.percent_text(value)
 
 
 def _n(count: int, one: str, many: str) -> str:
