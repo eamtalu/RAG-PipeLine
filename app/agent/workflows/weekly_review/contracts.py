@@ -31,6 +31,9 @@ class Week:
     #: the published metric ids the Stock section reads (plan C10: a saved metric id, never a
     #: question to classify again)
     stock_metrics: tuple[str, ...] = ()
+    #: the WMS company the firing was frozen with (chunk 418), stored with the run, so a resume
+    #: under another company never reuses this one's figures
+    company: str | None = None
 
     def __post_init__(self) -> None:
         # a metric named twice would be read, retried and stated twice (eighth review of J)

@@ -42,6 +42,8 @@ from app.services.agent_workflows.store import PostgresWorkflowRows
 from app.services.analytics_agent.weekly_review_reader import ScopedMetricReader
 from app.services.mcp.host import approver_access, server_token
 from app.services.mcp.rows import PostgresMcpRows
+from app.services.tasks import scope as tasks_scope
+from app.services.tasks.delivery import owner_refusal
 from app.services.tasks import store as tasks_store
 from app.services.tasks.runner import FiringPostponed, RunRefused
 
@@ -115,7 +117,7 @@ class WeeklyReviewRoutine:
         await self._check_owner(task, site, company)
         week_start, week_end = week_before(planned, tz)
         week = Week(customer_code=task.customer_code, site=site, start=week_start, end=week_end,
-                    stock_metrics=tuple(source.get("stock_metrics") or ()))
+                    stock_metrics=tuple(source.get("stock_metrics") or ()), company=company)
         async with self._session_factory() as db:
             scope = await scoped_data.sites_scope(db, task.customer_code, all_sites=False,
                                                   site_ids=(site,), company=company)
@@ -156,7 +158,11 @@ class WeeklyReviewRoutine:
             AGENTS, self._step_runner_for(scope), store,
             may_resume=self._owner_may_resume(task, site, company),
             **({"clock": self._clock} if self._clock else {}))
-        if await store.load(task.customer_code, workflow_run_id) is None:
+        stored = await store.load(task.customer_code, workflow_run_id)
+        if stored is not None and _frozen_part(stored[0].input) != _frozen_part(week.to_record()):
+            # the scope changed between attempts: nothing read under the old one is reused
+            raise RunRefused("the scope of this firing changed since it started")
+        if stored is None:
             try:
                 return await orchestrator.start(WEEKLY_REVIEW, week,
                                                 customer_code=task.customer_code,
@@ -193,24 +199,15 @@ class WeeklyReviewRoutine:
         return may_resume
 
 
-async def owner_refusal(db: AsyncSession, customer_code: str, object_id: str, *, site: str,
-                        company: str | None) -> str | None:
-    """Why the routine's owner may no longer have its review, or None: an active record, Ask at
-    the site, and the run's company still enabled.
+def _frozen_part(week_record: Mapping[str, Any]) -> tuple:
+    """What a resumed firing must share with its first attempt: tenant, company, site, days.
 
-    (Sam, supervisor of Brighton with Ask) -> None ; (Sam lost Ask) -> "its owner may no longer
-    ask about Brighton" ; (company 701 disabled) -> "company 701 is no longer enabled"
+    >>> _frozen_part({"customer_code": "c", "company": "701", "site": "BRI", "start": "a",
+    ...               "end": "b", "stock_metrics": []})
+    ('c', '701', 'BRI', 'a', 'b')
     """
-    record = await access.access_record_for(db, customer_code, object_id)
-    if record is None or not record.is_active:
-        return "its owner no longer has access"
-    if not access.decide(record, "ask", site).is_allowed:
-        return f"its owner may no longer ask about {site}"
-    if company is not None:
-        enabled, _recorded = await access.company_census(db, customer_code)
-        if company not in enabled:
-            return f"company {company} is no longer enabled"
-    return None
+    return tuple(week_record.get(name) for name in ("customer_code", "company", "site",
+                                                    "start", "end"))
 
 
 def firing_run_id(task_id: Any, planned: datetime) -> str:
@@ -270,6 +267,10 @@ async def save_weekly_review(db: AsyncSession, customer_code: str, *, owner_obje
         raise ValueError("a weekly review names each saved metric once")
     if task_tool is not None and TaskTool.from_config(task_tool) is None:
         raise ValueError("a task tool names its server, tool and title argument")
+    owner = await access.access_record_for(db, customer_code, owner_object_id)
+    if owner is None or not owner.is_active:
+        raise ValueError("the owner has no active access")
+    company, sites = await tasks_scope.saved_for(db, owner, customer_code, site_id)
     source: dict[str, Any] = {WORKFLOW_KEY: WEEKLY_REVIEW_NAME, "stock_metrics": metrics}
     if task_tool is not None:
         source["task_tool"] = dict(task_tool)
@@ -279,4 +280,5 @@ async def save_weekly_review(db: AsyncSession, customer_code: str, *, owner_obje
         db, customer_code, owner_object_id=owner_object_id, owner_name=owner_name,
         kind="schedule", title=title, when={"kind": "recurring", "weekdays": [weekday],
                                             "time": at},
-        tz=tz, now=now, site_id=site_id, source=source, created_via="setup")
+        tz=tz, now=now, site_id=site_id, source=source, created_via="setup",
+        company=company, site_ids=sites)

@@ -13,6 +13,7 @@ The owner's rules for step L, each a test below:
 from __future__ import annotations
 
 import asyncio
+import uuid
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -355,7 +356,9 @@ async def test_a_post_withheld_by_its_destination_keeps_the_owners_copy(tenant, 
         row = await db.get(TeamsTask, task.id)
         row.target, row.target_group_id = "channel", group.id
         await db.commit()
-        reason = await delivery.guard_card(db, SimpleNamespace(payload={"run_id": str(run.id)}))
+        # the delivery was queued for that group; the guard checks it at the send attempt
+        reason = await delivery.guard_card(
+            db, SimpleNamespace(payload={"run_id": str(run.id), "group_id": str(group.id)}))
         await db.commit()
         kept = await db.get(TeamsTaskRun, run.id)
         notices = (await db.execute(select(TeamsNotification).where(
@@ -386,16 +389,18 @@ async def test_a_direct_channel_post_is_checked_against_its_own_channel(tenant, 
     from app.persistence.models.notification import CustomerNotificationChannel
 
     async with async_session() as db:
-        stock = CustomerNotificationChannel(customer_code=CC, channel_type="teams",
-                                            name="stock", config={})
-        db.add(stock)
+        stock, other = (CustomerNotificationChannel(customer_code=CC, channel_type="teams",
+                                                    name=name, config={})
+                        for name in ("stock", "other"))
+        db.add_all([stock, other])
         await db.flush()
-        channel = stock.id
         row = await db.get(TeamsTask, task.id)
-        row.target_channel_id = channel
+        row.target_channel_id = other.id  # the routine was edited after #stock's post queued
         await db.commit()
-        reason = await delivery.guard_card(db, SimpleNamespace(payload={"run_id": str(run.id)}))
-    assert reason is None and asked == [str(channel)]
+        reason = await delivery.guard_card(
+            db, SimpleNamespace(payload={"run_id": str(run.id)}), channel_row=stock)
+    # the channel the delivery goes to is the one asked about, never the edited target
+    assert reason is None and asked == [str(stock.id)]
 
 
 async def test_a_saved_weekly_review_runs_through_tick_and_books_the_next_monday(tenant, served):
@@ -553,3 +558,123 @@ async def test_a_saved_weekly_review_reads_a_published_metric_through_tick(publi
     assert run.outcome == "sent", run.error
     assert "fill_rate_418 at BRI, 2026-09-14 to 2026-09-20: 90%" in run.text, run.text
     assert saved.next_fire_at == MONDAY + timedelta(days=7)
+
+
+
+async def test_losing_ask_after_the_review_ran_stops_its_delivery(tenant, served):
+    from types import SimpleNamespace
+
+    from app.persistence.models.task import TeamsTaskRun
+    from app.services.tasks import delivery
+
+    task = await _routine(task_tool=None)
+    run = await _fire(task, WeeklyReviewRoutine(async_session, clock=lambda: PLANNED))
+    assert run.outcome == "sent"
+    async with async_session() as db:
+        await users.update_user(db, CC, SAM, actor=SUPER, now=PLANNED,
+                                change=users.UserChange(capabilities={"ask": "no"}))
+        await db.commit()
+        reason = await delivery.guard_card(db, SimpleNamespace(payload={"run_id": str(run.id)}))
+        await db.commit()
+        kept = await db.get(TeamsTaskRun, run.id)
+    assert reason == "its owner may no longer ask about BRI"
+    assert kept.outcome == "skipped" and "Stock" not in (kept.text or "")
+
+
+async def test_a_post_queued_before_a_crash_names_the_retrys_ledger_row(tenant, served,
+                                                                        monkeypatch):
+    """The scheduler dies after the channel post was queued; the next attempt of the same
+    firing has the same ledger id, so the queued post still finds its run."""
+    from app.persistence.models.notification import CustomerNotificationChannel
+    from app.services.triggers import eligibility
+
+    async def no_problem(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(eligibility, "channel_problem", no_problem)
+    task = await _routine(task_tool=None)
+    async with async_session() as db:
+        stock = CustomerNotificationChannel(customer_code=CC, channel_type="teams",
+                                            name="stock", config={})
+        db.add(stock)
+        await db.flush()
+        row = await db.get(TeamsTask, task.id)
+        row.target_channel_id = stock.id
+        await db.commit()
+    queued: list = []
+
+    async def enqueue_then_die(event):
+        queued.append(event.payload["run_id"])  # the outbox committed this event
+        raise asyncio.CancelledError()
+
+    routine = WeeklyReviewRoutine(async_session, clock=lambda: PLANNED)
+    with pytest.raises(asyncio.CancelledError):
+        async with async_session() as db:
+            again = await db.get(TeamsTask, task.id)
+            await tasks_runner.fire(db, again, now=PLANNED, tz=LONDON, run_query=None,
+                                    enqueue=enqueue_then_die, catch_up=timedelta(hours=6),
+                                    run_workflow=routine)
+
+    async def enqueue(event):
+        queued.append(event.payload["run_id"])
+
+    async with async_session() as db:
+        again = await db.get(TeamsTask, task.id)
+        run = await tasks_runner.fire(db, again, now=PLANNED, tz=LONDON, run_query=None,
+                                      enqueue=enqueue, catch_up=timedelta(hours=6),
+                                      run_workflow=routine)
+        await db.commit()
+    assert run.outcome == "sent" and queued == [str(run.id), str(run.id)]
+
+
+def test_an_old_card_and_an_automatic_check_are_told_as_such():
+    from datetime import datetime as dt
+
+    from app.agent.mcp.approvals import Approval, ProposedAction
+    from app.agent.mcp.executor import ExecutionResult
+    from app.services.analytics_agent.mcp_approvals import line_of
+
+    approval = Approval.of(ProposedAction(
+        tenant=CC, server="tasks", destination="d", tool="t", tool_version="v",
+        recovery_policy={}, arguments={}, approver=SAM, proposed_by="r", summary="Open a task: X",
+        run_scope={"sites": ["BRI"], "company": None}), now=PLANNED)
+    stale = line_of(ExecutionResult("refused", "action_changed", approval))
+    assert stale.startswith("This card is out of date")
+    from dataclasses import replace
+    checking = replace(approval, status="unknown",
+                       next_check_at=dt(2027, 1, 1, tzinfo=timezone.utc))
+    assert "checked automatically" in line_of(ExecutionResult("already_handled", "unknown",
+                                                              checking))
+    manual = replace(approval, status="unknown")
+    assert "checking by hand" in line_of(ExecutionResult("already_handled", "unknown", manual))
+
+
+async def test_a_resume_under_another_company_reuses_nothing(tenant, served):
+    await _approve_task_tool(served.url)
+    task = await _routine()
+    calls: list = []
+    dies = [True]
+
+    def routine(now):
+        return WeeklyReviewRoutine(
+            async_session, step_runner_for=lambda scope: CountingWeek(scope, calls,
+                                                                      review_dies=dies),
+            clock=lambda: now)
+
+    with pytest.raises(asyncio.CancelledError):
+        await _fire(task, routine(PLANNED))
+    # the same firing is retried with another company frozen (702 became the company in use)
+    async with async_session() as db:
+        db.add(enabled_company(CC, "702"))
+        from app.persistence.models.tenant_company import DISABLED, TenantCompany
+        await db.execute(TenantCompany.__table__.update()
+                         .where(TenantCompany.customer_code == CC, TenantCompany.company == "701")
+                         .values(state=DISABLED))
+        await db.commit()
+    later = PLANNED + timedelta(minutes=11)
+    routine_later = routine(later)
+    result = None
+    with pytest.raises(tasks_runner.RunRefused, match="scope of this firing changed"):
+        result = await routine_later(task, run_id=str(uuid.uuid4()), company="702",
+                                     site_ids=("BRI",), planned=PLANNED, tz=LONDON)
+    assert result is None

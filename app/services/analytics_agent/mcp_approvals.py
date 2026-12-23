@@ -36,6 +36,9 @@ LINES = {
     "done": "Done: {summary}",
     "failed": "Not done: {summary} ({reason})",
     "unknown": "Sent, but the result is not known: {summary}. It needs checking by hand.",
+    "unknown_checking": "Sent, but the result is not known yet: {summary}. It is being checked "
+                        "automatically.",
+    "out_of_date": "This card is out of date: {summary} was proposed again. Use the newest card.",
     "claimed": "Being carried out now: {summary}. Nothing more is needed from you.",
     "pending": "Not done yet: {summary}.",
     "refused": "Not done: {summary} ({reason})",
@@ -103,6 +106,11 @@ def line_of(result: ExecutionResult) -> str:
     if shown is None:
         return UNAVAILABLE
     stored = result.approval
+    # a card of an earlier revision is told so, whatever the newer proposal's state
+    if result.reason == "action_changed" and shown == "pending":
+        shown = "out_of_date"
+    if shown == "unknown" and stored.next_check_at is not None:
+        shown = "unknown_checking"
     reason = ((stored.outcome or {}).get("reason") or result.reason or shown).replace("_", " ")
     return LINES.get(shown, LINES["refused"]).format(summary=stored.summary, reason=reason)
 

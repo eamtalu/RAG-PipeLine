@@ -270,8 +270,9 @@ def _record_success(delivery: NotificationDelivery) -> None:
     delivery.next_attempt_at = None
 
 
-#: Checks made again at the moment a card would be sent, by event type: async (db, event row) ->
-#: why it must not be sent, or None. The feature that makes the event registers its own.
+#: Checks made again at the moment a card would be sent, by event type: async (db, event row,
+#: channel_row=the delivery's own channel) -> why it must not be sent, or None. The feature that
+#: makes the event registers its own.
 SEND_GUARDS: dict[str, Callable[..., Awaitable[str | None]]] = {}
 
 
@@ -302,7 +303,9 @@ async def _attempt_delivery(delivery_id: uuid.UUID) -> None:
             # A card about something scoped is checked once more at the moment it would be sent
             # (chunk 298): a retry hours later must not post on a permission that has changed
             guard = SEND_GUARDS.get(getattr(event_row, "event_type", None))
-            refusal = await guard(db, event_row) if guard is not None else None
+            # the guard is asked about this delivery's own channel, the one it would go to
+            refusal = (await guard(db, event_row, channel_row=channel_row)
+                       if guard is not None else None)
             if refusal:
                 delivery.status = DeliveryStatus.suppressed.value
                 delivery.last_error = f"not sent: {refusal}"[:500]

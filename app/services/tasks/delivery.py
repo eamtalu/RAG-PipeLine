@@ -68,10 +68,41 @@ async def check_scope(db: AsyncSession, customer_code: str, object_id: str, *, c
 async def check_owner(db: AsyncSession, run: TeamsTaskRun, task: TeamsTask) -> str | None:
     """Why this run's result may no longer go to its owner, or None when it still may.
 
-    (a run for Brighton, its owner still has Brighton) -> None
+    (a run for Brighton, its owner still has Brighton) -> None ; (a weekly review whose owner
+    lost Ask at Brighton since it ran) -> "its owner may no longer ask about BRI"
     """
-    return await check_scope(db, task.customer_code, task.owner_object_id, company=run.company,
-                             site_ids=run.site_ids)
+    reason = await check_scope(db, task.customer_code, task.owner_object_id, company=run.company,
+                               site_ids=run.site_ids)
+    if reason or not (task.source or {}).get("workflow"):
+        return reason
+    # a workflow routine (chunk 418) answers as its owner asks: Ask must still hold at every
+    # site of the run, and the run's company must still be enabled, until the moment it is shown
+    for site in run.site_ids or ([task.site_id] if task.site_id else []):
+        reason = await owner_refusal(db, task.customer_code, task.owner_object_id, site=site,
+                                     company=run.company)
+        if reason:
+            return reason
+    return None
+
+
+async def owner_refusal(db: AsyncSession, customer_code: str, object_id: str, *, site: str,
+                        company: str | None) -> str | None:
+    """Why a workflow routine's owner may no longer have its result, or None: an active record,
+    Ask at the site, and the run's company still enabled.
+
+    (Sam, supervisor of Brighton with Ask) -> None ; (Sam lost Ask) -> "its owner may no longer
+    ask about BRI" ; (company 701 disabled) -> "company 701 is no longer enabled"
+    """
+    record = await access.access_record_for(db, customer_code, object_id)
+    if record is None or not record.is_active:
+        return "its owner no longer has access"
+    if not access.decide(record, "ask", site).is_allowed:
+        return f"its owner may no longer ask about {site}"
+    if company is not None:
+        enabled, _recorded = await access.company_census(db, customer_code)
+        if company not in enabled:
+            return f"company {company} is no longer enabled"
+    return None
 
 
 async def check_destination(db: AsyncSession, customer_code: str, *, company: str | None, site_ids,
@@ -205,9 +236,10 @@ async def _watch_of(db: AsyncSession, subject_id: str) -> Watch | None:
     return await db.get(Watch, event.watch_id) if event is not None else None
 
 
-async def guard_card(db: AsyncSession, event_row) -> str | None:
+async def guard_card(db: AsyncSession, event_row, channel_row=None) -> str | None:
     """Why a channel card for a routine's run must not be sent now, or None. Registered with the
-    channel dispatcher and asked at every send attempt, for the destination the card goes to.
+    channel dispatcher and asked at every send attempt, for the very channel this delivery goes
+    to (`channel_row`) and the group it was queued for, never the routine's current target.
 
     (the owner lost a site of the run) -> the reason, and the result is discarded ; (a group or
     a chosen channel that no longer takes the run) -> the reason, the post alone is withheld and
@@ -226,12 +258,41 @@ async def guard_card(db: AsyncSession, event_row) -> str | None:
     if reason:
         await discard(db, run, task, reason, now=now)
         return reason
-    # Step 2: Then the destination this card is for: the chosen channel of a direct post, or
-    # the routine's group; a failure here withholds this post only.
-    reason = await post_refusal(db, run, task)
+    # Step 2: Then the destination this delivery is for: its group as it was when queued, and
+    # its own channel; a failure here withholds this post only.
+    reason = await delivery_refusal(db, run, task, group_id=payload.get("group_id"),
+                                    channel_row=channel_row)
     if reason:
         await not_posted(db, run, task, reason, now=now)
     return reason
+
+
+async def delivery_refusal(db: AsyncSession, run: TeamsTaskRun, task: TeamsTask, *,
+                           group_id, channel_row) -> str | None:
+    """Why this one delivery may not be sent now, or None: a group post needs its group still on,
+    still covering the run and still holding this channel; a direct post needs its owner still
+    allowed to post the run to this channel.
+
+    (queued for the Stock group, #stock still in it) -> None ; (#stock left the group) -> "the
+    channel is no longer in its group" ; (direct to #stock, the owner lost posting) -> the reason
+    """
+    from app.services.triggers import eligibility
+
+    if group_id:
+        reason = await check_destination(db, task.customer_code, company=run.company,
+                                         site_ids=run.site_ids, group_id=group_id)
+        if reason:
+            return reason
+        route = await groups_store.group_route(db, task.customer_code, group_id)
+        if channel_row is not None and str(channel_row.id) not in set(route.channel_ids):
+            return "the channel is no longer in its group"
+        return None
+    if channel_row is None:
+        return None
+    problem = await eligibility.channel_problem(
+        db, task.customer_code, task.owner_object_id, channel_row.id, company=run.company,
+        site_ids=run.site_ids)
+    return eligibility.reason_for_owner(problem) if problem else None
 
 
 async def post_refusal(db: AsyncSession, run: TeamsTaskRun, task: TeamsTask) -> str | None:
@@ -278,7 +339,8 @@ async def withheld_reason(db: AsyncSession, run: TeamsTaskRun, task: TeamsTask, 
 
 
 __all__ = ["CARRIES_RESULT", "NOT_DELIVERED", "check_destination", "check_owner", "check_post", "check_scope",
-           "discard", "for_bell", "guard_card", "not_posted", "post_refusal", "withheld_reason"]
+           "delivery_refusal", "discard", "for_bell", "guard_card", "not_posted", "owner_refusal",
+           "post_refusal", "withheld_reason"]
 
 # the channel dispatcher asks this module again at the moment a routine's card would be sent
 dispatcher.SEND_GUARDS["schedule"] = guard_card

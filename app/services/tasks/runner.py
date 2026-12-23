@@ -60,6 +60,17 @@ class FiringPostponed(Exception):
 PERSONAL_BLOCKS = frozenset({"approval"})
 
 
+def firing_ledger_id(task_id, planned: datetime) -> uuid.UUID:
+    """The ledger row id of one firing: the routine and its planned time, the same on every
+    attempt (chunk 418).
+
+    >>> at = datetime(2026, 12, 28, 7, 0, tzinfo=timezone.utc)
+    >>> firing_ledger_id(uuid.UUID(int=7), at) == firing_ledger_id(uuid.UUID(int=7), at)
+    True
+    """
+    return uuid.uuid5(uuid.NAMESPACE_URL, f"esmart-eye:firing:{task_id}:{planned.isoformat()}")
+
+
 def shared_blocks(blocks: list[dict]) -> list[dict]:
     """The blocks a channel may show: all but the owner's own cards.
 
@@ -177,7 +188,8 @@ def _listed(site_ids: tuple[str, ...] | None) -> list[str] | None:
 
 
 def notification_for(task: TeamsTask, text: str, blocks: list[dict], *, route: Route | None = None,
-                     run_id: str | None = None, label: str | None = None) -> NotificationEvent:
+                     run_id: str | None = None, label: str | None = None,
+                     group_id=None) -> NotificationEvent:
     """The channel message for a schedule aimed at a group (step 12: its group's channels).
 
     (schedule "Short products list" to group Stock on ch1) -> event schedule:<id>:<planned>, target ch1
@@ -190,7 +202,10 @@ def notification_for(task: TeamsTask, text: str, blocks: list[dict], *, route: R
         summary=text[:2000] or None, dedup_key=f"task:{task.id}:{task.next_fire_at.isoformat() if task.next_fire_at else ''}",
         target_channel_ids=list(route.channel_ids) if route is not None else None,
         # chunk 275: the run it reports, so the card waits until that run is mirrored
+        # chunk 418: the group it was queued for, so the send guard checks that one, never the
+        # routine's target as edited since
         payload={"task_id": str(task.id), "run_id": run_id, "owner_object_id": task.owner_object_id,
+                 "group_id": str(group_id) if group_id else None,
                  "show_as": task.show_as, "scope_label": label,
                  "blocks": blocks[:4], "site_id": task.site_id,
                  "groups": list(route.group_names) if route is not None else [],
@@ -205,7 +220,10 @@ async def fire(db: AsyncSession, task: TeamsTask, *, now: datetime, tz: ZoneInfo
     """Fire one due task: the ledger row, the skip check, the question, the delivery, the rebooking;
     None when a workflow routine's firing is still running elsewhere and was left due."""
     planned = task.next_fire_at or now
-    run = TeamsTaskRun(id=uuid.uuid4(), task_id=task.id, customer_code=task.customer_code, planned_at=planned,
+    # the ledger row's id is the firing's own (chunk 418), so an attempt after a crash has the
+    # same id a post queued by the crashed attempt already names, and that post can still go
+    run = TeamsTaskRun(id=firing_ledger_id(task.id, planned), task_id=task.id,
+                       customer_code=task.customer_code, planned_at=planned,
                        started_at=now, trigger="time")
     db.add(run)
     await db.flush()  # the unique (task, planned) row is the lock against a second firing
@@ -261,7 +279,7 @@ async def fire(db: AsyncSession, task: TeamsTask, *, now: datetime, tz: ZoneInfo
                         await delivery.not_posted(db, run, task, post_refusal, now=now)
                     elif route.channel_ids:
                         await enqueue(notification_for(task, text, shared_blocks(blocks), route=route,
-                                                       run_id=str(run.id),
+                                                       run_id=str(run.id), group_id=task.target_group_id,
                                                        label=scope_label.text(
                                                            run.company, run.site_ids,
                                                            names=await scope_label.site_names(db, task.customer_code))))
