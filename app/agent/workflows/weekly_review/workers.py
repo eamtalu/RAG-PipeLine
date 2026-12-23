@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Mapping, Protocol, Sequence
 
@@ -74,17 +74,22 @@ class StockProgress:
     facts: tuple[Fact, ...]
     notes: Mapping[str, tuple[str, ...]]
     pending: tuple[str, ...]
+    #: the delivery counts each kept figure rests on, by metric (chunk 422), so a retry still
+    #: compares a figure it reads again with one an earlier attempt kept
+    counts: Mapping[str, tuple] = field(default_factory=dict)
 
     def to_record(self) -> dict:
         return {"facts": [fact.to_record() for fact in self.facts],
                 "notes": {key: list(value) for key, value in self.notes.items()},
-                "pending": list(self.pending)}
+                "pending": list(self.pending),
+                "counts": {metric: list(value) for metric, value in self.counts.items()}}
 
     @classmethod
     def from_record(cls, data: dict) -> "StockProgress":
         return cls(facts=tuple(Fact.from_record(f) for f in data.get("facts") or ()),
                    notes={k: tuple(v) for k, v in (data.get("notes") or {}).items()},
-                   pending=tuple(data.get("pending") or ()))
+                   pending=tuple(data.get("pending") or ()),
+                   counts={k: tuple(v) for k, v in (data.get("counts") or {}).items()})
 
 
 async def stock_section(week: Week, reader: GovernedReader, *, is_last_attempt: bool = True,
@@ -104,17 +109,24 @@ async def deliveries_section(week: Week, reader: GovernedReader, *, is_last_atte
     (both published, Brighton 72.7% and 90.2%) -> ok with two facts ; (not published) ->
     not_defined ; (on time over 10 deliveries, went over 14) -> failed
     """
-    results: dict[str, Mapping[str, Any]] = {}
+    # the counts of the figures an earlier attempt kept, and of every figure read now
+    counts: dict[str, tuple] = dict(progress.counts) if progress else {}
 
     class _Recording:
         async def read(self, read_week: Week, metric: str) -> Mapping[str, Any]:
             result = await reader.read(read_week, metric)
-            results[metric] = result
+            if isinstance(result, Mapping) and "value" in result:
+                counts[metric] = _counts_of(result)
             return result
 
-    section = await metrics_section("deliveries", DELIVERY_METRICS, week, _Recording(),
-                                    is_last_attempt=is_last_attempt, progress=progress)
-    if not _same_deliveries(results.values()):
+    try:
+        section = await metrics_section("deliveries", DELIVERY_METRICS, week, _Recording(),
+                                        is_last_attempt=is_last_attempt, progress=progress)
+    except RetryWithProgress as retry:
+        # keep the counts with the saved figures, so the retry compares against them
+        retry.progress["counts"] = {metric: list(value) for metric, value in counts.items()}
+        raise
+    if len(set(counts.values())) > 1:
         return StepResult(worker="deliveries", status="failed",
                           reason="the delivery figures were read at different moments")
     return section
@@ -124,14 +136,11 @@ async def deliveries_section(week: Week, reader: GovernedReader, *, is_last_atte
 DELIVERY_COUNTS = ("fine", "held", "missed", "unknown")
 
 
-def _same_deliveries(results) -> bool:
-    """Whether every delivery figure read rests on the same counts; a refusal says nothing.
-
-    ([{evidence fine 9 ...}, {evidence fine 9 ...}]) -> True ; (fine 9 and fine 10) -> False
-    """
-    seen = {tuple((r.get("evidence") or {}).get(k) for k in DELIVERY_COUNTS)
-            for r in results if isinstance(r, Mapping) and "value" in r}
-    return len(seen) <= 1
+def _counts_of(result: Mapping[str, Any]) -> tuple:
+    """The delivery counts a figure rests on. ({evidence fine 9, held 0, missed 1, unknown 0})
+    -> (9, 0, 1, 0)"""
+    evidence = result.get("evidence") or {}
+    return tuple(evidence.get(key) for key in DELIVERY_COUNTS)
 
 
 async def metrics_section(worker: str, metrics: Sequence[str], week: Week, reader: GovernedReader,

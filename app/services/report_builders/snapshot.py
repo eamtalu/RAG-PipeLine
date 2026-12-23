@@ -34,3 +34,23 @@ async def snapshot_like(db) -> AsyncIterator:
         yield snapshot
     finally:
         await snapshot.close()
+
+
+async def site_places(db: AsyncSession, customer_code: str,
+                      site_id: str | None) -> tuple[tuple[str | None, str | None], ...]:
+    """The (company, warehouse) pairs a site reads, as the governed path resolves them, within
+    the session's company; every place for no site (review of chunk 422: a site's id is not
+    always its warehouse code).
+
+    (BRI = 701/BRX) -> (("701", "BRX"),) ; (None) -> ((None, None),) ; (an unknown site) -> ()
+    """
+    if site_id is None:
+        return ((None, None),)
+    # the tenant's own site and company settings are read on a plain session of the same
+    # database: they are configuration, which a data scope does not classify
+    async with AsyncSession(bind=db.bind, expire_on_commit=False) as config:
+        scope = await scoped_data.sites_scope(config, customer_code, all_sites=False,
+                                              site_ids=(site_id,),
+                                              company=scoped_data.company_of(db))
+    return tuple((place.company, place.warehouse) for place in scope.site_places)
+

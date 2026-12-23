@@ -36,7 +36,7 @@ from app.config.database import async_session
 from app.persistence.models.analytics_at_risk import AnalyticsAtRiskDelivery
 from app.services.analytics_at_risk import delivery_store, settings_store
 from app.services.report_builders.fill_rate import _strict, distinct_places
-from app.services.report_builders.snapshot import snapshot_like
+from app.services.report_builders.snapshot import site_places, snapshot_like
 
 #: the at-risk words a judged delivery can take, and the one left out of both figures
 JUDGED = ("fine", "held", "missed")
@@ -135,10 +135,10 @@ async def read_in(db, customer_code: str, *, start: date, end: date,
 
     (a 701 session, BRI, last week) -> 701's Brighton deliveries ; (no site) -> every site
     """
-    places = ((None, site_id),) if site_id else ((None, None),)
     async with snapshot_like(db) as snapshot:
+        places = await site_places(snapshot, customer_code, site_id)
         return await _report(snapshot, customer_code, start=start, end=end, site_id=site_id,
-                             places=places)
+                             places=distinct_places(places))
 
 
 async def build(customer_code: str, *, start: date, end: date, site_id: str | None = None,

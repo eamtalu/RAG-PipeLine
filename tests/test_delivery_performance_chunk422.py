@@ -201,3 +201,86 @@ async def test_r1_two_delivery_figures_from_different_moments_are_not_stated():
                 stock_metrics=())
     section = await workers.deliveries_section(week, Reader())
     assert section.status == "failed" and "different moments" in section.reason
+
+
+# ---- review 2 of chunk 422 ----
+
+async def test_r2_a_site_reads_its_own_warehouses_not_its_id(week):
+    # the site "NORTH" stands for warehouse LON: its id is not a warehouse code
+    from sqlalchemy import delete
+
+    from app.persistence.models.tenant_site import TenantSite, TenantSitePlace
+    from tests.golden.plant import register_analytics_tenant
+
+    await register_analytics_tenant(CC)
+    async with async_session() as db:
+        db.add(TenantSite(customer_code=CC, site_id="NORTH", name="North"))
+        await db.flush()
+        db.add(TenantSitePlace(customer_code=CC, site_id="NORTH", company=None, warehouse="LON"))
+        await db.commit()
+    try:
+        async with async_session() as db:
+            report = await dp.read_in(db, CC, start=DAY, end=DAY, site_id="NORTH")
+        assert (report.fine, report.held, report.missed) == (1, 0, 0)
+    finally:
+        async with async_session() as db:
+            await db.execute(delete(TenantSite).where(TenantSite.customer_code == CC))
+            await db.commit()
+
+
+def _figure(metric, fine, *, site="BRI"):
+    return {"value": 0.5, "definition": {"key": metric, "version": 1},
+            "metric": {"key": metric, "name": metric, "version": 1, "unit": "share"},
+            "site": site, "window": {"from": "2026-12-21", "to": "2026-12-27",
+                                     "timezone": "Europe/London"},
+            "source": {"key": "s", "mapping_version": 1},
+            "provenance": {"source": "s", "mapping_version": 1},
+            "evidence": {"fine": fine, "held": 0, "missed": 1, "unknown": 0}}
+
+
+def test_r2_ask_refuses_two_delivery_figures_read_at_different_moments():
+    import json
+
+    from app.agent.runtime.governed import governed_answer
+
+    def call(metric, fine, site="BRI"):
+        return {"tool": "metrics", "result": json.dumps(_figure(metric, fine, site=site))}
+
+    from app.agent.runtime import governed
+    tool = governed.METRICS_TOOL
+    calls = [dict(call("deliveries_on_time", 9), tool=tool),
+             dict(call("deliveries_went", 10), tool=tool)]
+    text, _ = governed_answer("", calls)
+    assert "different moments" in text and "50%" not in text
+    # the same counts, or another site, are shown
+    calls = [dict(call("deliveries_on_time", 9), tool=tool),
+             dict(call("deliveries_went", 9), tool=tool),
+             dict(call("deliveries_went", 10, site="LON"), tool=tool)]
+    text, _ = governed_answer("", calls)
+    assert "different moments" not in text and text.count("50%") == 3
+
+
+async def test_r2_a_retry_compares_the_new_read_with_the_kept_figure():
+    from app.agent.orchestration.orchestrator import RetryWithProgress
+    from app.agent.workflows.weekly_review import workers
+    from app.agent.workflows.weekly_review.contracts import Week
+
+    week = Week(customer_code=CC, site="BRI", start="2026-12-21", end="2026-12-27")
+
+    class First:
+        async def read(self, read_week, metric):
+            if metric == "deliveries_went":
+                return {"unsupported": "source_unavailable", "detail": "timed_out: slow"}
+            return _figure(metric, 9)
+
+    with pytest.raises(RetryWithProgress) as retry:
+        await workers.deliveries_section(week, First(), is_last_attempt=False)
+    progress = workers.StockProgress.from_record(retry.value.progress)
+    assert progress.counts == {"deliveries_on_time": (9, 0, 1, 0)}
+
+    class Second:
+        async def read(self, read_week, metric):
+            return _figure(metric, 10)   # a delivery closed between the attempts
+
+    section = await workers.deliveries_section(week, Second(), progress=progress)
+    assert section.status == "failed" and "different moments" in section.reason

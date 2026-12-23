@@ -52,7 +52,7 @@ from typing import Iterable
 
 from app.config.database import async_session
 from app.services.analytics import item_units, settle_reads
-from app.services.report_builders.snapshot import snapshot_like
+from app.services.report_builders.snapshot import site_places, snapshot_like
 
 SETTLEMENT = "pick_release"
 #: the unit of a line whose item has no known unit (the Stock page's word for it)
@@ -288,8 +288,8 @@ async def read_in(db, customer_code: str, *, start: datetime, end: datetime,
 
     (a 701 session, BRI, today) -> the report of 701's Brighton lines ; (no site) -> every site
     """
-    places = ((None, site_id),) if site_id else ((None, None),)
     async with snapshot_like(db) as snapshot:
+        places = distinct_places(await site_places(snapshot, customer_code, site_id))
         return await _report(snapshot, customer_code, start=start, end=end, site_id=site_id,
                              places=places)
 
@@ -303,8 +303,8 @@ async def series_in(db, customer_code: str, *, start: datetime, end: datetime,
     """
     if bucket not in ("day", "week"):
         raise ValueError(f"a fill-rate series is by day or week, not {bucket!r}")
-    places = ((None, site_id),) if site_id else ((None, None),)
     async with snapshot_like(db) as snapshot:
+        places = distinct_places(await site_places(snapshot, customer_code, site_id))
         groups = await _groups(snapshot, customer_code, start, end, places, buckets=[bucket])
     by_label: dict[str, list[dict]] = {}
     for group in groups:
