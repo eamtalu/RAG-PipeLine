@@ -285,7 +285,7 @@ async def build(
 
 
 @asynccontextmanager
-async def _snapshot_like(db) -> AsyncIterator:
+async def snapshot_like(db) -> AsyncIterator:
     """A short read-only REPEATABLE READ session on the caller's database, with the caller's
     data scope, so the definition check and the read see one snapshot while the page keeps its
     own session (review of chunk 420: a rule edited and rows rebuilt between them never mix).
@@ -312,7 +312,7 @@ async def read_in(db, customer_code: str, *, start: datetime, end: datetime,
     (a 701 session, BRI, today) -> the report of 701's Brighton lines ; (no site) -> every site
     """
     places = ((None, site_id),) if site_id else ((None, None),)
-    async with _snapshot_like(db) as snapshot:
+    async with snapshot_like(db) as snapshot:
         return await _report(snapshot, customer_code, start=start, end=end, site_id=site_id,
                              places=places)
 
@@ -327,7 +327,7 @@ async def series_in(db, customer_code: str, *, start: datetime, end: datetime,
     if bucket not in ("day", "week"):
         raise ValueError(f"a fill-rate series is by day or week, not {bucket!r}")
     places = ((None, site_id),) if site_id else ((None, None),)
-    async with _snapshot_like(db) as snapshot:
+    async with snapshot_like(db) as snapshot:
         groups = await _groups(snapshot, customer_code, start, end, places, buckets=[bucket])
     by_label: dict[str, list[dict]] = {}
     for group in groups:
@@ -346,7 +346,7 @@ async def groups_by_in(db, customer_code: str, *, start: datetime, end: datetime
 
     (BRI this week, "delivery_number") -> {"27907": [groups], "27908": [groups], ...}
     """
-    async with _snapshot_like(db) as snapshot:
+    async with snapshot_like(db) as snapshot:
         row, _settlement = await settle_reads.declared(snapshot, customer_code, SETTLEMENT)
         check_definition(row.definition or {})
         read = await settle_reads.grouped_at(

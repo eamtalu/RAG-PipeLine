@@ -153,7 +153,8 @@ def _merge(a: dict, b: dict) -> dict:
 async def grouped_at(db: AsyncSession, customer: str, name: str, *, group_by: list[str],
                      lookup: str, attribute: str, key_field: str, start: datetime | None,
                      end: datetime | None, where: list[str] = (),
-                     shares: dict[str, tuple[str, str]] | None = None) -> dict:
+                     shares: dict[str, tuple[str, str]] | None = None,
+                     also: dict[str, tuple[str, str, str]] | None = None) -> dict:
     """Settled rows grouped by fields and by a lookup attribute as at each row's own time, with
     values and shares summed (`settle_store.read_grouped_at`); the fields and filters are checked
     as for any grouped read.
@@ -168,13 +169,15 @@ async def grouped_at(db: AsyncSession, customer: str, name: str, *, group_by: li
     problems = settle_query.validate(settlement, filters=filters, group_by=tuple(group_by))
     problems += [f"share field {field!r} is not a settled value" for field in fields
                  if field not in {v.name for v in settlement.values}]
-    if key_field not in settle_query.known_fields(settlement):
-        problems.append(f"key field {key_field!r} is not on the settled row")
+    for field in [key_field, *(spec[2] for spec in (also or {}).values())]:
+        if field not in settle_query.known_fields(settlement):
+            problems.append(f"key field {field!r} is not on the settled row")
     if problems:
         raise ReadProblem(problems)
     rows = await settle_store.read_grouped_at(
         db, customer, settlement, group_by=group_by, lookup=lookup, attribute=attribute,
         key_field=key_field, since=start, until=end, filters=filters, shares=shares,
+        also=dict(also or {}),
         tz=ZoneInfo(await get_customer_timezone(db, customer)))
     return {"settlement": name, "group_by": list(group_by), "rows": rows}
 

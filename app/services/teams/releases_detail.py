@@ -27,8 +27,8 @@ from zoneinfo import ZoneInfo
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.persistence.repositories.customer_repository import get_customer_timezone
-from app.services.analytics import item_units, lookup_store, settle_reads
-from app.services.report_builders import fill_rate as fill_rate_builder
+from app.services.analytics import settle_reads
+from app.services.teams import releases_figures
 from app.services.teams import releases_stats as rs
 from app.services import scoped_data
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, write_company_row
@@ -38,8 +38,6 @@ logger = logging.getLogger(__name__)
 
 ROW_TYPE = "site_releases"
 SETTLEMENT = "pick_release"
-#: the lookup that names a delivery's customer, as the listed rows show it (delivery.customer_name)
-CUSTOMER_LOOKUP, CUSTOMER_ATTRIBUTE = "delivery", "customer_name"
 WINDOWS = ("today", "yesterday", "week")
 #: The settled rows are read in pages of this size, as the web page reads them.
 PAGE = 1000
@@ -100,59 +98,12 @@ async def _baseline(db: AsyncSession, cc: str, w: rs.Window, tz: ZoneInfo, where
     items = rs.chronic_items(
         by_item,
         await _grouped(db, cc, group_by=["item_number"], start=start, end=w.end, where=[*where, "picked==0"], limit=5000),
-        MIN_ITEM_RELEASES, await _short_by_item(db, cc, start, w.end, where))
+        MIN_ITEM_RELEASES, await releases_figures.short_by_item(db, cc, start=start, end=w.end, where=where),
+        is_withheld=True)
     per_day = await _grouped(db, cc, group_by=["day"], start=start, end=end, where=where, stat=["distinct:delivery_number"],
                              limit=400)
     return {"hours": hours, "items": items,
             "deliveries_per_day": [rs._num(r.get("distinct_delivery_number")) for r in per_day]}
-
-
-async def _short_by_item(db: AsyncSession, cc: str, start: datetime, end: datetime,
-                         where: list[str]) -> dict[str, dict[str, float]]:
-    """Units short per item and per unit kind, over short lines only and with each line's unit as
-    at its own time (chunk 420), for the chronic-items table.
-
-    (last 7 days at BRI) -> {"104568": {"KG": 3.5}, "200110": {"EA": 12}}
-    """
-    read = await settle_reads.grouped_at(
-        db, cc, SETTLEMENT, group_by=["item_number"], lookup=item_units.DESCRIPTION_LOOKUP,
-        attribute=item_units.UNIT_ATTRIBUTE, key_field="item_number", start=start, end=end,
-        where=[*where, "is_short==1"])
-    out: dict[str, dict[str, float]] = {}
-    for row in read.get("rows") or []:
-        unit = fill_rate_builder.unit_name(row["attribute"])
-        totals = out.setdefault(str(row["dimensions"][0]), {})
-        totals[unit] = totals.get(unit, 0.0) - rs._num(row.get("shortfall"))
-    return out
-
-
-async def _figures(db: AsyncSession, cc: str, w: rs.Window, where: list[str]) -> dict[str, Any] | None:
-    """The builder's reports of every line of one window, by delivery and by customer (chunk 420),
-    so the Releases tables never show a sample of the newest lines as the window's figure; None
-    when the rules were edited.
-
-    (this week at BRI) -> {"deliveries": {"27907": report, ...}, "customers": {"Hotel Grand": report}}
-    """
-    try:
-        by_delivery = await fill_rate_builder.groups_by_in(db, cc, start=w.start, end=w.end,
-                                                           field="delivery_number", where=where)
-    except fill_rate_builder.DefinitionChanged as edited:
-        logger.warning("releases.fill_refused customer=%s problems=%s", cc, edited.problems)
-        return None
-    # Step 1: Name each delivery's customer as the listed rows do, so the two tables agree
-    deliveries = {str(d) for d in by_delivery if d is not None}
-    resolver = await lookup_store.resolver(db, cc, {CUSTOMER_LOOKUP: deliveries},
-                                           attributes=[(CUSTOMER_LOOKUP, CUSTOMER_ATTRIBUTE)])
-    by_customer: dict[str, list[dict]] = {}
-    for delivery in deliveries:
-        customer = resolver.value(CUSTOMER_LOOKUP, delivery, CUSTOMER_ATTRIBUTE, w.end)
-        if customer:
-            by_customer.setdefault(customer, []).extend(by_delivery[delivery])
-    # Step 2: One report per delivery and per customer, over every line of the window
-    return {"deliveries": {str(d): fill_rate_builder.report_of(g, start=w.start, end=w.end)
-                           for d, g in by_delivery.items() if d is not None},
-            "customers": {c: fill_rate_builder.report_of(g, start=w.start, end=w.end)
-                          for c, g in by_customer.items()}}
 
 
 # ============================================================== one window (PickReleasesPage.tsx, no chips)
@@ -189,8 +140,36 @@ def _caption(w: rs.Window, tz: ZoneInfo) -> str:
     return f"{day(w.start)} → {day(w.end)} · 7 days"
 
 
+def _tables(filtered: list[rs.Release], tables: releases_figures.WindowTables | None,
+            has_figures: bool) -> tuple[list[dict], list[dict], list[dict], list[dict]]:
+    """Every delivery, the incomplete ones, the customers with a shortfall and the volume: over
+    every line of the window when the tables were read; from the listed rows otherwise, with the
+    fill rate and units short withheld when the settlement's rules were refused (chunk 420).
+
+    (tables of this week) -> their rows ; (rules refused) -> row-based rows, fillRate None
+    """
+    if tables is None:
+        every = rs.deliveries(filtered)
+        customers = rs.customer_shortfall(filtered)
+        volume = rs.customer_volume(filtered)
+        if has_figures:
+            for row in [*every, *customers, *volume]:
+                row["unitsShort"], row["fillRate"] = None, None
+        return every, [d for d in every if d["shortLines"] > 0], customers, volume
+    every = [{**d, "lastActivity": datetime.fromisoformat(d["lastActivity"])} for d in tables.deliveries]
+    incomplete = sorted([d for d in every if d["shortLines"] > 0],
+                        key=lambda d: -rs.units_short_order(d["unitsShort"]))
+    customers = sorted([{k: c[k] for k in ("customer", "unitsShort", "shortLines", "zeroPicks", "partials",
+                                            "fillRate", "lines")} for c in tables.customers if c["shortLines"] > 0],
+                       key=lambda c: (-rs.units_short_order(c["unitsShort"]), -c["shortLines"]))
+    volume = sorted([{k: c[k] for k in ("customer", "lines", "exactPct", "zeroPicks", "partials", "over",
+                                         "unitsShort", "fillRate")} for c in tables.customers],
+                    key=lambda c: (-c["lines"], c["customer"].casefold(), c["customer"]))
+    return every, incomplete, customers, volume
+
+
 def window_panels(kind: str, rows: list[rs.Release], base: dict[str, Any], now: datetime, tz: ZoneInfo,
-                  figures: dict[str, Any] | None = None) -> dict:
+                  tables: releases_figures.WindowTables | None = None, has_figures: bool = False) -> dict:
     """Every panel of the web page for one window, from the rows read and the baseline, with no chips.
 
     ("today", rows of the last 7 days, baseline, 15:30) -> {"tiles": {...}, "split": {...}, "chart": [...], ...}
@@ -225,17 +204,12 @@ def window_panels(kind: str, rows: list[rs.Release], base: dict[str, Any], now: 
     refused_base = rs.baseline_refusals_at_this_hour(hours, now, 7, tz) if rolling else rs.baseline_refusals_per_day(hours, base_days)
     feed = rs.zero_pick_feed(filtered)
     pickers = rs.per_picker(filtered)
-    by_delivery = figures["deliveries"] if figures else None
-    by_customer = figures["customers"] if figures else None
-    every_delivery = rs.deliveries(filtered, by_delivery)
-    incomplete = rs.deliveries_incomplete(filtered, by_delivery)
+    every_delivery, incomplete, customers, volume = _tables(filtered, tables, has_figures)
     deliveries_base = rs.per_day_average(base["deliveries_per_day"], base_days)
     lines_base = split_base["lines"] if split_base else None
     durations = {"all": rs.duration_stats(filtered)}
     for tx in present:
         durations[tx] = rs.duration_stats([r for r in filtered if r.tx == tx])
-    customers = rs.customer_shortfall(filtered, by_customer)
-    volume = rs.customer_volume(filtered, by_customer)
     # Step 3: The window as the page draws it; long tables are cut, with their full count kept
     return {
         "kind": kind, "word": WINDOW_WORD[kind], "rolling": rolling, "fixed": w.fixed, "bucket": w.bucket,
@@ -304,13 +278,17 @@ async def compute(db: AsyncSession, customer_code: str, site: Site | None = None
     try:
         raw = await _rows(db, customer_code, week.start, now, where)
         bases = {k: await _baseline(db, customer_code, rs.window_for(k, now, tz), tz, where) for k in WINDOWS}
-        figures = {k: await _figures(db, customer_code, rs.window_for(k, now, tz), where) for k in WINDOWS}
+        tables = {}
+        for k in WINDOWS:
+            w = rs.window_for(k, now, tz)
+            tables[k] = await releases_figures.window_tables(db, customer_code, start=w.start, end=w.end,
+                                                             where=where)
     except settle_reads.UnknownSettlement:
         return {"available": False, "note": NO_SETTLEMENT_NOTE, **head}
     # Step 3: The arithmetic off the event loop, which also answers Teams questions
     def build() -> dict:
         rows = [rs.to_release(r) for r in raw]
-        return {k: window_panels(k, rows, bases[k], now, tz, figures[k]) for k in WINDOWS}
+        return {k: window_panels(k, rows, bases[k], now, tz, tables[k], has_figures=True) for k in WINDOWS}
 
     windows = await asyncio.to_thread(build)
     return fit({"available": True, **head, "rows_read": len(raw), "windows": windows})

@@ -266,3 +266,70 @@ async def test_r5_a_watch_between_the_old_and_the_new_figure_now_fires(monkeypat
         await db.execute(delete(TenantCompany).where(TenantCompany.customer_code == CC))
         await db.commit()
     await wipe_analytics(CC)
+
+
+# ---- Codex's second review of chunk 420 ----
+
+async def test_r6_a_cut_read_keeps_every_delivery_and_customer_and_their_counts(monkeypatch):
+    from app.services.teams import releases_detail
+
+    # one delivery: the older line short, the newest in full; the page lists only the newest
+    await _plant_releases([("BREAD", 10, 8, 0, "item-BREAD"), ("MILK", 10, 10, 30, "item-MILK")],
+                          units={"item-BREAD": "EA", "item-MILK": "EA"})
+    monkeypatch.setattr(releases_detail, "PAGE", 1)
+    monkeypatch.setattr(releases_detail, "MAX_ROWS", 1)
+    async with async_session() as db:
+        week = (await releases_detail.compute(db, CC, now=T0 + timedelta(hours=1)))["windows"]["week"]
+    assert [d["delivery"] for d in week["incomplete"]] == ["27907"]
+    row = week["incomplete"][0]
+    assert (row["lines"], row["shortLines"], row["partials"], row["unitsShort"]) == (
+        2, 1, 1, {"EA": 2.0})
+    assert [c["customer"] for c in week["customers"]] == ["Hotel Grand"]
+    assert week["volume"][0]["lines"] == 2
+    await wipe_analytics(CC)
+
+
+async def test_r6_a_line_is_counted_for_the_customer_it_was_picked_for():
+    from sqlalchemy import update
+
+    from app.services.teams import releases_detail
+
+    await _plant_releases([("BREAD", 10, 8, 0, "item-BREAD"), ("MILK", 10, 10, 30, "item-MILK")],
+                          units={"item-BREAD": "EA", "item-MILK": "EA"}, customer="Hotel A")
+    change = T0 + timedelta(minutes=15)
+    async with async_session() as db:
+        await db.execute(update(AnalyticsLookupValue).where(
+            AnalyticsLookupValue.customer_code == CC,
+            AnalyticsLookupValue.lookup == "delivery").values(valid_to=change))
+        db.add(AnalyticsLookupValue(
+            customer_code=CC, company=None, lookup="delivery", key="27907",
+            attribute="customer_name", value="Hotel B", valid_from=change,
+            first_seen_at=change, last_seen_at=change))
+        await db.commit()
+    async with async_session() as db:
+        week = (await releases_detail.compute(db, CC, now=T0 + timedelta(hours=1)))["windows"]["week"]
+    by_customer = {c["customer"]: c for c in week["volume"]}
+    # the short bread was picked for Hotel A, the full milk for Hotel B
+    assert by_customer["Hotel A"]["unitsShort"] == {"EA": 2.0}
+    assert by_customer["Hotel B"]["unitsShort"] == {} and by_customer["Hotel B"]["fillRate"] == 1.0
+    await wipe_analytics(CC)
+
+
+async def test_r6_an_edited_rule_withholds_every_releases_figure():
+    from sqlalchemy import update
+
+    from app.persistence.models.analytics_settlement import AnalyticsSettlement
+    from app.services.teams import releases_detail
+    from tests import test_fill_rate_report_chunk410 as chunk410
+
+    await _plant_releases([("BREAD", 10, 8, 0, "item-BREAD")], units={"item-BREAD": "EA"})
+    async with async_session() as db:
+        await db.execute(update(AnalyticsSettlement).where(
+            AnalyticsSettlement.customer_code == CC).values(
+                definition=chunk410._with_value("picked", statuses=[])))
+        await db.commit()
+    async with async_session() as db:
+        week = (await releases_detail.compute(db, CC, now=T0 + timedelta(hours=1)))["windows"]["week"]
+    for row in [*week["incomplete"], *week["customers"], *week["volume"]]:
+        assert row["unitsShort"] is None and row.get("fillRate") is None
+    await wipe_analytics(CC)

@@ -531,6 +531,7 @@ async def read_grouped_at(db: AsyncSession, customer_code: str, settlement: st.S
                           since: datetime | None, until: datetime | None,
                           filters: Sequence[sq.Filter] = (),
                           shares: Mapping[str, tuple[str, str]] = (),
+                          also: Mapping[str, tuple[str, str, str]] = (),
                           tz: tzinfo | None = None) -> list[dict]:
     """Settled rows grouped by fields and by a lookup attribute as it was at each row's own time
     (the item's unit when the line was picked), with every numeric value summed and, for each
@@ -540,24 +541,25 @@ async def read_grouped_at(db: AsyncSession, customer_code: str, settlement: st.S
     One read and one row per group, whatever the window holds, so a month of picks is a handful
     of groups and an item whose unit changed mid-week is split exactly at its change.
 
+    `also` names more lookup attributes to group by as at each row's time, such as the delivery's
+    customer when the line was picked: {"customer": ("delivery", "customer_name",
+    "delivery_number")}; each group carries them under "also", and its latest event time under
+    "last_at" (chunk 420).
+
     (pick_release by is_short and the item's basic_uom; shares {"share": ("picked", "expected")})
     -> [{"dimensions": ["1", "EA"], "rows": 1, "expected": "10", "share": "0.8", ...}, ...]
     """
-    # Step 1: The attribute valid at the row's event time, of the row's own company, latest
+    # Step 1: Each attribute valid at the row's event time, of the row's own company, latest
     # first as the resolver reads it, so two values never count one row twice.
     row = AnalyticsSettledRow
-    value = (select(AnalyticsLookupValue.value).where(
-        AnalyticsLookupValue.customer_code == customer_code,
-        AnalyticsLookupValue.lookup == lookup, AnalyticsLookupValue.attribute == attribute,
-        AnalyticsLookupValue.key == _field_expr(key_field),
-        AnalyticsLookupValue.company.is_not_distinct_from(row.company),
-        AnalyticsLookupValue.valid_from <= row.event_time,
-        or_(AnalyticsLookupValue.valid_to.is_(None), AnalyticsLookupValue.valid_to > row.event_time))
-        .order_by(AnalyticsLookupValue.valid_from.desc()).limit(1).lateral("valued"))
-    # Step 2: Group by the fields and that value, summing every number and each share.
+    value = _valued_at(customer_code, lookup, attribute, key_field, "valued")
+    extra = {label: _valued_at(customer_code, *spec, f"also_{n}")
+             for n, (label, spec) in enumerate(dict(also).items())}
+    # Step 2: Group by the fields and those values, summing every number and each share.
     numeric = [v.name for v in settlement.values]
     groups = [_group_expr(g, tz).label(f"g{i}") for i, g in enumerate(group_by)]
     attribute_column = value.c.value.label("attribute_value")
+    extra_columns = [sub.c.value.label(f"also_{n}") for n, sub in enumerate(extra.values())]
     sums = [func.sum(_numeric_expr(n)).label(n) for n in numeric]
     share_sums = []
     for label, (part, whole) in dict(shares).items():
@@ -565,24 +567,47 @@ async def read_grouped_at(db: AsyncSession, customer_code: str, settlement: st.S
         filled = case((and_(whole_value > 0, part_value < whole_value),
                        func.greatest(part_value, 0) / whole_value), else_=literal(1))
         share_sums.append(func.sum(filled).label(label))
-    q = (select(*groups, attribute_column, func.count().label("rows"), *sums, *share_sums)
-         .select_from(row).outerjoin(value, true())
-         .where(row.customer_code == customer_code, row.settlement == settlement.name))
+    q = (select(*groups, attribute_column, *extra_columns, func.count().label("rows"),
+                func.max(row.event_time).label("last_at"), *sums, *share_sums)
+         .select_from(row).outerjoin(value, true()))
+    for sub in extra.values():
+        q = q.outerjoin(sub, true())
+    q = q.where(row.customer_code == customer_code, row.settlement == settlement.name)
     if since is not None:
         q = q.where(row.event_time >= since)
     if until is not None:
         q = q.where(row.event_time < until)
     for f in filters:
         q = q.where(_filter_clause(f))
-    q = q.group_by(*groups, attribute_column)
+    q = q.group_by(*groups, attribute_column, *extra_columns)
     out = []
     for r in (await db.execute(q)).mappings().all():
         entry = {"dimensions": [_dimension_json(r[f"g{i}"]) for i in range(len(group_by))],
-                 "attribute": r["attribute_value"], "rows": int(r["rows"])}
+                 "attribute": r["attribute_value"], "rows": int(r["rows"]),
+                 "also": {label: r[f"also_{n}"] for n, label in enumerate(extra)},
+                 "last_at": _dimension_json(r["last_at"])}
         for n in [*numeric, *dict(shares)]:
             entry[n] = _number_json(r[n])
         out.append(entry)
     return out
+
+
+def _valued_at(customer_code: str, lookup: str, attribute: str, key_field: str, name: str):
+    """A lookup attribute as at each settled row's own time, of the row's company, latest
+    first, as a lateral subquery to join on.
+
+    ("acme", "delivery", "customer_name", "delivery_number", "c") -> the customer of each row's
+    delivery when the row happened
+    """
+    row = AnalyticsSettledRow
+    return (select(AnalyticsLookupValue.value).where(
+        AnalyticsLookupValue.customer_code == customer_code,
+        AnalyticsLookupValue.lookup == lookup, AnalyticsLookupValue.attribute == attribute,
+        AnalyticsLookupValue.key == _field_expr(key_field),
+        AnalyticsLookupValue.company.is_not_distinct_from(row.company),
+        AnalyticsLookupValue.valid_from <= row.event_time,
+        or_(AnalyticsLookupValue.valid_to.is_(None), AnalyticsLookupValue.valid_to > row.event_time))
+        .order_by(AnalyticsLookupValue.valid_from.desc()).limit(1).lateral(name))
 
 
 async def read_key(db: AsyncSession, customer_code: str, settlement: st.Settlement,
