@@ -11,6 +11,7 @@ The owner's rules (23 Dec 2026), each a test below:
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
@@ -183,16 +184,19 @@ async def test_a_review_scheduled_in_teams_fires_and_its_brief_is_in_results(ten
                  if sk == f"USER#{SAM}#TASK_RUNS"]
     [run] = results["runs"]
     assert run["title"] == "Daily review" and run["outcome"] == "sent", run
-    # the brief of 23 Dec for Brighton, each fixed section answered with what the published
-    # review reads; nothing is published in this space, so each figure says so (the published
-    # path, with a real figure, is chunk 418's test_a_saved_weekly_review_reads_a_published_metric)
+    # the brief of 23 Dec for Brighton, each fixed section answered for the metrics the published
+    # review names. Nothing is mapped for this space, so each figure is refused: "not defined yet"
+    # on a fresh dictionary, "no source" where a developer's dictionary already publishes it
+    # (Codex P9). The published path, with a real figure, is chunk 418's
+    # test_a_saved_weekly_review_reads_a_published_metric_through_tick.
     lines = run["text"].splitlines()
     assert lines[0] == "Daily review, BRI, 2026-12-23", run["text"]
-    assert lines[1] == "Stock: fill_rate is not defined yet; short_lines is not defined yet"
-    assert lines[2] == ("Deliveries: deliveries_on_time is not defined yet; "
-                        "deliveries_went is not defined yet")
-    assert lines[3] == ("Handhelds: handhelds_offline_minutes is not defined yet; "
-                        "handhelds_site_wide_outages is not defined yet")
+    refused = r"(is not defined yet|has no source for this period)"
+    for line, section, metrics in zip(lines[1:4], ("Stock", "Deliveries", "Handhelds"), (
+            ("fill_rate", "short_lines"), ("deliveries_on_time", "deliveries_went"),
+            ("handhelds_offline_minutes", "handhelds_site_wide_outages"))):
+        assert re.fullmatch(f"{section}: " + "; ".join(f"{m} {refused}" for m in metrics),
+                            line), run["text"]
     [task] = await _tasks()
     assert task.next_fire_at == datetime(2026, 12, 25, 6, 30, tzinfo=timezone.utc)
 
