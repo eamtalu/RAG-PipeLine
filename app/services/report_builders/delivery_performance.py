@@ -4,7 +4,7 @@ The rules (owner, 22 and 23 Dec 2026, Q2 a and Q1 c): each closed delivery takes
 rules' plain word (`analytics_at_risk.model.category_for`, `delivery_store.category_expr`), with
 the site's own held allowance:
 
-- fine: on the van before the route's usual ready time;
+- fine: on the van before the route's usual ready time plus the site's held allowance;
 - held: on the van and complete, but late (loaded or picked late, or its last load the allowance
   or more past the usual ready time);
 - missed: the van went without it (never loaded, or lines never confirmed);
@@ -48,6 +48,10 @@ class RouteFigures:
     """One route's closed deliveries and its two figures."""
 
     route: str | None
+    #: the place of the route: a route code is a site's own, so Brighton's R1 and London's R1
+    #: are two routes (review of chunk 422)
+    warehouse: str | None
+    company: str | None
     fine: int
     held: int
     missed: int
@@ -58,9 +62,11 @@ class RouteFigures:
         return self.fine + self.held + self.missed
 
     def to_record(self) -> dict:
-        on_time, went = rates(fine=self.fine, held=self.held, missed=self.missed)
-        return {"route": self.route, "fine": self.fine, "held": self.held, "missed": self.missed,
-                "unknown": self.unknown, "on_time_rate": on_time, "went_rate": went}
+        """The route's counts; its rates are worked out from them where shown, so a metric
+        resolved for one figure never carries the other's (review of chunk 422)."""
+        return {"route": self.route, "warehouse": self.warehouse, "company": self.company,
+                "fine": self.fine, "held": self.held, "missed": self.missed,
+                "unknown": self.unknown}
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,7 +125,7 @@ def _worst_first(route: RouteFigures) -> tuple:
 
     (BRI01 11 of 19 not on time, BRI04 2 of 20) -> BRI01 before BRI04
     """
-    return (-(route.held + route.missed), str(route.route or ""))
+    return (-(route.held + route.missed), str(route.warehouse or ""), str(route.route or ""))
 
 
 async def read_in(db, customer_code: str, *, start: date, end: date,
@@ -160,22 +166,23 @@ async def _report(db, customer_code: str, *, start: date, end: date, site_id: st
     held_after = timedelta(minutes=(await settings_store.effective(db, customer_code)).held_after_min)
     category = delivery_store.category_expr(held_after).label("category")
     d = AnalyticsAtRiskDelivery
-    counts: dict[str | None, dict[str, int]] = {}
+    counts: dict[tuple, dict[str, int]] = {}
     # Step 2: One grouped read per place, by route and word, over closed deliveries only.
     for company, warehouse in places:
-        query = (select(d.route, category, func.count()).where(
+        query = (select(d.warehouse, d.company, d.route, category, func.count()).where(
             d.customer_code == customer_code, d.status == "closed",
             d.departure_date >= start, d.departure_date <= end)
-            .group_by(d.route, category))
+            .group_by(d.warehouse, d.company, d.route, category))
         if warehouse:
             query = query.where(d.warehouse == warehouse)
         if company:
             query = query.where(d.company == company)
-        for route, word, n in (await db.execute(query)).all():
-            per_route = counts.setdefault(route, {})
+        for row_warehouse, row_company, route, word, n in (await db.execute(query)).all():
+            per_route = counts.setdefault((row_warehouse, row_company, route), {})
             per_route[word] = per_route.get(word, 0) + int(n)
     # Step 3: One figure set per route; an open word never appears on a closed row.
-    routes = tuple(RouteFigures(route=route, fine=c.get("fine", 0), held=c.get("held", 0),
+    routes = tuple(RouteFigures(route=route, warehouse=place, company=company,
+                                fine=c.get("fine", 0), held=c.get("held", 0),
                                 missed=c.get("missed", 0), unknown=c.get(UNKNOWN, 0))
-                   for route, c in counts.items())
+                   for (place, company, route), c in counts.items())
     return DeliveryPerformanceReport(site_id=site_id, start=start, end=end, routes=routes)

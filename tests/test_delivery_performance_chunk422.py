@@ -74,6 +74,7 @@ async def test_another_site_or_an_empty_window_has_no_figures_rather_than_100_pe
 # ---- the governed path: the dictionary, the adapter and the weekly review ----
 
 OWNER = "owner-422"
+ON_TIME, WENT = "deliveries_on_time_t422", "deliveries_went_t422"
 NOW = datetime(2026, 12, 22, 17, 0, tzinfo=timezone.utc)
 
 
@@ -94,13 +95,14 @@ async def published(week):
     from app.services.business_dictionary import mappings
     from app.services.business_dictionary import metrics as dictionary
     from app.services.business_dictionary.mappings import MappingDraft
+    from app.services.business_dictionary.metrics import MetricDraft
     from app.services.business_dictionary.seed import SEED
 
     async def wipe():
         async with async_session() as db:
             await db.execute(delete(DictionaryMapping).where(DictionaryMapping.customer_code == CC))
             await db.execute(delete(DictionarySource).where(DictionarySource.source_key == "atrisk_422"))
-            keys = ["deliveries_on_time", "deliveries_went"]
+            keys = [ON_TIME, WENT]
             await db.execute(delete(DictionaryTerm).where(DictionaryTerm.metric_key.in_(keys)))
             await db.execute(delete(DictionaryMetric).where(DictionaryMetric.metric_key.in_(keys)))
             await db.execute(delete(DictionaryRoleGrant).where(DictionaryRoleGrant.principal == OWNER))
@@ -118,9 +120,13 @@ async def published(week):
     await mappings.add_source("atrisk_422", kind="builder",
                               adapter="report_builder:delivery_performance",
                               description="at-risk board deliveries", by=OWNER, now=NOW)
+    # test-only keys and words, so a definition an owner published locally is never touched
     for draft in SEED:
         if draft.key not in ("deliveries_on_time", "deliveries_went"):
             continue
+        draft = MetricDraft(**{**draft.__dict__, "key": f"{draft.key}_t422",
+                               "name": f"{draft.name} 422",
+                               "aliases": tuple(f"{a} 422" for a in draft.aliases)})
         number = await dictionary.create_draft(draft, by=OWNER, now=NOW)
         await dictionary.approve(draft.key, number, by=OWNER, now=NOW)
         await dictionary.publish(draft.key, number, by=OWNER, now=NOW)
@@ -142,9 +148,56 @@ async def test_the_metrics_tool_serves_on_time_and_went_from_the_delivery_builde
     brighton = DataScope(CC, site_ids=("BRI",), selected_site="BRI")
     window = {"start": str(DAY), "end": str(DAY)}
     on_time = json.loads(await metric_tools.run_metric_tool(
-        brighton, {"metric": "deliveries_on_time", **window}))
+        brighton, {"metric": ON_TIME, **window}))
     went = json.loads(await metric_tools.run_metric_tool(
-        brighton, {"metric": "deliveries_went", **window}))
+        brighton, {"metric": WENT, **window}))
     assert on_time["value"] == pytest.approx(0.5) and went["value"] == pytest.approx(0.75)
     assert on_time["evidence"]["unknown"] == 1 and on_time["evidence"]["judged"] == 4
     assert on_time["provenance"]["adapter"] == "report_builder:delivery_performance"
+
+
+async def test_r1_route_evidence_keeps_counts_and_places_never_the_other_figure(week):
+    async with async_session() as db:
+        report = await dp.read_in(db, CC, start=DAY, end=DAY)
+    routes = report.to_record()["routes"]
+    assert all("went_rate" not in r and "on_time_rate" not in r for r in routes)
+    # Brighton's routes and London's route stay apart, each with its own warehouse
+    assert {(r["warehouse"], r["route"]) for r in routes} == {("BRI", "BRI01"), ("BRI", "BRI04"),
+                                                              ("LON", "LON02")}
+
+
+def test_r1_an_answer_names_the_unknown_deliveries_beside_the_figure():
+    import json
+
+    from app.agent.runtime.governed import _result
+
+    result = {"value": None, "metric": {"name": "Deliveries on time", "unit": "share of deliveries",
+                                        "version": 1},
+              "window": {"from": "2026-12-21", "to": "2026-12-21"}, "site": "BRI",
+              "source": {"key": "atrisk", "mapping_version": 1}, "evidence": {"unknown": 3}}
+    served, line = _result({"result": json.dumps(result)})
+    assert served and "no figure: 3 unknown, none judged" in line
+    result["value"] = 0.5
+    assert "50%, 3 unknown left out" in _result({"result": json.dumps(result)})[1]
+
+
+async def test_r1_two_delivery_figures_from_different_moments_are_not_stated():
+    from app.agent.workflows.weekly_review import workers
+    from app.agent.workflows.weekly_review.contracts import Week
+
+    def figure(metric, fine):
+        return {"value": 0.5, "definition": {"key": metric, "version": 1},
+                "metric": {"key": metric, "name": metric, "version": 1, "unit": "share"},
+                "site": "BRI", "window": {"from": "2026-12-21", "to": "2026-12-27",
+                                                "timezone": "Europe/London"},
+                "provenance": {"source": "s", "mapping_version": 1},
+                "evidence": {"fine": fine, "held": 0, "missed": 1, "unknown": 0}}
+
+    class Reader:
+        async def read(self, week, metric):
+            return figure(metric, 9 if metric == "deliveries_on_time" else 10)
+
+    week = Week(customer_code=CC, site="BRI", start="2026-12-21", end="2026-12-27",
+                stock_metrics=())
+    section = await workers.deliveries_section(week, Reader())
+    assert section.status == "failed" and "different moments" in section.reason

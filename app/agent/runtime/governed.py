@@ -86,8 +86,15 @@ def _result(call: dict) -> tuple[bool, str]:
     metric, window, source = out["metric"], out["window"], out["source"]
     period = _period({"start": window["from"], "end": window["to"]})
     note = "" if out.get("is_complete", True) else "; some lines had no expected quantity"
+    # deliveries the board lost sight of are counted beside the figure, never in it (chunk 422)
+    unknown = (out.get("evidence") or {}).get("unknown")
+    has_unknown = isinstance(unknown, int) and not isinstance(unknown, bool) and unknown > 0
+    value = _value(out["value"], metric["unit"])
+    if has_unknown:
+        value = (f"no figure: {unknown} unknown, none judged" if out["value"] is None
+                 else f"{value}, {unknown} unknown left out")
     return True, (f"{metric['name']} at {out['site']}, {period}: "
-                  f"{_value(out['value'], metric['unit'])} (source {source['key']}, "
+                  f"{value} (source {source['key']}, "
                   f"mapping v{source['mapping_version']}, metric v{metric['version']}"
                   f"{_read_by(source)}{note})")
 

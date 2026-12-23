@@ -98,10 +98,40 @@ async def stock_section(week: Week, reader: GovernedReader, *, is_last_attempt: 
 async def deliveries_section(week: Week, reader: GovernedReader, *, is_last_attempt: bool = True,
                              progress: StockProgress | None = None) -> StepResult:
     """The Deliveries section: on time and went for the week's site, through the governed path
-    (chunk 422). (both published, Brighton 72.7% and 90.2%) -> ok with two facts ; (not
-    published) -> not_defined"""
-    return await metrics_section("deliveries", DELIVERY_METRICS, week, reader,
-                                 is_last_attempt=is_last_attempt, progress=progress)
+    (chunk 422). Both figures must rest on the same deliveries: read at different moments (a
+    delivery closed between them), neither is stated (review of chunk 422).
+
+    (both published, Brighton 72.7% and 90.2%) -> ok with two facts ; (not published) ->
+    not_defined ; (on time over 10 deliveries, went over 14) -> failed
+    """
+    results: dict[str, Mapping[str, Any]] = {}
+
+    class _Recording:
+        async def read(self, read_week: Week, metric: str) -> Mapping[str, Any]:
+            result = await reader.read(read_week, metric)
+            results[metric] = result
+            return result
+
+    section = await metrics_section("deliveries", DELIVERY_METRICS, week, _Recording(),
+                                    is_last_attempt=is_last_attempt, progress=progress)
+    if not _same_deliveries(results.values()):
+        return StepResult(worker="deliveries", status="failed",
+                          reason="the delivery figures were read at different moments")
+    return section
+
+
+#: the counts two delivery figures of one week must share
+DELIVERY_COUNTS = ("fine", "held", "missed", "unknown")
+
+
+def _same_deliveries(results) -> bool:
+    """Whether every delivery figure read rests on the same counts; a refusal says nothing.
+
+    ([{evidence fine 9 ...}, {evidence fine 9 ...}]) -> True ; (fine 9 and fine 10) -> False
+    """
+    seen = {tuple((r.get("evidence") or {}).get(k) for k in DELIVERY_COUNTS)
+            for r in results if isinstance(r, Mapping) and "value" in r}
+    return len(seen) <= 1
 
 
 async def metrics_section(worker: str, metrics: Sequence[str], week: Week, reader: GovernedReader,
@@ -119,7 +149,8 @@ async def metrics_section(worker: str, metrics: Sequence[str], week: Week, reade
     # that failed and never throws away a figure already read (sixth review of step J part 2).
     facts = list(progress.facts) if progress else []
     notes = {key: list((progress.notes if progress else {}).get(key, ()))
-             for key in ("undefined", "uncovered", "unreadable", "incomplete", "unassessable")}
+             for key in ("undefined", "uncovered", "unreadable", "incomplete", "unassessable",
+                         "beside")}
     to_read = set(progress.pending) if progress else set(metrics)
     pending = []
     for number, metric in enumerate(metrics, start=1):
@@ -165,7 +196,8 @@ def stock_from_progress(progress: StockProgress, *, failure: str,
     interrupted"
     """
     notes = {key: list(progress.notes.get(key, ()))
-             for key in ("undefined", "uncovered", "unreadable", "incomplete", "unassessable")}
+             for key in ("undefined", "uncovered", "unreadable", "incomplete", "unassessable",
+                         "beside")}
     words = LAST_ATTEMPT_ENDED.get(failure, "it could not be read")
     notes["unreadable"] += [f"{metric} could not be read: {words}"
                             for metric in progress.pending]
@@ -194,6 +226,10 @@ def _checked_fact(worker: str, week: Week, number: int, metric: str,
         return None
     if not fact.is_complete:
         notes["incomplete"].append(metric)
+    # deliveries the board lost sight of are counted beside the figure, never in it (chunk 422)
+    unknown = (result.get("evidence") or {}).get("unknown")
+    if isinstance(unknown, int) and not isinstance(unknown, bool) and unknown > 0:
+        notes["beside"].append(f"{metric}: {unknown} unknown, left out")
     return fact
 
 
@@ -255,7 +291,8 @@ def _section(worker: str, facts: list, notes: dict) -> StepResult:
                        + [f"{m} is incomplete: some lines had no expected quantity"
                           for m in notes["incomplete"]]
                        + [f"{m}: no lines could be assessed (none had an expected quantity)"
-                          for m in notes["unassessable"]])
+                          for m in notes["unassessable"]]
+                       + list(notes.get("beside", ())))
     valued = [fact for fact in facts if fact.value is not None]
     # a metric that could not be checked beside good figures: the figures stand, and the
     # section says it is not whole, so the run ends partial (third review of step J part 2)
@@ -322,6 +359,9 @@ def _section_lines(name: str, section: StepResult | None, missing) -> str:
         # C5: a section with no figure reads "not available this week", with its safe reason
         return f"{title}: not available this week: {section.reason}"
     if section.status == "empty":
+        # a week with only unknown deliveries has no figure, which is not an empty week
+        if section.facts and section.reason:
+            return f"{title}: no figure this week ({section.reason})"
         return f"{title}: nothing to count this week" + (
             f" ({section.reason})" if section.reason else "")
     facts = [f"- {_fact_line(fact)}" for fact in section.facts]

@@ -71,10 +71,11 @@ SEED: tuple[MetricDraft, ...] = (
     MetricDraft(
         key="deliveries_on_time",
         name="Deliveries on time",
-        counts="Closed deliveries that were on the van before their route's usual ready time "
-               "(fine), of the judged ones: fine, held and missed. Held means on the van and "
-               "complete but late by at least the site's allowance; missed means the van went "
-               "without it. Unknown deliveries are counted beside the figure, never in it.",
+        counts="Closed deliveries that were fine, of the judged ones (fine, held and missed), "
+               "by the at-risk rules with the site's held allowance: fine means on the van "
+               "before the route's usual ready time plus that allowance; held means on the van "
+               "and complete but later than that, or loaded or picked late; missed means the van "
+               "went without it. Unknown deliveries are counted beside the figure, never in it.",
         grain="delivery (one closed at-risk row)",
         window="departure day, [first, last] in the site's time zone",
         missing_data="A delivery the board lost sight of is unknown and left out; no judged "
