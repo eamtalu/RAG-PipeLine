@@ -469,3 +469,15 @@ def test_r9_the_baseline_never_counts_an_unassessed_line_as_exact():
                                     [])
     base = rs.baseline_whole_days(buckets, 1)
     assert base["exact"] == 0 and base["unassessed"] == 2
+
+
+async def test_r10_a_line_of_nothing_ordered_is_exact_in_the_window_and_its_baseline():
+    from app.services.teams import releases_detail
+
+    # a line of 0 ordered, 0 picked yesterday (the baseline) and the same today
+    await _plant_releases([("NONE-Y", 0, 0, -1440, "item-N"), ("NONE-T", 0, 0, 0, "item-N")])
+    async with async_session() as db:
+        today = (await releases_detail.compute(db, CC, now=T0 + timedelta(hours=1)))["windows"]["today"]
+    assert today["split"]["zeroPick"] == 0 and today["split"]["exact"] == 1
+    assert today["split_base"]["zeroPick"] == 0 and today["split_base"]["exact"] > 0
+    await wipe_analytics(CC)

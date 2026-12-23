@@ -90,8 +90,10 @@ async def _baseline(db: AsyncSession, cc: str, w: rs.Window, tz: ZoneInfo, where
     start, end = rs.baseline_range_for(w, tz)
     hours = rs.merge_hour_buckets(
         await _grouped(db, cc, group_by=["hour_start"], start=start, end=end, where=where),
-        await _grouped(db, cc, group_by=["hour_start"], start=start, end=end, where=[*where, "picked==0"]),
-        await _grouped(db, cc, group_by=["hour_start"], start=start, end=end, where=[*where, "shortfall>0"]),
+        # zero-picks and over-picks by the same short flag as the window's own figures, so a line of
+        # nothing ordered and nothing picked is exact in both periods (review of chunk 420)
+        await _grouped(db, cc, group_by=["hour_start"], start=start, end=end, where=[*where, "is_short==1", "picked==0"]),
+        await _grouped(db, cc, group_by=["hour_start"], start=start, end=end, where=[*where, "is_short==0", "shortfall>0"]),
         await _grouped(db, cc, group_by=["hour_start"], start=start, end=end, where=[*where, "is_short==0"]))
     try:
         by_item = await _grouped(db, cc, group_by=["item_number", ITEM_DESCRIPTION], start=start, end=w.end, where=where,
