@@ -15,14 +15,28 @@
 #   two publications race (review of chunk 411). Publishing writes the version's words in the
 #   same transaction; retiring or blocking it removes them.
 #
+#   dictionary_sources and dictionary_mappings (chunk 412): where facts can come from, and one
+#   customer's binding of a published metric to a source for some or all of its sites, over a
+#   covered period, with an explicit precedence; the resolver picks one (plan C10, owner Q3 a).
+#
 #   dictionary_role_grants holds who may publish: the Data Publisher role as a grant with a
 #   scope ("*" for shared definitions, or one customer code), never a hard-coded person (owner,
 #   22 Dec 2026, Q2 a). A revoked grant keeps its row, with revoked_at, for the audit trail.
 
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 
-from sqlalchemy import DateTime, Index, Integer, String, Text, UniqueConstraint, text
+from sqlalchemy import (
+    Date,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -93,3 +107,64 @@ class DictionaryRoleGrant(Base):
     granted_by: Mapped[str] = mapped_column(String(128), nullable=False)
     granted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class DictionarySource(Base):
+    """Where facts can come from: a fixed-rule builder, an approved view or a read-only API.
+
+    The adapter names the code that reaches it ("report_builder:fill_rate", "mock_api:fill_rate");
+    credentials, endpoints and accounts stay server-side in the adapter, never here (plan C10).
+    """
+
+    __tablename__ = "dictionary_sources"
+
+    source_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    # builder | database | api
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    adapter: Mapped[str] = mapped_column(String(128), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    created_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class DictionaryMapping(Base):
+    """One customer's binding of a published metric to a source, for some or all of its sites,
+    over a covered period, with an explicit precedence; versioned like a metric definition."""
+
+    __tablename__ = "dictionary_mappings"
+    __table_args__ = (
+        UniqueConstraint("customer_code", "metric_key", "source_key", "version",
+                         name="uq_dictionary_mappings_version"),
+        # one served version per customer, metric and source
+        Index("uq_dictionary_mappings_published", "customer_code", "metric_key", "source_key",
+              unique=True, postgresql_where=text("status = 'published'")),
+        # "this customer's published mappings of a metric", the resolver's read
+        Index("ix_dictionary_mappings_customer_metric", "customer_code", "metric_key", "status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    customer_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    metric_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_key: Mapped[str] = mapped_column(
+        String(64), ForeignKey("dictionary_sources.source_key"), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    # draft | approved | published | retired | blocked
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    # the sites it covers; NULL covers every site of the customer
+    sites: Mapped[list | None] = mapped_column(JSONB, nullable=True)
+    covers_from: Mapped[date | None] = mapped_column(Date, nullable=True)
+    covers_to: Mapped[date | None] = mapped_column(Date, nullable=True)
+    # lower wins; two covering mappings with equal precedence are refused, never guessed
+    precedence: Mapped[int] = mapped_column(Integer, nullable=False)
+    # how the same record is recognised in two sources; NULL means never combined (owner Q3 a)
+    identity_rule: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    approved_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    published_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    retired_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    blocked_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    blocked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    blocked_reason: Mapped[str | None] = mapped_column(Text, nullable=True)

@@ -238,7 +238,7 @@ async def grant_publisher(principal: str, *, scope: str, granted_by: str, now: d
                           session_factory: Callable = async_session) -> None:
     """Give a person the Data Publisher role for a scope ("*" or one customer code)."""
     async with session_factory() as db:
-        if await _has_grant(db, principal, scope):
+        if await has_grant(db, principal, scope):
             return
         db.add(DictionaryRoleGrant(principal=principal, role=PUBLISHER, scope=scope,
                                    granted_by=granted_by, granted_at=now))
@@ -281,11 +281,12 @@ async def _check_aliases_free(db: AsyncSession, draft: MetricDraft) -> None:
 
 async def _require_publisher(db: AsyncSession, principal: str) -> None:
     """Refuse anyone without a shared Data Publisher grant: every definition here is shared."""
-    if not await _has_grant(db, principal, SHARED):
+    if not await has_grant(db, principal, SHARED):
         raise NotAPublisher(f"{principal} holds no shared Data Publisher grant")
 
 
-async def _has_grant(db: AsyncSession, principal: str, scope: str) -> bool:
+async def has_grant(db: AsyncSession, principal: str, scope: str) -> bool:
+    """Whether the person holds a live Data Publisher grant for exactly this scope."""
     return await db.scalar(select(DictionaryRoleGrant.id).where(
         DictionaryRoleGrant.principal == principal, DictionaryRoleGrant.role == PUBLISHER,
         DictionaryRoleGrant.scope == scope, DictionaryRoleGrant.revoked_at.is_(None))) is not None
