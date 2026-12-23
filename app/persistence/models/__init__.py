@@ -113,10 +113,14 @@ from app.persistence.models.business_dictionary import (
     DictionarySource,
     DictionaryTerm,
 )
+from app.persistence.models.mcp import McpActionApproval, McpPinnedTool, McpServer
 from app.persistence.models.tenant_secret import TenantSecret
 
 __all__ = [
     "Base",
+    "McpServer",
+    "McpPinnedTool",
+    "McpActionApproval",
     "Job",
     "Chunk",
     "ChunkEntity",

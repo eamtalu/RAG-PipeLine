@@ -74,6 +74,7 @@ erDiagram
     teams_triggers ||--o{ teams_trigger_firings : "fired on issues"
     customer_notification_channels ||--o{ teams_triggers : "posted to by (SET NULL)"
     workflow_runs ||--o{ workflow_steps : "steps of a run"
+    mcp_servers ||--o{ mcp_pinned_tools : "pinned tools of a server"
 
     notification_events ||--o{ notification_deliveries : "fans out to"
     customer_notification_channels ||--o{ notification_deliveries : "sent via"
@@ -108,6 +109,9 @@ erDiagram
     customers ||..o{ workflow_runs : "soft"
     customers ||..o{ workflow_steps : "soft"
     customers ||..o{ tenant_secrets : "soft"
+    customers ||..o{ mcp_servers : "soft"
+    customers ||..o{ mcp_pinned_tools : "soft"
+    customers ||..o{ mcp_action_approvals : "soft"
 
     customers ||..o{ jobs : "tenant key (soft)"
     customers ||..o{ log_entries : "tenant key (soft)"
@@ -2557,6 +2561,102 @@ erDiagram
     }
 ```
 
+## Subsystem 12: MCP servers and approved writes (Gate 2 step K)
+
+These tables hold which outside MCP servers a tenant approved, the tools pinned on each, and every write the agent proposed (`app/persistence/models/mcp.py`, `app/services/mcp/rows.py`; the logic is `app/agent/mcp/`, described in `docs/mcp-tools.md`).
+`mcp_servers` has one row per tenant and server: the Streamable HTTP address, the account or project writes land in, the tenant secret that holds its token (`secret_id`, a soft reference to `tenant_secrets.id`, revealed only when it is the same tenant's `mcp_token` owned by `mcp_server:<name>`) and whether it is approved or revoked.
+A revoked server keeps its row so the approvals that name it keep their history, but none of its tools is offered or run.
+`mcp_pinned_tools` holds each tool pinned to the exact name, description and input schema that were reviewed; `version` is the sha256 of those three, and a row whose text no longer has its version is not used.
+`effect` (read or write) is decided by the person who pins the tool, never by the server; the write's recovery policy (`idempotency_argument`, `is_deduplicating`, `lookup_tool`) says how an unclear write may be settled, and `site_argument` names the argument that says which site a call is about (none means only a person who sees every site may use the tool).
+A set of pins that is not consistent (a lookup that is not a pinned read) is refused before it is saved, and a pin a stored row set makes inconsistent is not used.
+Its foreign key is `(customer_code, server)`, so a pin can only belong to a server of its own tenant, and it goes with its server.
+`mcp_action_approvals` has one row per proposed write, stored before its Approve card is sent; `payload_hash` binds the destination, the tool version, the recovery policy, the proposing run's scope (`run_scope`, its sites and company) and the exact arguments; `approval_id` is the operation's own id (run, step, server, tool and arguments), so a resumed workflow finds the same row, and a pending row is replaced by a newer proposal of the same operation only while nobody pressed Approve.
+`check_failures` counts the sweeps that failed on a due row; after five it is left for a person.
+The executor claims a row in one conditional UPDATE that also stores the idempotency key (the intent), renews the unexpired claim right before the call, then records `done`, `failed` or `unknown`; a pending row can end `refused` or `expired` without any call.
+An `unknown` row a later sweep can settle has a `next_check_at`; one only a person can settle has none, so it never fills the sweep's batch.
+`server` is a soft reference, so an approval outlives a revoked server, and a tenant purge deletes all three tables' rows.
+
+```mermaid
+erDiagram
+    customers {
+        string customer_code UK
+    }
+
+    mcp_servers {
+        uuid id PK
+        string customer_code "soft tenant key; unique with server"
+        string server "the name in mcp.<server>"
+        string url "Streamable HTTP address"
+        string account "the account or project writes land in"
+        uuid secret_id "nullable; soft link to tenant_secrets.id, kind mcp_token"
+        string status "approved or revoked"
+        string approved_by
+        datetime approved_at
+        datetime revoked_at "nullable"
+    }
+
+    mcp_pinned_tools {
+        uuid id PK
+        string customer_code FK "with server to mcp_servers, CASCADE"
+        string server FK "unique with customer_code and tool_name"
+        string tool_name
+        string description "as reviewed"
+        json input_schema "as reviewed"
+        string effect "read or write"
+        string idempotency_argument "nullable; where the key is sent"
+        bool is_deduplicating "the destination keeps one write per key"
+        string lookup_tool "nullable; a pinned read that finds a write by key"
+        string site_argument "nullable; the argument naming the call's site"
+        string company_argument "nullable; the argument naming the call's company"
+        string result_site_field "nullable; the record field holding a read's site"
+        string result_company_field "nullable; the record field holding a read's company"
+        json result_fields "for a scoped read: the only plain record fields passed on"
+        bool is_company_neutral "the pinner confirmed it handles no company's data"
+        string version "sha256 of name, description and schema"
+        string approved_by
+        datetime approved_at
+    }
+
+    mcp_action_approvals {
+        uuid id PK
+        string approval_id "unique with customer_code"
+        string customer_code "soft tenant key; indexed with status and claimed_at, and with status and next_check_at"
+        string server "soft link to mcp_servers.server"
+        string destination "sha256 of address and token reference"
+        string tool
+        string tool_version
+        json recovery_policy "key argument, de-duplication, lookup and its version, site argument"
+        json run_scope "the sites and company the proposing run was limited to"
+        int check_failures "sweeps that failed on it; five leave it for a person"
+        string revision "this proposal's own revision; the card carries it"
+        json arguments
+        string payload_hash
+        string approver "the one person who may approve"
+        string proposed_by "request or workflow run"
+        string step "workflow step; empty for a question"
+        string summary "the card's line"
+        string status "pending, claimed, done, failed, unknown, refused, expired"
+        string idempotency_key "nullable; set by the claim"
+        string claimed_by "nullable; the claiming process's token"
+        datetime claimed_at "nullable"
+        json outcome "nullable; the answer or the refusal's reason"
+        datetime created_at
+        datetime expires_at
+        datetime finished_at "nullable"
+        datetime next_check_at "nullable; when the sweep looks again, NULL = a person settles it"
+    }
+
+    customers ||..o{ mcp_servers : "tenant of"
+    mcp_servers ||--o{ mcp_pinned_tools : "pinned tools (CASCADE)"
+    mcp_servers ||..o{ mcp_action_approvals : "writes proposed to"
+    tenant_secrets ||..o{ mcp_servers : "token of"
+
+    tenant_secrets {
+        uuid id PK
+        string customer_code
+    }
+```
+
 ## Preferences
 
 Added on 27 Nov 2026 (migration `a3d8e6f0b2c7`, chunk 239).
@@ -2663,6 +2763,7 @@ No table or column changed.
 | `notification_events.id` | `notification_deliveries.event_id` | CASCADE |
 | `customer_notification_channels.id` | `notification_deliveries.channel_id` | SET NULL |
 | `workflow_runs.(customer_code, run_id)` | `workflow_steps.(customer_code, run_id)` | CASCADE |
+| `mcp_servers.(customer_code, server)` | `mcp_pinned_tools.(customer_code, server)` | CASCADE |
 | `dictionary_sources.source_key` | `dictionary_mappings.source_key` | NO ACTION (a source with mappings is not deleted) |
 
 The nine `analytics_*` tables add **no rows to this table**. They have no enforced foreign keys of any kind, including to `jobs`, so nothing cascades on their behalf and a tenant purge must delete from each of them explicitly.
@@ -2671,7 +2772,7 @@ The nine `analytics_*` tables add **no rows to this table**. They have no enforc
 
 | Logical parent | Referencing column | Meaning |
 | --- | --- | --- |
-| `customers.customer_code` | `customer_code` on jobs, log_entries, log_transactions, log_regroup_pending, log_regroup_runs, log_ssh_sources, log_ssh_file_checkpoints, log_ssh_fetch_runs, log_source_objects, handheld_events, handheld_sessions, handheld_devices, source_rejected_lines, saved_views, idempotency_keys, teams_conversation_turns, agent_runs, agent_traces, quota_windows, agent_in_flight, usage_daily, agent_usage_events, agent_focus_subjects, agent_pending_choices, workflow_runs, workflow_steps, dictionary_mappings, tenant_secrets, the notification tables, and every `analytics_*` table including the ML and forecast ones | tenant partition key |
+| `customers.customer_code` | `customer_code` on jobs, log_entries, log_transactions, log_regroup_pending, log_regroup_runs, log_ssh_sources, log_ssh_file_checkpoints, log_ssh_fetch_runs, log_source_objects, handheld_events, handheld_sessions, handheld_devices, source_rejected_lines, saved_views, idempotency_keys, teams_conversation_turns, agent_runs, agent_traces, quota_windows, agent_in_flight, usage_daily, agent_usage_events, agent_focus_subjects, agent_pending_choices, workflow_runs, workflow_steps, dictionary_mappings, tenant_secrets, mcp_servers, mcp_pinned_tools, mcp_action_approvals, the notification tables, and every `analytics_*` table including the ML and forecast ones | tenant partition key |
 | `teams_users.object_id` | `dictionary_role_grants.principal`, `dictionary_metrics.created_by`, `approved_by`, `published_by`, `blocked_by` | who holds or used the Data Publisher role (no tenant key: definitions are shared) |
 | `log_source_objects.id` | `source_object_id` on handheld_events, source_rejected_lines | the queued byte range a row came from; no FK, the row must outlive the queue row |
 | `handheld_sessions (customer_code, session_id)` | `handheld_events (customer_code, session_id)` | the session an event belongs to; no FK, the session row is recomputed from the events |
@@ -2685,6 +2786,8 @@ The nine `analytics_*` tables add **no rows to this table**. They have no enforc
 | `analytics_forecast_runs.id` | `analytics_predictions.run_id`, `analytics_forecast_series.last_run_id` | which forecast pass wrote the row; nullable, no FK |
 | `analytics_at_risk_deliveries.id` | `analytics_at_risk_checks.delivery_id` | which delivery row an acknowledgement was about; the row is rewritten every minute, the ledger row never |
 | `tenant_secrets.id` | `customer_notification_channels.config.webhook_url_secret_id` (inside the JSON) | the sealed webhook URL of the channel; deleted with the channel, and with the tenant |
+| `tenant_secrets.id` | `mcp_servers.secret_id` | the token of an approved MCP server; revealed for the same tenant only |
+| `mcp_servers (customer_code, server)` | `mcp_action_approvals (customer_code, server)` | the server a write was proposed to; no FK, an approval outlives a revoked server |
 | `analytics_settled_rows` (`delivery_route`, `pick_release`), `analytics_lookup_values` (`pick line`), `analytics_facts` (three package methods) | `analytics_at_risk_deliveries` | the board is assembled from these four reads every minute; a relationship in data flow, not a column reference |
 | `analytics_settled_rows` (`pick_release`) | `analytics_predictions.actual` | the actual is read from the settled rows after the bucket closes and written onto the prediction; a relationship in data flow, not a column reference |
 | `log_transactions.id` | `analytics_facts.source_transaction_id` | which transaction this fact was derived from; no FK, and deliberately survives the transaction being dropped at 60 days |
