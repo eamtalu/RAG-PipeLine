@@ -215,6 +215,46 @@ async def test_a_source_key_held_by_another_adapter_is_refused(published_metric)
     assert await _mappings() == []
 
 
+async def test_a_space_named_twice_is_refused(published_metric):
+    """Codex P15: two plans for one space would publish twice, the second retiring the first."""
+    with pytest.raises(DictionaryError, match="twice"):
+        await mappings.map_to_builder(KEY, 1, [SPACES[0], SPACES[0]], by=OWNER, now=NOW)
+    assert await _mappings() == [] and await _sources() == []
+
+
+async def test_a_clash_made_after_the_check_is_caught_at_publish(published_metric, monkeypatch):
+    """Codex P15: another publisher maps the space from a vendor between map's check and its
+    publish; the recheck under the publish lock refuses, so no ambiguous pair is served."""
+    approve = mappings.approve
+
+    async def approve_then_clash(customer_code, metric_key, source_key, *args, **kwargs):
+        await approve(customer_code, metric_key, source_key, *args, **kwargs)
+        if source_key == SOURCE:  # the vendor's own approval inside the clash runs as usual
+            await _other_source_mapping(customer_code)
+
+    monkeypatch.setattr(mappings, "approve", approve_then_clash)
+    with pytest.raises(DictionaryError, match="vendor_425"):
+        await mappings.map_to_builder(KEY, 1, SPACES[:1], by=OWNER, now=NOW)
+    assert sorted((r.source_key, r.status) for r in await _mappings()) == [
+        (SOURCE, "approved"), ("vendor_425", "published")]
+
+
+async def test_a_source_recorded_meanwhile_for_another_adapter_is_refused(published_metric,
+                                                                           monkeypatch):
+    """Codex P15: if the key is taken for another adapter while map records it, map refuses
+    instead of returning a key that reads the wrong source."""
+    async def taken_meanwhile(source_key, **kwargs):
+        async with async_session() as db:
+            db.add(DictionarySource(source_key=source_key, kind="api", adapter=OTHER,
+                                    description="a vendor", created_by=OWNER, created_at=NOW))
+            await db.commit()
+
+    monkeypatch.setattr(mappings, "add_source", taken_meanwhile)
+    with pytest.raises(DictionaryError, match="names adapter"):
+        await mappings.map_to_builder(KEY, 1, SPACES, by=OWNER, now=NOW)
+    assert await _mappings() == []
+
+
 def test_the_script_reads_the_map_and_list_commands():
     import sys
     from pathlib import Path

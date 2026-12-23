@@ -72,7 +72,9 @@ PYTHONPATH=. venv/bin/python scripts/business_dictionary.py list --customer <spa
 A space where that mapping is already published is left as it is, and a draft or approved mapping a stopped run left behind is finished, never doubled.
 Every space is checked before any is changed, and the run stops with the reason, writing nothing, where a person must decide:
 a person without a Data Publisher grant for every space named, a blocked mapping from the builder (a rerun never undoes a block), a live mapping from another source (an all-sites precedence 1 mapping beside it would clash), or a mapping of the builder with its own sites, period or precedence.
-A source key that already names another adapter is refused too, so a mapping never reads the wrong source.
+A source key that already names another adapter is refused too, also when it is recorded by someone else while `map` runs, so a mapping never reads the wrong source.
+A space named twice is refused.
+Those choices are checked again under the publish lock, which every publish of that definition version takes, so a mapping another publisher makes meanwhile is never served beside the builder's.
 `list --customer` shows only the mappings bound to the version listed, so a newly published version with no mapping shows none.
 Mapping an approved version beside the served one stages it, so publishing the definition afterwards has no gap in coverage.
 

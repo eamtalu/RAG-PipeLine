@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import date, datetime
-from typing import Callable
+from typing import Awaitable, Callable
 
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -148,8 +148,11 @@ async def approve(customer_code: str, metric_key: str, source_key: str, version:
 
 
 async def publish(customer_code: str, metric_key: str, source_key: str, version: int, *, by: str,
-                  now: datetime, session_factory: Callable = async_session) -> None:
-    """Serve an approved version, retiring the version of the same binding served before it."""
+                  now: datetime, session_factory: Callable = async_session,
+                  recheck: Callable[[AsyncSession], Awaitable[None]] | None = None) -> None:
+    """Serve an approved version, retiring the version of the same binding served before it.
+    `recheck` runs under the metric version's lock, which every publish of that version takes,
+    so what it reads cannot change before this publish commits (chunk 425, Codex P15)."""
     async with session_factory() as db:
         await _require_publisher(db, by, customer_code)
         row = await _row(db, customer_code, metric_key, source_key, version)
@@ -169,6 +172,8 @@ async def publish(customer_code: str, metric_key: str, source_key: str, version:
                                   f"v{row.metric_version}, which is {state}")
         source = await db.get(DictionarySource, source_key)
         _require_supplies(source.adapter, bound.output, bound.builder)
+        if recheck is not None:
+            await recheck(db)
         # Step 2: Retire only the mapping served for the same metric version, so staging a
         # mapping for the next version never takes coverage from the current one.
         await db.execute(update(DictionaryMapping)
@@ -216,8 +221,12 @@ async def map_to_builder(metric_key: str, metric_version: int, customer_codes: l
     (run again) -> "... already published" ; (no grant, a blocked mapping, another source or a
     scoped mapping in any space) -> refused, nothing written in any space
     """
-    # Step 1: Refuse a person without a grant for every space before anything is written,
-    # otherwise a refused run would leave a source or drafts behind
+    # Step 1: Refuse a space named twice and a person without a grant for every space before
+    # anything is written, otherwise a refused run would leave a source or drafts behind, and
+    # two plans for one space would publish twice (Codex P15)
+    repeated = sorted({code for code in customer_codes if customer_codes.count(code) > 1})
+    if repeated:
+        raise DictionaryError(f"{', '.join(repeated)} named twice; name each space once")
     async with session_factory() as db:
         for customer_code in customer_codes:
             await _require_publisher(db, by, customer_code)
@@ -282,6 +291,13 @@ async def _record_source(adapter: str, metric_key: str, metric_version: int, *, 
         await add_source(source_key, kind="builder", adapter=adapter,
                          description=f"the builder of {metric_key} v{metric_version}", by=by,
                          now=now, session_factory=session_factory)
+        # another person may have recorded the key meanwhile, so read back what it names
+        async with session_factory() as db:
+            taken = await db.get(DictionarySource, source_key)
+        if taken is None or taken.adapter != adapter:
+            named = taken.adapter if taken is not None else "nothing"
+            raise DictionaryError(f"source {source_key!r} names adapter {named!r}, not "
+                                  f"{adapter!r}; record the builder's source by hand")
     return source_key
 
 
@@ -293,13 +309,32 @@ async def _plan(db: AsyncSession, customer_code: str, metric_key: str, metric_ve
     another source, or a scoped mapping of the builder) -> DictionaryError with the reason
     """
     plan = _Plan(customer_code, metric_key, metric_version)
-    label = f"{metric_key} v{metric_version} in {customer_code}"
-    rows = list((await db.execute(select(DictionaryMapping).where(
+    rows = await _live_rows(db, customer_code, metric_key, metric_version)
+    # Steps 1 and 2: Leave a person's choices alone (see `_refuse_choices`)
+    _refuse_choices(rows, f"{metric_key} v{metric_version} in {customer_code}", source_key)
+    # Step 3: The builder's all-sites mapping: published, or left half-way by a stopped run
+    if any(row.status == PUBLISHED for row in rows):
+        return replace(plan, is_published=True)
+    left = next((row for row in rows if row.status in (DRAFT, APPROVED)), None)
+    if left is not None:
+        return replace(plan, left_version=left.version, left_status=left.status)
+    return plan
+
+
+async def _live_rows(db: AsyncSession, customer_code: str, metric_key: str,
+                     metric_version: int) -> list[DictionaryMapping]:
+    """The space's mappings of a definition version that are not retired, newest first."""
+    return list((await db.execute(select(DictionaryMapping).where(
         DictionaryMapping.customer_code == customer_code,
         DictionaryMapping.metric_key == metric_key,
         DictionaryMapping.metric_version == metric_version,
         DictionaryMapping.status != RETIRED)
         .order_by(DictionaryMapping.version.desc()))).scalars())
+
+
+def _refuse_choices(rows: list[DictionaryMapping], label: str, source_key: str | None) -> None:
+    """Refuse where a person decided otherwise: a blocked builder mapping, another live source,
+    or the builder on its own terms. (only the builder's all-sites mappings) -> None"""
     for row in rows:
         # Step 1: A blocked mapping of the builder stays blocked: a rerun must never undo a block
         if row.source_key == source_key and row.status == BLOCKED:
@@ -315,13 +350,6 @@ async def _plan(db: AsyncSession, customer_code: str, metric_key: str, metric_ve
                 or row.precedence != 1 or row.identity_rule is not None):
             raise DictionaryError(f"{label} has a mapping from {source_key} with its own sites, "
                                   f"period or precedence; map it by hand")
-    # Step 3: The builder's all-sites mapping: published, or left half-way by a stopped run
-    if any(row.status == PUBLISHED for row in rows):
-        return replace(plan, is_published=True)
-    left = next((row for row in rows if row.status in (DRAFT, APPROVED)), None)
-    if left is not None:
-        return replace(plan, left_version=left.version, left_status=left.status)
-    return plan
 
 
 async def _carry_out(plan: _Plan, source_key: str, *, by: str, now: datetime,
@@ -333,6 +361,7 @@ async def _carry_out(plan: _Plan, source_key: str, *, by: str, now: datetime,
     label = f"{plan.metric_key} v{plan.metric_version} in {plan.customer_code}"
     if plan.is_published:
         return f"{label}: already published"
+    # Step 1: Start a draft, or carry on with the one a stopped run left, through approval
     version, status = plan.left_version, plan.left_status
     if version is None:
         version = await create_draft(
@@ -343,8 +372,14 @@ async def _carry_out(plan: _Plan, source_key: str, *, by: str, now: datetime,
     if status == DRAFT:
         await approve(plan.customer_code, plan.metric_key, source_key, version, by=by, now=now,
                       session_factory=session_factory)
+    # Step 2: Check the person's choices again under the publish lock, because another publisher
+    # may have mapped the space since the plan was made (Codex P15)
+    async def recheck(db: AsyncSession) -> None:
+        rows = await _live_rows(db, plan.customer_code, plan.metric_key, plan.metric_version)
+        _refuse_choices(rows, label, source_key)
+
     await publish(plan.customer_code, plan.metric_key, source_key, version, by=by, now=now,
-                  session_factory=session_factory)
+                  session_factory=session_factory, recheck=recheck)
     return f"{label}: published from {source_key}"
 
 
