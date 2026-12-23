@@ -353,3 +353,6 @@ Two figures are drafted over the judged deliveries, fine plus held plus missed: 
 Example: Brighton's week of 104 fine, 25 held and 14 missed, with 3 unknown, reads on time 72.7% and went 90.2%.
 The builder is `app/services/report_builders/delivery_performance.py` (`delivery_performance.1`), served through the adapter `report_builder:delivery_performance` (`app/services/source_adapters/delivery_builder.py`), whose contract holds each rate to its counts.
 To serve them, a Data Publisher publishes the two drafts and, per customer, a source with that adapter and a mapping for each, as for fill rate.
+
+Open follow-up from the review of chunk 422: the page site filter (`with_site` in `app/services/teams/sites.py`) takes a site's id for its warehouse code, while the report builders resolve the site's own pairs.
+They select the same rows while every site stands for one warehouse of the same code; check that on each installation before rollout, and make the page filters read the resolved pairs before any site stands for another code or several warehouses.

@@ -63,6 +63,12 @@ def with_site(args: dict, site: Site | None) -> dict:
     """
     if site is None:
         return args
+    # FOLLOW-UP (review of chunk 422): this filter takes the site id for its warehouse code,
+    # while the report builders resolve the site's own company and warehouse pairs
+    # (report_builders/snapshot.site_places). They agree while every site stands for one
+    # warehouse of the same code, as on the installations today; before a site may stand for a
+    # warehouse of another code (NORTH = LON) or for several, every page filter must read the
+    # resolved pairs, or Home could show a fill rate below 100% beside "0 short lines".
     return {**args, "where": [*(args.get("where") or []), f"warehouse=={site.site_id}"]}
 
 
