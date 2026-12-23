@@ -23,7 +23,7 @@ from zoneinfo import ZoneInfo
 from app.config.database import async_session, reader_session_factory
 from app.persistence.repositories.customer_repository import get_customer_timezone
 from app.services import scoped_data, source_adapters
-from app.services.report_builders import BUILDERS
+from app.services.report_builders import BUILDERS, BY_SITE_ALONE
 from app.services.business_dictionary import resolver
 from app.services.scoped_data import DataScope
 from app.services.teams.sites import list_sites
@@ -156,7 +156,9 @@ def _scope_refusal(scope: DataScope, args: Mapping[str, Any]) -> tuple[str, str]
     site = scope.selected_site or scope.site_ids[0]
     if args.get("site") and str(args["site"]) != site:
         return "site_mismatch", f"the selected site is {site}"
-    if not scope.site_places:
+    # a site with pairs only under another company still names a warehouse: a figure read by
+    # site alone may read it, any other is refused once its definition is known (`_prepare`)
+    if not (scope.site_places or scope.places or scope.site_ids):
         return "no_site", "the scope names no warehouse to read"
     return None
 
@@ -186,8 +188,11 @@ async def _prepare(scope: DataScope, args: Mapping[str, Any]) -> _Prepared:
         raise resolver.Unsupported(
             "definition_mismatch", f"{picked.metric.key} v{picked.metric.version} names the "
             f"formula {picked.metric.builder!r}, which its source does not compute")
-    # Step 4: Take the scope's (company, warehouse) pairs, so the source reads only those.
-    # (an empty scope was refused in step 2)
+    # Step 4: Take the scope's (company, warehouse) pairs, so the source reads only those; a
+    # figure of the company's data needs at least one pair of the company, one read by site
+    # alone does not (review of chunk 423)
+    if not scope.site_places and picked.metric.builder not in BY_SITE_ALONE:
+        raise resolver.Unsupported("no_site", "the scope names no warehouse to read")
     places = tuple((p.company, p.warehouse) for p in scope.site_places)
     async with async_session() as db:
         tz = ZoneInfo(await get_customer_timezone(db, scope.customer_code))

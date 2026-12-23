@@ -335,6 +335,10 @@ async def _create(db: AsyncSession, job: QuestionJob, record: access.AccessRecor
     if payload.get("target_channel_id"):
         await _check_channel(db, job.customer_code, actor.object_id, payload["target_channel_id"], kind=kind,
                              company=company, site_ids=site_ids)
+    # Step 4c (chunk 423): A review is set up on the server for now (owner), so a form that names
+    # a workflow is refused, otherwise the generic form could save a review on any clock
+    if (payload.get("source") or {}).get("workflow"):
+        raise Refused("a review is set up on the server for now, not from this form")
     try:
         task = await store.create(
             db, job.customer_code, owner_object_id=actor.object_id, owner_name=actor.name, kind=kind,

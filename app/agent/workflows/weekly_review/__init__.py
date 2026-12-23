@@ -36,7 +36,7 @@ def _worker(name: str, job: str) -> AgentSpec:
 AGENTS = {spec.name: spec for spec in (
     _worker("stock", "Read the week's saved stock metrics through the governed path."),
     _worker("deliveries", "Read the week's delivery performance through the governed path."),
-    _worker("handhelds", "Say handheld offline intervals are not defined yet (parked)."),
+    _worker("handhelds", "Read the week's handheld offline figures through the governed path."),
     AgentSpec(name="review", job="Relate the sections' facts and write the brief from them.",
               profile="analytics", input_type=Handoff[StepResult], output_type=Brief,
               minimum_tier="fast"),
@@ -72,6 +72,10 @@ class WeeklyReviewRunner:
             return await workers.deliveries_section(
                 given, self._reader_for(given), is_last_attempt=is_last_attempt,
                 progress=workers.StockProgress.from_record(progress) if progress else None)
+        if agent.name == "handhelds":
+            return await workers.handhelds_section(
+                given, self._reader_for(given), is_last_attempt=is_last_attempt,
+                progress=workers.StockProgress.from_record(progress) if progress else None)
         if agent.name in workers.PARKED:
             return await workers.undefined_section(agent.name, given, self._reader_for(given))
         if agent.name == "review":
@@ -83,7 +87,7 @@ class WeeklyReviewRunner:
         """The section a step leaves from its saved progress when its attempts ran out, reading
         nothing; None when the agent keeps no progress. `failure` is the approved code of the
         last attempt. (stock, 90% saved, short lines pending, "timeout") -> StepResult"""
-        if agent.name in ("stock", "deliveries"):
+        if agent.name in ("stock", "deliveries", "handhelds"):
             return workers.stock_from_progress(workers.StockProgress.from_record(progress),
                                                failure=failure, worker=agent.name)
         return None

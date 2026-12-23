@@ -12,6 +12,8 @@ of its canonical fields, coverage of the window and freshness. A read that fails
 - `vendor_api:pick_lines` (`vendor_api.py`): a read-only vendor API of pick-line events;
 - `report_builder:delivery_performance` (`delivery_builder.py`): the at-risk rules' delivery
   performance (chunk 422);
+- `report_builder:handheld_offline` (`handheld_builder.py`): the Scanners page rules' handheld
+  offline minutes and site-wide outages (chunk 423);
 - approved database queries are built with `database.spec_of` and listed here when reviewed.
 """
 
@@ -24,7 +26,7 @@ from typing import Callable
 
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.services.source_adapters import builder, delivery_builder, vendor_api
+from app.services.source_adapters import builder, delivery_builder, handheld_builder, vendor_api
 from app.services.source_adapters.canonical import SUPPORTING_ROWS, rows_problems
 from app.services.source_adapters.contract import (
     AdapterResult,
@@ -41,7 +43,8 @@ __all__ = ["ADAPTERS", "ADAPTER_KINDS", "ADAPTER_OUTPUTS", "AdapterResult",
 CLOCK_TOLERANCE = timedelta(minutes=2)
 
 ADAPTERS: dict[str, AdapterSpec] = {spec.name: spec for spec in (
-    builder.FILL_RATE, vendor_api.SPEC, delivery_builder.DELIVERY_PERFORMANCE)}
+    builder.FILL_RATE, vendor_api.SPEC, delivery_builder.DELIVERY_PERFORMANCE,
+    handheld_builder.HANDHELD_OFFLINE)}
 #: the kinds of source each adapter may back, so a source labelled "api" can never read the WMS
 #: and present it as the vendor's (second review of step M)
 ADAPTER_KINDS: dict[str, tuple[str, ...]] = {name: spec.kinds for name, spec in ADAPTERS.items()}

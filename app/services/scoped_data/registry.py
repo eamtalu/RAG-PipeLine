@@ -209,6 +209,44 @@ class AllSitesOnly:
 
 
 @dataclass(frozen=True, slots=True)
+class AtHandheldSite:
+    """Handheld telemetry lines: read by whoever may see the site the line was written at, from
+    every company there (owner, 23 Dec 2026: a scanner moves between companies but stays at its
+    site, so the site alone decides). A line written before sign-in names no warehouse; it
+    belongs to the site its app run signed in at, as on the Scanners page.
+
+    (a Brighton reader) -> Brighton's lines of every company, and the pre-sign-in lines of runs
+    that signed in at Brighton ; (London's lines) -> not read ; (every site) -> every line
+    """
+
+    model: Any
+    category: str = "operations"
+    #: whether a line with no warehouse follows the site its app run signed in at (the lines);
+    #: an app run itself always names its warehouse
+    by_app_run: bool = True
+
+    def condition(self, scope: DataScope) -> ColumnElement[bool]:
+        mine = self.model.customer_code == scope.customer_code
+        if scope.category_is_closed(self.category) or scope.is_closed:
+            return false()
+        if scope.all_sites:
+            return mine
+        # every warehouse the person's sites stand for, of every company: the company does not
+        # narrow telemetry (review of chunk 423); a site with no pairs is its own warehouse
+        warehouses = sorted({place.warehouse for place in scope.places} or set(scope.site_ids))
+        if not warehouses:
+            return false()
+        if not self.by_app_run:
+            return and_(mine, self.model.warehouse.in_(warehouses))
+        signed_in_here = exists(select(HandheldSession.session_id).where(
+            HandheldSession.customer_code == self.model.customer_code,
+            HandheldSession.session_id == self.model.session_id,
+            HandheldSession.warehouse.in_(warehouses)))
+        return and_(mine, or_(self.model.warehouse.in_(warehouses),
+                              and_(self.model.warehouse.is_(None), signed_in_here)))
+
+
+@dataclass(frozen=True, slots=True)
 class ThroughTransaction:
     """Log lines and their assignment rows: read by whoever may read their transaction.
 
@@ -382,11 +420,11 @@ RULES: tuple[Rule, ...] = (
     CustomerWide(Preference),
     CustomerWide(AdvisoryAgent),
     CustomerWide(AdvisoryAgentRun),
-    # handheld telemetry (chunk 365): an event names a warehouse but its company is not filled
-    # yet, and a session or a handheld belongs to no site at all, so until a site rule can be
-    # written these are read only by a person who may see every site
-    AllSitesOnly(HandheldEvent),
-    AllSitesOnly(HandheldSession),
+    # handheld telemetry (chunk 365, site rule chunk 423): a line and an app run are read by
+    # whoever may see their site, from every company there (owner, 23 Dec 2026); a handheld
+    # itself belongs to no site, so it is still read only by a person who may see every site
+    AtHandheldSite(HandheldEvent),
+    AtHandheldSite(HandheldSession, by_app_run=False),
     AllSitesOnly(HandheldDevice),
     AllSitesOnly(SourceRejectedLine),
 )

@@ -66,6 +66,28 @@ def is_weekly_review(source: Mapping[str, Any] | None) -> bool:
     return (source or {}).get(WORKFLOW_KEY) == WEEKLY_REVIEW_NAME
 
 
+#: the periods a review routine may cover, and what Teams calls each (owner, 23 Dec 2026): the
+#: same workflow underneath, with the device-health limits applied per period
+PERIOD_TITLES = {"day": "Daily review", "week": "Weekly review"}
+
+
+def period_before(planned: datetime, tz: ZoneInfo, period: str) -> tuple[str, str]:
+    """The days a firing reviews: yesterday for a daily review, the Monday-to-Sunday week
+    before for a weekly one, in the customer's own days; ValueError for another period.
+
+    >>> from zoneinfo import ZoneInfo
+    >>> period_before(datetime(2026, 12, 28, 7, 0, tzinfo=ZoneInfo("Europe/London")),
+    ...               ZoneInfo("Europe/London"), "day")
+    ('2026-12-27', '2026-12-27')
+    """
+    if period == "week":
+        return week_before(planned, tz)
+    if period == "day":
+        yesterday = planned.astimezone(tz).date() - timedelta(days=1)
+        return yesterday.isoformat(), yesterday.isoformat()
+    raise ValueError(f"a review covers a day or a week, not {period!r}")
+
+
 def week_before(planned: datetime, tz: ZoneInfo) -> tuple[str, str]:
     """The full Monday-to-Sunday week before the firing, in the customer's own days.
 
@@ -119,7 +141,8 @@ class WeeklyReviewRoutine:
         if company is None or (task.company is not None and company != task.company):
             raise RunRefused("the weekly review runs only for its saved company")
         await self._check_owner(task, site, company)
-        week_start, week_end = week_before(planned, tz)
+        period = str(source.get("period") or "week")
+        week_start, week_end = period_before(planned, tz, period)
         week = Week(customer_code=task.customer_code, site=site, start=week_start, end=week_end,
                     stock_metrics=tuple(source.get("stock_metrics") or ()), company=company)
         async with self._session_factory() as db:
@@ -134,8 +157,9 @@ class WeeklyReviewRoutine:
         brief = result.output if isinstance(result.output, Brief) else None
         if brief is None:
             missing = ", ".join(item.step for item in result.missing) or "the review"
-            return {"answer": f"The weekly review could not be written this week ({missing} "
-                              "did not finish).", "blocks": []}
+            return {"answer": f"The {PERIOD_TITLES[period].lower()} could not be written for "
+                              f"{week_start} to {week_end} ({missing} did not finish).",
+                    "blocks": []}
         # Step 3: Check the owner once more before the result is released, because the review
         # may have taken minutes and access can change meanwhile.
         await self._check_owner(task, site, company)
@@ -147,7 +171,10 @@ class WeeklyReviewRoutine:
                 self._session_factory)),
             tenant=task.customer_code, site=site, approver=task.owner_object_id,
             run_id=workflow_run_id, run_scope={"sites": [site], "company": company})
-        return {"answer": brief.text,
+        # the brief opens with what it covers, so a daily and a weekly brief read apart
+        heading = (f"{PERIOD_TITLES[period]}, {site}, {week_start}"
+                   + ("" if week_end == week_start else f" to {week_end}"))
+        return {"answer": f"{heading}\n{brief.text}",
                 "blocks": [approval_block(a) for a in approvals if a.status == PENDING]}
 
     async def _run_or_resume(self, task: Any, scope: Any, week: Week, workflow_run_id: str,
@@ -254,16 +281,19 @@ async def save_weekly_review(db: AsyncSession, customer_code: str, *, owner_obje
                              owner_name: str | None, site_id: str, stock_metrics: list[str],
                              tz: ZoneInfo, now: datetime,
                              task_tool: Mapping[str, Any] | None = None, weekday: int = 0,
-                             at: str = "07:00",
-                             title: str = "Weekly review") -> Any:
-    """Save a weekly review routine with its first firing booked; ValueError for wrong fields.
-    The supported way to set one up until the Routines page offers it.
+                             at: str = "07:00", title: str | None = None,
+                             period: str = "week") -> Any:
+    """Save a daily or weekly review routine with its first firing booked; ValueError for wrong
+    fields. The supported way to set one up until the Routines page offers it.
 
-    (Sam, Brighton, ["fill_rate"], Monday 07:00) -> a routine due next Monday 07:00 London ;
-    (a task tool without its title argument) -> ValueError
+    (Sam, Brighton, ["fill_rate"], Monday 07:00) -> a "Weekly review" due next Monday 07:00
+    London ; (period "day") -> a "Daily review" every day at 07:00 ; (a task tool without its
+    title argument, or a period other than a day or a week) -> ValueError
     """
     # Step 1: Refuse a routine that could never run as asked: a site, saved metric ids named
     # once, and a task tool named in full or not at all.
+    if period not in PERIOD_TITLES:
+        raise ValueError(f"a review covers a day or a week, not {period!r}")
     if not site_id:
         raise ValueError("a weekly review is about one site")
     metrics = [str(m).strip() for m in stock_metrics if str(m).strip()]
@@ -277,14 +307,16 @@ async def save_weekly_review(db: AsyncSession, customer_code: str, *, owner_obje
     company, sites = await tasks_scope.saved_for(db, owner, customer_code, site_id)
     if company is None:
         raise ValueError("a weekly review needs the data space's one enabled company")
-    source: dict[str, Any] = {WORKFLOW_KEY: WEEKLY_REVIEW_NAME, "stock_metrics": metrics}
+    source: dict[str, Any] = {WORKFLOW_KEY: WEEKLY_REVIEW_NAME, "stock_metrics": metrics,
+                              "period": period}
     if task_tool is not None:
         source["task_tool"] = dict(task_tool)
     # Step 2: Store it through the routines' own store, so it is booked, rebooked, paused and
     # listed exactly like every other routine.
     return await tasks_store.create(
         db, customer_code, owner_object_id=owner_object_id, owner_name=owner_name,
-        kind="schedule", title=title, when={"kind": "recurring", "weekdays": [weekday],
-                                            "time": at},
+        kind="schedule", title=title or PERIOD_TITLES[period],
+        when={"kind": "recurring", "weekdays": list(range(7)) if period == "day" else [weekday],
+              "time": at},
         tz=tz, now=now, site_id=site_id, source=source, created_via="setup",
         company=company, site_ids=sites)

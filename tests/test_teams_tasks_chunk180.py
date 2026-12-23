@@ -99,6 +99,7 @@ async def test_a_task_is_booked_claimed_fired_and_rebooked_from_the_planned_time
         assert await store.claim_due(db, now=NOW) == []
         due = await store.claim_due(db, now=datetime(2026, 11, 13, 16, 5, tzinfo=timezone.utc))
         assert [t.title for t in due] == ["Check the 9 short lines", "Short products list"]
+        assert later.id not in {t.id for t in due}
         await db.rollback()
 
     answered = []
@@ -330,3 +331,23 @@ async def test_the_suggestions_come_from_the_persons_own_habit():
         await db.commit()
         payload = await tasks_mirror.user_payload(db, CC, "u-sup", now=NOW)
     assert payload["suggested"] == [] and payload["counts"]["running"] == 1
+
+
+async def test_c423_a_review_cannot_be_made_through_the_routine_form():
+    """Codex P6: review setup stays on the server for now, so a Teams create naming a workflow
+    is refused instead of saving a Weekly review that fires every day."""
+    with pytest.raises(access_commands.Refused, match="set up on the server"):
+        await commands.run(_command("u-sup", "task_create", {
+            "kind": "schedule", "title": "Weekly review", "source": {"workflow": "weekly_review", "period": "week"},
+            "when": {"kind": "recurring", "weekdays": [0, 1, 2, 3, 4, 5, 6], "time": "07:00"}}),
+            mirror=InMemoryMirrorWriter(), now=NOW)
+
+
+async def test_c423_the_store_refuses_a_review_created_off_its_period():
+    """Codex P6: create() checks the period too, so no path saves a weekly review every day."""
+    async with async_session() as db:
+        with pytest.raises(ValueError, match="one day a week"):
+            await store.create(db, CC, owner_object_id="u-sup", owner_name="Sam", kind="schedule",
+                               title="Weekly review", tz=TZ, now=NOW,
+                               when={"kind": "recurring", "weekdays": [0, 1, 2, 3, 4, 5, 6], "time": "07:00"},
+                               source={"workflow": "weekly_review", "period": "week"})

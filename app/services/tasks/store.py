@@ -48,6 +48,7 @@ async def create(db: AsyncSession, customer_code: str, *, owner_object_id: str, 
     if target not in TARGETS or show_as not in SHOW_AS:
         raise ValueError("target must be me or channel; show_as table, chart or summary")
     spec = specs.validate(when)
+    check_workflow_cadence(source, spec)
     first = specs.next_fire(spec, now, tz)
     if first is None:
         raise ValueError("that time has already passed")
@@ -145,6 +146,34 @@ def shape_of(task: TeamsTask) -> str:
     return "report" if task.target == "channel" else "check"
 
 
+#: how many weekdays a workflow routine fires on, by the period it covers (chunk 423): a review
+#: covers its day or its week once, so a daily review fires every day and a weekly one on one day
+_WEEKDAYS_OF_PERIOD = {"day": 7, "week": 1}
+
+
+def check_workflow_cadence(source: Mapping[str, Any] | None, spec: Mapping[str, Any]) -> None:
+    """Refuse a time that would break a workflow routine's period; other routines pass.
+
+    >>> check_workflow_cadence({"workflow": "weekly_review", "period": "day"},
+    ...                        {"kind": "recurring", "weekdays": [0, 1, 2, 3, 4, 5, 6]})
+    >>> check_workflow_cadence({"query": "x"}, {"kind": "once"})
+    """
+    source = source or {}
+    if not source.get("workflow"):
+        return
+    # Step 1: A workflow routine repeats, otherwise a time-only edit sent as "once only" quietly
+    # ends a Daily review after one run
+    period = source.get("period") or "week"
+    days = _WEEKDAYS_OF_PERIOD.get(period)
+    if spec.get("kind") != "recurring" or days is None:
+        raise ValueError("a review repeats: " + ("every day" if period == "day" else "one day a week"))
+    # Step 2: The weekdays match the period, otherwise a weekly review on two days reads the
+    # same week twice and a daily review skips days
+    if len(set(spec.get("weekdays") or [])) != days:
+        raise ValueError("a daily review runs every day" if period == "day"
+                         else "a weekly review runs on one day a week")
+
+
 def apply(task: TeamsTask, action: str, fields: dict[str, Any], *, now: datetime, tz: ZoneInfo) -> str:
     """One change a person makes to their task row; the line that says what happened.
 
@@ -168,6 +197,7 @@ def apply(task: TeamsTask, action: str, fields: dict[str, Any], *, now: datetime
         # Step 1: A one-off becomes a repeating routine: the same content on a recurring clock,
         # active again even when it was done, so "do this every shift" needs no retyping
         spec = specs.validate(fields.get("when") or {})
+        check_workflow_cadence(task.source, spec)
         if spec.get("kind") != "recurring":
             raise ValueError("repeat needs a recurring time (weekdays and a time)")
         following = specs.next_fire(spec, now, tz)
@@ -185,6 +215,7 @@ def apply(task: TeamsTask, action: str, fields: dict[str, Any], *, now: datetime
             value = fields[name]
             if name == "when":
                 value = specs.validate(value or {})
+                check_workflow_cadence(task.source, value)
             if name == "until":
                 value = datetime.fromisoformat(str(value).replace("Z", "+00:00")) if value else None
             if name == "title" and not str(value or "").strip():
@@ -204,8 +235,14 @@ async def copy_from(db: AsyncSession, task: TeamsTask, *, overrides: dict[str, A
     """A new task made from an old one (step 15: Plan again, Copy as new), the overrides on top;
     ValueError for a spec that is wrong.
 
-    (done reminder, {"when": once tomorrow 05:30}) -> a new active reminder for tomorrow
+    (done reminder, {"when": once tomorrow 05:30}) -> a new active reminder for tomorrow ;
+    (a daily review) -> ValueError
     """
+    # Step 1: Refuse a workflow routine, because a copy made of its plain fields loses the
+    # workflow and would fail later as a schedule without a question
+    if (task.source or {}).get("workflow"):
+        raise ValueError(f"{task.title} cannot be copied; set up a new review instead")
+    # Step 2: Start from the old routine's fields and put the person's changes on top
     fields: dict[str, Any] = {
         "kind": task.kind, "title": task.title, "when": dict(task.when), "note": task.note, "site_id": task.site_id,
         "query_text": task.query_text, "skip_if": task.skip_if, "target": task.target, "show_as": task.show_as,
@@ -216,6 +253,7 @@ async def copy_from(db: AsyncSession, task: TeamsTask, *, overrides: dict[str, A
             if name == "until":
                 value = datetime.fromisoformat(str(value).replace("Z", "+00:00")) if value else None
             fields[name] = value
+    # Step 3: Store the copy under the old routine's saved scope
     # the copy is the same person's routine about the same data, so it keeps the saved scope
     return await create(db, task.customer_code, owner_object_id=task.owner_object_id, owner_name=task.owner_name,
                         tz=tz, now=now, created_via=created_via, source={"task_id": str(task.id), **dict(source or {})},

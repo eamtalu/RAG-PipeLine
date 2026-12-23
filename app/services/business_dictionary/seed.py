@@ -100,4 +100,35 @@ SEED: tuple[MetricDraft, ...] = (
         output="went_rate",
         aliases=("deliveries that went", "deliveries went"),
     ),
+    MetricDraft(
+        key="handhelds_offline_minutes",
+        name="Handheld offline minutes",
+        counts="Minutes the site's scanners were cut off from the WMS on their own: a run of calls "
+               "the WMS never answered, inside one app run, added up over the scanners. Time a "
+               "scanner was switched off or logged out never counts, and a gap during a site-wide "
+               "outage (three or more scanners cut off at once) is counted as an outage instead.",
+        grain="scanner gap (a run of unanswered calls in one app run)",
+        window="the instants [start, end) of the period, in the site's time zone",
+        missing_data="A data space with no handheld telemetry has no figure: 'no handheld "
+                     "telemetry yet', never 0.",
+        unit="minutes",
+        builder="handheld_offline.1",
+        output="offline_minutes",
+        aliases=("handheld offline minutes", "scanner offline time", "scanners offline"),
+    ),
+    MetricDraft(
+        key="handhelds_site_wide_outages",
+        name="Handheld site-wide outages",
+        counts="Stretches when three or more of the site's scanners were cut off from the WMS at "
+               "once, overlapping gaps joined into one outage: the network or the server failed, "
+               "not a scanner.",
+        grain="outage (overlapping site-wide gaps joined)",
+        window="the instants [start, end) of the period, in the site's time zone",
+        missing_data="A data space with no handheld telemetry has no figure: 'no handheld "
+                     "telemetry yet', never 0.",
+        unit="outages",
+        builder="handheld_offline.1",
+        output="site_wide_outages",
+        aliases=("site-wide outages", "scanner outages", "wms outages"),
+    ),
 )

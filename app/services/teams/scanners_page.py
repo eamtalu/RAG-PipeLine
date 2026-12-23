@@ -24,7 +24,8 @@ from app.persistence.models.handheld_telemetry import HandheldEvent
 from app.persistence.repositories.customer_repository import get_customer_timezone
 from app.services import scoped_data
 from app.services.source_ingestion.handheld_telemetry import reading
-from app.services.teams import scanner_timeline, stock_page
+from app.services.report_builders import handheld_offline, scanner_timeline
+from app.services.teams import stock_page
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, write_company_row
 from app.services.teams.sites import ALL_SITES_ID, Site, company_reader, list_sites
 
@@ -33,44 +34,9 @@ logger = logging.getLogger(__name__)
 ROW_TYPE = "site_scanners"
 #: The page's rolling window (owner, 20 Dec 2026).
 WINDOW_HOURS = 72
-#: A runaway guard on the lines one row reads; a busy site sends a few thousand a day.
-MAX_EVENTS = 200_000
 MAX_ROW_BYTES = stock_page.MAX_ROW_BYTES
 _size = stock_page._size
 COMPANY_NOTE = "Handheld logs carry no company, so this is every company at the site."
-
-
-def _is_cut(event: str, failure: str | None, status: int | None) -> bool:
-    """Whether a line is a call that got no answer from the WMS at all.
-
-    >>> _is_cut("net.call", "unknown_host", 0), _is_cut("net.call", "timeout", None)
-    (True, True)
-    >>> _is_cut("net.call", "http_500", 500), _is_cut("net.call", None, 200), _is_cut("app.crash", "x", None)
-    (False, False, False)
-    """
-    return event == "net.call" and failure is not None and not status
-
-
-async def _events(db: AsyncSession, customer_code: str, warehouses: list[str] | None,
-                  start: datetime, end: datetime) -> tuple[list[scanner_timeline.Event], bool]:
-    """The window's lines of the site's scanners, and whether every one was read.
-
-    (acme, ["AAA"], 72 hours) -> ([Event(DEV1, ...), ...], True) ; (more than MAX_EVENTS) -> (the first MAX_EVENTS, False)
-    """
-    where = [HandheldEvent.customer_code == customer_code, HandheldEvent.device_at >= start,
-             HandheldEvent.device_at < end, HandheldEvent.device_name.is_not(None)]
-    if warehouses is not None:
-        where.append(reading.at_warehouses(warehouses))
-    rows = (await db.execute(
-        select(HandheldEvent.device_name, HandheldEvent.session_id, HandheldEvent.device_at,
-               HandheldEvent.user_name, HandheldEvent.warehouse, HandheldEvent.event,
-               HandheldEvent.failure, HandheldEvent.status)
-        .where(*where).order_by(HandheldEvent.device_at).limit(MAX_EVENTS + 1))).all()
-    events = [scanner_timeline.Event(device=r.device_name, session=r.session_id, at=r.device_at, user=r.user_name,
-                                     warehouse=r.warehouse, is_call=r.event == "net.call",
-                                     is_cut=_is_cut(r.event, r.failure, r.status))
-              for r in rows[:MAX_EVENTS]]
-    return events, len(rows) <= MAX_EVENTS
 
 
 async def compute(db: AsyncSession, customer_code: str, site: Site | None, *, now: datetime | None = None) -> dict:
@@ -89,9 +55,13 @@ async def compute(db: AsyncSession, customer_code: str, site: Site | None, *, no
     has_data = bool(await db.scalar(select(exists().where(HandheldEvent.customer_code == customer_code))))
     last_at = await db.scalar(select(func.max(HandheldEvent.device_at))
                               .where(HandheldEvent.customer_code == customer_code)) if has_data else None
-    events, is_complete = await _events(db, customer_code, warehouses, start, end) if has_data else ([], True)
+    events, is_complete = await handheld_offline.read_events(db, customer_code, warehouses, start, end) if has_data else ([], True)
     # Step 3: The timelines off the event loop, because a busy site is thousands of lines
-    built = await asyncio.to_thread(scanner_timeline.build, events, start=start, end=end)
+    # the same site grouping as the handheld offline builder, so the page and the figures agree
+    # on what a site-wide outage is (review of chunk 423)
+    site_of = await handheld_offline.site_by_warehouse(db, customer_code)
+    built = await asyncio.to_thread(scanner_timeline.build, events, start=start, end=end,
+                                    site_of=site_of)
     row = {
         "available": True, "as_of": end.isoformat(), "site_id": site.site_id if site else ALL_SITES_ID,
         "scope": site.name if site else "all sites", "timezone": await get_customer_timezone(db, customer_code),

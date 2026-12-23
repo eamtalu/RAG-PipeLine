@@ -24,7 +24,7 @@ from app.agent.mcp.connection import SdkMcpConnector
 from app.agent.mcp.pins import ServerApproval, pin_tool
 from app.agent.mcp.rows import save_server
 from app.agent.workflows.weekly_review import StepResult, WeeklyReviewRunner, workers
-from app.agent.workflows.weekly_review.actions import HANDHELD_OFFLINE, LATE_DEPARTURE
+from app.agent.workflows.weekly_review.contracts import HANDHELD_CHECK_DUE
 from app.agent.workflows.weekly_review.contracts import Fact, Relation
 from app.config.database import async_session
 from app.persistence.models.customer import Customer
@@ -118,9 +118,10 @@ def _observation(fact_id: str, metric: str, entity: str, start: str, end: str) -
                 adapter_version=None, fresh_at=None, read_at=None, entity=entity)
 
 
-H07 = _observation("handhelds-1", HANDHELD_OFFLINE, "H-07",
+# since chunk 423 the task comes from the check-due observation alone, never the relation
+H07 = _observation("handhelds-1", HANDHELD_CHECK_DUE, "H-07",
                    "2026-12-24T14:00:00+00:00", "2026-12-24T16:00:00+00:00")
-ROUTE14 = _observation("deliveries-1", LATE_DEPARTURE, "14",
+ROUTE14 = _observation("deliveries-1", "late_departure", "14",
                        "2026-12-24T14:10:00+00:00", "2026-12-24T16:10:00+00:00")
 
 
@@ -186,7 +187,7 @@ async def test_a_normal_week_delivers_the_brief_with_no_card(tenant, served):
     assert run.outcome == "sent", run.error
     # the delivery metrics are not published here, so Deliveries says so (chunk 422)
     assert "deliveries_on_time is not defined yet" in run.text
-    assert "Handhelds: not defined yet" in run.text
+    assert "handhelds_offline_minutes is not defined yet" in run.text
     assert [b for b in run.blocks if b.get("type") == "approval"] == []
     assert await _approvals() == 0 and served.state.calls == []
 
@@ -259,10 +260,11 @@ def test_the_routine_reviews_the_full_week_before_the_firing():
     assert week_before(PLANNED, LONDON) == ("2026-12-21", "2026-12-27")
 
 
-def test_the_real_runner_keeps_handhelds_parked_and_reads_deliveries_governed():
-    # chunk 422: Deliveries reads its two published metrics; Handhelds stays parked
-    assert set(workers.PARKED) == {"handhelds"}
+def test_the_real_runner_reads_deliveries_and_handhelds_governed():
+    # chunk 422 and chunk 423: both sections read their published metrics; none is parked
+    assert workers.PARKED == {}
     assert workers.DELIVERY_METRICS == ("deliveries_on_time", "deliveries_went")
+    assert workers.HANDHELD_METRICS == ("handhelds_offline_minutes", "handhelds_site_wide_outages")
     assert isinstance(default_step_runner(None), WeeklyReviewRunner)
 
 
@@ -1051,3 +1053,97 @@ async def test_a_channel_that_was_off_gets_its_one_post_on_the_retry(tenant, ser
             NotificationEventRow.customer_code == CC))).scalars().one()
     assert await dispatcher.enqueue(dispatcher._event_from_row(event)) == []
     assert await _unsent(channel) == 1
+
+
+# ---- chunk 423 part 2: daily and weekly reviews (owner, 23 Dec 2026) ----
+
+def test_c423_the_period_before_a_firing_is_yesterday_or_last_week():
+    from app.services.analytics_agent.weekly_review_routine import period_before
+
+    monday = datetime(2026, 12, 28, 7, 0, tzinfo=LONDON)
+    assert period_before(monday, LONDON, "week") == ("2026-12-21", "2026-12-27")
+    assert period_before(monday, LONDON, "day") == ("2026-12-27", "2026-12-27")
+    with pytest.raises(ValueError):
+        period_before(monday, LONDON, "month")
+
+
+async def test_c423_a_daily_review_fires_every_day_and_reviews_yesterday(tenant, served):
+    from app.services.analytics_agent.weekly_review_routine import save_weekly_review
+    from app.services.tasks import store as tasks_store
+
+    sunday = PLANNED - timedelta(days=1)
+    async with async_session() as db:
+        task = await save_weekly_review(db, CC, owner_object_id=SAM, owner_name="Sam",
+                                        site_id="BRI", stock_metrics=[], tz=LONDON, now=sunday,
+                                        period="day")
+        await db.commit()
+    assert task.title == "Daily review" and task.source["period"] == "day"
+    assert task.next_fire_at == PLANNED
+    fired = await tasks_runner.tick(None, run_query=None, run_workflow=WeeklyReviewRoutine(
+        async_session, clock=lambda: PLANNED), now=PLANNED, only=[CC])
+    assert fired == {CC: 1}
+    async with async_session() as db:
+        runs = [run for run, _task in await tasks_store.list_runs(db, CC, SAM, since=sunday)]
+        saved = await db.get(TeamsTask, task.id)
+    assert runs[0].text.startswith("Daily review, BRI, 2026-12-27")
+    assert saved.next_fire_at == PLANNED + timedelta(days=1)
+
+
+async def test_c423_a_weekly_review_names_its_week_and_an_unknown_period_is_refused(tenant):
+    from app.services.analytics_agent.weekly_review_routine import save_weekly_review
+
+    async with async_session() as db:
+        task = await save_weekly_review(db, CC, owner_object_id=SAM, owner_name="Sam",
+                                        site_id="BRI", stock_metrics=[], tz=LONDON,
+                                        now=PLANNED - timedelta(days=1))
+        assert task.title == "Weekly review" and task.source["period"] == "week"
+        with pytest.raises(ValueError):
+            await save_weekly_review(db, CC, owner_object_id=SAM, owner_name="Sam",
+                                     site_id="BRI", stock_metrics=[], tz=LONDON,
+                                     now=PLANNED, period="fortnight")
+        await db.rollback()
+
+
+async def test_c423_an_edit_keeps_a_review_on_its_own_cadence(tenant):
+    """Codex P5: a time-only edit that arrives as 'once only' must not turn a Daily review into
+    a one-off, and a weekly review keeps one weekday."""
+    from app.services.analytics_agent.weekly_review_routine import save_weekly_review
+    from app.services.tasks import store as tasks_store
+
+    sunday = PLANNED - timedelta(days=1)
+    async with async_session() as db:
+        daily = await save_weekly_review(db, CC, owner_object_id=SAM, owner_name="Sam",
+                                         site_id="BRI", stock_metrics=[], tz=LONDON, now=sunday,
+                                         period="day")
+        weekly = await save_weekly_review(db, CC, owner_object_id=SAM, owner_name="Sam",
+                                          site_id="BRI", stock_metrics=[], tz=LONDON, now=sunday)
+        once = {"kind": "once", "at": (PLANNED + timedelta(hours=2)).isoformat()}
+        with pytest.raises(ValueError, match="every day"):
+            tasks_store.apply(daily, "edit", {"when": once}, now=sunday, tz=LONDON)
+        with pytest.raises(ValueError, match="every day"):
+            tasks_store.apply(daily, "edit", {"when": {"kind": "recurring", "weekdays": [0, 1, 2, 3, 4],
+                                                       "time": "07:00"}}, now=sunday, tz=LONDON)
+        with pytest.raises(ValueError, match="one day a week"):
+            tasks_store.apply(weekly, "edit", {"when": {"kind": "recurring", "weekdays": [0, 3],
+                                                        "time": "07:00"}}, now=sunday, tz=LONDON)
+        tasks_store.apply(daily, "edit", {"when": {"kind": "recurring", "weekdays": list(range(7)),
+                                                   "time": "06:30"}}, now=sunday, tz=LONDON)
+        assert daily.when["time"] == "06:30" and daily.when["kind"] == "recurring"
+        await db.rollback()
+
+
+async def test_c423_plan_again_and_copy_refuse_a_review_with_a_reason(tenant):
+    """Codex P5: copying a review used to drop its workflow and fail as 'a schedule needs the
+    question it runs'; a review is set up again, so the copy is refused in plain words."""
+    from app.services.analytics_agent.weekly_review_routine import save_weekly_review
+    from app.services.tasks import store as tasks_store
+
+    sunday = PLANNED - timedelta(days=1)
+    async with async_session() as db:
+        daily = await save_weekly_review(db, CC, owner_object_id=SAM, owner_name="Sam",
+                                         site_id="BRI", stock_metrics=[], tz=LONDON, now=sunday,
+                                         period="day")
+        with pytest.raises(ValueError, match="cannot be copied"):
+            await tasks_store.copy_from(db, daily, overrides={}, tz=LONDON, now=sunday,
+                                        created_via="plan_again")
+        await db.rollback()

@@ -7,7 +7,7 @@ three or more at once is a site-wide outage.
 """
 from datetime import datetime, timedelta, timezone
 
-from app.services.teams.scanner_timeline import Event, build
+from app.services.report_builders.scanner_timeline import Event, build
 
 START = datetime(2026, 12, 17, 18, 0, tzinfo=timezone.utc)
 END = START + timedelta(hours=72)
@@ -81,18 +81,20 @@ def test_a_cut_off_is_a_run_of_calls_with_no_answer_and_ends_with_the_next_call_
     row = _row(page, "DEV1")
 
     assert row["cuts"] == [
-        {"from": _at(10).isoformat(), "to": _at(31).isoformat(), "failed": 3, "is_recovered": True},
-        {"from": _at(40).isoformat(), "to": _at(40).isoformat(), "failed": 1, "is_recovered": False},
+        {"from": _at(10).isoformat(), "to": _at(31).isoformat(), "failed": 3, "is_recovered": True, "warehouse": "AAA"},
+        {"from": _at(40).isoformat(), "to": _at(40).isoformat(), "failed": 1, "is_recovered": False, "warehouse": "AAA"},
     ]
     assert (row["calls"], row["failed"]) == (6, 4)
 
 
 def test_a_line_that_is_not_a_call_never_ends_a_cut_off():
-    page = build([_call("DEV1", 0, cut=True), _line("DEV1", 5, user="KLEE"), _call("DEV1", 9, cut=True)],
+    # the same person's own line (a crash, a screen change); a sign-out or another person's
+    # line does end it (chunk 423, tests/test_handheld_offline_chunk423.py)
+    page = build([_call("DEV1", 0, cut=True), _line("DEV1", 5, user="PICKER1"), _call("DEV1", 9, cut=True)],
                  start=START, end=END)
 
     assert _row(page, "DEV1")["cuts"] == [
-        {"from": _at(0).isoformat(), "to": _at(9).isoformat(), "failed": 2, "is_recovered": False}]
+        {"from": _at(0).isoformat(), "to": _at(9).isoformat(), "failed": 2, "is_recovered": False, "warehouse": "AAA"}]
 
 
 def test_two_scanners_cut_off_at_once_is_not_an_outage_three_is():

@@ -41,9 +41,13 @@ TELEMETRY_TABLES = ("handheld_events", "handheld_sessions", "handheld_devices",
 
 
 # =============================================================== who may read it
-def test_the_telemetry_tables_are_read_only_by_a_person_who_sees_every_site():
+def test_the_telemetry_tables_are_read_by_site_or_only_by_a_person_who_sees_every_site():
+    # chunk 423 (owner, 23 Dec 2026): a line and an app run are read by whoever may see their
+    # site, from every company there; the rest still needs every site
+    by_site = {"handheld_events": registry.AtHandheldSite,
+               "handheld_sessions": registry.AtHandheldSite}
     for table in TELEMETRY_TABLES:
-        assert isinstance(registry.BY_TABLE[table], registry.AllSitesOnly), table
+        assert isinstance(registry.BY_TABLE[table], by_site.get(table, registry.AllSitesOnly)), table
 
 
 async def test_the_database_has_the_reader_policy_on_each_of_them():

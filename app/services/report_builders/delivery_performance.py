@@ -175,7 +175,7 @@ async def build(customer_code: str, *, start: date, end: date, site_id: str | No
     """The report for a governed read: the scope's (company, warehouse) pairs, in a session from
     the caller's factory (the person's scoped reader), at REPEATABLE READ.
 
-    (tmp-live, BRI, ((701, BRI),), 21-27 Dec) -> company 701's Brighton deliveries only
+    (acme, BRI, ((701, BRI),), 21-27 Dec) -> company 701's Brighton deliveries only
     """
     if places is None:
         places = ((None, site_id),) if site_id else ((None, None),)
