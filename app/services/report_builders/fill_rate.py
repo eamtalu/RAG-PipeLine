@@ -45,12 +45,14 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
 from decimal import Decimal
 from typing import Iterable
 
 
 from app.config.database import async_session
+from app.persistence.repositories.customer_repository import get_customer_timezone
 from app.services.analytics import item_units, settle_reads
 
 SETTLEMENT = "pick_release"
@@ -292,9 +294,10 @@ async def _report(db, customer_code: str, *, start: datetime, end: datetime,
         raise settle_reads.ReadProblem(["the lines read are not the lines counted"])
     units = await item_units.unit_reader(
         db, customer_code, {(row["company"], row["item"]) for row in [*shorts, *full_items]})
-    # Step 4: Split an item whose unit changed inside the window at each change, so a case
+    # Step 4: Read an item's lines in full one by one on a day its unit changed, so a case
     # picked on Monday is never added to an each picked on Friday.
-    fulls = await _full_spans(db, customer_code, places, full_items, units, start, end)
+    tz = ZoneInfo(await get_customer_timezone(db, customer_code))
+    fulls = await _full_spans(db, customer_code, full_items, units, start, end, tz)
     # Step 5: Apply the one formula: a line in full shares 100%, a short line its own share,
     # and quantities are added per unit kind only.
     share_sum = Decimal(full_lines)
@@ -348,56 +351,90 @@ async def _short_lines(db, customer_code: str, start, end, places) -> list[dict]
     return out
 
 
-async def _full_items(db, customer_code: str, start, end, places, *,
-                      item: tuple | None = None) -> list[dict]:
-    """The lines in full of the places summed by company and item (or of one item only): how
-    many, units ordered and units over. A group per item, so a busy week of full picks is a few
+async def _full_items(db, customer_code: str, start, end, places) -> list[dict]:
+    """The lines in full of each place summed by company, item and local day: how many, units
+    ordered and units over. A group per item and day, so a busy week of full picks is a few
     thousand rows, never one per line (second review of chunk 419).
 
-    (BRI: milk 10 ordered 12 picked) -> [{company None, item "item-MILK", lines 1, expected 10,
-    over 2}]
+    (BRI: milk 10 ordered 12 picked on 21 Dec) -> [{place (None, BRI), company None, item
+    "item-MILK", day 21 Dec, lines 1, expected 10, over 2}]
     """
     out: list[dict] = []
-    for company, warehouse in places:
-        where = ["is_short==0", *_place(company, warehouse)]
-        if item is not None:
-            where += [f"item_number=={item[1]}"] + ([f"company=={item[0]}"] if item[0] else [])
+    for place in places:
         read = await settle_reads.grouped(
-            db, customer_code, SETTLEMENT, group_by=["company", "item_number"],
-            start=start, end=end, where=where, limit=MAX_LINES)
+            db, customer_code, SETTLEMENT, group_by=["company", "item_number", "day"],
+            start=start, end=end, where=["is_short==0", *_place(*place)], limit=MAX_LINES)
         if read.get("truncated"):
             raise settle_reads.ReadProblem(["too many items picked in full to read"])
         for row in read.get("rows") or []:
-            row_company, row_item = row["dimensions"]
-            out.append({"company": row_company, "item": row_item,
+            row_company, item, day = row["dimensions"]
+            out.append({"place": place, "company": row_company, "item": item, "day": _day(day),
                         "lines": int(row.get("rows") or 0), "expected": _dec(row.get("expected")),
                         "over": _dec(row.get("shortfall"))})
     return out
 
 
-async def _full_spans(db, customer_code: str, places, full_items: list[dict], units, start,
-                      end) -> list[dict]:
-    """The lines in full by item and by span of one unit: an item whose unit held all window is
-    one span from its start; an item whose unit changed is read again per span between changes.
+async def _full_spans(db, customer_code: str, full_items: list[dict], units, start, end,
+                      tz) -> list[dict]:
+    """The lines in full by item, each with a moment its unit is read at: a day whose unit held
+    all day keeps its group; the lines of an item on a day its unit changed are read one by one,
+    in one read per place and such day, whatever the number of items that changed then (third
+    review of chunk 419).
 
-    (milk EA all week) -> [{milk, at Mon 00:00, ...}] ; (salt CS until Wed 12:00, EA after) ->
-    [{salt, at Mon 00:00, CS lines}, {salt, at Wed 12:00, EA lines}]
+    (milk EA all week) -> [{milk, 21 Dec, at 21 Dec 00:00, ...}] ; (salt CS until Wed 12:00, EA
+    after) -> salt's Wednesday lines each at its own time, its other days as groups
     """
     out: list[dict] = []
-    for row in full_items:
-        changes = units.changes(row["company"], row["item"], start, end)
-        if not changes:
-            out.append({**row, "at": start})
-            continue
-        edges = [start, *changes, end]
-        for span_start, span_end in zip(edges, edges[1:]):
-            for part in await _full_items(db, customer_code, span_start, span_end, places,
-                                          item=(row["company"], row["item"])):
-                if part["company"] == row["company"]:
-                    out.append({**part, "at": span_start})
-    if sum(part["lines"] for part in out) != sum(row["lines"] for row in full_items):
-        raise settle_reads.ReadProblem(["the spans of a unit change are not the lines counted"])
+    changed: dict[tuple, set] = {}
+    # Step 1: Keep each day group whose item kept one unit that day, read as at the day's start
+    # within the window, and note the items whose unit changed during their day.
+    for group in full_items:
+        day_start, day_end = _day_span(group["day"], tz, start, end)
+        if units.changes(group["company"], group["item"], day_start, day_end):
+            changed.setdefault((group["place"], group["day"]), set()).add(
+                (group["company"], group["item"]))
+        else:
+            out.append({**group, "at": day_start})
+    # Step 2: Read those days' lines in full one by one, once per place and day, so every line
+    # of a changed item takes the unit its item had at the line's own time.
+    for (place, day), items in changed.items():
+        day_start, day_end = _day_span(day, tz, start, end)
+        read = await settle_reads.grouped(
+            db, customer_code, SETTLEMENT, group_by=["company", "item_number", "event_time"],
+            start=day_start, end=day_end, where=["is_short==0", *_place(*place)],
+            limit=MAX_LINES)
+        if read.get("truncated"):
+            raise settle_reads.ReadProblem(["too many lines in full on a day of unit changes"])
+        for row in read.get("rows") or []:
+            row_company, item, at = row["dimensions"]
+            if (row_company, item) in items:
+                out.append({"place": place, "company": row_company, "item": item, "day": day,
+                            "at": _instant(at), "lines": int(row.get("rows") or 0),
+                            "expected": _dec(row.get("expected")),
+                            "over": _dec(row.get("shortfall"))})
+    if sum(part["lines"] for part in out) != sum(group["lines"] for group in full_items):
+        raise settle_reads.ReadProblem(["the lines of a unit change are not the lines counted"])
     return out
+
+
+def _day(value) -> date:
+    """A day bucket as a date. ("2026-12-21") -> date(2026, 12, 21)"""
+    return value if isinstance(value, date) and not isinstance(value, datetime) else \
+        date.fromisoformat(str(value)[:10])
+
+
+def _day_span(day: date, tz, start: datetime, end: datetime) -> tuple[datetime, datetime]:
+    """A local day as instants, clipped to the window.
+
+    >>> from zoneinfo import ZoneInfo
+    >>> span = _day_span(date(2026, 12, 21), ZoneInfo("Europe/London"),
+    ...                  datetime(2026, 12, 21, 6, tzinfo=ZoneInfo("UTC")),
+    ...                  datetime(2026, 12, 28, tzinfo=ZoneInfo("UTC")))
+    >>> [moment.isoformat() for moment in span]
+    ['2026-12-21T06:00:00+00:00', '2026-12-22T00:00:00+00:00']
+    """
+    first = datetime.combine(day, time.min, tzinfo=tz)
+    return max(first, start), min(first + timedelta(days=1), end)
 
 
 def _instant(value) -> datetime | None:

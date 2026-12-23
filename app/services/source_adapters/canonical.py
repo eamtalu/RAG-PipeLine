@@ -238,15 +238,17 @@ def _recomputed(rows, record: dict, which: str, start, end, *, is_complete: bool
     above = [name for name in ADDITIVE
              if Decimal(str(own[name])) > Decimal(str(record.get(name)))]
     above += [name for name in PER_UNIT if _above_per_unit(own[name], record.get(name))]
-    # a short list is held to the short lines' own shares (the record's less one per line in
-    # full), any other list to all of them (second review of chunk 419)
+    # every list's short lines are held to the record's short lines' shares: each side's
+    # shares less one per line in full (second and third reviews of chunk 419)
     own_shares = Decimal(own["line_share_sum"])
     given_shares = Decimal(str(record.get("line_share_sum")))
-    if which == "short":
-        given_shares -= record["lines_in_full"]
-    if own_shares > given_shares and not shares_agree(own_shares, given_shares,
-                                                      record["pick_lines"]):
+    own_short = own_shares - own["lines_in_full"]
+    given_short = given_shares - record["lines_in_full"]
+    if own_short > given_short and not shares_agree(own_short, given_short,
+                                                    record["pick_lines"]):
         above.append("line_share_sum")
+    if which == "short":
+        given_shares = given_short
     problems = [f"the list shows more {', '.join(above)} than its figure"] if above else []
     if is_complete:
         differ = [name for name in fields if not _same(own[name], record.get(name))]

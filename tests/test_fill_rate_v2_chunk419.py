@@ -318,3 +318,68 @@ def test_r6_a_cut_short_list_is_held_to_the_short_lines_own_shares():
     problems = rows_problems(claims_more, 2, record, "short", 1, places=((None, "BRI"),),
                              start=DAY[0], end=DAY[1])
     assert any("line_share_sum" in problem for problem in problems)
+
+
+# ---- Codex's third review of chunk 419 ----
+
+async def _plant_salt_change(facts) -> None:
+    await wipe_analytics(CC)
+    await register_analytics_tenant(CC)
+    change = T0 + timedelta(minutes=30)
+    async with async_session() as db:
+        for row in facts:
+            db.add(row)
+        items = {row.item_number for row in facts}
+        for item in items:
+            for unit, begin, finish in (("CS", BEGINNING, change), ("EA", change, None)):
+                db.add(AnalyticsLookupValue(
+                    customer_code=CC, company=None, lookup="item description", key=item,
+                    attribute="basic_uom", value=unit, valid_from=begin, valid_to=finish,
+                    first_seen_at=begin, last_seen_at=begin))
+        await db.commit()
+        await api.create_settlement(body=SETTLEMENT, backfill=True, customer=CC, db=db)
+
+
+async def test_r7_a_unit_change_in_a_two_warehouse_scope_keeps_each_warehouse_once():
+    brighton = fact(CC, 0, 10, 12, rep="SALT-B", item="item-SALT")
+    london = fact(CC, 60, 10, 13, rep="SALT-L", item="item-SALT")
+    london.warehouse = "LON"
+    await _plant_salt_change([brighton, london])
+    report = await build(CC, start=T0 - timedelta(hours=1), end=T0 + timedelta(hours=2),
+                         places=((None, "BRI"), (None, "LON")))
+    assert report.lines_in_full == 2
+    assert report.units_over == {"CS": Decimal(2), "EA": Decimal(3)}
+    await wipe_analytics(CC)
+
+
+async def test_r7_a_bulk_unit_change_costs_one_extra_read_per_place_and_day(monkeypatch):
+    from app.services.report_builders import fill_rate as module
+
+    facts = [fact(CC, minute, 10, 10, rep=f"I{n}-{minute}", item=f"item-{n}")
+             for n in range(20) for minute in (0, 60)]
+    await _plant_salt_change(facts)
+    reads = []
+    real = module.settle_reads.grouped
+
+    async def counting(*args, **kwargs):
+        reads.append(kwargs.get("group_by"))
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(module.settle_reads, "grouped", counting)
+    report = await build(CC, start=T0 - timedelta(hours=1), end=T0 + timedelta(hours=2))
+    # the counts, the short lines, the day groups, and one read of that day's lines in full
+    assert len(reads) == 4
+    assert report.units_expected == {"CS": Decimal(200), "EA": Decimal(200)}
+    await wipe_analytics(CC)
+
+
+def test_r8_a_cut_list_of_all_lines_is_held_to_the_short_lines_shares():
+    from app.services.source_adapters.canonical import rows_problems
+
+    record = _report(("1", "1", "EA"), ("10", "1", "EA"), ("10", "1", "EA")).to_record()
+    claims_more = [{"key": "L2", "company": None, "warehouse": "BRI",
+                    "at": "2026-12-21T09:00:00+00:00", "expected": "10", "picked": "9",
+                    "unit": "EA"}]
+    problems = rows_problems(claims_more, 3, record, "all", 1, places=((None, "BRI"),),
+                             start=DAY[0], end=DAY[1])
+    assert any("line_share_sum" in problem for problem in problems)
