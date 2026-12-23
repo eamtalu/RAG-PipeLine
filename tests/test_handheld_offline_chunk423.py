@@ -92,11 +92,16 @@ def test_a_site_wide_outage_is_reported_once_and_counts_toward_no_scanner():
     assert record["site_wide_outages"] == 1 and record["offline_minutes"] == 0
 
 
-def test_a_gap_that_only_partly_overlaps_an_outage_is_still_site_wide():
+def test_a_gap_that_only_partly_overlaps_an_outage_keeps_its_own_part():
+    # 14:00 H07 alone, 14:05-14:10 all three, 14:10-14:15 H02 and H05: the outage is the five
+    # minutes all three were down; the rest of each gap is the scanner's own
     report = _report([_call("H02", 845, cut=True), _call("H02", 855, cut=True), _call("H02", 856),
                       _call("H05", 845, cut=True), _call("H05", 855, cut=True), _call("H05", 856),
                       _call("H07", 840, cut=True), _call("H07", 850, cut=True), _call("H07", 851)])
-    assert _device(report, "H07").local_gaps == 0 and len(report.outages) == 1
+    (outage,) = report.outages
+    assert (outage.start, outage.end) == (_at(845), _at(850))
+    assert [(d.device, d.local_minutes, d.local_gaps) for d in sorted(report.devices, key=lambda d: d.device)] == [
+        ("H02", 5, 1), ("H05", 5, 1), ("H07", 5, 1)]
 
 
 def test_no_telemetry_has_no_figure_rather_than_zero():
@@ -363,3 +368,68 @@ async def test_a_data_space_with_no_telemetry_is_served_as_no_figure(published):
     minutes = await _ask(MINUTES)
     assert "value" in minutes, minutes
     assert minutes["value"] is None and minutes["evidence"]["has_data"] is False
+
+
+# ---- review 1 of chunk 423 ----
+
+def _user_call(device, minutes, user, *, cut=False, warehouse="BRI"):
+    return Event(device=device, session=f"{device}-s1", at=_at(minutes), user=user,
+                 warehouse=warehouse, is_call=True, is_cut=cut)
+
+
+def test_r1_a_sign_out_or_another_person_ends_a_gap():
+    sign_out = Event(device="H07", session="H07-s1", at=_at(720), user=None, warehouse="BRI",
+                     is_call=False, is_cut=False)
+    page = build([_user_call("H07", 719, "PICKER1", cut=True), sign_out,
+                  _user_call("H07", 785, "PICKER2", cut=True), _user_call("H07", 786, "PICKER2")],
+                 start=START, end=END)
+    cuts = page["scanners"][0]["cuts"]
+    # 11:59 and 13:05 are two gaps of one call each, not one gap of 66 minutes
+    assert [(c["from"], c["to"]) for c in cuts] == [
+        (_at(719).isoformat(), _at(719).isoformat()), (_at(785).isoformat(), _at(785).isoformat())]
+
+
+def test_r1_site_wide_time_is_only_while_three_were_down_together():
+    report = _report([_call("A", 540, cut=True), _call("A", 600, cut=True), _call("A", 601),
+                      _call("B", 590, cut=True), _call("B", 610, cut=True), _call("B", 611),
+                      _call("C", 595, cut=True), _call("C", 605, cut=True), _call("C", 606)])
+    (outage,) = report.outages
+    assert (outage.start, outage.end, outage.minutes) == (_at(595), _at(600), 5)
+    # A keeps its own 55 minutes outside the outage; B and C keep theirs too
+    assert (_device(report, "A").local_minutes, _device(report, "A").local_gaps) == (55, 1)
+    assert _device(report, "B").local_minutes == 15 and _device(report, "C").local_minutes == 5
+
+
+def test_r1_three_scanners_at_three_sites_are_no_outage():
+    report = _report([Event(device=d, session=f"{d}-s1", at=_at(m), user="P", warehouse=w,
+                            is_call=True, is_cut=m < 860)
+                      for d, w in (("A", "BRI"), ("B", "LON"), ("C", "BIC"))
+                      for m in (845, 855, 860)])
+    assert report.outages == () and all(d.local_gaps == 1 for d in report.devices)
+
+
+def test_r1_a_check_needs_a_full_sixty_minutes_not_a_rounded_one():
+    report = _report([_call("H07", 0, cut=True), _call("H07", 59.5, cut=True), _call("H07", 60)])
+    h07 = _device(report, "H07")
+    assert h07.local_minutes == 60 and not h07.needs_check   # 59 min 30 s is shown as 60
+
+
+def test_r1_an_incomplete_read_proposes_no_check():
+    from app.agent.workflows.weekly_review import evidence
+
+    result = _figure("handhelds_offline_minutes", 95, devices=[H07])
+    assert evidence.check_due_facts("handhelds", 1, result)
+    result["is_complete"] = False
+    assert evidence.check_due_facts("handhelds", 1, result) == ()
+
+
+def test_r1_a_site_reads_telemetry_of_every_warehouse_it_stands_for_whatever_the_company():
+    from app.persistence.models.handheld_telemetry import HandheldEvent
+    from app.services.scoped_data import DataScope, registry
+    from app.services.scoped_data.scope import Place
+
+    brighton = DataScope("hh", site_ids=("BRI",), company="701",
+                         places=(Place("701", "BRI"), Place("702", "BRX")))
+    sql = str(registry.AtHandheldSite(HandheldEvent).condition(brighton).compile(
+        compile_kwargs={"literal_binds": True}))
+    assert "'BRX'" in sql and "'BRI'" in sql

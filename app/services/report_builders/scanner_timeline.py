@@ -57,20 +57,32 @@ def _minutes_covered(spans: list[tuple[datetime, datetime]]) -> int:
     return round(total / 60)
 
 
-def _cuts(calls: list[Event]) -> list[dict]:
-    """The runs of unanswered calls of one scanner, in time order; `calls` are its calls in time order.
+def _cuts(lines: list[Event]) -> list[dict]:
+    """The runs of unanswered calls of one app run, in time order; `lines` are all its lines in
+    time order. A run ends at an answered call, and also where the person changes: a sign-out
+    (a line with no person) or another person's line, because the time between is not one
+    person's lost work (review of chunk 423).
 
-    (ok, cut, cut, ok) -> one cut of 2, recovered ; (cut) -> one cut of 1, not recovered
+    (ok, cut, cut, ok) -> one cut of 2, recovered ; (cut) -> one cut of 1, not recovered ;
+    (P1 cut, sign-out, P2 cut, P2 ok) -> two cuts of 1
     """
     found: list[dict] = []
     run: list[Event] = []
-    for call in [*calls, None]:
-        if call is not None and call.is_cut:
-            run.append(call)
-            continue
+
+    def close(is_recovered: bool) -> None:
         if run:
-            found.append({**_span(run[0].at, run[-1].at), "failed": len(run), "is_recovered": call is not None})
-            run = []
+            found.append({**_span(run[0].at, run[-1].at), "failed": len(run),
+                          "is_recovered": is_recovered})
+            run.clear()
+
+    for line in lines:
+        if run and line.user != run[0].user:
+            close(False)
+        if line.is_call and line.is_cut:
+            run.append(line)
+        elif line.is_call:
+            close(True)
+    close(False)
     return found
 
 
@@ -131,8 +143,7 @@ def build(events: list[Event], *, start: datetime, end: datetime, site_wide_at: 
         # nothing about whether the WMS answered; one app run at a time, so the hours a scanner
         # was switched off or logged out between runs are never a cut-off (owner, 23 Dec 2026)
         calls = [line for line in lines if line.is_call]
-        cuts = sorted((cut for run in sessions.values()
-                       for cut in _cuts([line for line in run if line.is_call])),
+        cuts = sorted((cut for run in sessions.values() for cut in _cuts(run)),
                       key=lambda cut: cut["from"])
         cuts_by_device[device] = cuts
         site = next((line.warehouse for line in reversed(lines) if line.warehouse), None)

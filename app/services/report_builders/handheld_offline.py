@@ -45,20 +45,30 @@ class DeviceOffline:
 
     device: str
     site: str | None
-    local_minutes: int
+    #: the scanner's own cut-off time, unrounded, so the rule never acts on a rounded minute
+    local_seconds: float
     local_gaps: int
-    longest_minutes: int
+    longest_seconds: float
+
+    @property
+    def local_minutes(self) -> int:
+        return round(self.local_seconds / 60)
+
+    @property
+    def longest_minutes(self) -> int:
+        return round(self.longest_seconds / 60)
 
     @property
     def needs_check(self) -> bool:
-        """Whether the device-health rule says this scanner should be checked.
+        """Whether the device-health rule says this scanner should be checked: a full 60
+        minutes of its own, or 3 own gaps (review of chunk 423: never a rounded minute).
 
-        >>> DeviceOffline("H07", "BRI", 60, 1, 60).needs_check, DeviceOffline("H07", "BRI", 2, 3, 1).needs_check
+        >>> DeviceOffline("H07", "BRI", 3600, 1, 3600).needs_check, DeviceOffline("H07", "BRI", 120, 3, 60).needs_check
         (True, True)
-        >>> DeviceOffline("H07", "BRI", 59, 2, 40).needs_check
+        >>> DeviceOffline("H07", "BRI", 3570, 2, 2400).needs_check
         False
         """
-        return self.local_minutes >= CHECK_MINUTES or self.local_gaps >= CHECK_GAPS
+        return self.local_seconds >= CHECK_MINUTES * 60 or self.local_gaps >= CHECK_GAPS
 
     def to_record(self) -> dict:
         return {"device": self.device, "site": self.site, "local_minutes": self.local_minutes,
@@ -116,55 +126,80 @@ def report_of(timeline: dict, *, site_id: str | None, start: datetime, end: date
               has_data: bool, is_complete: bool) -> HandheldOfflineReport:
     """The report from the Scanners page's timeline of the window.
 
-    (H07 alone cut off 28 min) -> H07 28 local minutes, 1 gap, no outage ; (H02, H05, H07 cut off
-    together 10 min) -> no local minutes, one outage of 10 min
+    (H07 alone cut off 28 min) -> H07 28 local minutes, 1 gap, no outage ; (A, B, C at one
+    site down together 09:55-10:00 inside longer gaps) -> one outage of 5 min, and each keeps
+    its own time outside it
     """
-    # Step 1: Every gap with its scanner, so each can be judged against all the others
-    gaps = [(scanner["device"], datetime.fromisoformat(cut["from"]),
-             datetime.fromisoformat(cut["to"]))
-            for scanner in timeline["scanners"] for cut in scanner["cuts"]]
-    # Step 2: A gap is site-wide when enough scanners were cut off at some moment inside it,
-    # because then the network or the server failed, not this scanner
-    wide = [gap for gap in gaps if _most_at_once_during(gap, gaps) >= SITE_WIDE_AT]
-    # Step 3: Each scanner's own gaps, so its check rests on what only it went through
-    devices = []
+    # Step 1: Every gap with its scanner and site, because an outage is three scanners of one
+    # site down together; scanners at three sites are three local problems
+    by_site: dict[str | None, list[tuple[str, datetime, datetime]]] = {}
     for scanner in timeline["scanners"]:
-        own = [(a, b) for device, a, b in gaps
-               if device == scanner["device"] and (device, a, b) not in wide]
-        lengths = [(b - a).total_seconds() / 60 for a, b in own]
-        devices.append(DeviceOffline(device=scanner["device"], site=scanner.get("site"),
-                                     local_minutes=round(sum(lengths)), local_gaps=len(own),
-                                     longest_minutes=round(max(lengths, default=0))))
+        for cut in scanner["cuts"]:
+            by_site.setdefault(scanner.get("site"), []).append(
+                (scanner["device"], datetime.fromisoformat(cut["from"]),
+                 datetime.fromisoformat(cut["to"])))
+    # Step 2: The outages of each site in one sweep over the gaps' ends, so a busy week stays
+    # linear, and each gap keeps only its time outside them as the scanner's own
+    outages: list[SiteWideOutage] = []
+    own: dict[str, list[float]] = {}
+    for gaps in by_site.values():
+        found = _site_outages(gaps)
+        outages += found
+        for device, a, b in gaps:
+            seconds = _outside(a, b, found)
+            if seconds is not None:
+                own.setdefault(device, []).append(seconds)
+    # Step 3: Each scanner's own figures, so its check rests on what only it went through
+    devices = tuple(
+        DeviceOffline(device=scanner["device"], site=scanner.get("site"),
+                      local_seconds=sum(own.get(scanner["device"], ())),
+                      local_gaps=len(own.get(scanner["device"], ())),
+                      longest_seconds=max(own.get(scanner["device"], ()), default=0.0))
+        for scanner in timeline["scanners"])
     return HandheldOfflineReport(site_id=site_id, start=start, end=end, has_data=has_data,
-                                 is_complete=is_complete, devices=tuple(devices),
-                                 outages=_outages(wide))
+                                 is_complete=is_complete, devices=devices,
+                                 outages=tuple(sorted(outages, key=lambda o: o.start)))
 
 
-def _most_at_once_during(gap: tuple, gaps: list[tuple]) -> int:
-    """The most scanners cut off at one moment within a gap, the gap's own scanner included.
+def _site_outages(gaps: list[tuple[str, datetime, datetime]]) -> list[SiteWideOutage]:
+    """The stretches when SITE_WIDE_AT or more of one site's scanners were down together. A gap
+    that ends when another starts overlaps it, so a start is counted before an end at one moment.
 
-    A count is taken where the gap starts and wherever another gap starts inside it, because
-    the number cut off only rises at a start. (H07 14:00-14:10; H02 and H05 from 14:05) -> 3
+    (A 09:00-10:00, B 09:50-10:10, C 09:55-10:05) -> [09:55-10:00, A B C]
     """
-    _device, start, end = gap
-    moments = [start] + [a for _d, a, _b in gaps if start < a <= end]
-    return max(len({d for d, a, b in gaps if a <= moment <= b}) for moment in moments)
+    marks = sorted([(a, 0, device) for device, a, _b in gaps]
+                   + [(b, 1, device) for device, _a, b in gaps])
+    active: dict[str, int] = {}
+    found: list[SiteWideOutage] = []
+    opened: datetime | None = None
+    seen: set[str] = set()
+    for at, kind, device in marks:
+        if kind == 0:
+            active[device] = active.get(device, 0) + 1
+        if len(active) >= SITE_WIDE_AT:
+            opened = opened or at
+            seen.update(active)
+        if kind == 1:
+            active[device] -= 1
+            if not active[device]:
+                del active[device]
+        if opened is not None and len(active) < SITE_WIDE_AT:
+            found.append(SiteWideOutage(start=opened, end=at, devices=tuple(sorted(seen))))
+            opened, seen = None, set()
+    return found
 
 
-def _outages(wide: list[tuple]) -> tuple[SiteWideOutage, ...]:
-    """The site-wide gaps joined where they overlap, in time order, each with its scanners.
-
-    (H02, H05, H07 each 14:05-14:15) -> one outage 14:05-14:15 of three scanners
-    """
-    outages: list[list] = []
-    for device, start, end in sorted(wide, key=lambda gap: (gap[1], gap[2])):
-        if outages and start <= outages[-1][1]:
-            outages[-1][1] = max(outages[-1][1], end)
-            outages[-1][2].add(device)
-        else:
-            outages.append([start, end, {device}])
-    return tuple(SiteWideOutage(start=a, end=b, devices=tuple(sorted(found)))
-                 for a, b, found in outages)
+def _outside(start: datetime, end: datetime, outages: list[SiteWideOutage]) -> float | None:
+    """The seconds of a gap outside the site's outages; None when nothing of it is outside, so
+    it is no gap of the scanner's own. (09:00-10:00, outage 09:55-10:05) -> 3300.0 ;
+    (a one-call gap at 09:57 in that outage) -> None ; (no outage) -> its whole length"""
+    inside = sum(max(0.0, (min(end, o.end) - max(start, o.start)).total_seconds())
+                 for o in outages if o.start <= end and start <= o.end)
+    seconds = (end - start).total_seconds() - inside
+    if seconds > 0:
+        return seconds
+    is_covered = any(o.start <= start and end <= o.end for o in outages)
+    return None if is_covered else 0.0
 
 
 def is_cut(event: str, failure: str | None, status: int | None) -> bool:
@@ -237,14 +272,16 @@ async def build(customer_code: str, *, start: datetime, end: datetime,
 
     (tmp-live, BRI, ((701, BRI),), 21-28 Dec) -> Brighton's scanners
     """
-    # a scope over every site reads every warehouse; one with no pair reads nothing
-    if places is None:
-        warehouses = [site_id] if site_id else None
-    elif any(warehouse is None for _company, warehouse in places):
-        warehouses = None
-    else:
-        warehouses = sorted({warehouse for _company, warehouse in places})
     async with session_factory() as db:
+        # a site's telemetry is every warehouse it stands for, of every company (review of chunk
+        # 423), so it is resolved from the site, not from the scope's company pairs; a scope with
+        # no site reads every warehouse it may, and one with no pair reads nothing
+        if site_id:
+            warehouses = await reading.warehouses_of_site(db, customer_code, site_id)
+        elif places is None or any(warehouse is None for _company, warehouse in places):
+            warehouses = None
+        else:
+            warehouses = sorted({warehouse for _company, warehouse in places})
         return await _report(db, customer_code, start=start, end=end, site_id=site_id,
                              warehouses=warehouses)
 
@@ -259,6 +296,13 @@ async def _report(db: AsyncSession, customer_code: str, *, start: datetime, end:
                            if has_data else ([], True))
     # Step 2: The timelines and the report off the event loop, because a busy site is
     # thousands of lines
-    timeline = await asyncio.to_thread(scanner_timeline.build, events, start=start, end=end)
+    return await asyncio.to_thread(_build_report, events, site_id=site_id, start=start,
+                                   end=end, has_data=has_data, is_complete=is_complete)
+
+
+def _build_report(events: list[scanner_timeline.Event], *, site_id: str | None, start: datetime,
+                  end: datetime, has_data: bool, is_complete: bool) -> HandheldOfflineReport:
+    """The timeline and the report in one call, run off the event loop."""
+    timeline = scanner_timeline.build(events, start=start, end=end)
     return report_of(timeline, site_id=site_id, start=start, end=end, has_data=has_data,
                      is_complete=is_complete)

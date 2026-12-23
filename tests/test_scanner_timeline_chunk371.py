@@ -88,7 +88,9 @@ def test_a_cut_off_is_a_run_of_calls_with_no_answer_and_ends_with_the_next_call_
 
 
 def test_a_line_that_is_not_a_call_never_ends_a_cut_off():
-    page = build([_call("DEV1", 0, cut=True), _line("DEV1", 5, user="KLEE"), _call("DEV1", 9, cut=True)],
+    # the same person's own line (a crash, a screen change); a sign-out or another person's
+    # line does end it (chunk 423, tests/test_handheld_offline_chunk423.py)
+    page = build([_call("DEV1", 0, cut=True), _line("DEV1", 5, user="PICKER1"), _call("DEV1", 9, cut=True)],
                  start=START, end=END)
 
     assert _row(page, "DEV1")["cuts"] == [

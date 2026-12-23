@@ -53,6 +53,11 @@ def check_due_facts(worker: str, number: int, result: Mapping) -> tuple[Fact, ..
     (handhelds, 1, H07 due with 95 min, H02 not) -> (Fact(id "handhelds-101", kind
     observation, metric handheld_check_due, entity "H07", value 95),)
     """
+    # a read cut at its limit may have lost the gaps that made another scanner's gap site-wide,
+    # so it proposes no check; its figures are still stated, marked incomplete (review of 423)
+    if not result.get("is_complete", True) or (result.get("evidence") or {}).get(
+            "is_complete") is False:
+        return ()
     figure = fact_of(worker, number, result)
     due = [device for device in (result.get("evidence") or {}).get("devices") or ()
            if device.get("needs_check") is True and device.get("device")]

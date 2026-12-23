@@ -221,6 +221,9 @@ class AtHandheldSite:
 
     model: Any
     category: str = "operations"
+    #: whether a line with no warehouse follows the site its app run signed in at (the lines);
+    #: an app run itself always names its warehouse
+    by_app_run: bool = True
 
     def condition(self, scope: DataScope) -> ColumnElement[bool]:
         mine = self.model.customer_code == scope.customer_code
@@ -228,9 +231,13 @@ class AtHandheldSite:
             return false()
         if scope.all_sites:
             return mine
-        warehouses = sorted({place.warehouse for place in scope.site_places})
+        # every warehouse the person's sites stand for, of every company: the company does not
+        # narrow telemetry (review of chunk 423); a site with no pairs is its own warehouse
+        warehouses = sorted({place.warehouse for place in scope.places} or set(scope.site_ids))
         if not warehouses:
             return false()
+        if not self.by_app_run:
+            return and_(mine, self.model.warehouse.in_(warehouses))
         signed_in_here = exists(select(HandheldSession.session_id).where(
             HandheldSession.customer_code == self.model.customer_code,
             HandheldSession.session_id == self.model.session_id,
@@ -417,7 +424,7 @@ RULES: tuple[Rule, ...] = (
     # whoever may see their site, from every company there (owner, 23 Dec 2026); a handheld
     # itself belongs to no site, so it is still read only by a person who may see every site
     AtHandheldSite(HandheldEvent),
-    SiteLimited(HandheldSession, "warehouse"),
+    AtHandheldSite(HandheldSession, by_app_run=False),
     AllSitesOnly(HandheldDevice),
     AllSitesOnly(SourceRejectedLine),
 )

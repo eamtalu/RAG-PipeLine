@@ -192,6 +192,10 @@ async def test_a_days_list_is_read_through_the_time_index(a_day):
              .order_by(HandheldEvent.device_at.desc()).limit(101))
     async with async_session() as db:
         await db.execute(text("SET LOCAL enable_seqscan = off"))
+        # a table with few rows can make a bitmap scan plus a sort look cheaper, depending on
+        # the statistics other tests leave behind; the question is whether the index can give
+        # the order, so the bitmap path is ruled out too (flaky in the full run, 23 Dec 2026)
+        await db.execute(text("SET LOCAL enable_bitmapscan = off"))
         compiled = query.compile(dialect=db.bind.dialect, compile_kwargs={"literal_binds": True})
         plan = "\n".join((await db.execute(text(f"EXPLAIN {compiled}"))).scalars().all())
 
