@@ -74,7 +74,9 @@ Every space is checked before any is changed, and the run stops with the reason,
 a person without a Data Publisher grant for every space named, a blocked mapping from the builder (a rerun never undoes a block), a live mapping from another source (an all-sites precedence 1 mapping beside it would clash), or a mapping of the builder with its own sites, period or precedence.
 A source key that already names another adapter is refused too, also when it is recorded by someone else while `map` runs, so a mapping never reads the wrong source.
 A space named twice is refused.
-Those choices are checked again under the publish lock, which every publish of that definition version takes, so a mapping another publisher makes meanwhile is never served beside the builder's.
+Those choices are checked again under the publish lock, which every publish and block of that definition version takes, so a mapping or a block another publisher makes meanwhile is respected.
+Such a late refusal is not a preflight one: spaces published earlier in the same run stay published, and the refused space keeps its approved mapping, unserved, until a person decides; run `map` again or block it.
+Every publish, not only `map`'s, refuses a mapping that would be served beside another source's for the same version at the same precedence on a common site and day, because the resolver would refuse every such request; mappings for separate sites or periods at one precedence are fine.
 `list --customer` shows only the mappings bound to the version listed, so a newly published version with no mapping shows none.
 Mapping an approved version beside the served one stages it, so publishing the definition afterwards has no gap in coverage.
 

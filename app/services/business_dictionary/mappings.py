@@ -172,9 +172,13 @@ async def publish(customer_code: str, metric_key: str, source_key: str, version:
                                   f"v{row.metric_version}, which is {state}")
         source = await db.get(DictionarySource, source_key)
         _require_supplies(source.adapter, bound.output, bound.builder)
+        # Step 2: Never serve two mappings of this version that cover one site and day at one
+        # precedence: the resolver would refuse every such request (Codex P16); and run the
+        # caller's own recheck, both under the lock every publish and block of this version takes
+        await _refuse_equal_precedence(db, row)
         if recheck is not None:
             await recheck(db)
-        # Step 2: Retire only the mapping served for the same metric version, so staging a
+        # Step 3: Retire only the mapping served for the same metric version, so staging a
         # mapping for the next version never takes coverage from the current one.
         await db.execute(update(DictionaryMapping)
                          .where(*_identity(customer_code, metric_key, source_key),
@@ -195,6 +199,11 @@ async def block(customer_code: str, metric_key: str, source_key: str, version: i
     async with session_factory() as db:
         await _require_publisher(db, by, customer_code)
         row = await _row(db, customer_code, metric_key, source_key, version)
+        # the metric version's lock, as publish takes it, so a block and a publish of the same
+        # version never interleave between a publish's checks and its commit (Codex P16)
+        await db.execute(select(DictionaryMetric.version).where(
+            DictionaryMetric.metric_key == metric_key,
+            DictionaryMetric.version == row.metric_version).with_for_update())
         row.status, row.blocked_by, row.blocked_at, row.blocked_reason = BLOCKED, by, now, reason
         await db.commit()
 
@@ -381,6 +390,34 @@ async def _carry_out(plan: _Plan, source_key: str, *, by: str, now: datetime,
     await publish(plan.customer_code, plan.metric_key, source_key, version, by=by, now=now,
                   session_factory=session_factory, recheck=recheck)
     return f"{label}: published from {source_key}"
+
+
+async def _refuse_equal_precedence(db: AsyncSession, row: DictionaryMapping) -> None:
+    """Refuse publishing a mapping beside a published one of another source, for the same
+    version, at the same precedence, covering a common site and day.
+
+    (builder all sites p1 published; vendor all sites p1) -> DictionaryError ; (vendor BRI only,
+    builder LON only, both p1) -> None ; (vendor p2) -> None
+    """
+    others = (await db.execute(select(DictionaryMapping).where(
+        DictionaryMapping.customer_code == row.customer_code,
+        DictionaryMapping.metric_key == row.metric_key,
+        DictionaryMapping.metric_version == row.metric_version,
+        DictionaryMapping.source_key != row.source_key,
+        DictionaryMapping.precedence == row.precedence,
+        DictionaryMapping.status == PUBLISHED))).scalars()
+    for other in others:
+        shares_site = (row.sites is None or other.sites is None
+                       or bool(set(row.sites) & set(other.sites)))
+        shares_day = ((row.covers_to is None or other.covers_from is None
+                       or other.covers_from <= row.covers_to)
+                      and (other.covers_to is None or row.covers_from is None
+                           or row.covers_from <= other.covers_to))
+        if shares_site and shares_day:
+            raise DictionaryError(
+                f"{row.customer_code}/{row.metric_key} v{row.metric_version} is already served "
+                f"from {other.source_key} at precedence {row.precedence} for the same sites and "
+                f"days; choose another precedence or block that mapping first")
 
 
 async def published_views(customer_code: str, metric_key: str, *,

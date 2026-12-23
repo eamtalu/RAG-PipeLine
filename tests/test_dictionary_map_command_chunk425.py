@@ -255,6 +255,56 @@ async def test_a_source_recorded_meanwhile_for_another_adapter_is_refused(publis
     assert await _mappings() == []
 
 
+async def test_publish_never_serves_two_overlapping_mappings_at_one_precedence(published_metric):
+    """Codex P16: the rule lives in every publish, not only map's, so a vendor mapping published
+    after the builder's at the same precedence for the same sites is refused; the resolver
+    would refuse such a pair anyway (ambiguous_precedence)."""
+    await mappings.map_to_builder(KEY, 1, SPACES[:1], by=OWNER, now=NOW)
+    with pytest.raises(DictionaryError, match="precedence 1"):
+        await _other_source_mapping(SPACES[0])
+    assert sorted((r.source_key, r.status) for r in await _mappings()) == [
+        (SOURCE, "published"), ("vendor_425", "approved")]
+
+
+async def test_equal_precedence_for_separate_sites_or_periods_is_served(published_metric):
+    """Two sources at one precedence that never cover the same site and day are not ambiguous."""
+    source = await mappings.builder_source(KEY, 1, by=OWNER, now=NOW)
+    for src, sites in ((source, ("BRI",)), ):
+        version = await mappings.create_draft(mappings.MappingDraft(
+            metric_key=KEY, source_key=src, customer_code=SPACES[0], precedence=1, sites=sites),
+            by=OWNER, now=NOW)
+        await mappings.approve(SPACES[0], KEY, src, version, by=OWNER, now=NOW)
+        await mappings.publish(SPACES[0], KEY, src, version, by=OWNER, now=NOW)
+    await _other_source_mapping(SPACES[0], sites=("LON",))
+    assert sorted((r.source_key, r.status) for r in await _mappings()) == [
+        (SOURCE, "published"), ("vendor_425", "published")]
+
+
+async def test_a_block_made_during_map_is_respected(published_metric, monkeypatch):
+    """Codex P16: block takes the same lock as publish, so a builder mapping blocked after map's
+    plan is seen by the recheck and map publishes nothing beside it."""
+    source = await mappings.builder_source(KEY, 1, by=OWNER, now=NOW)
+    old = await mappings.create_draft(mappings.MappingDraft(
+        metric_key=KEY, source_key=source, customer_code=SPACES[0], precedence=1),
+        by=OWNER, now=NOW, metric_version=1)
+    await mappings.approve(SPACES[0], KEY, source, old, by=OWNER, now=NOW)
+    approve = mappings.approve
+
+    async def approve_then_block(customer_code, metric_key, source_key, version, **kwargs):
+        await approve(customer_code, metric_key, source_key, version, **kwargs)
+        await mappings.block(customer_code, metric_key, source_key, old,
+                             reason="contract check failed", by=OWNER, now=NOW)
+
+    # a second draft makes map approve a newer version while the older one gets blocked
+    await mappings.create_draft(mappings.MappingDraft(
+        metric_key=KEY, source_key=source, customer_code=SPACES[0], precedence=1),
+        by=OWNER, now=NOW, metric_version=1)
+    monkeypatch.setattr(mappings, "approve", approve_then_block)
+    with pytest.raises(DictionaryError, match="blocked"):
+        await mappings.map_to_builder(KEY, 1, SPACES[:1], by=OWNER, now=NOW)
+    assert "published" not in {r.status for r in await _mappings()}
+
+
 def test_the_script_reads_the_map_and_list_commands():
     import sys
     from pathlib import Path
