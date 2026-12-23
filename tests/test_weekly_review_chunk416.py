@@ -200,7 +200,7 @@ async def test_review_writes_the_brief_from_validated_facts_and_names_what_is_mi
     brief = await workers.review(handoff, Claims())
     assert "fill_rate at BRI, 2026-09-18 to 2026-09-18: 90%" in brief.text
     assert "Deliveries: not defined yet" in brief.text
-    assert "Handhelds: not available this week: the source did not answer in time" in brief.text
+    assert "Handhelds: not available: the source did not answer in time" in brief.text
     assert "99%" not in brief.text and brief.relations == ()
 
 
@@ -504,7 +504,7 @@ async def test_r4_the_brief_says_why_a_read_failed_without_raw_detail(detail, wo
     section = await workers.stock_section(week, SpyReader({"fill_rate": answer}))
     brief = await workers.review(Handoff(StepResult, (section,), ("stock",), ()),
                                  workers.NoRelations())
-    assert f"Stock: not available this week: fill_rate could not be read: {words}" in brief.text
+    assert f"Stock: not available: fill_rate could not be read: {words}" in brief.text
     assert "wms slow" not in brief.text and "bad field" not in brief.text
 
 
@@ -633,7 +633,7 @@ async def test_r8_a_finalizer_error_is_a_step_failure_and_review_still_runs():
     result = await Orchestrator(AGENTS, runner, InMemoryWorkflowStore(),
                                 may_resume=_allowed).start(WEEKLY_REVIEW, WEEK3, customer_code=CC)
     assert result.status == "partial" and [m.step for m in result.missing] == ["stock"]
-    assert "Stock: not available this week" in result.output.text
+    assert "Stock: not available" in result.output.text
 
 
 async def test_r8_a_finalized_section_gives_the_real_reason():

@@ -401,7 +401,7 @@ async def review(handoff: Handoff, proposer: RelationProposer) -> Brief:
     """The brief: the sections' validated facts, the relations they prove, and what is missing.
 
     (Stock ok with fill rate 0.9, Deliveries not defined, Handhelds timed out) -> "Stock: ...
-    90% ..." / "Deliveries: not defined yet: ..." / "Handhelds: not available this week: the
+    90% ..." / "Deliveries: not defined yet: ..." / "Handhelds: not available: the
     source did not answer in time" ; (a proposal stating "99%") -> never in the text
     """
     sections = tuple(s for s in handoff.outputs if isinstance(s, StepResult))
@@ -433,17 +433,18 @@ def _section_lines(name: str, section: StepResult | None, missing) -> str:
     title = name.capitalize()
     if missing is not None or section is None:
         message = missing.message if missing is not None else "the step gave no section"
-        return f"{title}: not available this week: {message}"
+        return f"{title}: not available: {message}"
     if section.status == "not_defined":
         return f"{title}: {section.reason}"
     if section.status == "failed":
-        # C5: a section with no figure reads "not available this week", with its safe reason
-        return f"{title}: not available this week: {section.reason}"
+        # C5: a section with no figure reads "not available", with its safe reason; the brief's
+        # heading names the day or week it covers (chunk 423)
+        return f"{title}: not available: {section.reason}"
     if section.status == "empty":
         # a week with only unknown deliveries has no figure, which is not an empty week
         if section.facts and section.reason:
-            return f"{title}: no figure this week ({section.reason})"
-        return f"{title}: nothing to count this week" + (
+            return f"{title}: no figure ({section.reason})"
+        return f"{title}: nothing to count" + (
             f" ({section.reason})" if section.reason else "")
     facts = [f"- {_fact_line(fact)}" for fact in section.facts]
     note = [f"- {section.reason}"] if section.reason else []

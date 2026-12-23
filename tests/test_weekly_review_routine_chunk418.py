@@ -1053,3 +1053,52 @@ async def test_a_channel_that_was_off_gets_its_one_post_on_the_retry(tenant, ser
             NotificationEventRow.customer_code == CC))).scalars().one()
     assert await dispatcher.enqueue(dispatcher._event_from_row(event)) == []
     assert await _unsent(channel) == 1
+
+
+# ---- chunk 423 part 2: daily and weekly reviews (owner, 23 Dec 2026) ----
+
+def test_c423_the_period_before_a_firing_is_yesterday_or_last_week():
+    from app.services.analytics_agent.weekly_review_routine import period_before
+
+    monday = datetime(2026, 12, 28, 7, 0, tzinfo=LONDON)
+    assert period_before(monday, LONDON, "week") == ("2026-12-21", "2026-12-27")
+    assert period_before(monday, LONDON, "day") == ("2026-12-27", "2026-12-27")
+    with pytest.raises(ValueError):
+        period_before(monday, LONDON, "month")
+
+
+async def test_c423_a_daily_review_fires_every_day_and_reviews_yesterday(tenant, served):
+    from app.services.analytics_agent.weekly_review_routine import save_weekly_review
+    from app.services.tasks import store as tasks_store
+
+    sunday = PLANNED - timedelta(days=1)
+    async with async_session() as db:
+        task = await save_weekly_review(db, CC, owner_object_id=SAM, owner_name="Sam",
+                                        site_id="BRI", stock_metrics=[], tz=LONDON, now=sunday,
+                                        period="day")
+        await db.commit()
+    assert task.title == "Daily review" and task.source["period"] == "day"
+    assert task.next_fire_at == PLANNED
+    fired = await tasks_runner.tick(None, run_query=None, run_workflow=WeeklyReviewRoutine(
+        async_session, clock=lambda: PLANNED), now=PLANNED, only=[CC])
+    assert fired == {CC: 1}
+    async with async_session() as db:
+        runs = [run for run, _task in await tasks_store.list_runs(db, CC, SAM, since=sunday)]
+        saved = await db.get(TeamsTask, task.id)
+    assert runs[0].text.startswith("Daily review, BRI, 2026-12-27")
+    assert saved.next_fire_at == PLANNED + timedelta(days=1)
+
+
+async def test_c423_a_weekly_review_names_its_week_and_an_unknown_period_is_refused(tenant):
+    from app.services.analytics_agent.weekly_review_routine import save_weekly_review
+
+    async with async_session() as db:
+        task = await save_weekly_review(db, CC, owner_object_id=SAM, owner_name="Sam",
+                                        site_id="BRI", stock_metrics=[], tz=LONDON,
+                                        now=PLANNED - timedelta(days=1))
+        assert task.title == "Weekly review" and task.source["period"] == "week"
+        with pytest.raises(ValueError):
+            await save_weekly_review(db, CC, owner_object_id=SAM, owner_name="Sam",
+                                     site_id="BRI", stock_metrics=[], tz=LONDON,
+                                     now=PLANNED, period="fortnight")
+        await db.rollback()

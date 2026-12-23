@@ -180,3 +180,9 @@ Each scanner whose check is due becomes an observation, and the only task rule p
 The step L rule that proposed a check because a scanner was offline while a route left late is removed: overlapping times never propose a task.
 Each site-wide outage is one line of the brief, for example "1 site-wide outage: Tue 22 Dec 14:05, 10 min, 3 scanners", and proposes nothing.
 
+## Chunk 423 part 2: daily and weekly reviews
+
+A review routine covers a day or a week (owner, 23 Dec 2026): `save_weekly_review(..., period="day")` saves a "Daily review" that fires every day and reads yesterday; the default is a "Weekly review" on one weekday that reads the Monday-to-Sunday week before.
+The same workflow runs underneath, and the device-health limits apply to the period read: 60 own minutes or 3 own gaps in the day for a daily review, in the week for a weekly one.
+The brief opens with what it covers, for example "Daily review, BRI, 2026-12-27", and its section lines no longer say "this week".
+
