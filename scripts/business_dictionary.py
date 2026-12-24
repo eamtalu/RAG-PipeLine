@@ -8,13 +8,19 @@
     PYTHONPATH=. venv/bin/python scripts/business_dictionary.py publish fill_rate 1 --as <object id>
     PYTHONPATH=. venv/bin/python scripts/business_dictionary.py block fill_rate 1 "why" \\
         --as <object id>
+    PYTHONPATH=. venv/bin/python scripts/business_dictionary.py map fill_rate 2 <space>... \\
+        --as <object id>
+    PYTHONPATH=. venv/bin/python scripts/business_dictionary.py list --customer <space>
 
 `grant` gives a person the Data Publisher role for shared definitions ("*"); during the pilot only
 the owner holds it (owner, 22 Dec 2026). Server access is the trust root for grants, as it is for
 `teams_users.py set`. The object id is the person's Entra object id. `seed` writes the code's
 proposed definitions (app/services/business_dictionary/seed.py) as drafts: a new key gets v1, a
 changed draft is updated, and a changed approved or published version gets a new draft beside it;
-nothing is served until it is approved and published.
+nothing is served until it is approved and published. `map` (chunk 425) serves a definition
+version from the one builder that computes it in each data space named, for every site, with
+precedence 1, and does nothing where that mapping is already published; `list --customer` also
+shows that space's published mappings.
 """
 
 from __future__ import annotations
@@ -23,6 +29,7 @@ import argparse
 import asyncio
 from datetime import datetime, timezone
 
+from app.services.business_dictionary import mappings
 from app.services.business_dictionary import metrics as dictionary
 from app.services.business_dictionary.seed import SEED
 
@@ -66,10 +73,21 @@ async def main(args: argparse.Namespace) -> None:
     elif args.command == "list":
         for metric in await dictionary.published_metrics():
             print(f"{metric.key} v{metric.version} published by {metric.published_by}")
+            if args.customer:
+                # only the mappings bound to this version cover it (Codex P14)
+                for view in await mappings.published_views(args.customer, metric.key):
+                    if view.metric_version != metric.version:
+                        continue
+                    print(f"  {args.customer}: from {view.source_key} ({view.adapter}), "
+                          f"mapping v{view.version}, precedence {view.precedence}")
     elif args.command in ("approve", "publish"):
         step = dictionary.approve if args.command == "approve" else dictionary.publish
         await step(args.key, args.version, by=args.as_, now=now)
         print(f"{args.key} v{args.version} {args.command}d")
+    elif args.command == "map":
+        for line in await mappings.map_to_builder(args.key, args.version, args.spaces,
+                                                  by=args.as_, now=now):
+            print(line)
     elif args.command == "block":
         await dictionary.block(args.key, args.version, reason=args.reason, by=args.as_, now=now)
         print(f"{args.key} v{args.version} blocked")
@@ -81,7 +99,7 @@ def parse(argv: list[str] | None = None) -> argparse.Namespace:
     for name in ("grant", "revoke"):
         commands.add_parser(name).add_argument("principal")
     commands.add_parser("seed").add_argument("--as", dest="as_", required=True)
-    commands.add_parser("list")
+    commands.add_parser("list").add_argument("--customer")
     for name in ("approve", "publish"):
         step = commands.add_parser(name)
         step.add_argument("key")
@@ -92,6 +110,11 @@ def parse(argv: list[str] | None = None) -> argparse.Namespace:
     blocking.add_argument("version", type=int)
     blocking.add_argument("reason")
     blocking.add_argument("--as", dest="as_", required=True)
+    mapping = commands.add_parser("map")
+    mapping.add_argument("key")
+    mapping.add_argument("version", type=int)
+    mapping.add_argument("spaces", nargs="+")
+    mapping.add_argument("--as", dest="as_", required=True)
     return parser.parse_args(argv)
 
 

@@ -59,6 +59,30 @@ Before publishing a new version of a definition that is already served, stage it
 Only then publish the definition: the new version is served at once through its staged mapping, with no gap in coverage.
 Verify with `scripts/business_dictionary.py list` and one Ask question for a site and a day you know.
 
+### Mapping from the server (chunk 425)
+
+Mappings have their own command, so a release's figures are served without Python (owner, 23 Dec 2026):
+
+```
+PYTHONPATH=. venv/bin/python scripts/business_dictionary.py map fill_rate <version> <space>... --as <object id>
+PYTHONPATH=. venv/bin/python scripts/business_dictionary.py list --customer <space>
+```
+
+`map` finds the one builder in this build that computes the definition's formula and its source, recording the source once (one source per adapter), then drafts, approves and publishes a mapping for each data space named: every site, precedence 1, bound to that definition version.
+A space where that mapping is already published is left as it is, and a draft or approved mapping a stopped run left behind is finished, never doubled.
+Every space is checked before any is changed, and the run stops with the reason, writing nothing, where a person must decide:
+a person without a Data Publisher grant for every space named, a blocked mapping from the builder (a rerun never undoes a block), a live mapping from another source (an all-sites precedence 1 mapping beside it would clash), or a mapping of the builder with its own sites, period or precedence.
+A source key that already names another adapter is refused too, also when it is recorded by someone else while `map` runs, so a mapping never reads the wrong source.
+A space named twice is refused.
+Those choices are checked again under the publish lock, which every publish and block of that definition version takes, so a mapping or a block another publisher makes meanwhile is respected.
+Such a late refusal is not a preflight one: spaces published earlier in the same run stay published, and the refused space keeps its approved mapping, unserved, until a person decides; run `map` again or block it.
+Every publish, not only `map`'s, refuses a mapping that would be served beside another source's for the same version at the same precedence on a common site and day, because the resolver would refuse every such request; mappings for separate sites or periods at one precedence are fine.
+`list --customer` shows only the mappings bound to the version listed, so a newly published version with no mapping shows none.
+Mapping an approved version beside the served one stages it, so publishing the definition afterwards has no gap in coverage.
+
+- Example: `map fill_rate 2 <live space> <test space> --as <owner>` serves fill rate version 2 from the fill-rate builder in both spaces; `list --customer <live space>` then shows "from report_builder_fill_rate (report_builder:fill_rate), mapping v1, precedence 1".
+- Example: `map deliveries_on_time 1 <live space> --as <owner>` uses the delivery builder's source; run a second time it prints "already published".
+
 ### What the code proposes
 
 `app/services/business_dictionary/seed.py` holds the drafts `fill_rate`, `lines_in_full`, `short_lines` and `units_short`, all computed by the fill-rate builder (chunk 410).
