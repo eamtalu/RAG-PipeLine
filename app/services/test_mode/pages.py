@@ -25,9 +25,10 @@ import logging
 import time
 from datetime import datetime, timezone
 
+from app.settings import settings
 from app.services.checks import site_checks
-from app.services.teams import (all_sites, deliveries_page, home_snapshot, releases_detail, scanners_page,
-                                stock_extra, stock_page)
+from app.services.teams import (all_sites, deliveries_page, floor_page, home_snapshot, releases_detail,
+                                scanners_page, stock_extra, stock_page)
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, envelope, write_company_row, write_if_changed
 from app.services.teams.sites import ALL_SITES_ID, company_reader, list_sites
 from app.services.test_mode.store import TestView, active_views, is_watched
@@ -302,6 +303,7 @@ async def _build(db, view: TestView, mirror: MirrorWriter, tracker: ChangeTracke
     (site id, row type) pairs already built (the landing pages of a switch)."""
     sites = (await list_sites(db, view.space))[:max_sites]
     stamp = datetime.now(timezone.utc).timestamp()
+    floors = floor_page.floor_sites_of(settings.teams_floor_sites)
 
     async def write(row_type: str, row: dict, site_id: str) -> None:
         await write_company_row(mirror, tracker, row_type, view.space, site_id=site_id, company=view.company,
@@ -331,6 +333,10 @@ async def _build(db, view: TestView, mirror: MirrorWriter, tracker: ChangeTracke
             # chunk 371: the Scanners page; the telemetry carries no company, so it is read by data space and
             # site on the plain session and is the same for every company of the test space
             await write("site_scanners", await scanners_page.compute(db, view.space, site), site_id)
+            # chunk 426: the Floor page, only for a site whose floor is drawn on the edge
+            if site is not None and site.site_id in floors.get(view.space, ()):
+                for row_type, row in (await floor_page.compute(reader, view.space, site)).items():
+                    await write(row_type, row, site_id)
     if len(sites) >= 2:
         async with company_reader(db, view.space, session_factory=factory, company=view.company) as reader:
             await write("all_sites", await all_sites.compute(reader, view.space, target=target, max_sites=max_sites),

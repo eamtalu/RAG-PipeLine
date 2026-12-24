@@ -125,6 +125,20 @@ Row types so far:
   days: [{day, deliveries, lines_missing}], repeats: [{item, name, times, how}], mismatches: [a
   delivery as in site_deliveries]}], trimmed}. Written after every page row; the edge shows it only
   within fresh_for_seconds of written_at, as it does site_stock_extra.
+- site_floor (step 181, 3.64, backend chunk 426): the Floor page, what was known before each night.
+  {as_of, site_id, scope, timezone, capabilities: {placeMaxQty, palletContents, expectedDeliveries,
+  putAwayRules}, nights: {tonight, last: {start, places: [[code, picks, last pick, last count,
+  [waste times], [[item, picks]]]]}}, items: {number: name}, earlier: [{start, picks: [per ten
+  minutes], empties: [code], backs: {"HA": times}}]}. A night runs noon to noon at the site; every
+  time is in seconds from its start, so a time before it is negative.
+- site_floor_tonight, site_floor_last_night (step 181): one night's scans. {as_of, data_as_of, start,
+  fields, shared, words, events, people: {full: short}, deliveries: {no: {route, customer, expected,
+  departure, risk: [[at, tier, usual ready at]]}}, incomplete}. An event is a row of `fields` with
+  its empty end cut off; a field in `shared` holds an index into `words`.
+- site_floor_orders, site_floor_last_orders (step 181): one night's stock and orders. {as_of, start,
+  stock: [[place, item, [at, quantity, ...]]], lines: [[delivery, item, place, [at, wanted, ...],
+  unit, at, [at, picked, ...]]], lists: [[delivery, number, at, [place, item, ...]]], incomplete}.
+  Stock is calculated: the last balance the WMS showed, then every scan after it.
 - site_scanners (step 173, 3.59, backend chunk 371): the Scanners page (handheld health) for one site
   or "all", the last 72 hours of the handheld telemetry. {available, as_of, site_id, scope, timezone,
   company_note, has_data, last_activity_at, incomplete, window: {start, end, hours}, summary:
@@ -379,6 +393,38 @@ KEY_LAYOUT: dict[str, KeySpec] = {
     "site_delivery_customers": KeySpec(
         pk=f"{KEY_PREFIX}#{{customer_code}}",
         sk="SITE#{site_id}#DELIVERYCUSTOMERS",
+        ttl_seconds=3600,
+        is_company_keyed=True,
+    ),
+    #: step 181 (backend chunk 426): the Floor page, five rows because its parts change at
+    #: different speeds and one row would pass the size limit
+    "site_floor": KeySpec(
+        pk=f"{KEY_PREFIX}#{{customer_code}}",
+        sk="SITE#{site_id}#FLOOR",
+        ttl_seconds=3600,
+        is_company_keyed=True,
+    ),
+    "site_floor_tonight": KeySpec(
+        pk=f"{KEY_PREFIX}#{{customer_code}}",
+        sk="SITE#{site_id}#FLOORTONIGHT",
+        ttl_seconds=3600,
+        is_company_keyed=True,
+    ),
+    "site_floor_last_night": KeySpec(
+        pk=f"{KEY_PREFIX}#{{customer_code}}",
+        sk="SITE#{site_id}#FLOORLASTNIGHT",
+        ttl_seconds=3600,
+        is_company_keyed=True,
+    ),
+    "site_floor_orders": KeySpec(
+        pk=f"{KEY_PREFIX}#{{customer_code}}",
+        sk="SITE#{site_id}#FLOORORDERS",
+        ttl_seconds=3600,
+        is_company_keyed=True,
+    ),
+    "site_floor_last_orders": KeySpec(
+        pk=f"{KEY_PREFIX}#{{customer_code}}",
+        sk="SITE#{site_id}#FLOORLASTORDERS",
         ttl_seconds=3600,
         is_company_keyed=True,
     ),

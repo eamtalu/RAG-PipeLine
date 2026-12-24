@@ -341,6 +341,18 @@ async def test_pages_are_built_only_for_the_test_company_under_the_test_spaces_c
     assert [s["site_id"] for s in sites["sites"]] == ["AAA", "BBB"]
 
 
+async def test_a_test_site_with_a_drawn_floor_gets_its_floor_rows(monkeypatch):
+    # chunk 426: only the site the setting names; the same site of the live space has its own entry
+    monkeypatch.setattr(test_pages.settings, "teams_floor_sites", f"{TEST}:AAA,{LIVE}:BBB")
+    mirror = InMemoryMirrorWriter()
+    await _switch("802")
+    await test_pages.wait_for_builds()
+    test_pages.forget_builds()
+    await test_pages.sweep_once(mirror)
+    assert sorted(sk for _pk, sk in mirror.items if "#FLOOR" in sk) == [f"CO#802#SITE#AAA#{name}" for name in (
+        "FLOOR", "FLOORLASTNIGHT", "FLOORLASTORDERS", "FLOORORDERS", "FLOORTONIGHT")]
+
+
 # ==================================================== 4. writes, and answers
 
 

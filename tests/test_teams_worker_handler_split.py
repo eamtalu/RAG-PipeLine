@@ -178,7 +178,7 @@ async def test_the_real_startup_wires_the_real_ledger_and_handler_into_the_worke
             Engine.disposed = True
 
     loop_names = [name for name in vars(entrypoint) if name.startswith("_") and name.endswith("_loop")]
-    assert len(loop_names) == 10  # the tenth: the Stock drill-downs, chunk 353
+    assert len(loop_names) == 11  # the eleventh: the Floor page, chunk 426
     for name in loop_names:
         monkeypatch.setattr(entrypoint, name, loop_named(name))
     monkeypatch.setattr(c.TeamsQuestionConsumer, "run_forever", run_forever)

@@ -580,6 +580,10 @@ class Settings(BaseSettings):
     # The Forecast page opened from Overview (step 30): rewritten every five minutes, on its own loop,
     # because it reads every grain, metric and transaction for each site.
     teams_detail_seconds: float = 300.0
+    # The Floor page (chunk 426): the sites whose floor is drawn on the edge, as "customer:site" with
+    # commas between them. Empty turns the feed off. Each such site is read once a minute.
+    teams_floor_sites: str = ""
+    teams_floor_seconds: float = 60.0
     # A receipt's Undo (step 8) works this long after the action.
     teams_undo_minutes: int = 10
     # step 43: an email invite not claimed within this many days expires
