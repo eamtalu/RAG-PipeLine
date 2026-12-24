@@ -305,6 +305,23 @@ async def test_a_block_made_during_map_is_respected(published_metric, monkeypatc
     assert "published" not in {r.status for r in await _mappings()}
 
 
+async def _until_lock_waits(count: int) -> None:
+    """Wait until PostgreSQL shows this many sessions waiting on a lock (Codex P18: fixed sleeps
+    could pass on a slow machine without the two transactions ever queuing)."""
+    import asyncio
+    from sqlalchemy import text
+
+    for _ in range(200):
+        async with async_session() as db:
+            waiting = await db.scalar(text(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                "AND wait_event_type = 'Lock'"))
+        if waiting >= count:
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"{count} lock waits never appeared")
+
+
 async def test_publishing_a_replacement_and_blocking_the_current_one_never_deadlock(
         published_metric):
     """Codex P17: publish and block take the version lock before any mapping row. Held here:
@@ -323,10 +340,10 @@ async def test_publishing_a_replacement_and_blocking_the_current_one_never_deadl
             DictionaryMetric.metric_key == KEY, DictionaryMetric.version == 1).with_for_update())
         publishing = asyncio.create_task(mappings.publish(
             SPACES[0], KEY, source, replacement, by=OWNER, now=NOW))
-        await asyncio.sleep(0.5)
+        await _until_lock_waits(1)
         blocking = asyncio.create_task(mappings.block(
             SPACES[0], KEY, source, 1, reason="contract check failed", by=OWNER, now=NOW))
-        await asyncio.sleep(0.5)
+        await _until_lock_waits(2)
         await holder.rollback()
     await asyncio.wait_for(asyncio.gather(publishing, blocking), timeout=20)
     assert sorted((r.version, r.status) for r in await _mappings()) == [
