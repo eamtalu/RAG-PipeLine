@@ -30,7 +30,7 @@ from app.services.groups import mirror as groups_mirror
 from app.services.notifications import dispatcher as notifications
 from app.services.tasks import mirror as tasks_mirror
 from app.services.tasks import runner as tasks_runner
-from app.services.teams import (all_sites, bell, deliveries_page, exec_home, forecast_detail, history,
+from app.services.teams import (all_sites, bell, deliveries_page, exec_home, floor_page, forecast_detail, history,
                                 releases_detail, routine_reports, scanners_page, stock_extra, stock_page)
 from app import teams_question_steps as steps
 from app.teams_question_steps import TeamsQuestionHandler
@@ -320,6 +320,33 @@ async def _publish_detail_pages_loop(stop: asyncio.Event) -> None:
             pass
 
 
+async def _publish_floor_loop(stop: asyncio.Event) -> None:
+    """Rewrite the Floor page (chunk 426) of each site in TEAMS_FLOOR_SITES, every minute.
+
+    Example, "acme:BRI": SITE#BRI#FLOOR, FLOORTONIGHT, FLOORLASTNIGHT, FLOORORDERS and FLOORLASTORDERS
+    under the enabled company; last night's rows stay the same, so they are written once.
+    A loop of its own because the first pass reads weeks of logs, which must not delay Overview.
+    """
+    mirror = steps.mirror_writer()
+    floors = floor_page.floor_sites_of(settings.teams_floor_sites)
+    if mirror is None or not floors:
+        logger.info("floor loop off: TEAMS_EDGE_DYNAMODB_TABLE or TEAMS_FLOOR_SITES is not set")
+        return
+    # a row must be written again well before its hour on the edge is over
+    tracker = ChangeTracker(max_age_seconds=1800)
+    while not stop.is_set():
+        for sweep in (floor_page.sweep_once, test_pages.sweep_floors):
+            try:
+                written = await sweep(mirror, floors=floors, tracker=tracker)
+                logger.debug("teams.floor_written by=%s for=%s", sweep.__module__, written)
+            except Exception:
+                logger.exception("teams.floor_sweep_failed by=%s", sweep.__module__)
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=settings.teams_floor_seconds)
+        except asyncio.TimeoutError:
+            pass
+
+
 async def _run_advisory_agents_loop(stop: asyncio.Event) -> None:
     """Run the advisory agents that are due and publish what they found, every 30 seconds.
 
@@ -480,7 +507,7 @@ async def _amain() -> None:
                              _sync_access_rows_loop(stop), _publish_executive_home_loop(stop),
                              _run_advisory_agents_loop(stop), _run_due_tasks_loop(stop),
                              _check_due_watches_loop(stop), _publish_detail_pages_loop(stop),
-                             _publish_stock_drill_downs_loop(stop))
+                             _publish_stock_drill_downs_loop(stop), _publish_floor_loop(stop))
     finally:
         await engine.dispose()
 
