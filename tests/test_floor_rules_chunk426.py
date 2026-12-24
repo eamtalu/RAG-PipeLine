@@ -139,3 +139,94 @@ def test_the_usual_nights_leave_out_a_quiet_one_and_each_noon_stays_a_noon():
     assert [(tonight.start - night["start"]) // 86_400 for night in facts["earlier"]] == [3, 1]
     assert [sum(night["picks"]) for night in facts["earlier"]] == [44, 40]
     assert facts["nights"]["tonight"]["places"][0][1] == 87 and facts["nights"]["last"]["places"][0][1] == 47
+
+
+# ------------------------------------------------------------------ found by the review
+
+async def test_a_scan_in_the_second_of_the_cut_is_held_once():
+    window = RollingWindow(keep=timedelta(days=2), step=timedelta(days=1))
+    start = NOW + timedelta(milliseconds=500)
+
+    async def database(since, until):
+        # the database compares to the millisecond, a held scan knows only its second
+        at = start - timedelta(minutes=30) + timedelta(milliseconds=100)
+        return [Scan(int(at.timestamp()), "pick")] if since <= at < until else []
+
+    await window.up_to(start, database)
+    assert len(await window.up_to(start + timedelta(seconds=1), database)) == 1
+
+
+async def test_lines_loaded_days_late_are_found_by_the_full_read():
+    log, window = _Log(), RollingWindow(keep=timedelta(days=9), step=timedelta(days=1))
+    await window.up_to(NOW, log.read)
+    log.write(NOW - timedelta(days=5))
+    assert await window.up_to(NOW + timedelta(hours=2), log.read) == []
+    assert len(await window.up_to(NOW + timedelta(hours=6), log.read)) == 1
+
+
+def _stock_of(scans, answers=()):
+    return rows.orders_row(rows.FloorReadings(scans, list(answers)), NIGHT)["stock"]
+
+
+def test_a_count_of_one_batch_corrects_a_stock_known_from_a_receipt():
+    receipt = Scan(NIGHT.start + 50, "receipt", "IN", "10", 20, unit="EA")
+    count = Scan(NIGHT.start + 60, "count", "IN", "10", 4, system=6)
+    assert _stock_of([receipt, count], [_line(5)]) == [["IN", "10", [50, 20, 60, 18]]]
+
+
+def test_a_second_list_for_one_line_leaves_the_other_line_of_the_item_wanted():
+    first = [ListLine(NIGHT.start + 10, "90001", "1", ("o1", no, "0"), "10", wanted, "40", "A01A", "EA")
+             for no, wanted in (("1", 7), ("2", 10))]
+    again = ListLine(NIGHT.start + 90, "90001", "2", ("o1", "1", "0"), "10", 2, "40", "A01A", "EA")
+    read = rows.FloorReadings([Scan(NIGHT.start + 20, "pick", "A01A", "10", 5, delivery="90001")], [*first, again])
+    assert rows.orders_row(read, NIGHT)["lines"][0][3] == [10, 17, 90, 17]
+
+
+def test_a_list_opened_before_noon_belongs_to_the_night_that_picks_it():
+    early = [_line(-60), _line(-60, delivery="90002"), _line(-50, delivery="90003"), _line(-90_000, delivery="90004")]
+    scans = [Scan(NIGHT.start - 5, "pick", "A01A", "10", 4, delivery="90002"),
+             Scan(NIGHT.start + 60, "pick", "A01A", "10", 3, delivery="90001")]
+    lines = {line[0]: line for line in rows.orders_row(rows.FloorReadings(scans, early), NIGHT)["lines"]}
+    # 90002 was done before noon, 90004 was opened the day before
+    assert sorted(lines) == ["90001", "90003"]
+    assert lines["90001"][3:] == [[0, 4], "EA", 0, [60, 3]]
+
+
+class _Delivery:
+    def __init__(self, no, departs, tiers=()):
+        self.delivery_number, self.route, self.customer_name, self.lines_expected = no, "L1", "Corner Cafe", 3
+        self.departure_at = datetime.fromtimestamp(departs, UTC) if departs else None
+        self.tier_history = [{"at": datetime.fromtimestamp(at, UTC).isoformat(), "tier": tier} for at, tier in tiers]
+
+
+def test_a_night_takes_the_departure_that_follows_it_and_no_later_risk():
+    this = _Delivery("90001", NIGHT.start + 60_000, [(NIGHT.start + 50, "watch"), (NIGHT.end + 5, "at_risk")])
+    after = _Delivery("90001", NIGHT.end + 60_000, [(NIGHT.end + 9, "at_risk")])
+    scans = [Scan(NIGHT.start + 5, "pick", "A01A", "10", 1, delivery="90001")]
+    row = rows.night_row(rows.FloorReadings(scans, []), NIGHT, [this, after], data_as_of=None)
+    assert row["deliveries"]["90001"]["departure"] == 60_000
+    assert row["deliveries"]["90001"]["risk"] == [[50, "watch", None]]
+
+
+def test_a_noon_departure_belongs_to_the_night_that_picked_it():
+    noon, next_noon = _Delivery("1", NIGHT.start, []), _Delivery("1", NIGHT.end, [])
+    assert rows.deliveries_of([noon, next_noon], NIGHT)["1"]["departure"] == NIGHT.end - NIGHT.start
+
+
+def test_a_night_cut_short_drops_the_people_and_deliveries_of_what_is_left_out():
+    scans = [Scan(NIGHT.start + n, "pick", "A01A", who=f"P{n} " + "x" * 200, delivery=str(n)) for n in range(1500)]
+    risky = _Delivery("late", NIGHT.start + 60_000, [(NIGHT.start + 50, "at_risk")])
+    deliveries = [*(_Delivery(str(n), NIGHT.start + 60_000) for n in range(1500)), risky]
+    row = rows.night_row(rows.FloorReadings(scans, []), NIGHT, deliveries, data_as_of=None)
+    assert rows.size_of(row) <= rows.MAX_ROW_BYTES and row["incomplete"] is True and row["events"]
+    assert set(row["deliveries"]) == {str(1500 - n) for n in range(1, len(row["events"]) + 1)} | {"late"}
+
+
+def test_the_facts_of_a_huge_site_keep_their_busiest_places_and_fit():
+    places = [[f"P{n}", n, None, None, [], [[str(n), n]]] for n in range(9000)]
+    facts = {"nights": {name: {"start": 0, "places": list(places)} for name in ("tonight", "last")},
+             "items": {str(n): "A long name of an item" for n in range(9000)}, "incomplete": False}
+    cut = rows.fit_facts(facts)
+    assert rows.size_of(cut) <= rows.MAX_ROW_BYTES and cut["incomplete"] is True
+    assert all(night["places"][0][0] == "P8999" for night in cut["nights"].values())
+    assert set(cut["items"]) == {item for place in cut["nights"]["last"]["places"] for item, _ in place[5]}

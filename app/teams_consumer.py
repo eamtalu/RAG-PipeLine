@@ -335,11 +335,12 @@ async def _publish_floor_loop(stop: asyncio.Event) -> None:
     # a row must be written again well before its hour on the edge is over
     tracker = ChangeTracker(max_age_seconds=1800)
     while not stop.is_set():
-        try:
-            written = await floor_page.sweep_once(mirror, floors=floors, tracker=tracker)
-            logger.debug("teams.floor_written sites=%s", written)
-        except Exception:
-            logger.exception("teams.floor_sweep_failed")
+        for sweep in (floor_page.sweep_once, test_pages.sweep_floors):
+            try:
+                written = await sweep(mirror, floors=floors, tracker=tracker)
+                logger.debug("teams.floor_written by=%s for=%s", sweep.__module__, written)
+            except Exception:
+                logger.exception("teams.floor_sweep_failed by=%s", sweep.__module__)
         try:
             await asyncio.wait_for(stop.wait(), timeout=settings.teams_floor_seconds)
         except asyncio.TimeoutError:

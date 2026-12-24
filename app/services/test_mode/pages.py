@@ -25,7 +25,6 @@ import logging
 import time
 from datetime import datetime, timezone
 
-from app.settings import settings
 from app.services.checks import site_checks
 from app.services.teams import (all_sites, deliveries_page, floor_page, home_snapshot, releases_detail,
                                 scanners_page, stock_extra, stock_page)
@@ -303,7 +302,6 @@ async def _build(db, view: TestView, mirror: MirrorWriter, tracker: ChangeTracke
     (site id, row type) pairs already built (the landing pages of a switch)."""
     sites = (await list_sites(db, view.space))[:max_sites]
     stamp = datetime.now(timezone.utc).timestamp()
-    floors = floor_page.floor_sites_of(settings.teams_floor_sites)
 
     async def write(row_type: str, row: dict, site_id: str) -> None:
         await write_company_row(mirror, tracker, row_type, view.space, site_id=site_id, company=view.company,
@@ -333,10 +331,6 @@ async def _build(db, view: TestView, mirror: MirrorWriter, tracker: ChangeTracke
             # chunk 371: the Scanners page; the telemetry carries no company, so it is read by data space and
             # site on the plain session and is the same for every company of the test space
             await write("site_scanners", await scanners_page.compute(db, view.space, site), site_id)
-            # chunk 426: the Floor page, only for a site whose floor is drawn on the edge
-            if site is not None and site.site_id in floors.get(view.space, ()):
-                for row_type, row in (await floor_page.compute(reader, view.space, site)).items():
-                    await write(row_type, row, site_id)
     if len(sites) >= 2:
         async with company_reader(db, view.space, session_factory=factory, company=view.company) as reader:
             await write("all_sites", await all_sites.compute(reader, view.space, target=target, max_sites=max_sites),
@@ -381,5 +375,33 @@ async def sweep_extras(mirror: MirrorWriter, *, max_sites: int = 3, session_fact
                 done.append((view.space, view.company))
             except Exception:
                 logger.exception("test_mode.extras_failed space=%s company=%s", view.space, view.company)
+                await db.rollback()
+    return done
+
+
+async def sweep_floors(mirror: MirrorWriter, *, floors: dict[str, set[str]], tracker: ChangeTracker | None = None,
+                       session_factory=None) -> list[tuple[str, str, str]]:
+    """Write the Floor page (chunk 426) of every test company someone is in Test on, for the sites
+    whose floor is drawn; the (space, company, site) written. Run by the floor's own loop, because
+    its first pass reads weeks of logs, which must hold back no other page of Test, nor Overview.
+
+    (nobody in Test) -> [] ; (acme-test 940, "acme-test:AAA" drawn) -> [("acme-test", "940", "AAA")]
+    """
+    from app.config.database import async_session
+
+    factory = session_factory or async_session
+    async with factory() as db:
+        views = sorted({view for _live, view in await active_views(db)}, key=lambda v: (v.space, v.company))
+        wanted = [(view, site) for view in views if view.space in floors
+                  for site in await list_sites(db, view.space) if site.site_id in floors[view.space]]
+        done: list[tuple[str, str, str]] = []
+        for view, site in wanted:
+            try:
+                async with company_reader(db, view.space, site=site, session_factory=factory, company=view.company) as reader:
+                    built = await floor_page.compute(reader, view.space, site)
+                await floor_page.write_rows(mirror, tracker, view.space, site, view.company, built)
+                done.append((view.space, view.company, site.site_id))
+            except Exception:
+                logger.exception("test_mode.floor_failed space=%s company=%s site=%s", view.space, view.company, site.site_id)
                 await db.rollback()
     return done

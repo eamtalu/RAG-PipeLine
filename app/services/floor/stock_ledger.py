@@ -28,7 +28,14 @@ class Balance:
     stock: float
 
 
-def ledger(readings: Iterable[tuple[int, float]], changes: Iterable[tuple[int, float | None]]) -> Steps:
+#: When a place was counted, what was found, and what the WMS held of that batch.
+Count = tuple[int, float, float | None]
+#: What a moment is, in the order they count within one second.
+READING, CHANGE, COUNT = range(3)
+
+
+def ledger(readings: Iterable[tuple[int, float]], changes: Iterable[tuple[int, float | None]],
+           counts: Iterable[Count] = ()) -> Steps:
     """Stock over time at one place: each reading is trusted, changes are added until the next one.
     A change of None is an unknown quantity, so the stock is not known until the next reading.
 
@@ -42,28 +49,56 @@ def ledger(readings: Iterable[tuple[int, float]], changes: Iterable[tuple[int, f
     [(100, None), (200, 51), (300, 17)]
     >>> ledger([(100, 8)], [(100, -4), (103, -1)])
     [(100, 8), (100, 4), (103, 3)]
+    >>> ledger([], [(50, 20)], [(60, 4, 6)]), ledger([], [], [(60, 4, 6)])
+    ([(50, 20), (60, 18)], [(60, 4)])
     """
-    steps: Steps = []
-    stock: float | None = None
-    is_unsure = False
     # Step 1: One line of time; a change in the same second as a reading comes after it, because the
     # handheld shows the balance first and confirms the pick a few seconds later. Measured on a week
     # of live calls: 723 picks within 10 seconds of a reading were not in it yet, 5 were
-    moments = [(at, 0, value) for at, value in readings] + [(at, 1, value) for at, value in changes]
-    for at, is_change, value in sorted(moments, key=lambda moment: moment[:2]):
-        if not is_change:
-            stock, is_unsure = value, False
-        elif is_unsure:
-            continue
-        elif value is None:
-            stock, is_unsure = None, True
-        elif stock is None and value <= 0:
-            # a pick from a place nobody read says nothing about what is left there
-            continue
-        else:
-            stock = max(0, round((stock or 0) + value, 3))
-        steps.append((at, stock))
+    moments = [(at, READING, value) for at, value in readings] + [(at, CHANGE, value) for at, value in changes]
+    moments += [(at, COUNT, (found, held)) for at, found, held in counts]
+    steps: Steps = []
+    stock, is_unsure = None, False
+    for at, what, value in sorted(moments, key=lambda moment: moment[:2]):
+        after = _after(stock, is_unsure, what, value)
+        if after is not None:
+            stock, is_unsure = after
+            steps.append((at, stock))
     return steps
+
+
+def _after(stock: float | None, is_unsure: bool, what: int, value) -> tuple[float | None, bool] | None:
+    """The stock after one moment and whether it is unsure, or None when the moment tells nothing.
+
+    >>> _after(20, False, CHANGE, -5), _after(20, False, CHANGE, None), _after(None, True, READING, 8)
+    ((15, False), (None, True), (8, False))
+    >>> _after(None, False, CHANGE, -5) is None, _after(None, True, COUNT, (4, 6)) is None
+    (True, True)
+    """
+    if what == READING:
+        return value, False
+    if is_unsure:
+        return None
+    if what == COUNT:
+        value = _counted(stock, *value)
+    if value is None:
+        return None, True
+    # A pick from a place nobody read says nothing about what is left there, a count does
+    if stock is None and value <= 0 and what == CHANGE:
+        return None
+    return max(0, round((stock or 0) + value, 3)), False
+
+
+def _counted(stock: float | None, found: float, held: float | None) -> float:
+    """What a count says: a change of a known stock, because a count sees one batch and the others
+    are still there; the stock itself where nothing is known.
+
+    >>> _counted(20, 4, 6), _counted(None, 4, 6), _counted(20, 4, None)
+    (-2, 4, 0)
+    """
+    if stock is None:
+        return found
+    return round(found - held, 3) if held is not None else 0
 
 
 def in_night(steps: Steps, night: Night) -> list[float | None]:
@@ -118,25 +153,12 @@ def ledgers_of(balances: Iterable[Balance], scans: Iterable[Scan],
     changes: dict[PlaceItem, Steps] = defaultdict(list)
     for one in balances:
         readings[one.place, one.item].append((one.at, one.stock))
-    first_read = {key: min(at for at, _ in found) for key, found in readings.items()}
+    counts: dict[PlaceItem, list[Count]] = defaultdict(list)
     for scan in scans:
         for place, change in _changes_of(scan, factors):
             changes[place, scan.item].append((scan.at, change))
         if scan.kind == "count" and scan.place and scan.item and scan.qty is not None:
-            _add_count(scan, readings, changes, first_read)
-    ledgers = {key: ledger(readings[key], changes[key]) for key in sorted(readings.keys() | changes.keys())}
+            counts[scan.place, scan.item].append((scan.at, scan.qty, scan.system))
+    keys = sorted(readings.keys() | changes.keys() | counts.keys())
+    ledgers = {key: ledger(readings[key], changes[key], counts[key]) for key in keys}
     return {key: steps for key, steps in ledgers.items() if steps}
-
-
-def _add_count(scan: Scan, readings: dict[PlaceItem, Steps], changes: dict[PlaceItem, Steps],
-               first_read: Mapping[PlaceItem, int]) -> None:
-    """A count sees one batch, so it corrects a known stock, but stands for the stock only where
-    nothing else is known; otherwise the other batches would vanish.
-
-    (counted 4 of 6, a balance known) -> a change of -2 ; (no balance known yet) -> a reading of 4
-    """
-    key = (scan.place, scan.item)
-    if scan.at < first_read.get(key, float("inf")):
-        readings[key].append((scan.at, scan.qty))
-    elif scan.system is not None:
-        changes[key].append((scan.at, round(scan.qty - scan.system, 3)))

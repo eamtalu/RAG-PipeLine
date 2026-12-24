@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import and_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.persistence.models.analytics_at_risk import AnalyticsAtRiskDelivery
@@ -14,6 +14,7 @@ from app.persistence.models.analytics_fact import AnalyticsFact
 from app.persistence.models.log_entry import LogEntry
 from app.persistence.models.log_entry_assignment import LogEntryAssignment
 from app.persistence.models.log_transaction import LogTransaction
+from app.services.floor.night import Night
 from app.services.floor.order_lines import ListLine
 from app.services.floor.scans import Scan, amount, delivery_of
 from app.services.floor.stock_ledger import Balance
@@ -42,7 +43,7 @@ class CaseSize:
 Answer = ListLine | Balance | CaseSize
 
 
-async def read_scans(db: AsyncSession, customer_code: str, warehouse: str, since: datetime, until: datetime) -> list[Scan]:
+async def read_scans(db: AsyncSession, customer_code: str, warehouses: Collection[str], since: datetime, until: datetime) -> list[Scan]:
     """Every handheld scan of the site in the period, oldest first.
 
     (a pick, a refused move) -> [Scan(kind="pick", ...), Scan(kind="fail", what="StockMove", ...)]
@@ -52,7 +53,7 @@ async def read_scans(db: AsyncSession, customer_code: str, warehouse: str, since
         select(f.event_time, f.method, f.status, f.quantity_classification, f.from_location, f.to_location,
                f.item_number, f.quantity, f.delivery_number, f.user_name,
                *(f.attributes[key].astext.label(key) for key in ATTRIBUTES))
-        .where(f.customer_code == customer_code, f.warehouse == warehouse, f.method.in_(KINDS),
+        .where(f.customer_code == customer_code, f.warehouse.in_(warehouses), f.method.in_(KINDS),
                f.event_time >= since, f.event_time < until).order_by(f.event_time))
     return [scan for row in rows.mappings() if (scan := scan_of(row)) is not None]
 
@@ -110,7 +111,7 @@ def scan_of(row) -> Scan | None:
     return _BUILDERS[row["method"]](row, about)
 
 
-async def read_answers(db: AsyncSession, customer_code: str, warehouse: str, since: datetime, until: datetime) -> list[Answer]:
+async def read_answers(db: AsyncSession, customer_code: str, warehouses: Collection[str], since: datetime, until: datetime) -> list[Answer]:
     """What the WMS answered in the period about pick lists, balances and case sizes.
 
     (a pick list opened, a balance shown) -> [ListLine(...), Balance(...)]
@@ -123,7 +124,7 @@ async def read_answers(db: AsyncSession, customer_code: str, warehouse: str, sin
         .select_from(call)
         .join(link, link.transaction_id == call.id)
         .join(entry, and_(entry.id == link.entry_id, entry.timestamp == link.entry_ts))
-        .where(call.customer_code == customer_code, call.warehouse == warehouse, call.method.in_(ANSWERS.values()),
+        .where(call.customer_code == customer_code, call.warehouse.in_(warehouses), call.method.in_(ANSWERS.values()),
                call.started_at >= since - ONE_CALL, call.started_at < until,
                link.entry_ts >= since, link.entry_ts < late,
                # Step 2: The period is that of the line itself, so two periods in a row share no line
@@ -171,15 +172,18 @@ def answer_of(at: int, answered: str, record: dict, item: str | None) -> Answer 
     return _ANSWER_BUILDERS[answered](at, record, item)
 
 
-async def read_deliveries(db: AsyncSession, customer_code: str, warehouse: str,
+async def read_deliveries(db: AsyncSession, customer_code: str, warehouses: Collection[str], night: Night,
                           numbers: Iterable[str]) -> list[AnalyticsAtRiskDelivery]:
-    """What is known of these deliveries: customer, route, lines expected and how their risk moved.
+    """What is known of these deliveries, and of the ones that leave in the night and were ever at
+    risk: a delivery nobody started is the one most likely to be late.
 
-    (["90001"]) -> [the row of 90001] ; ([]) -> []
+    (["90001"]) -> every departure of 90001 ; ([], 90002 at risk and leaving at 05:00) -> 90002
     """
-    wanted = sorted(set(numbers))
-    if not wanted:
-        return []
     d = AnalyticsAtRiskDelivery
-    return list(await db.scalars(select(d).where(d.customer_code == customer_code, d.warehouse == warehouse,
-                                                 d.delivery_number.in_(wanted)).order_by(d.departure_date)))
+    leaves = [datetime.fromtimestamp(at, timezone.utc) for at in (night.start, night.end)]
+    rows = await db.scalars(select(d).where(
+        d.customer_code == customer_code, d.warehouse.in_(warehouses),
+        or_(d.delivery_number.in_(sorted(set(numbers))), and_(d.departure_at > leaves[0], d.departure_at <= leaves[1])))
+        .order_by(d.departure_date))
+    wanted = set(numbers)
+    return [row for row in rows if row.tier_history or row.delivery_number in wanted]

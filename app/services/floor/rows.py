@@ -56,7 +56,8 @@ def deliveries_in(scans: Iterable[Scan], night: Night) -> set[str]:
 
 
 def delivery_entry(row, night: Night) -> dict:
-    """One delivery as the page needs it: who for, where to, when, and how its risk moved.
+    """One delivery as the page needs it: who for, where to, when, and how its risk moved until the
+    night was over.
 
     (at risk since 01:00, usually ready 03:10) -> {"route": ..., "risk": [[46800, "at_risk", 54600]]}
     """
@@ -66,10 +67,28 @@ def delivery_entry(row, night: Night) -> dict:
         at = datetime.fromisoformat(moment) if isinstance(moment, str) else moment
         return int(at.timestamp()) - night.start
 
+    steps = [[since_start(step["at"]), step["tier"], since_start(step.get("usual_ready_at"))]
+             for step in row.tier_history or []]
     return {"route": row.route, "customer": row.customer_name, "expected": row.lines_expected,
             "departure": since_start(row.departure_at),
-            "risk": [[since_start(step["at"]), step["tier"], since_start(step.get("usual_ready_at"))]
-                     for step in row.tier_history or []]}
+            "risk": [step for step in steps if step[0] < night.end - night.start]}
+
+
+def deliveries_of(found: Iterable, night: Night) -> dict[str, dict]:
+    """Each delivery of the night by number. One that leaves on two days has two rows; the night's
+    work was for the first departure after its start.
+
+    (90001 leaves this morning and tomorrow morning) -> this morning's ; (no departure known) -> the last row
+    """
+    chosen: dict[str, object] = {}
+    for row in sorted(found, key=lambda one: _departs(one, night), reverse=True):
+        chosen[row.delivery_number] = row
+    return {number: delivery_entry(chosen[number], night) for number in sorted(chosen)}
+
+
+def _departs(row, night: Night) -> float:
+    at = row.departure_at.timestamp() if row.departure_at else 0
+    return at if at > night.start else float("inf")
 
 
 def facts_row(readings: FloorReadings, *, now: datetime, zone: tzinfo) -> dict:
@@ -85,7 +104,7 @@ def facts_row(readings: FloorReadings, *, now: datetime, zone: tzinfo) -> dict:
     return {"capabilities": dict(CAPABILITIES),
             "nights": {name: {"start": night.start, "places": place_facts.places_before(
                 _within_month(readings.scans, night), night)} for name, night in nights.items()},
-            "earlier": place_facts.earlier_nights(readings.scans, before)}
+            "earlier": place_facts.earlier_nights(readings.scans, before), "incomplete": False}
 
 
 def _within_month(scans: list[Scan], night: Night) -> list[Scan]:
@@ -102,24 +121,54 @@ def night_row(readings: FloorReadings, night: Night, deliveries: Iterable, *, da
     # Step 1: A night that is over is known up to its end and no further, so its row stays the same
     # and is not written again each minute
     known_to = min(data_as_of, datetime.fromtimestamp(night.end, timezone.utc)) if data_as_of else None
-    about = {"data_as_of": known_to.isoformat() if known_to else None, "start": night.start, "fields": list(FIELDS),
-             "shared": list(SHARED), "people": short_names(scan.who for scan in scans if scan.who),
-             "deliveries": {one.delivery_number: delivery_entry(one, night) for one in deliveries}}
-    row = _packed(about, scans, night, incomplete=False)
-    # Step 2: Drop the oldest scans and pack again, because their words must go with them
-    while _size(row) > MAX_ROW_BYTES and scans:
+    about = {"data_as_of": known_to.isoformat() if known_to else None, "start": night.start,
+             "fields": list(FIELDS), "shared": list(SHARED)}
+    known = deliveries_of(deliveries, night)
+    row = _packed(about, scans, known, night, incomplete=False)
+    # Step 2: Drop the oldest scans and pack again, because their words, people and deliveries must
+    # go with them, or cutting would never be enough
+    while size_of(row) > MAX_ROW_BYTES and scans:
         scans = scans[max(1, len(scans) // 4):]
-        row = _packed(about, scans, night, incomplete=True)
+        row = _packed(about, scans, known, night, incomplete=True)
     return row
 
 
-def _packed(about: dict, scans: list[Scan], night: Night, *, incomplete: bool) -> dict:
+def _packed(about: dict, scans: list[Scan], known: dict[str, dict], night: Night, *, incomplete: bool) -> dict:
     words, events = pack(scans, night)
-    return {**about, "words": words, "events": events, "incomplete": incomplete}
+    touched = {scan.delivery for scan in scans}
+    return {**about, "people": short_names(scan.who for scan in scans if scan.who),
+            # one at risk stays although nobody scanned it yet: that is the one to look at
+            "deliveries": {number: one for number, one in known.items() if number in touched or one["risk"]},
+            "words": words, "events": events, "incomplete": incomplete}
 
 
-def _size(row: dict) -> int:
+def size_of(row: dict) -> int:
+    """The bytes a row takes in the mirror.
+
+    >>> size_of({"a": 1})
+    8
+    """
     return len(json.dumps(row).encode())
+
+
+def fit_facts(facts: dict) -> dict:
+    """The facts as they are when they fit; else without the places picked least, again and again,
+    and marked incomplete. Only the names of items that are left stay.
+
+    (71 KB) -> unchanged ; (a site of 9,000 places) -> its busiest ones
+    """
+    while size_of(facts) > MAX_ROW_BYTES and any(night["places"] for night in facts["nights"].values()):
+        nights = {name: {**night, "places": sorted(night["places"], key=lambda place: -place[1])[
+            :len(night["places"]) * 3 // 4]} for name, night in facts["nights"].items()}
+        facts = {**facts, "nights": nights, "incomplete": True}
+        named = _items_of_places(facts)
+        # Only the names of what is left stay; an item of the night without one shows its number
+        facts["items"] = {item: name for item, name in facts["items"].items() if item in named}
+    return facts
+
+
+def _items_of_places(facts: Mapping) -> set[str]:
+    return {item for night in facts["nights"].values() for place in night["places"] for item, _ in place[5]}
 
 
 def orders_row(readings: FloorReadings, night: Night) -> dict:
@@ -147,6 +196,8 @@ def _factors(openings: Iterable[ListLine], answers: Iterable) -> dict[tuple[str,
     >>> _factors([], [CaseSize(5, "10", "CS", 12)])
     {('10', 'CS'): 12}
     """
+    # A case size is a fact about the item and not an event, so one read later also tells what an
+    # earlier receipt held
     picked_in = {(line.item, line.unit): 1.0 for line in openings if line.unit}
     return picked_in | {(one.item, one.unit): one.factor for one in answers if isinstance(one, CaseSize)}
 
@@ -158,7 +209,7 @@ def cut_to_fit(row: dict, lists: tuple[str, ...], *, max_bytes: int = MAX_ROW_BY
     >>> cut_to_fit({"events": [1, 2, 3, 4], "incomplete": False}, ("events",), max_bytes=40)
     {'events': [3, 4], 'incomplete': True}
     """
-    while _size(row) > max_bytes and any(row[name] for name in lists):
+    while size_of(row) > max_bytes and any(row[name] for name in lists):
         row = {**row, "incomplete": True, **{name: row[name][max(1, len(row[name]) // 4):] for name in lists}}
     return row
 
@@ -171,7 +222,7 @@ def items_in(facts: Mapping, nights: Iterable[Mapping], orders: Iterable[Mapping
     ...          [{"stock": [["A01A", "12", []]], "lines": [["90001", "13"]]}]) == {"10", "11", "12", "13"}
     True
     """
-    found = {item for one in facts["nights"].values() for place in one["places"] for item, _ in place[5]}
+    found = _items_of_places(facts)
     for row in nights:
         found |= _column(row, "item")
     for row in orders:

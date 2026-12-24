@@ -36,8 +36,9 @@ logger = logging.getLogger(__name__)
 ROW_TYPE = "site_floor"
 NIGHT_ROWS = {"tonight": "site_floor_tonight", "last": "site_floor_last_night"}
 ORDER_ROWS = {"tonight": "site_floor_orders", "last": "site_floor_last_orders"}
-#: A place is judged on 30 days before the night, and last night started up to two days ago.
-SCAN_DAYS = 32
+#: A place is judged on 30 days before the night, and last night started up to 49 hours ago when
+#: the clock goes back.
+SCAN_DAYS = 33
 #: The WMS shows a balance of a busy place every few days.
 ANSWER_DAYS = 8
 
@@ -52,8 +53,9 @@ class FloorMemory:
         keep=timedelta(days=ANSWER_DAYS), step=timedelta(hours=6)))
 
 
-#: One memory per data space, company and site, so no company's lines can reach another's page.
-_MEMORIES: dict[tuple[str, str | None, str], FloorMemory] = {}
+#: One memory per data space, company and site, with the warehouses it was read for: no company's
+#: lines can reach another's page, nor those of a warehouse the site no longer stands for.
+_MEMORIES: dict[tuple[str, str | None, str], tuple[tuple[scoped_data.Place, ...], FloorMemory]] = {}
 
 
 def floor_sites_of(setting: str) -> dict[str, set[str]]:
@@ -72,6 +74,20 @@ def floor_sites_of(setting: str) -> dict[str, set[str]]:
     return found
 
 
+def _places_of(db: AsyncSession, site: Site) -> tuple[scoped_data.Place, ...]:
+    """The company and warehouse pairs the session may read, or the site as its own warehouse."""
+    scope = scoped_data.scope_in(db)
+    return scope.site_places if scope else (scoped_data.Place(None, site.site_id),)
+
+
+def _memory_of(customer_code: str, site: Site, places: tuple[scoped_data.Place, ...]) -> FloorMemory:
+    """What is held of a site as it stands now; what was held of it before a change is let go."""
+    key = (customer_code, places[0].company if places else None, site.site_id)
+    if key not in _MEMORIES or _MEMORIES[key][0] != places:
+        _MEMORIES[key] = (places, FloorMemory())
+    return _MEMORIES[key][1]
+
+
 async def compute(db: AsyncSession, customer_code: str, site: Site, *, now: datetime | None = None,
                   memory: FloorMemory | None = None) -> dict[str, dict]:
     """The five rows of one site by row type, read inside the session's company.
@@ -81,14 +97,16 @@ async def compute(db: AsyncSession, customer_code: str, site: Site, *, now: date
     at = now or datetime.now(timezone.utc)
     zone_name = await get_customer_timezone(db, customer_code)
     zone = ZoneInfo(zone_name or "UTC")
-    # Step 1: Bring what is held up to date; the memory is the company's own, so that a data space
-    # that changes its company starts again from nothing
-    held = memory or _MEMORIES.setdefault((customer_code, scoped_data.company_of(db), site.site_id), FloorMemory())
-    scans = await held.scans.up_to(at, partial(floor_reader.read_scans, db, customer_code, site.site_id))
-    answers = await held.answers.up_to(at, partial(floor_reader.read_answers, db, customer_code, site.site_id))
+    # Step 1: Bring what is held up to date; the memory belongs to what the session may read, so that
+    # a site that changes its company or warehouse starts again from nothing
+    places = _places_of(db, site)
+    warehouses = sorted({place.warehouse for place in places})
+    held = memory or _memory_of(customer_code, site, places)
+    scans = await held.scans.up_to(at, partial(floor_reader.read_scans, db, customer_code, warehouses))
+    answers = await held.answers.up_to(at, partial(floor_reader.read_answers, db, customer_code, warehouses))
     fresh = await freshness_for(db, customer_code, threshold=Decimal(1))
     nights = rows.nights_at(at, zone)
-    touched = {name: await floor_reader.read_deliveries(db, customer_code, site.site_id, rows.deliveries_in(scans, night))
+    touched = {name: await floor_reader.read_deliveries(db, customer_code, warehouses, night, rows.deliveries_in(scans, night))
                for name, night in nights.items()}
 
     # Step 2: Build off the event loop, because a month of scans would hold up the consumer
@@ -106,6 +124,7 @@ async def compute(db: AsyncSession, customer_code: str, site: Site, *, now: date
     names = await readers.item_names(db, customer_code, items) if items else {}
     built[ROW_TYPE] |= {"site_id": site.site_id, "scope": site.name, "timezone": zone_name,
                         "items": {item: rows.tidy(names.get(item), item) for item in sorted(items)}}
+    built[ROW_TYPE] = await asyncio.to_thread(rows.fit_facts, built[ROW_TYPE])
     return {row_type: {"as_of": at.isoformat(), **row} for row_type, row in built.items()}
 
 

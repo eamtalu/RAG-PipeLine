@@ -16,6 +16,8 @@ from app.persistence.models.job import Job
 from app.persistence.models.log_entry import LogEntry, LogEntryType
 from app.persistence.models.log_entry_assignment import LogEntryAssignment
 from app.persistence.models.log_transaction import LogTransaction, LogTransactionStatus
+from app.services import scoped_data
+from app.services.scoped_data import DataScope, Place
 from app.services.teams import floor_page
 from app.services.teams.mirror import ChangeTracker, InMemoryMirrorWriter
 from app.services.teams.sites import Site, company_reader
@@ -168,6 +170,31 @@ async def test_a_delivery_brings_its_customer_and_how_its_risk_moved():
 
     assert row["deliveries"] == {"90001": {"route": "LANE1", "customer": "Corner Cafe", "expected": 7,
                                            "departure": 17 * 3600, "risk": [[14 * 3600, "at_risk", 15 * 3600]]}}
+
+
+async def test_a_delivery_at_risk_is_there_before_anybody_scans_it():
+    def due(number, tiers, hours=2):
+        return AnalyticsAtRiskDelivery(
+            customer_code=CC, delivery_number=number, departure_date=date(2026, 12, 18), departure_at=NOW + timedelta(hours=hours),
+            route="LANE1", customer_name="Corner Cafe", company="701", warehouse="AAA", lines_expected=7, tier="none",
+            rule_version="v3", last_evaluated_at=NOW, tier_history=tiers)
+    risk, risk_before = ([{"at": (NOW - timedelta(hours=ago)).isoformat(), "tier": "at_risk"}] for ago in (0, 16))
+    # The night runs from 15 hours ago to 9 hours from now; a lorry at noon is the work of the night before it
+    await _store(due("90001", risk), due("90002", []), due("90003", risk_before, hours=-15), due("90004", risk, hours=9))
+    row = await _rows()
+    assert list(row["site_floor_tonight"]["deliveries"]) == ["90001", "90004"]
+    assert list(row["site_floor_last_night"]["deliveries"]) == ["90003"]
+
+
+async def test_a_site_that_moves_to_another_warehouse_forgets_the_old_one(monkeypatch):
+    await _store(_pick(2), _pick(3, place="Z01A", warehouse="BBB"))
+    assert [e["place"] for e in _events((await _rows())["site_floor_tonight"])] == ["A01A"]
+
+    async def moved(db, code, *, company=None, **_more):
+        return DataScope(code, site_ids=("AAA",), places=(Place("701", "BBB"),), company="701")
+
+    monkeypatch.setattr(scoped_data, "sites_scope", moved)
+    assert [e["place"] for e in _events((await _rows())["site_floor_tonight"])] == ["Z01A"]
 
 
 async def test_a_sweep_writes_five_rows_per_drawn_site_once_until_something_changes(monkeypatch):

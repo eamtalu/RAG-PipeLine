@@ -129,7 +129,7 @@ Row types so far:
   {as_of, site_id, scope, timezone, capabilities: {placeMaxQty, palletContents, expectedDeliveries,
   putAwayRules}, nights: {tonight, last: {start, places: [[code, picks, last pick, last count,
   [waste times], [[item, picks]]]]}}, items: {number: name}, earlier: [{start, picks: [per ten
-  minutes], empties: [code], backs: {"HA": times}}]}. A night runs noon to noon at the site; every
+  minutes], empties: [code], backs: {"HA": times}}], incomplete}. A night runs noon to noon at the site; every
   time is in seconds from its start, so a time before it is negative.
 - site_floor_tonight, site_floor_last_night (step 181): one night's scans. {as_of, data_as_of, start,
   fields, shared, words, events, people: {full: short}, deliveries: {no: {route, customer, expected,

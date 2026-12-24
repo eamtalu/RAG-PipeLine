@@ -20,9 +20,9 @@ T = TypeVar("T", bound=HappenedAt)
 
 #: Lines arrive about a minute late, and a call is stitched together after its first line.
 OVERLAP = timedelta(minutes=30)
-#: Lines held up by an outage arrive hours late, so once an hour the last day is read again.
-DEEP_OVERLAP = timedelta(hours=26)
-DEEP_EVERY = timedelta(hours=1)
+#: What is read again less often: (every, how far back). Lines held up by an outage arrive hours
+#: late, and a log loaded by hand days late, so a few times a day everything is read again.
+REREADS = ((timedelta(hours=1), timedelta(hours=26)), (timedelta(hours=6), timedelta.max))
 
 
 class RollingWindow(Generic[T]):
@@ -33,21 +33,24 @@ class RollingWindow(Generic[T]):
         self._keep, self._step = keep, step
         self._held: list[T] = []
         self._read_to: datetime | None = None
-        self._deep_at: datetime | None = None
+        self._reread_at: dict[timedelta, datetime] = {}
         self._lock = asyncio.Lock()
 
     async def up_to(self, now: datetime, read: Callable[[datetime, datetime], Awaitable[list[T]]]) -> list[T]:
         """Everything of the last `keep` in time order, after reading the newest part again.
 
         (first call) -> reads all of `keep` in steps ; (a minute later) -> reads the last 31 minutes ;
-        (a read fails) -> raises, and what was held stays as it was
+        (six hours later) -> all of `keep` again ; (a read fails) -> raises, and what was held stays
         """
         async with self._lock:
             # Step 1: Choose how far back to read, so that late lines are found without reading a month
-            is_deep = self._deep_at is None or now - self._deep_at >= DEEP_EVERY
-            oldest = now - self._keep
-            start = oldest if self._read_to is None else max(
-                oldest, self._read_to - (DEEP_OVERLAP if is_deep else OVERLAP))
+            due = {every: back for every, back in REREADS
+                   if every not in self._reread_at or now - self._reread_at[every] >= every}
+            # A record knows only its second, so a cut inside a second would keep it and read it again
+            oldest = (now - self._keep).replace(microsecond=0)
+            back = max(due.values(), default=OVERLAP)
+            start = oldest if self._read_to is None or self._read_to - oldest <= back else (
+                self._read_to - back).replace(microsecond=0)
             # Step 2: Read before anything is changed, otherwise a failed read would leave a hole
             fresh: list[T] = []
             since = start
@@ -57,7 +60,12 @@ class RollingWindow(Generic[T]):
                 since = until
             # Step 3: The part read again replaces what was held of it, because a call read half
             # stitched must not stand beside its finished self
-            kept = [one for one in self._held if oldest.timestamp() <= one.at < start.timestamp()]
-            self._held = sorted(kept + fresh, key=lambda one: one.at)
-            self._read_to, self._deep_at = now, now if is_deep else self._deep_at
+            self._held = await asyncio.to_thread(_joined, self._held, fresh, oldest.timestamp(), start.timestamp())
+            self._read_to = now
+            self._reread_at |= dict.fromkeys(due, now)
             return list(self._held)
+
+
+def _joined(held: list[T], fresh: list[T], oldest: float, start: float) -> list[T]:
+    """What was held from `oldest` up to `start`, then what was read again, in time order."""
+    return sorted([one for one in held if oldest <= one.at < start] + fresh, key=lambda one: one.at)

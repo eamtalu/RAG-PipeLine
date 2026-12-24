@@ -17,6 +17,8 @@ from app.services.floor.scans import Scan
 PICKED = "50"
 #: A list opened this long before noon is still picked in the night after it.
 OPENED_EARLY = 6 * 3600
+#: (moment, quantity), in time order.
+Steps = list[tuple[int, float]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,41 +53,45 @@ def first_openings(lines: Iterable[ListLine]) -> list[ListLine]:
     return list(seen.values())
 
 
-def wanted_over_time(openings: list[tuple[int, object, float]], tries: list[tuple[int, float]]) -> list[tuple[int, float]]:
+def wanted_over_time(openings: list[tuple[int, object, float]], tries: Steps) -> Steps:
     """How much a delivery wants of one item in total, each time a pick list for it was opened.
-    What was not picked comes back on a second list under the same order line: it replaces the
-    first wish, because adding both would make the order look twice as big.
+    A line on a second list is what is still to pick of it, so it comes on top of what was picked.
+    Its other lines are still wanted too, but a pick does not say which line it was for: the total
+    is therefore never less than the lines were first listed with.
 
     >>> wanted_over_time([(10, "line 46", 48), (90, "line 46", 48)], [(20, 0)])
     [(10, 48), (90, 48)]
-    >>> wanted_over_time([(10, "line 1", 7), (90, "line 1", 2)], [(20, 5)])
-    [(10, 7), (90, 7)]
-    >>> wanted_over_time([(10, "line 1", 7), (10, "line 2", 3)], [])
-    [(10, 10)]
+    >>> wanted_over_time([(10, "line 1", 7), (10, "line 2", 10), (90, "line 1", 2)], [(20, 5)])
+    [(10, 17), (90, 17)]
+    >>> wanted_over_time([(10, "line 1", 6), (90, "line 1", 12)], [(20, 6)])
+    [(10, 6), (90, 18)]
     """
-    steps: list[tuple[int, float]] = []
-    picked_before, wishes, opened = 0.0, {}, 0
+    steps: Steps = []
+    first_listed: dict[object, float] = {}
+    picked_before, listed, opened = 0.0, {}, 0
     for at, line, quantity in sorted(openings, key=lambda opening: opening[0]):
-        if line in wishes and any(opened <= tried < at for tried, _ in tries):
-            picked_before, wishes = sum(picked for tried, picked in tries if tried < at), {}
-        wishes[line], opened = quantity, at
-        total = round(picked_before + sum(wishes.values()), 3)
+        if line in listed and any(opened <= tried < at for tried, _ in tries):
+            picked_before, listed = sum(picked for tried, picked in tries if tried < at), {}
+        listed[line], opened = quantity, at
+        first_listed.setdefault(line, quantity)
+        total = round(max(picked_before + sum(listed.values()), sum(first_listed.values())), 3)
         if steps and steps[-1][0] == at:
             steps.pop()
         steps.append((at, int(total) if total == int(total) else total))
     return steps
 
 
-def _flat_in(steps: list[tuple[int, float]], night: Night) -> list[float]:
-    """The steps that fall in the night, flat, from its start.
+def _flat_in(steps: Steps, night: Night, *, at_start: float | None) -> list[float]:
+    """The steps that fall in the night, flat, from its start; `at_start` is what earlier ones left.
 
-    >>> _flat_in([(5, 1), (12, 2)], Night(10, 20))
-    [2, 2]
+    >>> _flat_in([(5, 1), (12, 2)], Night(10, 20), at_start=1), _flat_in([(12, 2)], Night(10, 20), at_start=None)
+    ([0, 1, 2, 2], [2, 2])
     """
-    return [part for at, value in steps if night.has(at) for part in (at - night.start, value)]
+    first = [] if at_start is None else [0, at_start]
+    return first + [part for at, value in steps if night.has(at) for part in (at - night.start, value)]
 
 
-def _tries_of(scans: Iterable[Scan]) -> dict[tuple[str, str], list[tuple[int, float]]]:
+def _tries_of(scans: Iterable[Scan]) -> dict[tuple[str, str], Steps]:
     """Every try to pick, by delivery and item, with what was taken.
 
     >>> dict(_tries_of([Scan(5, "pick", item="10", qty=2, delivery="90001"), Scan(9, "empty", item="10", qty=4, delivery="90001")]))
@@ -99,7 +105,7 @@ def _tries_of(scans: Iterable[Scan]) -> dict[tuple[str, str], list[tuple[int, fl
 
 
 def lines_in(openings: list[ListLine], scans: Iterable[Scan], night: Night) -> list[list]:
-    """The order lines first seen in the night: [delivery, item, place, wanted, unit, at, picked].
+    """The order lines of the night: [delivery, item, place, wanted, unit, at, picked].
     Lines of one delivery for the same item are one, because a pick does not say which it was for.
 
     >>> line = ListLine(150, "90001", "1", ("o", "1", "0"), "10", 4, "40", "A01A", "EA")
@@ -107,18 +113,35 @@ def lines_in(openings: list[ListLine], scans: Iterable[Scan], night: Night) -> l
     [['90001', '10', 'A01A', [50, 4], 'EA', 50, [60, 4]]]
     """
     tries = _tries_of(scans)
-    wishes: dict[tuple, list[ListLine]] = defaultdict(list)
+    wishes: dict[tuple[str, str], list[ListLine]] = defaultdict(list)
     for line in openings:
         wishes[line.delivery, line.item].append(line)
-    rows = []
-    for (delivery, item), found in wishes.items():
-        first = found[0]
-        if night.has(first.at):
-            tried = tries[delivery, item]
-            wanted = wanted_over_time([(line.at, line.order_line, line.wanted) for line in found], tried)
-            rows.append([delivery, item, first.place, _flat_in(wanted, night), first.unit, first.at - night.start,
-                         _flat_in(tried, night)])
-    return rows
+    return [_line_row(found, tries[key], night) for key, found in wishes.items()
+            if _is_of(found[0].at, tries[key], night)]
+
+
+def _is_of(opened: int, tried: Steps, night: Night) -> bool:
+    """Whether a line is this night's work: first listed in it, or shortly before noon and not done then.
+
+    >>> _is_of(150, [], Night(100, 200)), _is_of(90, [(120, 4)], Night(100, 200)), _is_of(90, [(95, 4)], Night(100, 200))
+    (True, True, False)
+    """
+    if night.has(opened):
+        return True
+    is_early = night.start - OPENED_EARLY <= opened < night.start
+    return is_early and (not any(at < night.start for at, _ in tried) or any(night.has(at) for at, _ in tried))
+
+
+def _line_row(found: list[ListLine], tried: Steps, night: Night) -> list:
+    """One order line on the wire; what happened before noon stands at the night's first second."""
+    first = found[0]
+    wanted = wanted_over_time([(line.at, line.order_line, line.wanted) for line in found], tried)
+    wanted_before = [value for at, value in wanted if at < night.start]
+    picked_before = [value for at, value in tried if at < night.start]
+    return [first.delivery, first.item, first.place,
+            _flat_in(wanted, night, at_start=wanted_before[-1] if wanted_before else None), first.unit,
+            max(0, first.at - night.start),
+            _flat_in(tried, night, at_start=sum(picked_before) if picked_before else None)]
 
 
 def lists_in(openings: list[ListLine], night: Night) -> list[list]:
