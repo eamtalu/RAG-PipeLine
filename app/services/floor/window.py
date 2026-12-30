@@ -1,7 +1,10 @@
-"""What was read is kept, so a pass each minute reads only the newest part again (chunk 426).
+"""What was read is kept, so a pass reads only the newest part again (chunk 426).
 
 The stock of a place needs a week of balances and its usual use a month of scans. Reading those
 each minute would keep the database busy for a page nobody may have open.
+
+Chunk 427: a window also says from which moment its records changed in the last read, so a pass
+can leave alone every row that was built from older records only.
 """
 
 from __future__ import annotations
@@ -32,6 +35,9 @@ class RollingWindow(Generic[T]):
         #: One read covers at most `step`, because the log tables are slow over long periods.
         self._keep, self._step = keep, step
         self._held: list[T] = []
+        #: The moment of the earliest record the last `up_to` added, took away or changed; None
+        #: when it brought the same records again.
+        self.changed_from: int | None = None
         self._read_to: datetime | None = None
         self._reread_at: dict[timedelta, datetime] = {}
         self._lock = asyncio.Lock()
@@ -40,7 +46,8 @@ class RollingWindow(Generic[T]):
         """Everything of the last `keep` in time order, after reading the newest part again.
 
         (first call) -> reads all of `keep` in steps ; (a minute later) -> reads the last 31 minutes ;
-        (six hours later) -> all of `keep` again ; (a read fails) -> raises, and what was held stays
+        (six hours later) -> all of `keep` again ; (a read fails) -> raises, and what was held stays ;
+        (a new line at 02:10) -> `changed_from` is 02:10 ; (the same lines again) -> `changed_from` is None
         """
         async with self._lock:
             # Step 1: Choose how far back to read, so that late lines are found without reading a month
@@ -60,12 +67,33 @@ class RollingWindow(Generic[T]):
                 since = until
             # Step 3: The part read again replaces what was held of it, because a call read half
             # stitched must not stand beside its finished self
-            self._held = await asyncio.to_thread(_joined, self._held, fresh, oldest.timestamp(), start.timestamp())
+            self._held, self.changed_from = await asyncio.to_thread(
+                _joined, self._held, fresh, oldest.timestamp(), start.timestamp())
             self._read_to = now
             self._reread_at |= dict.fromkeys(due, now)
             return list(self._held)
 
 
-def _joined(held: list[T], fresh: list[T], oldest: float, start: float) -> list[T]:
-    """What was held from `oldest` up to `start`, then what was read again, in time order."""
-    return sorted([one for one in held if oldest <= one.at < start] + fresh, key=lambda one: one.at)
+def _joined(held: list[T], fresh: list[T], oldest: float, start: float) -> tuple[list[T], int | None]:
+    """What was held from `oldest` up to `start`, then what was read again, in time order; and the
+    moment from which the part read again differs from what was held of it."""
+    again = sorted(fresh, key=lambda one: one.at)
+    before = [one for one in held if one.at >= start]
+    return [one for one in held if oldest <= one.at < start] + again, first_difference(before, again)
+
+
+def first_difference(before: list[T], again: list[T]) -> int | None:
+    """The moment of the earliest record that is in one of two time-ordered lists and not at the same
+    place in the other; None when they hold the same records.
+
+    >>> from types import SimpleNamespace as R
+    >>> a, b, c = R(at=1), R(at=2), R(at=3)
+    >>> first_difference([a, b], [a, b]), first_difference([a, b], [a, b, c]), first_difference([a, b, c], [a, c])
+    (None, 3, 2)
+    >>> first_difference([], [])
+    """
+    for held, read in zip(before, again):
+        if held != read:
+            return min(held.at, read.at)
+    longer = before if len(before) > len(again) else again
+    return longer[min(len(before), len(again))].at if len(before) != len(again) else None

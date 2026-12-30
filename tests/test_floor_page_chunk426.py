@@ -201,8 +201,8 @@ async def test_a_sweep_writes_five_rows_per_drawn_site_once_until_something_chan
     await _store(_pick(2))
     mirror, tracker = InMemoryMirrorWriter(), ChangeTracker(max_age_seconds=1800)
 
-    async def at_night(db, code, site):
-        return await real(db, code, site, now=NOW)
+    async def at_night(db, code, site, **more):
+        return await real(db, code, site, now=NOW, **more)
 
     real = floor_page.compute
     monkeypatch.setattr(floor_page, "compute", at_night)

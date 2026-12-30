@@ -202,6 +202,16 @@ def _factors(openings: Iterable[ListLine], answers: Iterable) -> dict[tuple[str,
     return picked_in | {(one.item, one.unit): one.factor for one in answers if isinstance(one, CaseSize)}
 
 
+def case_sizes(answers: Iterable) -> frozenset[tuple[str, str, float]]:
+    """Every case size among the answers. An orders row is built with all of them, also those read
+    after its night, so a row kept from an earlier pass is good only while they are the same.
+
+    >>> sorted(case_sizes([CaseSize(5, "10", "CS", 12), CaseSize(9, "10", "CS", 12), Balance(1, "A01A", "10", 4)]))
+    [('10', 'CS', 12)]
+    """
+    return frozenset((one.item, one.unit, one.factor) for one in answers if isinstance(one, CaseSize))
+
+
 def cut_to_fit(row: dict, lists: tuple[str, ...], *, max_bytes: int = MAX_ROW_BYTES) -> dict:
     """The row as it is when it fits; else without the first quarter of its lists, again and again,
     and marked incomplete. The least useful stand first, so the newest stay.

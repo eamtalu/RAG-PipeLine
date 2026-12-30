@@ -14,6 +14,8 @@ queue worker) and `app/services/teams/run_ledger.py`; how a question is answered
 import asyncio
 import logging
 import signal
+import time
+from functools import partial
 
 import boto3
 
@@ -30,7 +32,7 @@ from app.services.groups import mirror as groups_mirror
 from app.services.notifications import dispatcher as notifications
 from app.services.tasks import mirror as tasks_mirror
 from app.services.tasks import runner as tasks_runner
-from app.services.teams import (all_sites, bell, deliveries_page, exec_home, floor_page, forecast_detail, history,
+from app.services.teams import (all_sites, bell, deliveries_page, exec_home, floor_pacing, floor_page, forecast_detail, history,
                                 releases_detail, routine_reports, scanners_page, stock_extra, stock_page)
 from app import teams_question_steps as steps
 from app.teams_question_steps import TeamsQuestionHandler
@@ -321,7 +323,8 @@ async def _publish_detail_pages_loop(stop: asyncio.Event) -> None:
 
 
 async def _publish_floor_loop(stop: asyncio.Event) -> None:
-    """Rewrite the Floor page (chunk 426) of each site in TEAMS_FLOOR_SITES, every minute.
+    """Rewrite the Floor page (chunk 426) of each site in TEAMS_FLOOR_SITES when new lines were folded
+    for its customer, and once a minute when none were (chunk 427).
 
     Example, "acme:BRI": SITE#BRI#FLOOR, FLOORTONIGHT, FLOORLASTNIGHT, FLOORORDERS and FLOORLASTORDERS
     under the enabled company; last night's rows stay the same, so they are written once.
@@ -334,17 +337,27 @@ async def _publish_floor_loop(stop: asyncio.Event) -> None:
         return
     # a row must be written again well before its hour on the edge is over
     tracker = ChangeTracker(max_age_seconds=1800)
+
+    async def pause(seconds: float) -> bool:
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=seconds)
+        except asyncio.TimeoutError:
+            pass
+        return stop.is_set()
+
     while not stop.is_set():
+        # Chunk 427: the marks are read before the pass, so lines folded while it runs start the next
+        began, seen = time.monotonic(), await floor_pacing.marks_or_none(floors)
         for sweep in (floor_page.sweep_once, test_pages.sweep_floors):
             try:
                 written = await sweep(mirror, floors=floors, tracker=tracker)
                 logger.debug("teams.floor_written by=%s for=%s", sweep.__module__, written)
             except Exception:
                 logger.exception("teams.floor_sweep_failed by=%s", sweep.__module__)
-        try:
-            await asyncio.wait_for(stop.wait(), timeout=settings.teams_floor_seconds)
-        except asyncio.TimeoutError:
-            pass
+        await floor_pacing.wait_for_next_pass(
+            seen, began=began, read_marks=partial(floor_pacing.newest_marks, floors), pause=pause, clock=time.monotonic,
+            shortest=settings.teams_floor_min_seconds, longest=settings.teams_floor_seconds,
+            watch=settings.teams_floor_watch_seconds)
 
 
 async def _run_advisory_agents_loop(stop: asyncio.Event) -> None:
