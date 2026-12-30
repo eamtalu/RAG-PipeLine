@@ -23,7 +23,7 @@ from app.persistence.models.analytics_fact import AnalyticsFact
 from app.persistence.repositories.customer_repository import get_customer_timezone
 from app.services import access
 from app.services.advisories.agents import stock as stock_agent
-from app.services.teams import deliveries_page, delivery_one
+from app.services.teams import deliveries_page, delivery_one, photo_store
 from app.services.teams.command_outcome import CommandOutcome, Refused
 from app.services.teams.contracts import QuestionJob
 from app.services.teams.mirror import MirrorWriter, build_mirror_writer_from_settings, envelope
@@ -77,14 +77,9 @@ async def run(job: QuestionJob, *, session_factory=None, mirror: MirrorWriter | 
     command = job.command
     if command is None or command.kind not in KINDS:
         raise ValueError("the job carries no delivery look-up")
-    payload = dict(command.payload)
-    site_id = str(payload.get("site_id") or "").strip()
-    delivery = str(payload.get("delivery") or "").strip()
-    days = payload.get("days") if payload.get("days") in DAYS else DAYS[0]
     # Step 1: Refuse what is not a number before anything is read, so the look-up can only ever
     # compare a number with the delivery numbers of the logs
-    if not NUMBER.match(delivery):
-        raise Refused("a delivery number is digits only, for example 35130")
+    site_id, delivery, days = asked_of(command.payload)
     writer = mirror if mirror is not None else build_mirror_writer_from_settings()
     if writer is None:
         raise Refused("the delivery cannot be shown: the page store is not set up on this server")
@@ -93,7 +88,7 @@ async def run(job: QuestionJob, *, session_factory=None, mirror: MirrorWriter | 
     started = asyncio.get_running_loop().time()
     async with factory() as db:
         # Step 2: The sender may see the site, otherwise nothing of it is read
-        site = await _site_for(db, job, site_id)
+        site = await site_for(db, job, site_id)
         tz = ZoneInfo(await get_customer_timezone(db, job.customer_code))
         local_now = now.astimezone(tz)
         # Step 3: Read inside the enabled company and the site, as every page row is, so a
@@ -112,9 +107,13 @@ async def run(job: QuestionJob, *, session_factory=None, mirror: MirrorWriter | 
                                    tz=tz, late_hours=deliveries_page.LATE_LOAD_HOURS)) if shown else None
     # Step 4: Write what was found under the job, found or not, because the row is the only way
     # the answer reaches the overlay
+    # (and say whether its pictures can be fetched: only when a photo store they are kept in is connected)
+    stores = {photo_store.account_of(photo["link"]) for photo in (row or {}).get("photos", [])} - {None}
+    has_pictures = bool(await photo_store.keys_for(job.customer_code, stores, session_factory=factory))
     found = {
         "available": True, "as_of": local_now.isoformat(), "site_id": shown or site_id, "delivery": delivery, "days": days,
-        "timezone": tz.key, "incomplete": not is_complete, "capabilities": dict(deliveries_page.CAPABILITIES),
+        "timezone": tz.key, "incomplete": not is_complete,
+        "capabilities": {**deliveries_page.CAPABILITIES, "pictures": has_pictures},
         "other_sites": holding[1:], **(row or {"found": False})}
     await writer.put(envelope(ROW_TYPE, job.customer_code, job_id=job.job_id, payload=found, as_of=found["as_of"],
                               now=now.timestamp()))
@@ -123,7 +122,20 @@ async def run(job: QuestionJob, *, session_factory=None, mirror: MirrorWriter | 
     return CommandOutcome(f"Delivery {delivery} found" if row else f"No delivery {delivery} in the past {days} days")
 
 
-async def _site_for(db: AsyncSession, job: QuestionJob, site_id: str) -> Site | None:
+def asked_of(payload: dict) -> tuple[str, str, int]:
+    """The site, the delivery number and the period a command asks for; a number that is not
+    digits only is refused here, before anything is read.
+
+    >>> asked_of({"site_id": "BRI", "delivery": " 35130 ", "days": 30}), asked_of({"site_id": "BRI", "delivery": "1", "days": 7})
+    (('BRI', '35130', 30), ('BRI', '1', 10))
+    """
+    delivery = str(payload.get("delivery") or "").strip()
+    if not NUMBER.match(delivery):
+        raise Refused("a delivery number is digits only, for example 35130")
+    return str(payload.get("site_id") or "").strip(), delivery, payload.get("days") if payload.get("days") in DAYS else DAYS[0]
+
+
+async def site_for(db: AsyncSession, job: QuestionJob, site_id: str) -> Site | None:
     """The site to look in, or None for every site, once the sender is known to see it.
 
     (supervisor of BRI, "BRI") -> Site BRI ; (the same, "LON") -> Refused ; (Admin, "all") -> None

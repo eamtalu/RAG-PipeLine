@@ -18,6 +18,7 @@ from app.services.advisories import actions as advisory_actions
 from app.services.advisories import level_commands
 from app.services.teams import delivery_explanations
 from app.services.teams import delivery_lookup
+from app.services.teams import delivery_pictures
 from app.services.ask import demo as demo_actions
 from app.services.ask import forms as ask_forms
 from app.services.tasks import commands as task_commands
@@ -137,6 +138,9 @@ async def run_command(job: QuestionJob, *, run_query=None) -> str | CommandOutco
     # one delivery looked up by its number (chunk 428) lives with the Deliveries page's finder
     if command.kind in delivery_lookup.KINDS:
         return await delivery_lookup.run(job)  # a CommandOutcome: the line; the row is under the job
+    # the pictures of a looked-up delivery (chunk 429), read from the store the WMS kept them in
+    if command.kind in delivery_pictures.KINDS:
+        return await delivery_pictures.run(job)  # a CommandOutcome: the line; the rows are under the job
     # marking a delivery as explained (chunk 358) lives with the Deliveries page
     if command.kind in delivery_explanations.KINDS:
         return await delivery_explanations.run(job)  # a CommandOutcome: the line and the receipt

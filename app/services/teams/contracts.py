@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, model_validator
 #: Logged by both sides at start-up, so an operator can see which revision each runs. The
 #: schema_version fields below stay: every addition since v2 is optional, so an older side
 #: ignores what it does not know and a newer side fills in defaults.
-CONTRACT_REVISION = "3.65"
+CONTRACT_REVISION = "3.66"
 
 
 def _now() -> datetime:
@@ -155,6 +155,11 @@ def _now() -> datetime:
 #:   one delivery by its number, looked up on demand; needs view_own_site at the site, or
 #:   view_all_sites for "all"; refused in Test; it changes nothing, and the backend writes what it
 #:   found under the job, as the row delivery_found).
+#: delivery_pictures {site_id, delivery, days (10 | 30 | 90)} (3.66, backend chunk 429, edge step
+#:   187: the pictures of one delivery, read by the backend from the store the WMS kept them in;
+#:   the same rights as delivery_find; refused in Test and where no photo store is connected; the
+#:   backend writes each picture under the job, as delivery_picture rows, then their list as
+#:   delivery_pictures).
 #: ask_focus {choice_id, subject_id} (3.60, backend chunk 386, edge step 174: a button of a
 #:   clarification card, "Which of these do you mean?". It is the one command that is a question:
 #:   it rides a tab question job in the thread's own conversation, with the site in view, and the
@@ -221,6 +226,7 @@ ACCESS_COMMAND_KINDS = (
     "delivery_explain",
     "delivery_explain_clear",
     "delivery_find",
+    "delivery_pictures",
 )
 
 
@@ -289,6 +295,7 @@ class Command(BaseModel):
         "delivery_explain",
         "delivery_explain_clear",
         "delivery_find",
+        "delivery_pictures",
         "ask_focus",
         "mcp_approve",
     ]

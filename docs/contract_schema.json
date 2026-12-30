@@ -48,6 +48,18 @@
       "sk": "JOB#{job_id}#DELIVERY",
       "ttl_seconds": 3600
     },
+    "delivery_picture": {
+      "is_company_keyed": false,
+      "pk": "EYE#{customer_code}",
+      "sk": "JOB#{job_id}#PICTURE",
+      "ttl_seconds": 3600
+    },
+    "delivery_pictures": {
+      "is_company_keyed": false,
+      "pk": "EYE#{customer_code}",
+      "sk": "JOB#{job_id}#PICTURES",
+      "ttl_seconds": 3600
+    },
     "exec_home": {
       "is_company_keyed": true,
       "pk": "EYE#{customer_code}",
@@ -1892,6 +1904,7 @@
                 "delivery_explain",
                 "delivery_explain_clear",
                 "delivery_find",
+                "delivery_pictures",
                 "ask_focus",
                 "mcp_approve"
               ],
@@ -2054,5 +2067,5 @@
       "type": "object"
     }
   },
-  "revision": "3.65"
+  "revision": "3.66"
 }
