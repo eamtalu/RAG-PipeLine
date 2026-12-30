@@ -125,6 +125,16 @@ Row types so far:
   days: [{day, deliveries, lines_missing}], repeats: [{item, name, times, how}], mismatches: [a
   delivery as in site_deliveries]}], trimmed}. Written after every page row; the edge shows it only
   within fresh_for_seconds of written_at, as it does site_stock_extra.
+- delivery_found (step 186, 3.65, backend chunk 428): one delivery looked up by its number, under
+  the job that asked. {as_of, site_id, delivery, days, found, other_sites: [site_id], incomplete,
+  timezone, capabilities, customer, route, day, state, is_never_loaded, missing_words,
+  last_pick_at, counts: {lines, lines_loaded, lines_missing, lines_waiting, packages, photos},
+  orders, steps: {picked: {first, last, lines, pickers, attempts}, packed: {first, last, packages},
+  loaded: {first, last, packages, of}}, lines: [{order, line, item, name, unit, picked, loaded,
+  state, places, pickers, first_pick_at, last_pick_at, packages}], lines_more, packages: [{package,
+  packaging, made_at, made_by, lines, last_pick_at, loaded_at, loaded_by, dock, photos, state}],
+  packages_more, photos: [{file, package, at, by, link, store}], photos_more}. A number nobody
+  picked in the period is {found: false} with the same head. Expires within the hour.
 - site_floor (step 181, 3.64, backend chunk 426): the Floor page, what was known before each night.
   {as_of, site_id, scope, timezone, capabilities: {placeMaxQty, palletContents, expectedDeliveries,
   putAwayRules}, nights: {tonight, last: {start, places: [[code, picks, last pick, last count,
@@ -247,6 +257,10 @@ KEY_LAYOUT: dict[str, KeySpec] = {
     ),
     "job_progress": KeySpec(
         pk=f"{KEY_PREFIX}#{{customer_code}}", sk="JOB#{job_id}#PROGRESS", ttl_seconds=3600
+    ),
+    #: step 186 (backend chunk 428): one delivery looked up by number, kept under the job that asked
+    "delivery_found": KeySpec(
+        pk=f"{KEY_PREFIX}#{{customer_code}}", sk="JOB#{job_id}#DELIVERY", ttl_seconds=3600
     ),
     "user_access": KeySpec(
         pk=f"{KEY_PREFIX}#{{customer_code}}", sk="USER#{user_id}#ACCESS", ttl_seconds=None

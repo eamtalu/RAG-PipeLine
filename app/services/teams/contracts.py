@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, model_validator
 #: Logged by both sides at start-up, so an operator can see which revision each runs. The
 #: schema_version fields below stay: every addition since v2 is optional, so an older side
 #: ignores what it does not know and a newer side fills in defaults.
-CONTRACT_REVISION = "3.64"
+CONTRACT_REVISION = "3.65"
 
 
 def _now() -> datetime:
@@ -76,8 +76,9 @@ def _now() -> datetime:
 #:   their own scope. The ROUTINE_TEMPLATES row lists the company's live templates.)
 #: review_create {period: day | week, site_id, time: "HH:MM", weekday?: 0..6} (3.63, backend
 #:   chunk 424, edge step 180: a person schedules a published review for themselves with New
-#:   review on the Triggers page, about one site they can access; weekday, Monday 0, only for a Weekly review. What
-#:   it reads is the published review's. It becomes the person's own routine, with Undo.)
+#:   review on the Triggers page, about one site they can access; weekday, Monday 0, only for a
+#:   Weekly review. What it reads is the published review's. It becomes the person's own routine,
+#:   with Undo.)
 #:   preference_set / preference_reset with `customer: true` also take area `routines`
 #:   {max_active: 1..100}, how many active routines one person may have.
 #: group_set {group_id?, name, topics, min_severity, channel_ids, members, max_per_hour?} (step 12;
@@ -150,6 +151,10 @@ def _now() -> datetime:
 #:   driver_error | other), note?} and delivery_explain_clear {site_id, delivery} (3.58, chunk 358:
 #:   a delivery that did not match is marked as explained, or that is taken back; needs run_actions
 #:   and the site; refused in Test; the backend rewrites the site's DELIVERIES rows).
+#: delivery_find {site_id, delivery, days (10 | 30 | 90)} (3.65, backend chunk 428, edge step 186:
+#:   one delivery by its number, looked up on demand; needs view_own_site at the site, or
+#:   view_all_sites for "all"; refused in Test; it changes nothing, and the backend writes what it
+#:   found under the job, as the row delivery_found).
 #: ask_focus {choice_id, subject_id} (3.60, backend chunk 386, edge step 174: a button of a
 #:   clarification card, "Which of these do you mean?". It is the one command that is a question:
 #:   it rides a tab question job in the thread's own conversation, with the site in view, and the
@@ -215,6 +220,7 @@ ACCESS_COMMAND_KINDS = (
     "stock_levels_reset",
     "delivery_explain",
     "delivery_explain_clear",
+    "delivery_find",
 )
 
 
@@ -282,6 +288,7 @@ class Command(BaseModel):
         "stock_levels_reset",
         "delivery_explain",
         "delivery_explain_clear",
+        "delivery_find",
         "ask_focus",
         "mcp_approve",
     ]
