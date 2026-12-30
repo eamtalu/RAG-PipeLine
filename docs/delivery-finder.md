@@ -49,7 +49,27 @@ Measured on realistic data on 30 Dec 2026, with no new index: 68 ms for 10 days 
 The read runs in the Teams consumer, behind the queue, so no web request waits for it.
 If look-ups become frequent, the matching index is `(customer_code, delivery_number, event_time)` on `analytics_facts`.
 
-## Not in this chunk
+## The pictures (chunk 429)
 
-The pictures themselves are not fetched.
-Where the WMS keeps them differs by installation (a cloud file share or a folder), and the way to read them is decided separately.
+The button "Get images" of the overlay sends the command `delivery_pictures` with `{site_id, delivery, days}` (contract 3.66).
+
+1. `app/services/teams/delivery_pictures.py` reads the delivery's photo records with the same checks and the same scope as the look-up.
+2. For each photo kept in a cloud file share whose account this customer has connected, `app/services/teams/photo_store.py` signs a link that opens that one file, for reading only, over https, for ten minutes, and reads the picture with it.
+3. Each picture is written under the job in parts a row can hold (`delivery_picture`, job id `<job>.<n>.<part>`), then the list of what was fetched (`delivery_pictures`).
+4. The edge puts the parts together and serves the picture to the person who may see the delivery's site.
+
+Rules:
+
+- A photo store is connected per customer by sealing the storage account's key in `tenant_secrets`: `scripts/photo_store_key.py <customer_code> <account>`, with the key on standard input.
+  The key is never an argument, never logged, and never leaves the backend; only signed links are used, and they are not stored either.
+- Without a connected store the command is refused, and a look-up says so in `capabilities.pictures`, so the page offers no button it cannot honour.
+- At most 60 pictures are fetched for one request, four at a time, each at most 2 MB and 20 seconds; `more` counts what was left out.
+- A picture that cannot be read is named in `failed` with the reason, and the others still arrive.
+- A photo the WMS kept in a folder of its own server is listed in `failed` as not kept in a connected store; reading such folders is not built.
+- No SSH is involved, so the log fetch is not touched. The read runs in the Teams consumer, behind the queue.
+- Nothing is kept: the rows expire within the hour.
+
+Why the backend reads the pictures instead of handing the browser a link: the store accepts requests from the networks its owner allows, and a person's laptop or phone is usually not one of them.
+
+Example: delivery 35130 has three photos in the connected share and one in a local folder.
+The answer is "3 pictures of delivery 35130 fetched, 1 could not be"; the list names the three with their size and parts, and the fourth under `failed`.

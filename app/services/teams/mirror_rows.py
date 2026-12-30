@@ -135,6 +135,13 @@ Row types so far:
   packaging, made_at, made_by, lines, last_pick_at, loaded_at, loaded_by, dock, photos, state}],
   packages_more, photos: [{file, package, at, by, link, store}], photos_more}. A number nobody
   picked in the period is {found: false} with the same head. Expires within the hour.
+  Since 3.66 capabilities also says pictures: whether the pictures of this delivery can be fetched.
+- delivery_pictures (step 187, 3.66, backend chunk 429): the pictures of one delivery that a
+  look-up fetched, as a list under the job that asked. {as_of, site_id, delivery, days, pictures:
+  [{n, file, package, at, by, bytes, parts}], failed: [{file, why}], more}. Expires within the hour.
+- delivery_picture (step 187, 3.66): one part of one picture of that list. Its job id is
+  "<job id>.<n>.<part>", so the parts of a picture are read one after the other. {file, type,
+  parts, data (base64)}. A picture is cut into parts because a row holds 400 KB at most.
 - site_floor (step 181, 3.64, backend chunk 426): the Floor page, what was known before each night.
   {as_of, site_id, scope, timezone, capabilities: {placeMaxQty, palletContents, expectedDeliveries,
   putAwayRules}, nights: {tonight, last: {start, places: [[code, picks, last pick, last count,
@@ -261,6 +268,13 @@ KEY_LAYOUT: dict[str, KeySpec] = {
     #: step 186 (backend chunk 428): one delivery looked up by number, kept under the job that asked
     "delivery_found": KeySpec(
         pk=f"{KEY_PREFIX}#{{customer_code}}", sk="JOB#{job_id}#DELIVERY", ttl_seconds=3600
+    ),
+    #: step 187 (backend chunk 429): the pictures a look-up fetched, their list and each part
+    "delivery_pictures": KeySpec(
+        pk=f"{KEY_PREFIX}#{{customer_code}}", sk="JOB#{job_id}#PICTURES", ttl_seconds=3600
+    ),
+    "delivery_picture": KeySpec(
+        pk=f"{KEY_PREFIX}#{{customer_code}}", sk="JOB#{job_id}#PICTURE", ttl_seconds=3600
     ),
     "user_access": KeySpec(
         pk=f"{KEY_PREFIX}#{{customer_code}}", sk="USER#{user_id}#ACCESS", ttl_seconds=None
