@@ -41,7 +41,8 @@ NUMBER = re.compile(r"^\d{1,12}$")
 MAX_FACTS = 6000
 
 
-async def facts_of(db: AsyncSession, customer_code: str, site: Site | None, delivery: str, since: datetime) -> tuple[list[dict], bool]:
+async def facts_of(db: AsyncSession, customer_code: str, site: Site | None, delivery: str,
+                   since: datetime) -> tuple[list[dict], bool]:
     """The facts that carry one delivery number since the moment, oldest first, as plain dicts
     with the names `delivery_one` reads, and whether all of them were read.
 
@@ -54,7 +55,8 @@ async def facts_of(db: AsyncSession, customer_code: str, site: Site | None, deli
         where.append(f.warehouse == site.site_id)
     rows = (await db.execute(
         select(f.event_time, f.method, f.status, f.quantity_classification, f.warehouse, f.company, f.item_number,
-               f.from_location, f.quantity, f.user_name, *(f.attributes[name].astext for name in delivery_one.ATTRIBUTES.values()))
+               f.from_location, f.quantity, f.user_name,
+               *(f.attributes[name].astext for name in delivery_one.ATTRIBUTES.values()))
         .where(*where).order_by(f.event_time).limit(MAX_FACTS + 1))).all()
     names = ("at", "method", "status", "kind", "site_id", "company", "item", "place", "quantity", "user",
              *delivery_one.ATTRIBUTES)
@@ -103,9 +105,9 @@ async def run(job: QuestionJob, *, session_factory=None, mirror: MirrorWriter | 
             its_facts = [f for f in facts if f["site_id"] == shown]
             items = {str(f["item"]) for f in its_facts if f["item"]}
             names = await stock_agent.descriptions_of(reader, job.customer_code, items, local_now)
-            units = await stock_agent.units_of(reader, job.customer_code, [
-                {"company": company, "item": item} for company, item in {(f["company"], f["item"]) for f in its_facts if f["item"]}],
-                local_now)
+            pairs = {(f["company"], f["item"]) for f in its_facts if f["item"]}
+            units = await stock_agent.units_of(
+                reader, job.customer_code, [{"company": company, "item": item} for company, item in pairs], local_now)
     row = (await asyncio.to_thread(delivery_one.row_of, delivery, shown, its_facts, names=names, units=units, now=local_now,
                                    tz=tz, late_hours=deliveries_page.LATE_LOAD_HOURS)) if shown else None
     # Step 4: Write what was found under the job, found or not, because the row is the only way

@@ -164,7 +164,8 @@ def lines_of(picks: list[dict], stats: list[dict], names: dict[str, str], units:
                  else "unfollowed" if line["unfollowed"] > 0 else "loaded")
         out.append({
             "order": line["order"], "line": line["line"], "item": line["item"],
-            "name": names.get(str(line["item"])) or str(line["item"]), "unit": units.get((line["company"], str(line["item"]))),
+            "name": names.get(str(line["item"])) or str(line["item"]),
+            "unit": units.get((line["company"], str(line["item"]))),
             "picked": _text(line["picked"]), "loaded": _text(line["picked"] - line["missing"] - line["waiting"]),
             "state": state, "places": _unique(detail["places"]), "pickers": _unique(detail["pickers"]),
             "packages": _unique(detail["packages"]), "first_pick_at": detail["first"].astimezone(tz).isoformat(),
