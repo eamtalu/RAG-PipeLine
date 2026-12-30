@@ -42,6 +42,12 @@
       "sk": "COMPANIES",
       "ttl_seconds": null
     },
+    "delivery_found": {
+      "is_company_keyed": false,
+      "pk": "EYE#{customer_code}",
+      "sk": "JOB#{job_id}#DELIVERY",
+      "ttl_seconds": 3600
+    },
     "exec_home": {
       "is_company_keyed": true,
       "pk": "EYE#{customer_code}",
@@ -1885,6 +1891,7 @@
                 "stock_levels_reset",
                 "delivery_explain",
                 "delivery_explain_clear",
+                "delivery_find",
                 "ask_focus",
                 "mcp_approve"
               ],
@@ -2047,5 +2054,5 @@
       "type": "object"
     }
   },
-  "revision": "3.64"
+  "revision": "3.65"
 }
