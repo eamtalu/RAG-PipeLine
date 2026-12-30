@@ -581,9 +581,18 @@ class Settings(BaseSettings):
     # because it reads every grain, metric and transaction for each site.
     teams_detail_seconds: float = 300.0
     # The Floor page (chunk 426): the sites whose floor is drawn on the edge, as "customer:site" with
-    # commas between them. Empty turns the feed off. Each such site is read once a minute.
+    # commas between them. Empty turns the feed off.
     teams_floor_sites: str = ""
+    # Chunk 427: a pass starts when new lines were folded for a customer whose floor is drawn, not
+    # when a timer ends. `teams_floor_seconds` is the longest wait between two passes, so a quiet
+    # floor is still read once a minute; `teams_floor_min_seconds` is the shortest gap while lines
+    # keep arriving; `teams_floor_watch_seconds` is how often "anything new?" is asked.
     teams_floor_seconds: float = 60.0
+    teams_floor_min_seconds: float = 5.0
+    teams_floor_watch_seconds: float = 2.0
+    # Tonight's orders are the largest row that changes (over 100 KB), and a write is charged by
+    # its size, so that row is written at most this often. 0 writes it with every pass.
+    teams_floor_orders_seconds: float = 60.0
     # A receipt's Undo (step 8) works this long after the action.
     teams_undo_minutes: int = 10
     # step 43: an email invite not claimed within this many days expires

@@ -74,6 +74,39 @@ def with_names(scans: Iterable[Scan]) -> list[Scan]:
     return [replace(scan, who=names[scan.who]) if scan.who in names else scan for scan in held]
 
 
+class NameKeeper:
+    """Keeps each scan's named twin between passes (chunk 427), so a pass names only the scans that
+    are new. Naming a month of scans again took most of a second in every pass."""
+
+    def __init__(self) -> None:
+        self._names: dict[str, str] = {}
+        #: By the scan's identity, with the scan itself, so an identity used again is never trusted.
+        self._twins: dict[int, tuple[Scan, Scan]] = {}
+
+    def named(self, scans: Iterable[Scan]) -> list[Scan]:
+        """The scans as `with_names` gives them; a scan named in the pass before keeps its twin.
+
+        >>> keeper, old = NameKeeper(), [Scan(1, "pick", who="AREED"), Scan(2, "load", who="AREED", name="Ann Reed")]
+        >>> first = keeper.named(old)
+        >>> [s.who for s in first], keeper.named(old)[0] is first[0]
+        (['Ann Reed', 'Ann Reed'], True)
+        """
+        held = list(scans)
+        names = {scan.who: scan.name for scan in held if scan.who and scan.name}
+        # Step 1: Forget every twin when the names changed, because one name seen for the first
+        # time belongs on that person's earlier scans too
+        kept = self._twins if names == self._names else {}
+        twins: dict[int, tuple[Scan, Scan]] = {}
+        for scan in held:
+            known = kept.get(id(scan))
+            twin = known[1] if known is not None and known[0] is scan else (
+                replace(scan, who=names[scan.who]) if scan.who in names else scan)
+            twins[id(scan)] = (scan, twin)
+        # Step 2: Keep the twins of these scans only, otherwise those of scans long gone would pile up
+        self._names, self._twins = names, twins
+        return [twins[id(scan)][1] for scan in held]
+
+
 def short_names(names: Iterable[str]) -> dict[str, str]:
     """A name short enough for the map: the first name, with more of it when two people share it.
 

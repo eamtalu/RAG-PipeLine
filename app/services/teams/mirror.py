@@ -88,6 +88,21 @@ class ChangeTracker:
         last_digest, written_at = last
         return last_digest != digest or now - written_at >= self._max_age
 
+    def is_too_soon(self, key: tuple[str, str], *, now: float, gap: float) -> bool:
+        """Whether a row that may be written only every `gap` seconds was written less than that ago
+        (chunk 427). A row never written, or one with no gap, is never too soon.
+
+        >>> t = ChangeTracker(max_age_seconds=600); k = ("p", "s")
+        >>> t.is_too_soon(k, now=0, gap=60)
+        False
+        >>> t.wrote(k, "a", now=100); t.is_too_soon(k, now=130, gap=60), t.is_too_soon(k, now=160, gap=60)
+        (True, False)
+        >>> t.is_too_soon(k, now=130, gap=0)
+        False
+        """
+        last = self._last.get(key)
+        return gap > 0 and last is not None and now - last[1] < gap
+
     def wrote(self, key: tuple[str, str], digest: str, *, now: float) -> None:
         self._last[key] = (digest, now)
 
@@ -188,12 +203,17 @@ class InMemoryMirrorWriter:
 
 
 async def write_if_changed(writer: MirrorWriter, tracker: ChangeTracker | None, env: MirrorEnvelope, *,
-                           now: float) -> bool:
+                           now: float, min_gap_seconds: float = 0.0) -> bool:
     """Write the row unless the tracker says it is unchanged and fresh. Returns whether it was written.
 
-    (no tracker) -> always True ; (tracker, same payload, young) -> False
+    (no tracker) -> always True ; (tracker, same payload, young) -> False ;
+    (min_gap_seconds=60, written 30 s ago, changed) -> False, and a later pass writes what it holds by then
     """
     key = (env.pk, env.sk)
+    # Chunk 427: a large row that changes often waits its turn. The edge keeps the one it has, and
+    # nothing is lost, because a later pass builds the row again and writes that
+    if tracker is not None and tracker.is_too_soon(key, now=now, gap=min_gap_seconds):
+        return False
     digest = payload_digest(json.loads(env.payload_json))
     # Step 1: A versioned row that a newer version has already settled is dropped. The store's own
     # check cannot do this alone: the newer version may have found the row unchanged and written
@@ -250,7 +270,8 @@ def build_mirror_writer_from_settings() -> MirrorWriter | None:
 
 async def write_company_row(writer: MirrorWriter, tracker: ChangeTracker | None, row_type: str, customer_code: str,
                             *, company: str | None, payload: dict, as_of: str, now: float,
-                            site_id: str | None = None, with_plain: bool = True, source_version: int = 0) -> bool:
+                            site_id: str | None = None, with_plain: bool = True, source_version: int = 0,
+                            min_gap_seconds: float = 0.0) -> bool:
     """Write a row that holds one company's figures: under the company's key, which the edge
     reads, and under the key without a company, which stays as the way back until the edge has
     switched. With no company (no enabled company in the data space) only the old key is
@@ -262,11 +283,11 @@ async def write_company_row(writer: MirrorWriter, tracker: ChangeTracker | None,
     if company:
         keyed = envelope(row_type, customer_code, site_id=site_id, company_id=company, payload=payload,
                          as_of=as_of, now=now, source_version=source_version)
-        changed = await write_if_changed(writer, tracker, keyed, now=now)
+        changed = await write_if_changed(writer, tracker, keyed, now=now, min_gap_seconds=min_gap_seconds)
         # a test space can have several companies: one key without a company would hold whichever
         # company was written last, so its rows are written under the company's key only (step 90)
         if not with_plain:
             return changed
     plain = envelope(row_type, customer_code, site_id=site_id, payload=payload, as_of=as_of, now=now,
                      source_version=source_version)
-    return await write_if_changed(writer, tracker, plain, now=now)
+    return await write_if_changed(writer, tracker, plain, now=now, min_gap_seconds=min_gap_seconds)
