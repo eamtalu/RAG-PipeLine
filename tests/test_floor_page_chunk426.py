@@ -213,14 +213,15 @@ async def test_a_sweep_writes_its_rows_per_drawn_site_once_until_something_chang
     sweep = lambda: floor_page.sweep_once(mirror, floors=FLOORS, only=[CC], tracker=tracker)  # noqa: E731
 
     assert await sweep() == [f"{CC}:AAA"]
-    # five rows of tonight and last night, and since chunk 430 the list of the kept nights
+    # five rows of tonight and last night, since chunk 430 the list of the kept nights, and since
+    # chunk 431 the pulse, which says that the floor was looked at
     assert sorted(sk for _pk, sk in mirror.items) == [f"CO#701#SITE#AAA#{name}" for name in (
-        "FLOOR", "FLOORDELIVERIES", "FLOORLASTNIGHT", "FLOORLASTORDERS", "FLOORORDERS", "FLOORTONIGHT")]
+        "FLOOR", "FLOORDELIVERIES", "FLOORLASTNIGHT", "FLOORLASTORDERS", "FLOORORDERS", "FLOORPULSE", "FLOORTONIGHT")]
     await sweep()
-    assert mirror.put_count == 6, "nothing changed, so nothing is written"
+    assert mirror.put_count == 7, "nothing changed, so nothing is written; the pulse waits its half minute"
     await _store(_pick(0.1))
     await sweep()
-    assert mirror.put_count == 7, "a new pick changes tonight's scans only: no balance, no order"
+    assert mirror.put_count == 8, "a new pick changes tonight's scans only: no balance, no order"
 
 
 async def test_a_site_with_no_drawn_floor_is_not_read_and_a_failure_is_reported_not_raised(monkeypatch):

@@ -14,6 +14,10 @@ this pass never waits for a night that is over. It only lists them: a sixth row,
 `site_floor_deliveries`, names every kept night and the deliveries the page lists in each, for
 the page's night list and its search.
 
+Chunk 431: a seventh row, `site_floor_pulse`, says when the floor was last worked out and since
+when every source of the warehouse log has answered. It is written with every pass, also one that
+found nothing new, so the page can tell a quiet floor from a feed that has stopped.
+
 A site has a floor when the setting TEAMS_FLOOR_SITES names it ("acme:AAA"): the drawing of the
 building lives on the edge, and reading the logs of a site nobody can see would be waste.
 """
@@ -32,11 +36,13 @@ from functools import partial
 from time import perf_counter
 from zoneinfo import ZoneInfo
 
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.persistence.models.log_ssh_source import WMS_SERVER_LOG_FORMAT, LogSshSource
 from app.persistence.repositories.customer_repository import get_customer_timezone
 from app.services import scoped_data
-from app.services.floor import earlier_nights, rows
+from app.services.floor import earlier_nights, pulse, rows
 from app.services.floor import reader as floor_reader
 from app.services.floor.scans import NameKeeper
 from app.services.floor.window import RollingWindow
@@ -55,6 +61,8 @@ NIGHT_ROWS = {"tonight": "site_floor_tonight", "last": "site_floor_last_night"}
 ORDER_ROWS = {"tonight": "site_floor_orders", "last": "site_floor_last_orders"}
 #: Chunk 430: every kept night with the deliveries the page lists in it.
 INDEX_ROW = "site_floor_deliveries"
+#: Chunk 431: when the floor was last worked out and the warehouse log last read.
+PULSE_ROW = "site_floor_pulse"
 #: A place is judged on 30 days before the night, and last night started up to 49 hours ago when
 #: the clock goes back.
 SCAN_DAYS = 33
@@ -258,6 +266,38 @@ async def write_rows(mirror: MirrorWriter, tracker: ChangeTracker | None, code: 
     return written
 
 
+async def log_sources_of(db: AsyncSession, customer_code: str) -> list[pulse.LogSource]:
+    """The sources of a customer's warehouse log that are switched on, with when each last answered.
+    One that its breaker switched off after a row of failures still counts: it is the very case in
+    which the page must say that the log is no longer read. One switched off by hand does not.
+
+    (two sources on, one off by hand, one of another kind of log) -> the two
+    """
+    found = await db.execute(
+        select(LogSshSource.last_ok_at, LogSshSource.poll_interval_seconds)
+        .where(LogSshSource.customer_code == customer_code,
+               LogSshSource.log_format == WMS_SERVER_LOG_FORMAT,
+               or_(LogSshSource.enabled.is_(True), LogSshSource.auto_disabled_at.is_not(None))))
+    return [pulse.LogSource(answered, float(every) if every else settings.ssh_log_fetcher_poll_seconds)
+            for answered, every in found]
+
+
+async def write_pulse(mirror: MirrorWriter, tracker: ChangeTracker | None, code: str, site: Site,
+                      company: str | None, sources: list[pulse.LogSource], *, at: datetime | None = None) -> bool:
+    """Mirror a site's pulse under its company's key: when its floor was last worked out and since
+    when the warehouse log has been read. Whether it was written. It goes out with every pass,
+    whether or not anything else changed, but at most every `teams_floor_pulse_seconds`.
+
+    (a pass at 15:46) -> True ; (a pass ten seconds later) -> False ; (one 31 s later, nothing new) -> True
+    """
+    moment = at or datetime.now(timezone.utc)
+    # `built_at` moves with every pass, so the row is new each time and only its gap holds it back
+    row = {"as_of": moment.isoformat(), "built_at": moment.isoformat(), **pulse.pulse_row(sources)}
+    return await write_company_row(mirror, tracker, PULSE_ROW, code, site_id=site.site_id, company=company,
+                                   payload=row, as_of=row["as_of"], now=moment.timestamp(), with_plain=False,
+                                   min_gap_seconds=settings.teams_floor_pulse_seconds)
+
+
 async def sweep_once(mirror: MirrorWriter, *, floors: dict[str, set[str]], only: list[str] | None = None,
                      tracker: ChangeTracker | None = None, session_factory=None) -> list[str]:
     """Mirror the floor rows of every site that has a floor, for the bound and enabled customers
@@ -275,15 +315,20 @@ async def sweep_once(mirror: MirrorWriter, *, floors: dict[str, set[str]], only:
         bound = set(only) if only is not None else {
             b.customer_code for b in await TeamsBindingRepository(db).list_all() if b.enabled}
         for code in sorted(bound & floors.keys()):
-            for site in await list_sites(db, code):
-                if site.site_id not in floors[code]:
-                    continue
+            sites = [site for site in await list_sites(db, code) if site.site_id in floors[code]]
+            # Chunk 431: read once per customer with the plain session, because the sources of a log
+            # are no company's figures and a session limited to a company does not see them
+            sources = await log_sources_of(db, code) if sites else []
+            for site in sites:
                 try:
                     async with company_reader(db, code, site=site, session_factory=factory) as reader:
                         built = await compute(reader, code, site, watch=watch)
                         company = scoped_data.company_of(reader)
                     with watch.part("write"):
                         rows_written += await write_rows(mirror, tracker, code, site, company, built)
+                        # the pulse is not counted: a round that found nothing new still writes it,
+                        # and such a round stays out of the journal
+                        await write_pulse(mirror, tracker, code, site, company, sources)
                     written.append(f"{code}:{site.site_id}")
                 except Exception:
                     logger.exception("teams.floor_page_failed customer=%s site=%s", code, site.site_id)

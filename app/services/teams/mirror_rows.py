@@ -168,6 +168,13 @@ Row types so far:
   first, deliveries: [[number, customer, index into nights]] oldest night first, incomplete}. A
   night's id is "tonight", "last" or the day it starts on. A delivery is listed when the page
   lists it at the end of that night: a pick, a try or a load in it, or late.
+- site_floor_pulse (step 197, 3.68, backend chunk 431): whether the Floor is being kept up to
+  date, so the page can tell a quiet floor from a feed that has stopped. {as_of, built_at,
+  log_sources, log_read_at, log_read_every}. built_at is when the backend last worked this
+  site's floor out. log_read_at is the moment since which every source of the warehouse log
+  that is switched on has answered; null while one of them never has, or none is switched on.
+  log_read_every is the longest wait, in seconds, between two readings of such a source, and
+  log_sources how many there are. Written with every pass of the Floor, at most twice a minute.
 - site_scanners (step 173, 3.59, backend chunk 371): the Scanners page (handheld health) for one site
   or "all", the last 72 hours of the handheld telemetry. {available, as_of, site_id, scope, timezone,
   company_note, has_data, last_activity_at, incomplete, window: {start, end, hours}, summary:
@@ -491,6 +498,15 @@ KEY_LAYOUT: dict[str, KeySpec] = {
     "site_floor_deliveries": KeySpec(
         pk=f"{KEY_PREFIX}#{{customer_code}}",
         sk="SITE#{site_id}#FLOORDELIVERIES",
+        ttl_seconds=3600,
+        is_company_keyed=True,
+    ),
+    #: step 197 (backend chunk 431): when the Floor was last worked out and the warehouse log
+    #: last read. A row that is no longer written is gone within the hour, and the page then
+    #: says nothing about it, as with a backend before this chunk
+    "site_floor_pulse": KeySpec(
+        pk=f"{KEY_PREFIX}#{{customer_code}}",
+        sk="SITE#{site_id}#FLOORPULSE",
         ttl_seconds=3600,
         is_company_keyed=True,
     ),
