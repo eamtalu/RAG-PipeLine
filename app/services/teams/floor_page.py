@@ -167,9 +167,10 @@ def _nights_index(nights: dict, built: dict[str, dict], kept: dict[str, floor_ni
 
     (tonight, last night, two earlier nights of which one is kept so far) -> three nights listed
     """
-    scans = {name: built[NIGHT_ROWS[name]] if name in NIGHT_ROWS else kept[name].scans for name, night in nights.items()
-             if name in NIGHT_ROWS or (name in kept and kept[name].night == night)}
-    return earlier_nights.deliveries_index({name: nights[name] for name in scans}, scans)
+    listings = {name: earlier_nights.listing_of(built[NIGHT_ROWS[name]]) if name in NIGHT_ROWS else kept[name].listing
+                for name, night in nights.items()
+                if name in NIGHT_ROWS or (name in kept and kept[name].night == night and kept[name].listing is not None)}
+    return earlier_nights.deliveries_index({name: nights[name] for name in listings}, listings)
 
 
 async def compute(db: AsyncSession, customer_code: str, site: Site, *, now: datetime | None = None,

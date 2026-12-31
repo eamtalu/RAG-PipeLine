@@ -9,6 +9,7 @@ Pure rules; `app/services/teams/floor_page.py` reads, keeps and writes.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from datetime import datetime, tzinfo
 
 from app.services.floor import place_facts, rows
@@ -141,7 +142,26 @@ def listed_deliveries(row: Mapping) -> list[str]:
                   if number in worked or _is_late(delivery, read_to))
 
 
-def deliveries_index(nights: Mapping[str, Night], night_rows: Mapping[str, Mapping]) -> dict:
+@dataclass(frozen=True, slots=True)
+class Listing:
+    """What the list of nights says of one night: whether anybody scanned in it, and the deliveries
+    the page lists in it, each with its customer. A night that is over keeps its listing, so the
+    fast pass works out tonight's and last night's only."""
+
+    has_scans: bool
+    deliveries: tuple[tuple[str, str | None], ...]
+
+
+def listing_of(row: Mapping) -> Listing:
+    """One night's listing, from its row of scans.
+
+    (90001 picked for Quay Bistro, nothing else) -> Listing(True, (("90001", "Quay Bistro"),))
+    """
+    listed = tuple((number, row["deliveries"][number]["customer"]) for number in listed_deliveries(row))
+    return Listing(bool(row["events"]), listed)
+
+
+def deliveries_index(nights: Mapping[str, Night], listings: Mapping[str, Listing]) -> dict:
     """Every kept night, newest first, and every delivery listed in one of them with its customer
     and its night. The oldest night stands first among the deliveries, so it gives way first where
     they do not fit one row.
@@ -149,9 +169,7 @@ def deliveries_index(nights: Mapping[str, Night], night_rows: Mapping[str, Mappi
     (tonight with 90003, last night with 90001) -> {"nights": [{"id": "tonight", ...}, {"id": "last", ...}],
     "deliveries": [["90001", "Quay Bistro", 1], ["90003", "Corner Cafe", 0]], "incomplete": False}
     """
-    names = list(nights)
-    listed = [[number, night_rows[name]["deliveries"][number]["customer"], names.index(name)]
-              for name in reversed(names) for number in listed_deliveries(night_rows[name])]
-    about = [{"id": name, "start": night.start, "has_scans": bool(night_rows[name]["events"])}
-             for name, night in nights.items()]
+    at = {name: place for place, name in enumerate(nights)}
+    listed = [[number, customer, at[name]] for name in reversed(list(nights)) for number, customer in listings[name].deliveries]
+    about = [{"id": name, "start": night.start, "has_scans": listings[name].has_scans} for name, night in nights.items()]
     return rows.cut_to_fit({"nights": about, "deliveries": listed, "incomplete": False}, ("deliveries",))

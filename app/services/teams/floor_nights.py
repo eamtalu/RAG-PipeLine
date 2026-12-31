@@ -70,6 +70,8 @@ class KeptNight:
     built_at: datetime
     scans: dict
     orders: dict
+    #: What the list of nights says of it; None until its rows are finished.
+    listing: earlier_nights.Listing | None = None
 
 
 @dataclass(slots=True)
@@ -190,9 +192,14 @@ def _built(wanted: dict[str, Night], read: _Read, zone, now: datetime) -> dict[s
 
 
 def _named(built: dict[str, KeptNight], names: dict[str, str]) -> dict[str, KeptNight]:
-    """The built nights with the names of the items each row mentions, each fitted to one row."""
-    return {name: KeptNight(one.night, one.is_whole, one.built_at, earlier_nights.finished_night(one.scans, names),
-                            earlier_nights.finished_orders(one.orders, names)) for name, one in built.items()}
+    """The built nights with the names of the items each row mentions, each fitted to one row, and
+    with what the list of nights says of each, worked out once here and not in every fast pass."""
+    finished = {}
+    for name, one in built.items():
+        scans = earlier_nights.finished_night(one.scans, names)
+        finished[name] = KeptNight(one.night, one.is_whole, one.built_at, scans,
+                                   earlier_nights.finished_orders(one.orders, names), earlier_nights.listing_of(scans))
+    return finished
 
 
 async def keep(db: AsyncSession, customer_code: str, site: Site, *, now: datetime | None = None,

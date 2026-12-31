@@ -179,8 +179,10 @@ def test_the_list_of_kept_nights_names_each_delivery_under_the_night_it_was_work
         return rows.night_row(rows.FloorReadings(scans, []), night, [_Delivery(number, night.end)],
                               data_as_of=datetime.fromtimestamp(night.end, UTC))
 
-    night_rows = {name: row_of(night, number) for (name, night), number in zip(nights.items(), ("1", "2", "3"))}
-    index = earlier_nights.deliveries_index(nights, night_rows)
+    listings = {name: earlier_nights.listing_of(row_of(night, number))
+                for (name, night), number in zip(nights.items(), ("1", "2", "3"))}
+    assert listings["last"] == earlier_nights.Listing(True, (("2", "Corner Cafe"),))
+    index = earlier_nights.deliveries_index(nights, listings)
 
     assert index["nights"] == [{"id": name, "start": night.start, "has_scans": True} for name, night in nights.items()]
     assert index["deliveries"] == [["3", "Corner Cafe", 2], ["2", "Corner Cafe", 1], ["1", "Corner Cafe", 0]]
@@ -444,3 +446,14 @@ async def test_a_sweep_keeps_and_writes_the_earlier_nights_of_a_drawn_site_once(
     assert await floor_nights.sweep_once(mirror, floors={CC: {"BBB"}}, only=[CC]) == [], "a site with no drawn floor"
     monkeypatch.setattr(settings, "teams_floor_earlier_nights", 1)
     assert await sweep() == [], "one night kept: last night is the fast pass's, and this loop has nothing to do"
+
+
+async def test_the_fast_pass_takes_an_earlier_nights_deliveries_as_they_were_listed_when_it_was_built(monkeypatch):
+    await _store(_pick(64), _pick(2), _due("90001"))
+    await _keep()
+    worked_out, real = [], earlier_nights.listed_deliveries
+    monkeypatch.setattr(earlier_nights, "listed_deliveries", lambda row: worked_out.append(row["start"]) or real(row))
+    index = (await _rows())["site_floor_deliveries"]
+
+    assert len(index["nights"]) == 4 and index["deliveries"] == [["90001", "Corner Cafe", 3], ["90001", "Corner Cafe", 0]]
+    assert sorted(worked_out) == [START - DAY, START], "tonight and last night only: a night that is over keeps its listing"
