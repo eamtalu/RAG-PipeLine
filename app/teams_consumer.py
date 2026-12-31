@@ -32,7 +32,7 @@ from app.services.groups import mirror as groups_mirror
 from app.services.notifications import dispatcher as notifications
 from app.services.tasks import mirror as tasks_mirror
 from app.services.tasks import runner as tasks_runner
-from app.services.teams import (all_sites, bell, deliveries_page, exec_home, floor_pacing, floor_page, forecast_detail, history,
+from app.services.teams import (all_sites, bell, deliveries_page, exec_home, floor_nights, floor_pacing, floor_page, forecast_detail, history,
                                 releases_detail, routine_reports, scanners_page, stock_extra, stock_page)
 from app import teams_question_steps as steps
 from app.teams_question_steps import TeamsQuestionHandler
@@ -360,6 +360,36 @@ async def _publish_floor_loop(stop: asyncio.Event) -> None:
             watch=settings.teams_floor_watch_seconds)
 
 
+async def _keep_floor_nights_loop(stop: asyncio.Event) -> None:
+    """Keep the nights before last night of each site in TEAMS_FLOOR_SITES (chunk 430), so a
+    delivery number opens its delivery on the Floor for TEAMS_FLOOR_EARLIER_NIGHTS nights back.
+
+    Example, "acme:BRI" with ten nights kept: SITE#BRI#FLOORNIGHT#<day> and SITE#BRI#FLOORORDERS#<day>
+    for nine days, under the enabled company; all built at the start, one more after each noon,
+    and all again every six hours for lines that arrive days late.
+    A loop of its own because that first build reads weeks of logs, and tonight's floor, which is
+    written again every few seconds, must not wait for a night that is over.
+    """
+    mirror = steps.mirror_writer()
+    floors = floor_page.floor_sites_of(settings.teams_floor_sites)
+    if mirror is None or not floors or settings.teams_floor_earlier_nights <= 1:
+        logger.info("floor nights loop off: no edge table, no TEAMS_FLOOR_SITES, or one night kept")
+        return
+    # a finished night's rows live two days on the edge; an unchanged one is written again once a day
+    tracker = ChangeTracker(max_age_seconds=floor_nights.REWRITE_SECONDS)
+    while not stop.is_set():
+        for sweep in (floor_nights.sweep_once, test_pages.sweep_floor_nights):
+            try:
+                looked = await sweep(mirror, floors=floors, tracker=tracker)
+                logger.debug("teams.floor_nights_looked by=%s for=%s", sweep.__module__, looked)
+            except Exception:
+                logger.exception("teams.floor_nights_sweep_failed by=%s", sweep.__module__)
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=settings.teams_floor_nights_seconds)
+        except asyncio.TimeoutError:
+            pass
+
+
 async def _run_advisory_agents_loop(stop: asyncio.Event) -> None:
     """Run the advisory agents that are due and publish what they found, every 30 seconds.
 
@@ -520,7 +550,8 @@ async def _amain() -> None:
                              _sync_access_rows_loop(stop), _publish_executive_home_loop(stop),
                              _run_advisory_agents_loop(stop), _run_due_tasks_loop(stop),
                              _check_due_watches_loop(stop), _publish_detail_pages_loop(stop),
-                             _publish_stock_drill_downs_loop(stop), _publish_floor_loop(stop))
+                             _publish_stock_drill_downs_loop(stop), _publish_floor_loop(stop),
+                             _keep_floor_nights_loop(stop))
     finally:
         await engine.dispose()
 

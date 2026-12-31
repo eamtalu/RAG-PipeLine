@@ -32,16 +32,19 @@ class MirrorWriter(Protocol):
 
 def envelope(row_type: str, customer_code: str, *, payload: dict, as_of: str, now: float,
              site_id: str | None = None, user_id: str | None = None, job_id: str | None = None,
-             source_version: int = 0, company_id: str | None = None) -> MirrorEnvelope:
+             source_version: int = 0, company_id: str | None = None, night_id: str | None = None) -> MirrorEnvelope:
     """One row ready to write, keyed and timed from the shared layout. A company goes into the
-    key of a row that holds company figures (chunk 288) and is ignored by every other row.
+    key of a row that holds company figures (chunk 288) and is ignored by every other row; a night
+    goes into the key of a row of one night of the Floor (chunk 430).
 
     ("site_home", "acme", site_id="BRI", payload={...}, as_of="...", now=1000) -> MirrorEnvelope(
     pk="EYE#acme", sk="SITE#BRI#HOME", ttl=4600, ...) ; ("sites", ...) -> ttl None ;
-    ("site_home", "acme", site_id="BRI", company_id="701", ...) -> sk="CO#701#SITE#BRI#HOME"
+    ("site_home", "acme", site_id="BRI", company_id="701", ...) -> sk="CO#701#SITE#BRI#HOME" ;
+    ("site_floor_night", "acme", site_id="BRI", night_id="2026-12-28", ...) -> sk="SITE#BRI#FLOORNIGHT#2026-12-28"
     """
     spec = KEY_LAYOUT[row_type]
-    pk, sk = spec.key(customer_code, site_id=site_id, user_id=user_id, job_id=job_id, company_id=company_id)
+    pk, sk = spec.key(customer_code, site_id=site_id, user_id=user_id, job_id=job_id, company_id=company_id,
+                      night_id=night_id)
     stamp = int(now)
     return MirrorEnvelope(pk=pk, sk=sk, row_type=row_type, as_of=as_of, written_at=stamp,
                           source_version=source_version,
@@ -271,23 +274,24 @@ def build_mirror_writer_from_settings() -> MirrorWriter | None:
 async def write_company_row(writer: MirrorWriter, tracker: ChangeTracker | None, row_type: str, customer_code: str,
                             *, company: str | None, payload: dict, as_of: str, now: float,
                             site_id: str | None = None, with_plain: bool = True, source_version: int = 0,
-                            min_gap_seconds: float = 0.0) -> bool:
+                            min_gap_seconds: float = 0.0, night_id: str | None = None) -> bool:
     """Write a row that holds one company's figures: under the company's key, which the edge
     reads, and under the key without a company, which stays as the way back until the edge has
     switched. With no company (no enabled company in the data space) only the old key is
     written. Whether the old key's row was written.
 
     ("site_home", "acme", company="701", site_id="BRI") -> CO#701#SITE#BRI#HOME and SITE#BRI#HOME ;
-    (company=None) -> SITE#BRI#HOME only ; (with_plain=False, a test space's) -> CO#701#... only
+    (company=None) -> SITE#BRI#HOME only ; (with_plain=False, a test space's) -> CO#701#... only ;
+    ("site_floor_night", night_id="2026-12-28", with_plain=False) -> CO#701#SITE#BRI#FLOORNIGHT#2026-12-28
     """
     if company:
         keyed = envelope(row_type, customer_code, site_id=site_id, company_id=company, payload=payload,
-                         as_of=as_of, now=now, source_version=source_version)
+                         as_of=as_of, now=now, source_version=source_version, night_id=night_id)
         changed = await write_if_changed(writer, tracker, keyed, now=now, min_gap_seconds=min_gap_seconds)
         # a test space can have several companies: one key without a company would hold whichever
         # company was written last, so its rows are written under the company's key only (step 90)
         if not with_plain:
             return changed
     plain = envelope(row_type, customer_code, site_id=site_id, payload=payload, as_of=as_of, now=now,
-                     source_version=source_version)
+                     source_version=source_version, night_id=night_id)
     return await write_if_changed(writer, tracker, plain, now=now, min_gap_seconds=min_gap_seconds)

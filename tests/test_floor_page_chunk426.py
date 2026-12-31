@@ -21,6 +21,7 @@ from app.services.scoped_data import DataScope, Place
 from app.services.teams import floor_page
 from app.services.teams.mirror import ChangeTracker, InMemoryMirrorWriter
 from app.services.teams.sites import Site, company_reader
+from app.settings import settings
 from tests.test_sweeps_company_chunk286 import CC, _enable, clean  # noqa: F401
 
 #: 03:00 at the site in winter; its night started at noon the day before.
@@ -33,6 +34,8 @@ FLOORS = {CC: {"AAA"}}
 @pytest.fixture(autouse=True)
 async def nothing_left_behind(monkeypatch):
     monkeypatch.setattr(floor_page, "_MEMORIES", {})
+    # chunk 430 keeps more nights; these tests are about tonight and last night
+    monkeypatch.setattr(settings, "teams_floor_earlier_nights", 1)
     await _enable("701")
     yield
     async with async_session() as db:
@@ -63,7 +66,8 @@ async def _store(*rows) -> None:
         await db.commit()
 
 
-async def _answer(method, answered, hours_ago, records, *, company="701", warehouse="AAA", item=None) -> None:
+async def _answer(method, answered, hours_ago, records, *, company="701", warehouse="AAA", item=None,
+                  line_number=1) -> None:
     """One handheld call with what the WMS answered."""
     at = NOW - timedelta(hours=hours_ago)
     async with async_session() as db:
@@ -75,7 +79,7 @@ async def _answer(method, answered, hours_ago, records, *, company="701", wareho
                               duration_ms=100, method=method, transaction_name="Pick", company=company,
                               warehouse=warehouse, item_number=item, status=LogTransactionStatus.success,
                               row_fingerprint=uuid.uuid4().hex, attributes={})
-        line = LogEntry(customer_code=CC, job_id=job.id, timestamp=at + timedelta(seconds=1), line_number=1,
+        line = LogEntry(customer_code=CC, job_id=job.id, timestamp=at + timedelta(seconds=1), line_number=line_number,
                         raw_body="mi", entry_hash=uuid.uuid4().hex, source_file="x.log", level="INFO",
                         entry_type=LogEntryType("mi_result"), mi_transaction=answered, record_count=len(records),
                         fields={"records": records})
@@ -197,7 +201,7 @@ async def test_a_site_that_moves_to_another_warehouse_forgets_the_old_one(monkey
     assert [e["place"] for e in _events((await _rows())["site_floor_tonight"])] == ["Z01A"]
 
 
-async def test_a_sweep_writes_five_rows_per_drawn_site_once_until_something_changes(monkeypatch):
+async def test_a_sweep_writes_its_rows_per_drawn_site_once_until_something_changes(monkeypatch):
     await _store(_pick(2))
     mirror, tracker = InMemoryMirrorWriter(), ChangeTracker(max_age_seconds=1800)
 
@@ -209,13 +213,14 @@ async def test_a_sweep_writes_five_rows_per_drawn_site_once_until_something_chan
     sweep = lambda: floor_page.sweep_once(mirror, floors=FLOORS, only=[CC], tracker=tracker)  # noqa: E731
 
     assert await sweep() == [f"{CC}:AAA"]
+    # five rows of tonight and last night, and since chunk 430 the list of the kept nights
     assert sorted(sk for _pk, sk in mirror.items) == [f"CO#701#SITE#AAA#{name}" for name in (
-        "FLOOR", "FLOORLASTNIGHT", "FLOORLASTORDERS", "FLOORORDERS", "FLOORTONIGHT")]
+        "FLOOR", "FLOORDELIVERIES", "FLOORLASTNIGHT", "FLOORLASTORDERS", "FLOORORDERS", "FLOORTONIGHT")]
     await sweep()
-    assert mirror.put_count == 5, "nothing changed, so nothing is written"
+    assert mirror.put_count == 6, "nothing changed, so nothing is written"
     await _store(_pick(0.1))
     await sweep()
-    assert mirror.put_count == 6, "a new pick changes tonight's scans only: no balance, no order"
+    assert mirror.put_count == 7, "a new pick changes tonight's scans only: no balance, no order"
 
 
 async def test_a_site_with_no_drawn_floor_is_not_read_and_a_failure_is_reported_not_raised(monkeypatch):

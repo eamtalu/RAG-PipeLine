@@ -47,6 +47,7 @@ from app.services.teams.mirror import InMemoryMirrorWriter
 from app.services.test_mode import commands as test_commands
 from app.services.test_mode import pages as test_pages
 from app.services.test_mode import store as test_store
+from app.settings import settings
 from tests.teams_fakes import StubQuestionSteps
 
 LIVE, TEST = "test_c304_live", "test_c304_test"
@@ -347,8 +348,15 @@ async def test_a_test_site_with_a_drawn_floor_gets_its_floor_rows(monkeypatch):
     await _switch("802")
     await test_pages.wait_for_builds()
     assert await test_pages.sweep_floors(mirror, floors=floors) == [(TEST, "802", "AAA")]
-    assert sorted(sk for _pk, sk in mirror.items if "#FLOOR" in sk) == [f"CO#802#SITE#AAA#{name}" for name in (
-        "FLOOR", "FLOORLASTNIGHT", "FLOORLASTORDERS", "FLOORORDERS", "FLOORTONIGHT")]
+    floor_rows = lambda: sorted(sk.removeprefix("CO#802#SITE#AAA#") for _pk, sk in mirror.items if "#FLOOR" in sk)  # noqa: E731
+    # the five rows of tonight and last night and, since chunk 430, the list of the kept nights
+    assert floor_rows() == ["FLOOR", "FLOORDELIVERIES", "FLOORLASTNIGHT", "FLOORLASTORDERS", "FLOORORDERS", "FLOORTONIGHT"]
+    # chunk 430: the nights before last night are kept for a test company too, two rows each, by their own sweep
+    monkeypatch.setattr(test_pages.floor_nights, "_MEMORIES", {})
+    assert await test_pages.sweep_floor_nights(mirror, floors=floors) == [(TEST, "802", "AAA")]
+    nights = [name for name in floor_rows() if "#" in name]
+    assert len(nights) == 2 * (settings.teams_floor_earlier_nights - 1)
+    assert {name.split("#")[0] for name in nights} == {"FLOORNIGHT", "FLOORORDERS"}
 
     # a floor that cannot be read is reported and holds back nothing else
     async def broken(*_args, **_kwargs):

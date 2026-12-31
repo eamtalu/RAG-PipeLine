@@ -32,6 +32,8 @@ class Balance:
 Count = tuple[int, float, float | None]
 #: What a moment is, in the order they count within one second.
 READING, CHANGE, COUNT = range(3)
+#: A count sends one record for each batch of an item at a place, within this many seconds.
+ONE_COUNT = 1
 
 
 def ledger(readings: Iterable[tuple[int, float]], changes: Iterable[tuple[int, float | None]],
@@ -51,6 +53,10 @@ def ledger(readings: Iterable[tuple[int, float]], changes: Iterable[tuple[int, f
     [(100, 8), (100, 4), (103, 3)]
     >>> ledger([], [(50, 20)], [(60, 4, 6)]), ledger([], [], [(60, 4, 6)])
     ([(50, 20), (60, 18)], [(60, 4)])
+    >>> ledger([], [], [(60, 10, 10), (60, 2, 2), (61, 1, 1), (70, 3, 2)])
+    [(60, 10), (60, 12), (61, 13), (70, 14)]
+    >>> ledger([(50, 20)], [], [(60, 10, 10), (60, 2, 2)])
+    [(50, 20), (60, 20), (60, 20)]
     """
     # Step 1: One line of time; a change in the same second as a reading comes after it, because the
     # handheld shows the balance first and confirms the pick a few seconds later. Measured on a week
@@ -59,8 +65,17 @@ def ledger(readings: Iterable[tuple[int, float]], changes: Iterable[tuple[int, f
     moments += [(at, COUNT, (found, held)) for at, found, held in counts]
     steps: Steps = []
     stock, is_unsure = None, False
+    #: The moment a count stood for a stock nobody knew, while its other batches may still follow
+    stood_at: int | None = None
     for at, what, value in sorted(moments, key=lambda moment: moment[:2]):
-        after = _after(stock, is_unsure, what, value)
+        # Step 2: A count sends one record per batch. Where nothing was known the batches counted
+        # together are the stock, so each one after the first adds to it; taken as a correction it
+        # would add nothing, and which batch came first would decide the stock (chunk 430). Measured
+        # on live calls: a balance of 20, a pick of 2, then a count of 6 and 12
+        is_same_count = what == COUNT and stood_at is not None and at - stood_at <= ONE_COUNT
+        after = (round(stock + value[0], 3), False) if is_same_count else _after(stock, is_unsure, what, value)
+        if not is_same_count:
+            stood_at = at if what == COUNT and stock is None and after is not None else None
         if after is not None:
             stock, is_unsure = after
             steps.append((at, stock))

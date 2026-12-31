@@ -593,6 +593,12 @@ class Settings(BaseSettings):
     # Tonight's orders are the largest row that changes (over 100 KB), and a write is charged by
     # its size, so that row is written at most this often. 0 writes it with every pass.
     teams_floor_orders_seconds: float = 60.0
+    # Chunk 430: how many nights before tonight the Floor keeps, so a delivery number opens its
+    # delivery for that many days. 1 keeps last night only, as before that chunk; each night more
+    # is two rows on the edge, built once by a loop of its own. `teams_floor_nights_seconds` is how
+    # often that loop looks whether a night has to be built: after noon, and every six hours.
+    teams_floor_earlier_nights: int = 10
+    teams_floor_nights_seconds: float = 60.0
     # A receipt's Undo (step 8) works this long after the action.
     teams_undo_minutes: int = 10
     # step 43: an email invite not claimed within this many days expires

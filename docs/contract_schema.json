@@ -132,6 +132,12 @@
       "sk": "SITE#{site_id}#FLOOR",
       "ttl_seconds": 3600
     },
+    "site_floor_deliveries": {
+      "is_company_keyed": true,
+      "pk": "EYE#{customer_code}",
+      "sk": "SITE#{site_id}#FLOORDELIVERIES",
+      "ttl_seconds": 3600
+    },
     "site_floor_last_night": {
       "is_company_keyed": true,
       "pk": "EYE#{customer_code}",
@@ -143,6 +149,18 @@
       "pk": "EYE#{customer_code}",
       "sk": "SITE#{site_id}#FLOORLASTORDERS",
       "ttl_seconds": 3600
+    },
+    "site_floor_night": {
+      "is_company_keyed": true,
+      "pk": "EYE#{customer_code}",
+      "sk": "SITE#{site_id}#FLOORNIGHT#{night_id}",
+      "ttl_seconds": 172800
+    },
+    "site_floor_night_orders": {
+      "is_company_keyed": true,
+      "pk": "EYE#{customer_code}",
+      "sk": "SITE#{site_id}#FLOORORDERS#{night_id}",
+      "ttl_seconds": 172800
     },
     "site_floor_orders": {
       "is_company_keyed": true,
@@ -2067,5 +2085,5 @@
       "type": "object"
     }
   },
-  "revision": "3.66"
+  "revision": "3.67"
 }
