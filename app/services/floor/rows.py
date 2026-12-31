@@ -27,6 +27,9 @@ CAPABILITIES = {"placeMaxQty": False, "palletContents": False, "expectedDeliveri
 
 #: Enough nights to find a week of usual ones among weekends and holidays.
 NIGHTS_LOOKED_AT = 14
+#: What says somebody worked on a delivery itself: its number comes with the scan. A load names a
+#: box, and a box's label only suggests a number.
+PICK_KINDS = ("pick", "empty")
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,13 +151,26 @@ def night_row(readings: FloorReadings, night: Night, deliveries: Iterable, *, da
     return row
 
 
+def unknown_delivery() -> dict:
+    """A delivery somebody picked for that no delivery record knows: nothing but its scans is known.
+
+    >>> unknown_delivery()
+    {'route': None, 'customer': None, 'expected': None, 'departure': None, 'risk': []}
+    """
+    return {"route": None, "customer": None, "expected": None, "departure": None, "risk": []}
+
+
 def _packed(about: dict, scans: list[Scan], known: dict[str, dict], night: Night, *, incomplete: bool) -> dict:
     words, events = pack(scans, night)
     touched = {scan.delivery for scan in scans}
+    # one at risk stays although nobody scanned it yet: that is the one to look at
+    listed = {number: one for number, one in known.items() if number in touched or one["risk"]}
+    # Chunk 430: one somebody picked for stays although no delivery record knows it, which is so
+    # until a package is made for it; otherwise the page would say its number was never picked
+    picked = {scan.delivery for scan in scans if scan.delivery and scan.kind in PICK_KINDS}
+    listed |= {number: unknown_delivery() for number in picked - known.keys()}
     return {**about, "people": short_names(scan.who for scan in scans if scan.who),
-            # one at risk stays although nobody scanned it yet: that is the one to look at
-            "deliveries": {number: one for number, one in known.items() if number in touched or one["risk"]},
-            "words": words, "events": events, "incomplete": incomplete}
+            "deliveries": dict(sorted(listed.items())), "words": words, "events": events, "incomplete": incomplete}
 
 
 def size_of(row: dict) -> int:

@@ -90,8 +90,11 @@ After a restart the list therefore holds tonight and last night at once, and the
   A case size or a person's name first read after the night does not reach back into it.
 - Its deliveries are read when it is built.
 - The five rows of tonight and last night are built exactly as before; they do not depend on how many nights are kept.
-- A delivery is in the list by the page's own rule: a delivery record knows it, and somebody picked for it, tried to, or loaded a box of it in that night, or it was late.
+- A delivery is in the list by the page's own rule: somebody picked for it, tried to, or loaded a box of it in that night, or it was late.
   A number in the list therefore opens on the page.
+- A delivery somebody picked for is in its night also when no delivery record knows it, which is so until a package is made for it.
+  It has no customer, route or departure, only its scans.
+  A load alone does not make one: a load names a box, and a box's label only suggests a delivery number.
 - The rows of a finished night live two days on the edge and are written when they change and once a day.
   The list changes with every delivery somebody starts, so it is written at most every `TEAMS_FLOOR_ORDERS_SECONDS`.
 - Too large for one row, a night gives up what is least needed to follow a delivery: the places picked least before it, then the usual nights, then the item names.

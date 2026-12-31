@@ -160,8 +160,20 @@ def test_a_delivery_is_listed_when_the_page_lists_it_at_the_end_of_its_night():
              _Delivery("5", NIGHT.end, [(NIGHT.start + 50, "at_risk")]),
              _Delivery("6", NIGHT.end, [(NIGHT.start + 50, "at_risk"), (NIGHT.start + 90, "none")])]
 
-    # 9 was picked but no delivery record knows it, 4 was only watched, 6 was at risk and caught up
-    assert earlier_nights.listed_deliveries(_row_of(scans, known)) == ["1", "2", "3", "5"]
+    # 4 was only watched, 6 was at risk and caught up; 9 was picked although no delivery record knows it
+    assert earlier_nights.listed_deliveries(_row_of(scans, known)) == ["1", "2", "3", "5", "9"]
+
+
+def test_a_delivery_somebody_picked_for_is_on_the_floor_also_when_no_record_knows_it():
+    # two picks and no package made yet: no record of the delivery exists, and it was still picked
+    scans = [_work(5, "1"), _work(6, "2"), _work(7, "3", "empty"),
+             Scan(NIGHT.start + 8, "load", box="PALLET7/1", delivery="PALLET7")]
+    row = _row_of(scans, [_Delivery("1", NIGHT.end)])
+
+    assert list(row["deliveries"]) == ["1", "2", "3"], "a box whose label only looks like a number is no delivery"
+    assert row["deliveries"]["2"] == {"route": None, "customer": None, "expected": None, "departure": None, "risk": []}
+    assert row["deliveries"]["2"]["risk"] is not row["deliveries"]["3"]["risk"]
+    assert earlier_nights.listing_of(row).deliveries == (("1", "Corner Cafe"), ("2", None), ("3", None))
 
 
 def test_what_lies_after_the_end_of_the_data_lists_nothing():
