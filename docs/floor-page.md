@@ -134,3 +134,29 @@ Where the stock is known, each batch still corrects it by its own difference.
 - **A list opened within six hours before noon** and not done by then belongs to the night that picks it.
 - **A delivery that was at risk** and leaves in the night is sent even when nobody scanned it yet.
 - **A lorry that leaves exactly at noon** belongs to the night that ends then, because that night picked it.
+
+## Whether the floor is being kept up to date (chunk 431)
+
+The page shows when the newest scan was.
+When that is hours old, a person cannot tell a quiet floor from a feed that has stopped.
+So each site with a floor has one more small row, the pulse.
+
+- `site_floor_pulse` (`SITE#<site>#FLOORPULSE`): `built_at`, `log_sources`, `log_read_at` and `log_read_every`.
+- `built_at` is when this backend last worked the site's floor out.
+  It moves with every pass, also one that found nothing new, so the row is written even on a quiet floor.
+- `log_read_at` is the moment since which every source of the warehouse log that is switched on has answered.
+  The slowest source decides: a floor is only known as far as its last source was read.
+  It is null while one source never answered, or none is switched on.
+- `log_read_every` is the longest wait, in seconds, between two readings of such a source, so the page can judge how old a reading may be.
+- A source its breaker switched off after a row of failures still counts; one switched off by hand does not.
+  Example: a server stops answering at 15:20 and the breaker switches its source off at 15:25; `log_read_at` stays 15:20, and the page can say so.
+
+### Who writes it, and how often
+
+`app/services/teams/floor_page.py` writes it at the end of each site's pass (`write_pulse`), with the sources read once per customer (`log_sources_of`).
+A pass runs when new lines were folded, and at least every `TEAMS_FLOOR_SECONDS` (60) on a quiet floor.
+The row is written at most every `TEAMS_FLOOR_PULSE_SECONDS` (30).
+It is not counted in the `teams.floor_round` line, so a round that wrote nothing else stays out of the journal.
+A site whose floor could not be worked out gets no pulse for that pass, so `built_at` grows old and the page can say that too.
+
+The rule of the row is in `app/services/floor/pulse.py`; the contract revision is 3.68.
