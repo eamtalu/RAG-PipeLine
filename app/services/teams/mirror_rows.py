@@ -156,6 +156,18 @@ Row types so far:
   stock: [[place, item, [at, quantity, ...]]], lines: [[delivery, item, place, [at, wanted, ...],
   unit, at, [at, picked, ...]]], lists: [[delivery, number, at, [place, item, ...]]], incomplete}.
   Stock is calculated: the last balance the WMS showed, then every scan after it.
+- site_floor_night (step 190, 3.67, backend chunk 430): the scans of one night before last night,
+  keyed by the day the night starts on ("2026-12-28"). The fields of site_floor_last_night, and
+  with them what the facts row holds for the two newest nights: known: {places, earlier,
+  incomplete} and items: {number: name}, so the row stands on its own. Built once the night is
+  over, written when it changes and once a day; it lives two days.
+- site_floor_night_orders (step 190, 3.67): that night's stock and orders, the fields of
+  site_floor_last_orders with items: {number: name}.
+- site_floor_deliveries (step 190, 3.67): which nights the Floor keeps and which deliveries each
+  holds, for the night list and the search. {as_of, nights: [{id, start, has_scans}] newest
+  first, deliveries: [[number, customer, index into nights]] oldest night first, incomplete}. A
+  night's id is "tonight", "last" or the day it starts on. A delivery is listed when the page
+  lists it at the end of that night: a pick, a try or a load in it, or late.
 - site_scanners (step 173, 3.59, backend chunk 371): the Scanners page (handheld health) for one site
   or "all", the last 72 hours of the handheld telemetry. {available, as_of, site_id, scope, timezone,
   company_note, has_data, last_activity_at, incomplete, window: {start, end, hours}, summary:
@@ -209,7 +221,8 @@ HISTORY_TTL = 31 * 24 * 3600
 
 class KeySpec(BaseModel):
     """How one row type is keyed and how long it lives; the patterns take customer_code and, per
-    row type, a site_id, a user_id (the Entra object id) or a job_id."""
+    row type, a site_id, a user_id (the Entra object id), a job_id or a night_id (step 190: the
+    day a night of the Floor starts on)."""
 
     pk: str
     sk: str
@@ -226,19 +239,23 @@ class KeySpec(BaseModel):
         user_id: str | None = None,
         job_id: str | None = None,
         company_id: str | None = None,
+        night_id: str | None = None,
     ) -> tuple[str, str]:
         """The concrete pk and sk for one customer and the ids the row type needs. A company is
         put in front of the sort key of a company-keyed row, and ignored by every other row.
 
         (site_home, "acme", site_id="BRI") -> ("EYE#acme", "SITE#BRI#HOME") ;
         (site_home, "acme", site_id="BRI", company_id="701") -> ("EYE#acme", "CO#701#SITE#BRI#HOME") ;
-        (history_turn, "acme", user_id="u-7", job_id="j1") -> ("EYE#acme", "USER#u-7#TURN#j1")
+        (history_turn, "acme", user_id="u-7", job_id="j1") -> ("EYE#acme", "USER#u-7#TURN#j1") ;
+        (site_floor_night, "acme", site_id="BRI", night_id="2026-12-28") ->
+        ("EYE#acme", "SITE#BRI#FLOORNIGHT#2026-12-28")
         """
         values = {
             "customer_code": customer_code,
             "site_id": site_id or "",
             "user_id": user_id or "",
             "job_id": job_id or "",
+            "night_id": night_id or "",
         }
         sk = self.sk.format(**values)
         if self.is_company_keyed and company_id:
@@ -453,6 +470,27 @@ KEY_LAYOUT: dict[str, KeySpec] = {
     "site_floor_last_orders": KeySpec(
         pk=f"{KEY_PREFIX}#{{customer_code}}",
         sk="SITE#{site_id}#FLOORLASTORDERS",
+        ttl_seconds=3600,
+        is_company_keyed=True,
+    ),
+    #: step 190 (backend chunk 430): the nights before last night, two rows each, and the list of
+    #: every kept night with its deliveries. A night that is over does not change, so its rows are
+    #: written once a day and live two
+    "site_floor_night": KeySpec(
+        pk=f"{KEY_PREFIX}#{{customer_code}}",
+        sk="SITE#{site_id}#FLOORNIGHT#{night_id}",
+        ttl_seconds=2 * 86400,
+        is_company_keyed=True,
+    ),
+    "site_floor_night_orders": KeySpec(
+        pk=f"{KEY_PREFIX}#{{customer_code}}",
+        sk="SITE#{site_id}#FLOORORDERS#{night_id}",
+        ttl_seconds=2 * 86400,
+        is_company_keyed=True,
+    ),
+    "site_floor_deliveries": KeySpec(
+        pk=f"{KEY_PREFIX}#{{customer_code}}",
+        sk="SITE#{site_id}#FLOORDELIVERIES",
         ttl_seconds=3600,
         is_company_keyed=True,
     ),

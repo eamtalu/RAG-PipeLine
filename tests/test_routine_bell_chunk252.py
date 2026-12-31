@@ -91,12 +91,15 @@ async def _fire(task_id, answer="42 picks are open\nBrighton, as of 14:00") -> N
 
     async with async_session() as db:
         task = await db.get(TeamsTask, task_id)
-        await runner.fire(db, task, now=task.next_fire_at, tz=TZ, run_query=run_query,
+        fired_at = task.next_fire_at
+        await runner.fire(db, task, now=fired_at, tz=TZ, run_query=run_query,
                           enqueue=None, catch_up=timedelta(hours=6))
         await db.commit()
-        # chunk 275: the tick mirrors the owner's rows next, which releases the run's alert
+        # chunk 275: the tick mirrors the owner's rows next, which releases the run's alert. At the
+        # moment of the run and not by today's clock: the row holds the runs of the last 30 days
+        # only, so by today's clock these tests failed from 30 days after their fixed date on
         await tasks_mirror.mirror_user(db, InMemoryMirrorWriter(), task.customer_code,
-                                       task.owner_object_id)
+                                       task.owner_object_id, now=fired_at)
 
 
 async def _queued() -> list[TeamsNotification]:

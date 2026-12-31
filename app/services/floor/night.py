@@ -48,3 +48,27 @@ def night_before(night: Night, zone: tzinfo) -> Night:
     Night(start=43200, end=129600)
     """
     return night_of(datetime.fromtimestamp(night.start - 1, zone), zone)
+
+
+def nights_before(night: Night, zone: tzinfo, count: int) -> list[Night]:
+    """The nights that ended before this one started, as many as asked for, oldest first. Night by
+    night and not by 24 hours, so the clock change keeps every noon in place.
+
+    >>> from datetime import timezone
+    >>> nights_before(Night(216000, 302400), timezone.utc, 2)
+    [Night(start=43200, end=129600), Night(start=129600, end=216000)]
+    """
+    before: list[Night] = []
+    while len(before) < count:
+        before.insert(0, night_before(before[0] if before else night, zone))
+    return before
+
+
+def day_of(night: Night, zone: tzinfo) -> str:
+    """The day a night starts on at the site, which names a night that is neither tonight nor last night.
+
+    >>> from datetime import timezone
+    >>> day_of(Night(43200, 129600), timezone.utc)
+    '1970-01-01'
+    """
+    return datetime.fromtimestamp(night.start, zone).date().isoformat()

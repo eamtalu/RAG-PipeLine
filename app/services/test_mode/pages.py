@@ -26,11 +26,12 @@ import time
 from datetime import datetime, timezone
 
 from app.services.checks import site_checks
-from app.services.teams import (all_sites, deliveries_page, floor_page, home_snapshot, releases_detail,
+from app.services.teams import (all_sites, deliveries_page, floor_nights, floor_page, home_snapshot, releases_detail,
                                 scanners_page, stock_extra, stock_page)
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, envelope, write_company_row, write_if_changed
 from app.services.teams.sites import ALL_SITES_ID, company_reader, list_sites
 from app.services.test_mode.store import TestView, active_views, is_watched
+from app.settings import settings
 
 logger = logging.getLogger(__name__)
 
@@ -403,5 +404,35 @@ async def sweep_floors(mirror: MirrorWriter, *, floors: dict[str, set[str]], tra
                 done.append((view.space, view.company, site.site_id))
             except Exception:
                 logger.exception("test_mode.floor_failed space=%s company=%s site=%s", view.space, view.company, site.site_id)
+                await db.rollback()
+    return done
+
+
+async def sweep_floor_nights(mirror: MirrorWriter, *, floors: dict[str, set[str]], tracker: ChangeTracker | None = None,
+                             session_factory=None) -> list[tuple[str, str, str]]:
+    """Keep the nights before last night (chunk 430) of every test company someone is in Test on,
+    for the sites whose floor is drawn; the (space, company, site) looked at. Run by the loop of
+    those nights, so the Floor of Test opens as many nights as the Floor of Live does.
+
+    (nobody in Test) -> [] ; (acme-test 940, "acme-test:AAA" drawn) -> [("acme-test", "940", "AAA")]
+    """
+    from app.config.database import async_session
+
+    if settings.teams_floor_earlier_nights <= 1:
+        return []
+    factory = session_factory or async_session
+    async with factory() as db:
+        views = sorted({view for _live, view in await active_views(db)}, key=lambda v: (v.space, v.company))
+        wanted = [(view, site) for view in views if view.space in floors
+                  for site in await list_sites(db, view.space) if site.site_id in floors[view.space]]
+        done: list[tuple[str, str, str]] = []
+        for view, site in wanted:
+            try:
+                async with company_reader(db, view.space, site=site, session_factory=factory, company=view.company) as reader:
+                    built = await floor_nights.keep(reader, view.space, site)
+                await floor_nights.write_rows(mirror, tracker, view.space, site, view.company, built)
+                done.append((view.space, view.company, site.site_id))
+            except Exception:
+                logger.exception("test_mode.floor_nights_failed space=%s company=%s site=%s", view.space, view.company, site.site_id)
                 await db.rollback()
     return done

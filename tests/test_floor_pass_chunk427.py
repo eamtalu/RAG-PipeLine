@@ -215,7 +215,7 @@ async def test_a_sweep_says_in_the_log_where_its_time_went(monkeypatch, caplog):
         assert await floor_page.sweep_once(mirror, floors=FLOORS, only=[CC], tracker=tracker) == [f"{CC}:AAA"]
     line = next(record.getMessage() for record in caplog.records if record.getMessage().startswith("teams.floor_round"))
     assert all(f"{part}=" in line for part in ("sites", "rows", "read_s", "build_s", "write_s")), line
-    assert "sites=1 rows=5" in line
+    assert "sites=1 rows=6" in line, "five rows of the two nights and the list of nights (chunk 430)"
 
 
 # ---- when the next pass starts -------------------------------------------------------------------

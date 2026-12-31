@@ -44,7 +44,8 @@ Answer = ListLine | Balance | CaseSize
 
 
 async def read_scans(db: AsyncSession, customer_code: str, warehouses: Collection[str], since: datetime, until: datetime) -> list[Scan]:
-    """Every handheld scan of the site in the period, oldest first.
+    """Every handheld scan of the site in the period, oldest first; scans of one moment in the order
+    their calls started, so that two reads of the same scans never differ (chunk 430).
 
     (a pick, a refused move) -> [Scan(kind="pick", ...), Scan(kind="fail", what="StockMove", ...)]
     """
@@ -54,7 +55,8 @@ async def read_scans(db: AsyncSession, customer_code: str, warehouses: Collectio
                f.item_number, f.quantity, f.delivery_number, f.user_name,
                *(f.attributes[key].astext.label(key) for key in ATTRIBUTES))
         .where(f.customer_code == customer_code, f.warehouse.in_(warehouses), f.method.in_(KINDS),
-               f.event_time >= since, f.event_time < until).order_by(f.event_time))
+               f.event_time >= since, f.event_time < until)
+        .order_by(f.event_time, f.source_started_at, f.source_transaction_id))
     return [scan for row in rows.mappings() if (scan := scan_of(row)) is not None]
 
 
@@ -112,9 +114,12 @@ def scan_of(row) -> Scan | None:
 
 
 async def read_answers(db: AsyncSession, customer_code: str, warehouses: Collection[str], since: datetime, until: datetime) -> list[Answer]:
-    """What the WMS answered in the period about pick lists, balances and case sizes.
+    """What the WMS answered in the period about pick lists, balances and case sizes, in the order
+    of the log: the stock of a place is the last balance shown, so two balances of one second
+    must come in the same order every time (chunk 430).
 
-    (a pick list opened, a balance shown) -> [ListLine(...), Balance(...)]
+    (a pick list opened, a balance shown) -> [ListLine(...), Balance(...)] ;
+    (two balances of one second, lines 7 and 8 of a log) -> line 7's, then line 8's
     """
     entry, link, call = LogEntry, LogEntryAssignment, LogTransaction
     # Step 1: Bound all three tables by time, otherwise each read opens every daily partition
@@ -129,7 +134,9 @@ async def read_answers(db: AsyncSession, customer_code: str, warehouses: Collect
                link.entry_ts >= since, link.entry_ts < late,
                # Step 2: The period is that of the line itself, so two periods in a row share no line
                entry.timestamp >= since, entry.timestamp < until,
-               entry.mi_transaction.in_(ANSWERS), entry.record_count > 0))
+               entry.mi_transaction.in_(ANSWERS), entry.record_count > 0)
+        # Step 3: The order of the log itself, and the line's own id where two logs share a moment
+        .order_by(entry.timestamp, entry.source_file, entry.line_number, entry.id))
     return [answer for at, answered, records, item in rows for record in records or []
             if (answer := answer_of(int(at.timestamp()), answered, record, item)) is not None]
 

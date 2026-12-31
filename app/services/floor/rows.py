@@ -2,7 +2,8 @@
 
 Five rows, because they change at different speeds: what was known before each night, and for
 tonight and last night the scans and the orders. Every time in a row is in seconds from the start
-of its night. The wire shape is described in the shared contract (`mirror_rows.py`).
+of its night. The wire shape is described in the shared contract (`mirror_rows.py`). The nights
+before last night (chunk 430) are in `earlier_nights.py`.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone, tzinfo
 
 from app.services.floor import place_facts
-from app.services.floor.night import DAY, Night, night_before, night_of
+from app.services.floor.night import DAY, Night, day_of, night_of, nights_before
 from app.services.floor.order_lines import ListLine, first_openings, lines_in, lists_in
 from app.services.floor.reader import CaseSize
 from app.services.floor.scans import FIELDS, SHARED, Scan, pack, short_names
@@ -36,14 +37,18 @@ class FloorReadings:
     answers: list
 
 
-def nights_at(now: datetime, zone: tzinfo) -> dict[str, Night]:
-    """Tonight and last night at a moment, by the page's own names.
+def nights_at(now: datetime, zone: tzinfo, earlier: int = 1) -> dict[str, Night]:
+    """Tonight and the nights before it at a moment, newest first, by the page's own names: the two
+    newest as ever, and one before them by the day it starts on (chunk 430).
 
     >>> list(nights_at(datetime(2026, 1, 2, tzinfo=timezone.utc), timezone.utc))
     ['tonight', 'last']
+    >>> list(nights_at(datetime(2026, 1, 5, tzinfo=timezone.utc), timezone.utc, earlier=3))
+    ['tonight', 'last', '2026-01-02', '2026-01-01']
     """
     tonight = night_of(now, zone)
-    return {"tonight": tonight, "last": night_before(tonight, zone)}
+    before = nights_before(tonight, zone, max(1, earlier))[::-1]
+    return {"tonight": tonight, "last": before[0], **{day_of(night, zone): night for night in before[1:]}}
 
 
 def deliveries_in(scans: Iterable[Scan], night: Night) -> set[str]:
@@ -97,19 +102,29 @@ def facts_row(readings: FloorReadings, *, now: datetime, zone: tzinfo) -> dict:
     (30 days of scans) -> {"nights": {"tonight": {...}, "last": {...}}, "items": {}, "earlier": [...]}
     """
     nights = nights_at(now, zone)
-    # Step 1: Go back night by night, not by 24 hours, so the clock change keeps every noon in place
-    before = [nights["last"]]
-    while len(before) < NIGHTS_LOOKED_AT:
-        before.insert(0, night_before(before[0], zone))
+    before = nights_before(nights["tonight"], zone, NIGHTS_LOOKED_AT)
     return {"capabilities": dict(CAPABILITIES),
             "nights": {name: {"start": night.start, "places": place_facts.places_before(
-                _within_month(readings.scans, night), night)} for name, night in nights.items()},
+                within_month(readings.scans, night), night)} for name, night in nights.items()},
             "earlier": place_facts.earlier_nights(readings.scans, before), "incomplete": False}
 
 
-def _within_month(scans: list[Scan], night: Night) -> list[Scan]:
-    """The scans of the 30 days before the night, so both nights are judged on the same length."""
+def within_month(scans: list[Scan], night: Night) -> list[Scan]:
+    """The scans of the 30 days before the night, so every night is judged on the same length."""
     return [scan for scan in scans if scan.at >= night.start - 30 * DAY]
+
+
+def known_to(night: Night, data_as_of: datetime | None) -> datetime | None:
+    """Up to which moment a night is known: as far as the data goes, and no further than its end,
+    so the row of a night that is over stays the same. None while nothing says how far the data goes.
+
+    >>> end = datetime(1970, 1, 2, 12, tzinfo=timezone.utc)
+    >>> known_to(Night(43200, 129600), end.replace(hour=13)) == end, known_to(Night(43200, 129600), end.replace(hour=3)).hour
+    (True, 3)
+    >>> known_to(Night(43200, 129600), None) is None
+    True
+    """
+    return min(data_as_of, datetime.fromtimestamp(night.end, timezone.utc)) if data_as_of else None
 
 
 def night_row(readings: FloorReadings, night: Night, deliveries: Iterable, *, data_as_of: datetime | None) -> dict:
@@ -120,8 +135,8 @@ def night_row(readings: FloorReadings, night: Night, deliveries: Iterable, *, da
     scans = [scan for scan in readings.scans if night.has(scan.at)]
     # Step 1: A night that is over is known up to its end and no further, so its row stays the same
     # and is not written again each minute
-    known_to = min(data_as_of, datetime.fromtimestamp(night.end, timezone.utc)) if data_as_of else None
-    about = {"data_as_of": known_to.isoformat() if known_to else None, "start": night.start,
+    read_to = known_to(night, data_as_of)
+    about = {"data_as_of": read_to.isoformat() if read_to else None, "start": night.start,
              "fields": list(FIELDS), "shared": list(SHARED)}
     known = deliveries_of(deliveries, night)
     row = _packed(about, scans, known, night, incomplete=False)

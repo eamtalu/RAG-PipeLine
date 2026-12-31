@@ -9,6 +9,11 @@ records before tonight began, so they are kept from pass to pass until such a re
 month of scans is named once and then only its new scans. Tonight's orders, the largest row that
 changes, are written at most once a minute. Each round says in the log where its time went.
 
+Chunk 430: the nights before last night are kept by a loop of their own (`floor_nights.py`), so
+this pass never waits for a night that is over. It only lists them: a sixth row,
+`site_floor_deliveries`, names every kept night and the deliveries the page lists in each, for
+the page's night list and its search.
+
 A site has a floor when the setting TEAMS_FLOOR_SITES names it ("acme:AAA"): the drawing of the
 building lives on the edge, and reading the logs of a site nobody can see would be waste.
 """
@@ -31,10 +36,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.persistence.repositories.customer_repository import get_customer_timezone
 from app.services import scoped_data
+from app.services.floor import earlier_nights, rows
 from app.services.floor import reader as floor_reader
-from app.services.floor import rows
 from app.services.floor.scans import NameKeeper
 from app.services.floor.window import RollingWindow
+from app.services.teams import floor_nights
+from app.services.teams.floor_scope import key_of, places_of
 from app.services.teams.freshness import freshness_for
 from app.services.teams.mirror import ChangeTracker, MirrorWriter, write_company_row
 from app.services.teams.sites import Site, company_reader, list_sites
@@ -46,6 +53,8 @@ logger = logging.getLogger(__name__)
 ROW_TYPE = "site_floor"
 NIGHT_ROWS = {"tonight": "site_floor_tonight", "last": "site_floor_last_night"}
 ORDER_ROWS = {"tonight": "site_floor_orders", "last": "site_floor_last_orders"}
+#: Chunk 430: every kept night with the deliveries the page lists in it.
+INDEX_ROW = "site_floor_deliveries"
 #: A place is judged on 30 days before the night, and last night started up to 49 hours ago when
 #: the clock goes back.
 SCAN_DAYS = 33
@@ -118,15 +127,9 @@ def floor_sites_of(setting: str) -> dict[str, set[str]]:
     return found
 
 
-def _places_of(db: AsyncSession, site: Site) -> tuple[scoped_data.Place, ...]:
-    """The company and warehouse pairs the session may read, or the site as its own warehouse."""
-    scope = scoped_data.scope_in(db)
-    return scope.site_places if scope else (scoped_data.Place(None, site.site_id),)
-
-
 def _memory_of(customer_code: str, site: Site, places: tuple[scoped_data.Place, ...]) -> FloorMemory:
     """What is held of a site as it stands now; what was held of it before a change is let go."""
-    key = (customer_code, places[0].company if places else None, site.site_id)
+    key = key_of(customer_code, site, places)
     if key not in _MEMORIES or _MEMORIES[key][0] != places:
         _MEMORIES[key] = (places, FloorMemory())
     return _MEMORIES[key][1]
@@ -158,11 +161,24 @@ def _kept_or_built(held: FloorMemory, name: str, made_for: tuple, *, depends_bef
     return kept.row
 
 
+def _nights_index(nights: dict, built: dict[str, dict], kept: dict[str, floor_nights.KeptNight]) -> dict:
+    """The list of the kept nights and their deliveries: tonight and last night from the rows just
+    built, a night before them from what its own loop keeps, and only once that is there.
+
+    (tonight, last night, two earlier nights of which one is kept so far) -> three nights listed
+    """
+    scans = {name: built[NIGHT_ROWS[name]] if name in NIGHT_ROWS else kept[name].scans for name, night in nights.items()
+             if name in NIGHT_ROWS or (name in kept and kept[name].night == night)}
+    return earlier_nights.deliveries_index({name: nights[name] for name in scans}, scans)
+
+
 async def compute(db: AsyncSession, customer_code: str, site: Site, *, now: datetime | None = None,
                   memory: FloorMemory | None = None, watch: Stopwatch | None = None) -> dict[str, dict]:
-    """The five rows of one site by row type, read inside the session's company.
+    """The rows of one site by row type, read inside the session's company: the five of tonight
+    and last night, and the list of the kept nights.
 
-    (acme, Site AAA) -> {"site_floor": {...}, "site_floor_tonight": {...}, "site_floor_orders": {...}, ...}
+    (acme, Site AAA) -> {"site_floor": {...}, "site_floor_tonight": {...}, "site_floor_orders": {...}, ...,
+    "site_floor_deliveries": {...}}
     """
     at = now or datetime.now(timezone.utc)
     watch = watch or Stopwatch()
@@ -171,7 +187,7 @@ async def compute(db: AsyncSession, customer_code: str, site: Site, *, now: date
         zone = ZoneInfo(zone_name or "UTC")
         # Step 1: Bring what is held up to date; the memory belongs to what the session may read, so
         # that a site that changes its company or warehouse starts again from nothing
-        places = _places_of(db, site)
+        places = places_of(db, site)
         warehouses = sorted({place.warehouse for place in places})
         held = memory or _memory_of(customer_code, site, places)
         scans = await held.scans.up_to(at, partial(floor_reader.read_scans, db, customer_code, warehouses))
@@ -212,6 +228,11 @@ async def compute(db: AsyncSession, customer_code: str, site: Site, *, now: date
         facts = {**built[ROW_TYPE], "site_id": site.site_id, "scope": site.name, "timezone": zone_name,
                  "items": {item: rows.tidy(names.get(item), item) for item in sorted(items)}}
         built[ROW_TYPE] = await asyncio.to_thread(rows.fit_facts, facts)
+        # Chunk 430: list the nights the page may open. A night before last night is listed from
+        # what its own loop keeps, so this pass reads and builds nothing for it
+        kept_nights = floor_nights.kept_nights(key_of(customer_code, site, places), places)
+        built[INDEX_ROW] = await asyncio.to_thread(
+            _nights_index, rows.nights_at(at, zone, settings.teams_floor_earlier_nights), built, kept_nights)
     # Step 5: Every kept row now stands for what is held, so only a later change makes one stale
     held.stale_from = None
     return {row_type: {"as_of": at.isoformat(), **row} for row_type, row in built.items()}
@@ -227,8 +248,9 @@ async def write_rows(mirror: MirrorWriter, tracker: ChangeTracker | None, code: 
     stamp = datetime.now(timezone.utc).timestamp() if now is None else now
     written = 0
     for row_type, row in built.items():
-        # Tonight's orders are the largest row that changes, so they wait their turn (chunk 427)
-        gap = settings.teams_floor_orders_seconds if row_type == ORDER_ROWS["tonight"] else 0.0
+        # Tonight's orders are the largest row that changes, so they wait their turn (chunk 427); so
+        # does the list of nights, which changes with every delivery somebody starts (chunk 430)
+        gap = settings.teams_floor_orders_seconds if row_type in (ORDER_ROWS["tonight"], INDEX_ROW) else 0.0
         written += await write_company_row(mirror, tracker, row_type, code, site_id=site.site_id, company=company,
                                            payload=row, as_of=row["as_of"], now=stamp, with_plain=False,
                                            min_gap_seconds=gap)
